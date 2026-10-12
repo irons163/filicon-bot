@@ -177,20 +177,30 @@ resetting does not delete custom image files. Stop/account changes revoke pendin
 proposals, and an intervening manual avatar edit invalidates the old proposal.
 Avatar, profile, memory, routine and workflow changes share the four-change limit per request.
 
-Group and mailbox agents can propose **changing their own update notifications**:
+Agents in bound direct chats, groups and mailbox turns can propose **changing their
+own update notifications or sidebar visibility**:
 
 ```json
-{"target":"settings","action":"set","notify_on_updates":false}
+{"target":"settings","action":"set","notify_on_updates":false,"hidden_from_sidebar":true}
 ```
 
-Only those three fields are accepted, and `notify_on_updates` must be a JSON boolean
-(not 0/1 or a string). Every request needs explicit before/after approval, even with
-an auto-review allow rule. The host selects the owner; models cannot mute peers.
-This controls only the agent roster's completion/needs-input system alerts. It does
+Supply at least one of the two settings as a JSON boolean (not 0/1 or a string).
+Omitted settings stay unchanged. Every request needs explicit before/after approval,
+even with an auto-review allow rule; combined changes save together. The host selects
+the owner and chat; models cannot choose another agent, account or conversation.
+`notify_on_updates` controls only the agent roster's completion/needs-input system alerts. It does
 not mute conversation alerts, hide approval cards, change unread counts/Dock badges,
 stop work, hide agents or grant permissions. macOS notification permission is still
 required for delivery; enabling does not replay past alerts or remove existing ones.
-This is a **local shared agent profile** preference, not an account-scoped setting.
+The notification preference belongs to the **local shared agent profile**.
+
+`hidden_from_sidebar` hides or restores the agent's unique bound direct chat in the
+current account. Missing or ambiguous bindings are rejected. It preserves history,
+group membership and archive status; the user can restore the chat from hidden conversations.
+The same visibility applies to the sidebar and search. The original binding is
+held from before approval through saving: changing ownership, adding a duplicate
+binding or editing legacy visibility invalidates the old proposal even if restored
+while approval is pending. Renaming the chat does not invalidate it.
 
 Manual entry: **Agents → Edit → Agent update notifications → Save** (also available
 when creating an agent). Existing records without the preference default to on.
@@ -198,9 +208,9 @@ New agents and clones default to on unless explicitly configured at creation.
 Changes persist across reopening. Settings proposals share the four-change request
 budget, Stop/account fences and durable receipts. A dedicated persisted revision
 rejects stale proposals and old editors, even after toggling away and back; unrelated
-profile changes are preserved. The fence applies within the current service, not
-external file edits or multiple app processes. `hidden_from_sidebar` and all other
-settings fields remain unsupported and are rejected, including mixed proposals.
+profile changes are preserved. These fences apply within the current service and
+its conversation repository, not external file edits or multiple app processes.
+Other settings fields remain unsupported and are rejected, including mixed proposals.
 
 Group and mailbox agents can propose **saving or rewriting their own reusable workflow**:
 

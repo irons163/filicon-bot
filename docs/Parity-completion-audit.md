@@ -1,5 +1,9 @@
 # 完成驗收入口（2026-09-27）
 
+## 側欄設定等待期間的綁定撤銷（2026-10-12）
+
+基線 `624fe9e`；既有 `hidden_from_sidebar` App 入口在核准後才取 binding lease，會漏掉等待期間 binding／legacy hiddenAt／unique binding 改變後還原。新 actual App 紅燈八 cases 的六個 ABA cases 產生 36 issues，兩個 rename 正案通過；現在核准前捕捉原 lease 並保持至保存，拒絕／中斷／帳號／刪除及收尾同步清理。最後 regression v3 terminal exit 0：core 13 methods／兩 suites＋App 50／兩 suites，合計 63 methods／四 suites，包括 direct／mailbox 拒絕後 fresh approval 與重開保存、原完整 management suite。兩種同一產品 source 的隔離 Debug build／verify、七語各 1,821 keys／0 missing 通過；未重跑全專案無 filter suite，不借前一批 full green。README／協作矩陣修正已過時的「側欄設定未支援」說明；完整重現、測試準備錯誤及保留邊界見 [側欄設定核准驗收](Sidebar-settings-approval-validation.md)。未 push／launch／改真實資料，48 分類與整體 partial 不變。
+
 ## 靜態 WebP 輸入（2026-10-12，本批必要 gates 通過）
 
 基線 `e1707b7`，擴充手動 mailbox／群組、foreground direct publication／單一 peer 與當次 admitted channel 的有界圖片；WebP 在 provider wire／CAS／核准／外部首張回覆保留原始 bytes，拒絕動畫、損壞與超限 container／frame。真正 Slack／Discord 下載分類漏點亦已紅燈重現並修正，不信副檔名或遠端 MIME。最後 focused v2 的 57 methods／10 suites／425 cases、七語各 1,821 keys／0 missing、同一產品 source 的兩種隔離 Debug build／獨立 verify 通過；fresh 無 filter full v1 terminal exit 0：2,311 Swift Testing methods／268 suites＋135 XCTest／0 failures（各 17 runners；App 867／105、1,012.309 秒）。兩項 opt-in live skipped，原完整測試範圍與真正紅燈歷史保留；七語 peer 說明及兩張明暗／寬窄核准畫面已目視。最後 source hashes／diff check 通過，隨本批本機提交，未 push；完整證據見 [靜態 WebP 輸入驗收](Static-WebP-input-validation.md)。不借本批成功稱其他格式／host／真人／外部服務／Release／公證完成，48 分類及整體 partial 保留；未 launch／重啟使用者 App 或 Xcode／改真實資料。

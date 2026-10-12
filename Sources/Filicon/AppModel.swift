@@ -293,7 +293,12 @@ final class AppModel: ObservableObject {
         }
     }
     private var sidebarVisibilityRevision: UInt64?
-    private var sidebarSettingsLeases: [UUID: ConversationBindingLease] = [:]
+    private struct SidebarSettingsReview {
+        let context: ToolContext
+        let generation: UInt64
+        let bindingLease: ConversationBindingLease
+    }
+    private var sidebarSettingsReviews: [UUID: SidebarSettingsReview] = [:]
     private var manualSidebarChanges: [UUID: AgentSettingsChangeLifetime] = [:]
     @Published var requestedAgentInspectionID: UUID?
     @Published var pinnedAgentIDs: Set<UUID> = []
@@ -1969,7 +1974,7 @@ final class AppModel: ObservableObject {
 
     func deleteConversation(id: UUID) {
         backgroundDirectExecutions[id]?.scope.invalidate()
-        for lease in sidebarSettingsLeases.values where lease.conversationID == id { lease.close() }
+        closeSidebarSettingsReviews { $0.bindingLease.conversationID == id }
         manualSidebarChanges[id]?.close()
         let wasBound = conversations.first(where: { $0.id == id })?.agentBinding != nil
         if let peer = directPeerExecutions[id] { cancelConversationWork(peer.originID) }
@@ -8824,13 +8829,34 @@ final class AppModel: ObservableObject {
         guard isAgentMessagingScopeActive(context.conversationID) else { throw CancellationError() }
         let generation = autoReviewAccountGeneration
         var sidebarTitle: String?
+        var sidebarReviewID: UUID?
+        var approved = false
+        defer {
+            if !approved, let sidebarReviewID {
+                sidebarSettingsReviews.removeValue(forKey: sidebarReviewID)?.bindingLease.close()
+            }
+        }
         if let visibility = change.visibility {
             guard visibility.proposed.accountID == (settings.accountScope ?? "local"),
                   visibility.proposed.agentID == sender.id,
+                  sidebarSettingsReviews[visibility.proposed.revision] == nil,
                   let chat = try await store.uniqueBoundConversation(accountID: visibility.proposed.accountID, agentID: sender.id),
                   chat.id == visibility.proposed.conversationID,
                   generation == autoReviewAccountGeneration,
                   isAgentMessagingScopeActive(context.conversationID) else { throw CancellationError() }
+            // Capture before presenting approval. Reacquiring after the wait
+            // would forget a binding/uniqueness/legacy-visibility edit-and-restore.
+            let lease = try await store.leaseUniqueBinding(accountID: visibility.proposed.accountID,
+                agentID: sender.id, conversationID: chat.id)
+            sidebarSettingsReviews[visibility.proposed.revision] = .init(context: context,
+                generation: generation, bindingLease: lease)
+            sidebarReviewID = visibility.proposed.revision
+            guard generation == autoReviewAccountGeneration, isAgentMessagingScopeActive(context.conversationID),
+                  !deletedConversationIDs.contains(chat.id), lease.legacyHiddenAt == chat.hiddenAt,
+                  visibility.previous != nil || (lease.legacyHiddenAt != nil) == visibility.previousHidden else {
+                throw CancellationError()
+            }
+            try lease.withValidBinding {}
             sidebarTitle = chat.title
         }
         let fence = ApprovalFence(accountID: settings.accountScope ?? "local", agentID: context.conversationID.uuidString.lowercased(),
@@ -8845,10 +8871,20 @@ final class AppModel: ObservableObject {
         try await autoReviewBroker.waitForApprovalToExecute(pending) { [weak self] in await self?.registerAutoReviewApproval($0) }
         try Task.checkCancellation()
         guard generation == autoReviewAccountGeneration, isAgentMessagingScopeActive(context.conversationID) else { throw CancellationError() }
+        if let sidebarReviewID {
+            guard let review = sidebarSettingsReviews[sidebarReviewID] else { throw CancellationError() }
+            try review.bindingLease.withValidBinding {}
+        }
+        approved = true
     }
 
     private func commitAgentSettingsChange(_ change: AgentSettingsChange, lifetime: AgentSettingsChangeLifetime,
                                            originID: UUID, generation: UInt64) async throws -> AgentProfile {
+        let sidebarReview = change.visibility.flatMap { sidebarSettingsReviews[$0.proposed.revision] }
+        defer {
+            sidebarReview?.bindingLease.close()
+            if let revision = change.visibility?.proposed.revision { sidebarSettingsReviews[revision] = nil }
+        }
         guard let agentService, isAgentMessagingScopeActive(originID), generation == autoReviewAccountGeneration,
               var proposed = await agentService.profile(id: change.agentID) else { throw CancellationError() }
         proposed.notifyOnAgentUpdates = change.notifyOnUpdates
@@ -8857,22 +8893,17 @@ final class AppModel: ObservableObject {
         if let visibility = change.visibility {
             let target = visibility.proposed
             guard target.accountID == (settings.accountScope ?? "local"),
-                  !deletedConversationIDs.contains(target.conversationID) else { throw CancellationError() }
-            let acquired = try await store.leaseUniqueBinding(accountID: target.accountID, agentID: target.agentID,
-                conversationID: target.conversationID)
-            guard generation == autoReviewAccountGeneration, isAgentMessagingScopeActive(originID),
+                  let sidebarReview, sidebarReview.context.conversationID == originID,
+                  sidebarReview.generation == generation,
+                  sidebarReview.bindingLease.conversationID == target.conversationID,
+                  sidebarReview.bindingLease.binding == .init(accountID: target.accountID, agentID: target.agentID),
                   !deletedConversationIDs.contains(target.conversationID),
-                  visibility.previous != nil || (acquired.legacyHiddenAt != nil) == visibility.previousHidden else {
-                acquired.close()
+                  generation == autoReviewAccountGeneration, isAgentMessagingScopeActive(originID) else {
                 throw CancellationError()
             }
-            sidebarSettingsLeases[target.revision] = acquired
-            lease = acquired
+            try sidebarReview.bindingLease.withValidBinding {}
+            lease = sidebarReview.bindingLease
         } else { lease = nil }
-        defer {
-            lease?.close()
-            if let target = change.visibility?.proposed { sidebarSettingsLeases[target.revision] = nil }
-        }
         let profile: AgentProfile
         do {
             profile = try await quotaWrite(scope: "workflow", key: "agent-\(change.agentID)", data: payload) {
@@ -8895,6 +8926,13 @@ final class AppModel: ObservableObject {
         updateSidebarVisibility(snapshot)
         await projectAgentNotifications()
         return profile
+    }
+
+    private func closeSidebarSettingsReviews(where matches: (SidebarSettingsReview) -> Bool) {
+        let revisions = sidebarSettingsReviews.compactMap { matches($0.value) ? $0.key : nil }
+        for revision in revisions {
+            sidebarSettingsReviews.removeValue(forKey: revision)?.bindingLease.close()
+        }
     }
 
     private func authorizeAgentAvatarChange(sender: AgentProfile, change: AgentAvatarChange,
@@ -13379,6 +13417,7 @@ final class AppModel: ObservableObject {
     }
 
     private func retireInterruptedGroupApprovals(_ context: ToolContext) async {
+        closeSidebarSettingsReviews { $0.context == context }
         if !interruptedGroupApprovalContexts.contains(context) {
             interruptedGroupApprovalContexts.append(context)
             if interruptedGroupApprovalContexts.count > 4_096 {
@@ -13614,7 +13653,7 @@ final class AppModel: ObservableObject {
             if value.runID != nil, turnTasks[value.conversationID] == nil { running.remove(value.conversationID) }
         }
         directChannelCardScopes.removeAll()
-        for lease in sidebarSettingsLeases.values { lease.close() }
+        closeSidebarSettingsReviews { _ in true }
         for lifetime in manualSidebarChanges.values { lifetime.close() }
         // Queued peer work is scoped to the account that approved the exchange.
         agentMessagingAccountTransition = true
@@ -13697,6 +13736,7 @@ final class AppModel: ObservableObject {
     private func cancelAutoReviewApprovals(
         conversationID: UUID, lifecycle: TranscriptCardLifecycle
     ) async {
+        closeSidebarSettingsReviews { $0.context.conversationID == conversationID }
         let execution = backgroundDirectExecutions[conversationID]
         let continuation = directChannelCardScopes[conversationID]
         let humanTurn = channelInboundHumanTurns[conversationID]

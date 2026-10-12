@@ -588,6 +588,133 @@ private actor ManagementWakeProbe {
         }
     }
 
+    @Test(arguments: ["binding-aba", "legacy-hide-aba", "duplicate-aba", "rename"], [false, true])
+    func sidebarSettingsKeepOriginalBindingThroughoutApproval(mode: String, hidden: Bool) async throws {
+        let (root, model, groupID, owner, peer) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await model.bootstrap()
+        let chatID = try #require(await model.addConversation(agentID: owner.id))
+        if !hidden { #expect(await model.saveBoundConversationVisibility(id: chatID, hidden: true)) }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let original = try #require(try await store.conversation(id: chatID))
+        let originalVisibility = model.agentSidebarVisibility
+        await model.registry.register(ManagingAgentProvider { _, execute in
+            let result = try await execute(.init(id: "sidebar-binding-review", name: "update_state",
+                argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":false,\"hidden_from_sidebar\":\(hidden)}".utf8)))
+            expectNoDifference(result.isError, mode != "rename")
+            return "PASS"
+        })
+        let run = Task { await model.sendGroupMessage(groupID: groupID, text: "Change your sidebar visibility and notification preference") }
+        let approval = try await pending(model, tool: "update_state")
+        expectNoDifference(approval.action.context.metadata["agentSidebarConversationID"], chatID.uuidString)
+        // Save through AppModel's own repository so its native binding fences
+        // observe each change; an independent writer is outside that contract.
+        func saveChatMutation(binding: DirectConversationAgentBinding?, hiddenAt: Date?, title: String) async throws {
+            let index = try #require(model.conversations.firstIndex(where: { $0.id == chatID }))
+            model.conversations[index].agentBinding = binding
+            model.conversations[index].hiddenAt = hiddenAt
+            model.renameConversation(id: chatID, title: title)
+            for _ in 0..<1_000 {
+                if let saved = try await store.conversation(id: chatID), saved.title == title {
+                    expectNoDifference(saved.agentBinding, binding)
+                    expectNoDifference(saved.hiddenAt, hiddenAt)
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            throw PendingApprovalError.stale("Chat mutation did not save")
+        }
+        switch mode {
+        case "binding-aba":
+            try await saveChatMutation(binding: .init(accountID: "local", agentID: peer.id), hiddenAt: original.hiddenAt, title: "Temporarily rebound")
+            try await saveChatMutation(binding: original.agentBinding, hiddenAt: original.hiddenAt, title: "Restored binding")
+        case "legacy-hide-aba":
+            try await saveChatMutation(binding: original.agentBinding, hiddenAt: Date(timeIntervalSince1970: 200), title: "Temporarily hidden")
+            try await saveChatMutation(binding: original.agentBinding, hiddenAt: original.hiddenAt, title: "Restored legacy visibility")
+        case "duplicate-aba":
+            let duplicate = try #require(await model.addConversation(agentID: owner.id))
+            model.deleteConversation(id: duplicate)
+            for _ in 0..<1_000 {
+                if try await store.conversation(id: duplicate) == nil { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let removed = try await store.conversation(id: duplicate)
+            expectNoDifference(removed, nil)
+        default:
+            try await saveChatMutation(binding: original.agentBinding, hiddenAt: original.hiddenAt, title: "Renamed during approval")
+        }
+        let beforeApproval = try await store.conversation(id: chatID)
+        await model.resolveGroupApproval(approval, groupID: groupID, approve: true)
+        await run.value
+        let savedChat = try await store.conversation(id: chatID)
+        expectNoDifference(savedChat, beforeApproval)
+        expectNoDifference(model.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, mode != "rename")
+        expectNoDifference(model.agents.first { $0.id == peer.id }?.notifyOnAgentUpdates, true)
+        #expect(model.pendingAutoReviewApprovals.isEmpty && model.runningGroups.isEmpty)
+        let reopened = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await reopened.bootstrap()
+        expectNoDifference(reopened.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, mode != "rename")
+        if mode == "rename" {
+            expectNoDifference(reopened.hiddenConversations.contains { $0.id == chatID }, hidden)
+        } else {
+            expectNoDifference(model.agentSidebarVisibility, originalVisibility)
+            expectNoDifference(reopened.agentSidebarVisibility, originalVisibility)
+            expectNoDifference(reopened.hiddenConversations.contains { $0.id == chatID }, !hidden)
+        }
+    }
+
+    @Test(arguments: ["direct", "mailbox"])
+    func sidebarSettingsAllowFreshApprovalAfterRejection(route: String) async throws {
+        let (root, model, _, owner, peer) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await model.bootstrap()
+        let chatID = try #require(await model.addConversation(agentID: owner.id))
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            let result = try await execute(.init(id: "sidebar-route", name: "update_state",
+                argumentsJSON: Data(#"{"target":"settings","action":"set","notify_on_updates":false,"hidden_from_sidebar":true}"#.utf8)))
+            expectNoDifference(result.isError, request.messages.last?.text.contains("APPROVE_SIDEBAR_SETTING") != true)
+            return "PASS"
+        })
+        await model.refreshModels()
+        for approve in [false, true] {
+            let text = approve ? "APPROVE_SIDEBAR_SETTING" : "DECLINE_SIDEBAR_SETTING"
+            if route == "direct" {
+                expectNoDifference(model.selection, chatID)
+                model.draft = text
+                model.send()
+            } else {
+                #expect(await model.sendAgentMessage(senderID: peer.id, recipientID: owner.id, text: text))
+            }
+            let approval = try await pending(model, tool: "update_state")
+            expectNoDifference(approval.action.target, .resource(kind: "agent", identifier: owner.id.uuidString))
+            expectNoDifference(approval.action.context.metadata["agentSidebarConversationID"], chatID.uuidString)
+            expectNoDifference(model.agentSidebarVisibility, [])
+            expectNoDifference(model.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, true)
+            if route == "direct" {
+                model.handleTranscriptCardIntent(approve ? .approveReview(reviewID: approval.id) : .rejectReview(reviewID: approval.id))
+                for _ in 0..<1_000 {
+                    if !model.running.contains(chatID) { break }
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                #expect(!model.running.contains(chatID))
+            } else {
+                await model.resolveGroupApproval(approval, groupID: approval.action.context.conversationID, approve: approve)
+                try await waitForMailbox(model)
+            }
+            expectNoDifference(model.hiddenConversations.contains { $0.id == chatID }, approve)
+            expectNoDifference(model.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, !approve)
+            expectNoDifference(model.agents.first { $0.id == peer.id }?.notifyOnAgentUpdates, true)
+            #expect(model.pendingAutoReviewApprovals.isEmpty)
+        }
+        let reopened = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await reopened.bootstrap()
+        expectNoDifference(reopened.agentSidebarVisibility, model.agentSidebarVisibility)
+        expectNoDifference(reopened.hiddenConversations.contains { $0.id == chatID }, true)
+        expectNoDifference(reopened.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, false)
+        expectNoDifference(reopened.agents.first { $0.id == owner.id }?.instructions, owner.instructions)
+        expectNoDifference(reopened.agents.first { $0.id == peer.id }?.notifyOnAgentUpdates, true)
+    }
+
     @Test(arguments: [false, true])
     func sidebarSettingsRejectMissingOrAmbiguousHistory(duplicate: Bool) async throws {
         let (root, model, groupID, owner, _) = try await fixture()
