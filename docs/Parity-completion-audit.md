@@ -1,5 +1,9 @@
 # 完成驗收入口（2026-09-27）
 
+## 手動側欄儲存等待期間的撤銷（2026-10-12）
+
+接續 `8dde9d3`，實際 quota 預留暫停測試重現人工隱藏／還原等待時，AppModel binding 或 legacy hiddenAt 變更後還原仍會保存。現在原人工儲存 lifetime 同步撤銷並保護至最後保存，改名、新訊息、重複聊天逐一管理及已封存歷史還原保留。原產品 source 的 red v3 六個 ABA cases 共 12 issues，其餘十個 cases 通過；修正後 regression v1 terminal exit 0，共 64 methods／四 suites，含上批完整 related 範圍。同一產品 source 的增量 arm64 native Debug build／獨立 verify，以及全新 standalone Debug bundle／內建 verify、七語各 1,821 keys／0 missing 均通過。精確證據與先前 fixture 錯誤見 [手動側欄隱藏／還原驗收](Sidebar-manual-visibility-validation.md)。未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 側欄設定等待期間的綁定撤銷（2026-10-12）
 
 基線 `624fe9e`；既有 `hidden_from_sidebar` App 入口在核准後才取 binding lease，會漏掉等待期間 binding／legacy hiddenAt／unique binding 改變後還原。新 actual App 紅燈八 cases 的六個 ABA cases 產生 36 issues，兩個 rename 正案通過；現在核准前捕捉原 lease 並保持至保存，拒絕／中斷／帳號／刪除及收尾同步清理。最後 regression v3 terminal exit 0：core 13 methods／兩 suites＋App 50／兩 suites，合計 63 methods／四 suites，包括 direct／mailbox 拒絕後 fresh approval 與重開保存、原完整 management suite。兩種同一產品 source 的隔離 Debug build／verify、七語各 1,821 keys／0 missing 通過；未重跑全專案無 filter suite，不借前一批 full green。README／協作矩陣修正已過時的「側欄設定未支援」說明；完整重現、測試準備錯誤及保留邊界見 [側欄設定核准驗收](Sidebar-settings-approval-validation.md)。未 push／launch／改真實資料，48 分類與整體 partial 不變。

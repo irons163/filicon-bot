@@ -202,6 +202,11 @@ held from before approval through saving: changing ownership, adding a duplicate
 binding or editing legacy visibility invalidates the old proposal even if restored
 while approval is pending. Renaming the chat does not invalidate it.
 
+Manual hide/restore controls target the chosen chat, so each history remains
+manageable when several chats share an agent. Changing that chat's binding or
+legacy visibility cancels an in-flight save even if restored before saving;
+renaming it or receiving a message does not. Archived histories remain restorable.
+
 Manual entry: **Agents → Edit → Agent update notifications → Save** (also available
 when creating an agent). Existing records without the preference default to on.
 New agents and clones default to on unless explicitly configured at creation.

@@ -7,8 +7,124 @@ import Foundation
 import Testing
 @testable import Filicon
 
+/// Pause only the requested sidebar reservation, after the real quota writer
+/// has persisted it and before the real agent service's synchronous save.
+private final class ManualSidebarReservationBarrier: @unchecked Sendable {
+    private struct Ledger: Decodable {
+        let reservations: [UUID: StorageQuotaReservation]
+    }
+    private let lock = NSLock()
+    private let release = DispatchSemaphore(value: 0)
+    private let ledgerURL: URL
+    private var key: String?
+    private var entered = false
+    private var expired = false
+    init(root: URL) { ledgerURL = root.appending(path: "quota/storage-quota-v1.json") }
+    var isWaiting: Bool { lock.withLock { entered } }
+    var timedOut: Bool { lock.withLock { expired } }
+    func arm(conversationID: UUID) { lock.withLock { key = "sidebar-local-\(conversationID)" } }
+    func inject(_ point: StorageQuotaFaultPoint) throws {
+        let shouldWait = try lock.withLock {
+            guard point == .afterReservationPersist, let key else { return false }
+            let ledger = try JSONDecoder().decode(Ledger.self, from: Data(contentsOf: ledgerURL))
+            guard ledger.reservations.values.contains(where: { $0.record.scope == "workflow" && $0.record.key == key }) else { return false }
+            self.key = nil; entered = true
+            return true
+        }
+        if shouldWait, release.wait(timeout: .now() + 10) == .timedOut {
+            lock.withLock { expired = true }
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
+    func open() { release.signal() }
+}
+
 @Suite("Create bound direct conversations") @MainActor
 struct DirectAgentConversationCreationTests {
+    @Test(arguments: ["account-binding-aba", "agent-binding-aba", "legacy-hide-aba", "rename", "duplicate", "messages", "cancel", "delete"], [false, true])
+    func manualSidebarVisibilityRevokesChangedOwnerBeforeSaving(mode: String, hidden: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-manual-sidebar-fence-\(UUID())")
+        let gate = ManualSidebarReservationBarrier(root: root)
+        defer { gate.open(); try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
+            quotaFaultInjector: { try gate.inject($0) })
+        await model.bootstrap()
+        let agent = try #require(await model.createAgent(name: "Needle", summary: "", instructions: "Keep private",
+            providerID: "fake", modelID: "fake-stream"))
+        let peer = try #require(await model.createAgent(name: "Peer", summary: "", instructions: "Other private instructions",
+            providerID: "fake", modelID: "fake-stream"))
+        let id = try #require(await model.addConversation(agentID: agent.id))
+        let duplicateID: UUID?
+        if mode == "duplicate" { duplicateID = try #require(await model.addConversation(agentID: agent.id)) }
+        else { duplicateID = nil }
+        if !hidden { #expect(await model.saveBoundConversationVisibility(id: id, hidden: true)) }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let original = try #require(try await store.conversation(id: id))
+        let duplicate: Conversation?
+        if let duplicateID { duplicate = try await store.conversation(id: duplicateID) }
+        else { duplicate = nil }
+        let previousVisibility = model.agentSidebarVisibility
+        let profiles = model.agents
+        let originalAgents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let durableProfiles = await originalAgents.currentSnapshot().agents
+        gate.arm(conversationID: id)
+        let save = Task { await model.saveBoundConversationVisibility(id: id, hidden: hidden) }
+        defer { save.cancel() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !gate.isWaiting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(gate.isWaiting)
+        let index = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        switch mode {
+        case "account-binding-aba", "agent-binding-aba":
+            model.conversations[index].agentBinding = .init(accountID: mode == "account-binding-aba" ? "other" : "local",
+                agentID: mode == "agent-binding-aba" ? peer.id : agent.id)
+            model.conversations[index].agentBinding = original.agentBinding
+        case "legacy-hide-aba":
+            model.conversations[index].hiddenAt = Date(timeIntervalSince1970: 200)
+            model.conversations[index].hiddenAt = original.hiddenAt
+        case "rename": model.conversations[index].title = "Renamed while saving"
+        case "messages": model.conversations[index].messages.append(.init(role: .user, text: "Keep the new message"))
+        case "cancel": save.cancel()
+        case "delete": model.deleteConversation(id: id)
+        default: break
+        }
+        let beforeResume = model.conversations.first(where: { $0.id == id })
+        gate.open()
+        let success = ["rename", "duplicate", "messages"].contains(mode)
+        let result = await save.value
+        expectNoDifference(result, success)
+        expectNoDifference(gate.timedOut, false)
+        expectNoDifference(model.conversations.first(where: { $0.id == id }), beforeResume)
+        expectNoDifference(model.agents, profiles)
+        if mode == "delete" {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while try await store.conversation(id: id) != nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        let savedChat = try await store.conversation(id: id)
+        expectNoDifference(savedChat, mode == "delete" ? nil : original)
+        if let duplicateID {
+            let savedDuplicate = try await store.conversation(id: duplicateID)
+            expectNoDifference(savedDuplicate, duplicate)
+            #expect(model.visibleConversations.contains(where: { $0.id == duplicateID }))
+        }
+        if !success { expectNoDifference(model.agentSidebarVisibility, previousVisibility) }
+        else { expectNoDifference(model.hiddenConversations.contains(where: { $0.id == id }), hidden) }
+        let reopenedAgents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let durable = await reopenedAgents.currentSnapshot()
+        expectNoDifference(durable.agents, durableProfiles)
+        expectNoDifference(durable.sidebarVisibility, model.agentSidebarVisibility)
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        let usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
+        // Revocation must not leave the per-chat busy marker or poison a new
+        // explicit human action once the original owner is restored.
+        if !success, mode != "delete" {
+            #expect(await model.saveBoundConversationVisibility(id: id, hidden: hidden))
+        }
+    }
+
     @Test(arguments: ["success", "disk", "foreign", "archived"])
     func manualSidebarVisibilityIsDurableAndSharedWithSearch(mode: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-sidebar-app-\(UUID())")

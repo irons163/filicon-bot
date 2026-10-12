@@ -127,6 +127,14 @@ final class AppModel: ObservableObject {
                     scope.invalidate()
                 }
             }
+            // Manual visibility belongs to the selected chat, even when another
+            // chat shares its agent. Revoke before an actor/quota hop can save
+            // for a replaced owner; restoring the old fields cannot revive it.
+            for (id, lifetime) in manualSidebarChanges {
+                let before = oldValue.first { $0.id == id }, after = conversations.first { $0.id == id }
+                if after == nil || before?.agentBinding != after?.agentBinding
+                    || before?.hiddenAt != after?.hiddenAt { lifetime.close() }
+            }
             invalidateDelegatedChannelScopes()
             invalidateChannelInboundExecutions()
             invalidateChannelInboundPreparations(changedConversationsFrom: oldValue)
@@ -1922,7 +1930,7 @@ final class AppModel: ObservableObject {
         let generation = autoReviewAccountGeneration
         let lifetime = AgentSettingsChangeLifetime()
         manualSidebarChanges[id] = lifetime
-        defer { manualSidebarChanges[id] = nil }
+        defer { lifetime.close(); manualSidebarChanges[id] = nil }
         do {
             let previous = await agentService.sidebarVisibility(accountID: binding.accountID, agentID: binding.agentID, conversationID: id)
             guard let stored = try await store.conversation(id: id), stored.agentBinding == binding,
