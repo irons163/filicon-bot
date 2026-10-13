@@ -1,6 +1,63 @@
-# 側欄設定核准驗收（2026-10-12）
+# 側欄設定核准驗收
 
-## 問題與修正
+## 記憶體變更與核准後的儲存等待（2026-10-13）
+
+基線 `ea7d4bf` 的人工儲存已同步撤銷，但模型設定的原 repository lease
+只觀察資料庫 mutation。實際 AppModel 在記憶體中改綁後立即還原、
+legacy `hiddenAt` 改變後還原，或暫時加入再移除重複 binding，
+尚未寫入 repository 時，原模型核准仍可能保存。
+兩個時點皆已重現：等待人類核准，以及核准後等待 sidebar quota 預留完成。
+
+現在實際 `conversations` 的同步變更觀察會關閉對應的原 review lease；
+捕捉 lease 後、顯示核准前也比對已載入的聊天 metadata。
+還原原值不復活舊核准，最後同步保存仍使用同一把原 repository lease。
+已載入的 metadata 可以否定 binding，但分頁中未載入／卸載聊天不能證明 durable owner 消失；
+此情況持續由 repository 判定。改名、新訊息及正常分頁載入／卸載仍能完成。
+人工操作仍逐一指定聊天，不因同代理另有聊天而失效。
+
+新一個 method／32 cases 覆蓋兩個時點、隱藏／還原兩方向，以及
+帳號 binding ABA、代理 binding ABA、legacy hiddenAt ABA、duplicate ABA、
+改名、新訊息、原本未載入後再載入，以及核准中卸載頁面。
+使用真正 App group Send、核准、quota reservation、AgentService 同步保存與重開 App；
+quota barrier 只暫停指定 sidebar record，不注入假的 tool runner。
+ABA 在同一 main-actor 回合改變並還原，不借獨立 writer。
+完整比較 canonical 聊天、已載入聊天、重開 profiles、可見性與其他代理，
+只有成功設定可更新 owner 的通知 preference／revision／時間；quota reservations 必須歸零。
+
+日誌在忽略的 `.build/validation/`：
+
+- `sidebar-unsaved-red-v1.log`：原產品 source hash 相符，重建 10.91 秒、terminal exit 1。
+  當時 28 cases 中，16 個 ABA cases 共 96 issues，其餘 12 個正案通過。
+  最後另外加入四個分頁卸載正案，沒有移除原 cases 或放寬斷言。
+- `sidebar-unsaved-regression-v1.log`：修正後 terminal exit 0；
+  core 13 methods／兩 suites＋App 52 methods／兩 suites，合計 65 methods／四 suites 通過。
+  新 32 cases、原完整 management suite 與人工／資料庫 ABA 回歸保留。
+- 共用 quota barrier 從人工測試移至獨立測試檔，原人工 16 cases 保留。
+  編譯器指出重複聊天 fixture 的 Optional contextual inference 讓 `#require` 多包一層，
+  改為先要求明確非 Optional UUID，再賦值，避免建立失敗時略過該正案。
+- `sidebar-unsaved-regression-v2.log`：最後 fixture source 重建 10.32 秒、terminal exit 0；
+  core 13 methods／兩 suites（0.329 秒）＋App 52 methods／兩 suites（30.107 秒），
+  合計 **65 methods／四 suites** 通過，新 32 cases 通過（2.744 秒）。
+- `sidebar-unsaved-native-v1.log`：相同最後產品 source、重用隔離的
+  `SidebarReviewNativeV1` DerivedData 進行增量 arm64 native Debug build，
+  terminal exit 0／BUILD SUCCEEDED；`sidebar-unsaved-native-verify-v1.log`
+  獨立 `--xcode-debug` verify terminal exit 0。既有 AppIntents dependency warning
+  與 ad-hoc signing notes 保留。
+- `sidebar-unsaved-package-v1.log`：事先不存在的
+  `SidebarUnsavedPackageV1/Filicon.app` standalone Debug bundle 建置／封裝／內建 verify
+  terminal exit 0；七語各 1,821 keys、0 missing。四個 executables、app／XPC entitlements、
+  deep strict signature 與 offline KaTeX／Mermaid resources 通過。
+
+`sidebar-unsaved-final-source.sha256` 固定最後產品、兩個 integration 測試檔與共用 barrier；
+建置後 source hashes 及 diff check 通過。日誌與 source hashes 另由
+`sidebar-unsaved-evidence.sha256` 固定。
+
+本增量沒有重跑全專案無 filter suite；不是獨立 writer／跨程序 CAS，
+也沒有新的 UI 文案或人工／VoiceOver 驗收。整體 partial／48 分類保持不變。
+未 push、launch、重啟使用者 App／Xcode 或改真實資料。
+以下為前批已提交的資料庫 binding 驗收，與本次記憶體變更補強分開記錄。
+
+## 資料庫綁定等待期間的問題與修正（2026-10-12）
 
 基線 `624fe9e` 已有 bound direct／群組／mailbox 的
 `update_state(target:"settings",action:"set",hidden_from_sidebar:...)`。

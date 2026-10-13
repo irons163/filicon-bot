@@ -64,9 +64,11 @@ private actor ManagementWakeProbe {
 
 @Suite("Agent profile tools app integration", .timeLimit(.minutes(1)))
 @MainActor struct AgentManagementAppIntegrationTests {
-    private func fixture(runtime: LocalToolRuntime? = nil) async throws -> (URL, AppModel, UUID, AgentProfile, AgentProfile) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-profile-app-\(UUID())")
-        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime)
+    private func fixture(root: URL? = nil, runtime: LocalToolRuntime? = nil,
+                         quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in }) async throws -> (URL, AppModel, UUID, AgentProfile, AgentProfile) {
+        let root = root ?? FileManager.default.temporaryDirectory.appending(path: "filicon-profile-app-\(UUID())")
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime,
+            quotaFaultInjector: quotaFaultInjector)
         let sender = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "ENGINEER_PRIVATE_PERSONA",
                                                           providerID: "management-fixture", modelID: "test"))
         let target = try #require(await model.createAgent(name: "Designer", summary: "Visual review", instructions: "DESIGNER_PRIVATE_PERSONA",
@@ -661,6 +663,99 @@ private actor ManagementWakeProbe {
             expectNoDifference(reopened.agentSidebarVisibility, originalVisibility)
             expectNoDifference(reopened.hiddenConversations.contains { $0.id == chatID }, !hidden)
         }
+    }
+
+    @Test(arguments: ["account-binding-aba", "agent-binding-aba", "legacy-hide-aba", "duplicate-aba", "rename", "messages", "off-page", "page-eviction"],
+          [("approval", false), ("approval", true), ("quota", false), ("quota", true)])
+    func sidebarSettingsRevokeUnsavedOwnerChanges(mode: String, timing: (stage: String, hidden: Bool)) async throws {
+        let (stage, hidden) = timing
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-sidebar-unsaved-owner-\(UUID())")
+        let barrier = SidebarSettingsReservationBarrier(root: root)
+        defer { barrier.open(); try? FileManager.default.removeItem(at: root) }
+        let (_, model, groupID, owner, peer) = try await fixture(root: root, quotaFaultInjector: { try barrier.inject($0) })
+        await model.bootstrap()
+        let chatID = try #require(await model.addConversation(agentID: owner.id))
+        if !hidden { #expect(await model.saveBoundConversationVisibility(id: chatID, hidden: true)) }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let originalChat = try #require(try await store.conversation(id: chatID))
+        let originalVisibility = model.agentSidebarVisibility
+        let originalAgents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let profiles = await originalAgents.currentSnapshot().agents
+        if mode == "off-page" { model.conversations.removeAll { $0.id == chatID } }
+        let success = ["rename", "messages", "off-page", "page-eviction"].contains(mode)
+        await model.registry.register(ManagingAgentProvider { _, execute in
+            let result = try await execute(.init(id: "sidebar-unsaved-owner", name: "update_state",
+                argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":false,\"hidden_from_sidebar\":\(hidden)}".utf8)))
+            expectNoDifference(result.isError, !success)
+            return "PASS"
+        })
+        let startedAt = Date()
+        let run = Task { await model.sendGroupMessage(groupID: groupID, text: "Change your sidebar visibility and notification preference") }
+        defer { run.cancel() }
+        let approval = try await pending(model, tool: "update_state")
+        expectNoDifference(approval.action.context.metadata["agentSidebarConversationID"], chatID.uuidString)
+        if stage == "quota" {
+            barrier.arm(conversationID: chatID)
+            await model.resolveGroupApproval(approval, groupID: groupID, approve: true)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !barrier.isWaiting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            try #require(barrier.isWaiting)
+        }
+        if mode != "off-page" {
+            let index = try #require(model.conversations.firstIndex(where: { $0.id == chatID }))
+            // ABA deliberately occurs in one main-actor turn before any durable
+            // mutation. Repository-only revocation cannot observe this boundary.
+            switch mode {
+            case "account-binding-aba", "agent-binding-aba":
+                model.conversations[index].agentBinding = .init(accountID: mode == "account-binding-aba" ? "other" : "local",
+                    agentID: mode == "agent-binding-aba" ? peer.id : owner.id)
+                model.conversations[index].agentBinding = originalChat.agentBinding
+            case "legacy-hide-aba":
+                model.conversations[index].hiddenAt = Date(timeIntervalSince1970: 200)
+                model.conversations[index].hiddenAt = originalChat.hiddenAt
+            case "duplicate-aba":
+                var duplicate = Conversation(title: "Temporary duplicate")
+                duplicate.agentBinding = originalChat.agentBinding
+                model.conversations.append(duplicate)
+                model.conversations.removeAll { $0.id == duplicate.id }
+            case "page-eviction": model.conversations.removeAll { $0.id == chatID }
+            case "rename": model.conversations[index].title = "Renamed before saving"
+            default: model.conversations[index].messages.append(.init(role: .user, text: "Keep the new message"))
+            }
+        } else { model.conversations.append(originalChat) }
+        let expectedMemory = model.conversations.first { $0.id == chatID }
+        if stage == "approval" { await model.resolveGroupApproval(approval, groupID: groupID, approve: true) }
+        barrier.open()
+        await run.value
+        expectNoDifference(barrier.timedOut, false)
+        expectNoDifference(model.conversations.first { $0.id == chatID }, expectedMemory)
+        let savedChat = try await store.conversation(id: chatID)
+        expectNoDifference(savedChat, originalChat)
+        #expect(model.pendingAutoReviewApprovals.isEmpty && model.runningGroups.isEmpty)
+        let reopenedAgents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let durable = await reopenedAgents.currentSnapshot()
+        var expectedProfiles = profiles
+        if success {
+            let index = try #require(expectedProfiles.firstIndex { $0.id == owner.id })
+            let saved = try #require(durable.agents.first { $0.id == owner.id })
+            #expect(saved.notificationSettingsRevision != nil)
+            #expect(saved.updatedAt >= startedAt && saved.updatedAt <= Date())
+            expectedProfiles[index].notifyOnAgentUpdates = false
+            expectedProfiles[index].notificationSettingsRevision = saved.notificationSettingsRevision
+            expectedProfiles[index].updatedAt = saved.updatedAt
+        } else {
+            expectNoDifference(model.agentSidebarVisibility, originalVisibility)
+            expectNoDifference(durable.sidebarVisibility, originalVisibility)
+        }
+        expectNoDifference(durable.agents, expectedProfiles)
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        let usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
+        let reopened = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await reopened.bootstrap()
+        expectNoDifference(reopened.hiddenConversations.contains { $0.id == chatID }, success ? hidden : !hidden)
+        expectNoDifference(reopened.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, !success)
+        expectNoDifference(reopened.agents.first { $0.id == peer.id }?.notifyOnAgentUpdates, true)
     }
 
     @Test(arguments: ["direct", "mailbox"])

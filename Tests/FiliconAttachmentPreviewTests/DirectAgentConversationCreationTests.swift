@@ -7,44 +7,12 @@ import Foundation
 import Testing
 @testable import Filicon
 
-/// Pause only the requested sidebar reservation, after the real quota writer
-/// has persisted it and before the real agent service's synchronous save.
-private final class ManualSidebarReservationBarrier: @unchecked Sendable {
-    private struct Ledger: Decodable {
-        let reservations: [UUID: StorageQuotaReservation]
-    }
-    private let lock = NSLock()
-    private let release = DispatchSemaphore(value: 0)
-    private let ledgerURL: URL
-    private var key: String?
-    private var entered = false
-    private var expired = false
-    init(root: URL) { ledgerURL = root.appending(path: "quota/storage-quota-v1.json") }
-    var isWaiting: Bool { lock.withLock { entered } }
-    var timedOut: Bool { lock.withLock { expired } }
-    func arm(conversationID: UUID) { lock.withLock { key = "sidebar-local-\(conversationID)" } }
-    func inject(_ point: StorageQuotaFaultPoint) throws {
-        let shouldWait = try lock.withLock {
-            guard point == .afterReservationPersist, let key else { return false }
-            let ledger = try JSONDecoder().decode(Ledger.self, from: Data(contentsOf: ledgerURL))
-            guard ledger.reservations.values.contains(where: { $0.record.scope == "workflow" && $0.record.key == key }) else { return false }
-            self.key = nil; entered = true
-            return true
-        }
-        if shouldWait, release.wait(timeout: .now() + 10) == .timedOut {
-            lock.withLock { expired = true }
-            throw CocoaError(.fileWriteUnknown)
-        }
-    }
-    func open() { release.signal() }
-}
-
 @Suite("Create bound direct conversations") @MainActor
 struct DirectAgentConversationCreationTests {
     @Test(arguments: ["account-binding-aba", "agent-binding-aba", "legacy-hide-aba", "rename", "duplicate", "messages", "cancel", "delete"], [false, true])
     func manualSidebarVisibilityRevokesChangedOwnerBeforeSaving(mode: String, hidden: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-manual-sidebar-fence-\(UUID())")
-        let gate = ManualSidebarReservationBarrier(root: root)
+        let gate = SidebarSettingsReservationBarrier(root: root)
         defer { gate.open(); try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
             quotaFaultInjector: { try gate.inject($0) })
@@ -55,7 +23,10 @@ struct DirectAgentConversationCreationTests {
             providerID: "fake", modelID: "fake-stream"))
         let id = try #require(await model.addConversation(agentID: agent.id))
         let duplicateID: UUID?
-        if mode == "duplicate" { duplicateID = try #require(await model.addConversation(agentID: agent.id)) }
+        if mode == "duplicate" {
+            let created: UUID = try #require(await model.addConversation(agentID: agent.id))
+            duplicateID = created
+        }
         else { duplicateID = nil }
         if !hidden { #expect(await model.saveBoundConversationVisibility(id: id, hidden: true)) }
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))

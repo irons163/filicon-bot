@@ -135,6 +135,9 @@ final class AppModel: ObservableObject {
                 if after == nil || before?.agentBinding != after?.agentBinding
                     || before?.hiddenAt != after?.hiddenAt { lifetime.close() }
             }
+            closeSidebarSettingsReviews {
+                !sidebarSettingsBindingMatchesLoadedChats($0.bindingLease)
+            }
             invalidateDelegatedChannelScopes()
             invalidateChannelInboundExecutions()
             invalidateChannelInboundPreparations(changedConversationsFrom: oldValue)
@@ -8861,6 +8864,7 @@ final class AppModel: ObservableObject {
             sidebarReviewID = visibility.proposed.revision
             guard generation == autoReviewAccountGeneration, isAgentMessagingScopeActive(context.conversationID),
                   !deletedConversationIDs.contains(chat.id), lease.legacyHiddenAt == chat.hiddenAt,
+                  sidebarSettingsBindingMatchesLoadedChats(lease),
                   visibility.previous != nil || (lease.legacyHiddenAt != nil) == visibility.previousHidden else {
                 throw CancellationError()
             }
@@ -8934,6 +8938,17 @@ final class AppModel: ObservableObject {
         updateSidebarVisibility(snapshot)
         await projectAgentNotifications()
         return profile
+    }
+
+    /// Loaded metadata can disprove a binding. Absence from a paged UI cannot;
+    /// the original repository lease still protects the durable owner.
+    private func sidebarSettingsBindingMatchesLoadedChats(_ lease: ConversationBindingLease) -> Bool {
+        !conversations.contains { chat in
+            if chat.id == lease.conversationID {
+                return chat.agentBinding != lease.binding || chat.hiddenAt != lease.legacyHiddenAt
+            }
+            return chat.agentBinding == lease.binding
+        }
     }
 
     private func closeSidebarSettingsReviews(where matches: (SidebarSettingsReview) -> Bool) {

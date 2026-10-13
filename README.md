@@ -201,6 +201,8 @@ The same visibility applies to the sidebar and search. The original binding is
 held from before approval through saving: changing ownership, adding a duplicate
 binding or editing legacy visibility invalidates the old proposal even if restored
 while approval is pending. Renaming the chat does not invalidate it.
+This also covers unsaved binding changes and the wait for storage after approval.
+Loading or paging out an unchanged chat preserves its durable binding.
 
 Manual hide/restore controls target the chosen chat, so each history remains
 manageable when several chats share an agent. Changing that chat's binding or
