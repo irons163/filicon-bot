@@ -8,6 +8,7 @@ import FiliconAutomations
 import FiliconDomain
 import FiliconProviderKit
 import FiliconLocalTools
+import FiliconAutoReview
 @testable import Filicon
 
 private actor RoutineDirectProbe {
@@ -156,14 +157,53 @@ private struct RoutineDirectProvider: InteractiveToolProvider {
     }
 }
 
+private actor RoutineSettingsProbe {
+    var requests: [InferenceRequest] = []
+    var results: [Bool] = []
+    func record(_ request: InferenceRequest) { requests.append(request) }
+    func recordResult(_ succeeded: Bool) { results.append(succeeded) }
+}
+
+private struct RoutineSettingsProvider: InteractiveToolProvider {
+    let descriptor = ProviderDescriptor(id: "routine-direct-fixture", displayName: "Routine settings fixture", requiresAPIKey: false)
+    let enabled: Bool
+    let probe: RoutineSettingsProbe
+    let gate: RoutineDirectGate?
+    func models() async throws -> [AIModel] { [.init(id: "fixture")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
+    }
+    func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.record(request)
+                // Deliberately call the real executor even if the provider's
+                // wait was cancelled. Host admission must reject late tools.
+                do { try await gate?.wait() } catch {}
+                do {
+                    #expect(request.tools.contains { $0.name == "update_state" })
+                    #expect(request.messages.contains { $0.role == .system && $0.text.contains("host-bound background routine wake") })
+                    let result = try await executeTool(.init(id: "routine-notification", name: "update_state",
+                        argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(enabled)}".utf8)))
+                    await probe.recordResult(!result.isError)
+                    continuation.yield(.completed(.stop)); continuation.finish()
+                } catch { await probe.recordResult(false); continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
 @Suite("Routine direct sessions", .timeLimit(.minutes(1)))
 @MainActor struct RoutineDirectSessionTests {
     private let base = Date(timeIntervalSince1970: 1_000)
     // Fixed future answer prevents a wall-clock scheduler run when the isolated
     // resumed fixture is bootstrapped again to check non-replay.
     private let acknowledgmentAt = Date(timeIntervalSince1970: 1_900_000_000)
-    private func fixture(gate: RoutineDirectGate? = nil, question: Bool = false, silent: Bool = false, write: Bool = false, peer: Bool = false, activityProbe: Bool = false, reacts: Bool = false, ignoresReactionCancellation: Bool = false) async throws -> (URL, AppModel, Automation, UUID, RoutineDirectProbe) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-routine-direct-\(UUID())")
+    private func fixture(gate: RoutineDirectGate? = nil, question: Bool = false, silent: Bool = false, write: Bool = false, peer: Bool = false, activityProbe: Bool = false, reacts: Bool = false, ignoresReactionCancellation: Bool = false,
+                         addressedHistory: Bool = false,
+                         root: URL? = nil, quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in }) async throws -> (URL, AppModel, Automation, UUID, RoutineDirectProbe) {
+        let root = root ?? FileManager.default.temporaryDirectory.appending(path: "filicon-routine-direct-\(UUID())")
         let service = try AgentService(storeURL: root.appending(path: "agents.json"))
         let agent = try await service.create(name: "Reviewed agent", instructions: "DIRECT_PERSONA",
             providerID: "routine-direct-fixture", modelID: "fixture", at: base)
@@ -183,7 +223,7 @@ private struct RoutineDirectProvider: InteractiveToolProvider {
         conversation.agentBinding = .init(accountID: "local", agentID: agent.id)
         // Reaction targets are canonical addressed history before admission;
         // don't compare address allocation against an unaddressed import.
-        if reacts { DirectMessageAddressing.assignMissing(in: &conversation) }
+        if reacts || addressedHistory { DirectMessageAddressing.assignMissing(in: &conversation) }
         let unrelated = Conversation(title: "Other chat", messages: [.init(role: .user, text: "UNRELATED_PRIVATE_HISTORY", createdAt: base)])
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
         try await store.save([conversation, unrelated])
@@ -195,10 +235,11 @@ private struct RoutineDirectProvider: InteractiveToolProvider {
                 authenticate: { _ in true }, verifyReceipt: { authenticator.verify($0) })
             let runtime = LocalToolRuntime(workspaceStore: WorkspaceAuthorizationStore(fileURL: root.appending(path: "bookmarks.json")),
                 generation: generation, sessionKey: key, helper: host)
-            model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime)
+            model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime,
+                quotaFaultInjector: quotaFaultInjector)
             _ = try await runtime.workspaceStore.authorize(root)
             try await model.localToolPermissionPolicy.setChoice(.ask, for: .writeFile)
-        } else { model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false) }
+        } else { model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, quotaFaultInjector: quotaFaultInjector) }
         let probe = RoutineDirectProbe()
         await model.registry.register(RoutineDirectProvider(probe: probe, gate: gate, question: question, silent: silent, reacts: reacts, ignoresReactionCancellation: ignoresReactionCancellation, writeRoot: write ? root : nil,
             activityStoreURL: activityProbe ? root.appending(path: "conversations.json") : nil))
@@ -667,6 +708,136 @@ private struct RoutineDirectProvider: InteractiveToolProvider {
         expectNoDifference(acknowledgment.messages.last?.text, SpendGuardAnswer.keep.modelAcknowledgmentReminder)
     }
 
+    @Test(arguments: [(false, false), (false, true), (true, false), (true, true)],
+          [("before-tool", false), ("before-tool", true), ("approval", false), ("approval", true), ("quota", false), ("quota", true)])
+    func routineNotificationSettingsKeepOriginalOrigin(admission: (manual: Bool, revoked: Bool),
+                                                       timing: (stage: String, enabled: Bool)) async throws {
+        let (manual, revoked) = admission, (stage, enabled) = timing
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-routine-settings-origin-\(UUID())")
+        let barrier = AgentSettingsReservationBarrier(root: root)
+        let gate = RoutineDirectGate()
+        defer { barrier.open(); Task { await gate.release() }; try? FileManager.default.removeItem(at: root) }
+        let (_, model, automation, id, _) = try await fixture(addressedHistory: true, root: root,
+            quotaFaultInjector: { try barrier.inject($0) })
+        var initial = try #require(model.agents.first { $0.id == automation.agentID })
+        initial.notifyOnAgentUpdates = !enabled
+        #expect(await model.updateAgent(initial))
+        try await approve(model, automation: automation, id: id)
+        let probe = RoutineSettingsProbe()
+        await model.registry.register(RoutineSettingsProvider(enabled: enabled, probe: probe,
+            gate: stage == "before-tool" ? gate : nil))
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let before = try #require(try await store.conversation(id: id))
+        let unrelated = try await store.load().filter { $0.id != id }
+        let consent = model.automationDirectBindings
+        var oldApproval: PendingApproval?
+        var runIDs: [UUID] = []
+        for fresh in [false, true] {
+            let due = try #require(model.automations.first { $0.id == automation.id }?.nextRunAt)
+            let work = Task {
+                if manual { await model.runAutomationNow(id: automation.id) }
+                else { await model.runAutomationScheduleTick(at: due) }
+            }
+            defer { work.cancel() }
+            var approval: PendingApproval?
+            if !fresh && stage == "before-tool" {
+                try await eventually { await gate.started }
+                #expect(model.pendingAutoReviewApprovals.isEmpty)
+            } else {
+                try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "update_state" } }
+                approval = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "update_state" })
+            }
+            if fresh {
+                let current = try #require(approval)
+                #expect(current.id != oldApproval?.id)
+                if let oldApproval { model.handleTranscriptCardIntent(.approveReview(reviewID: oldApproval.id)) }
+                #expect(model.pendingAutoReviewApprovals.contains(current))
+                model.handleTranscriptCardIntent(.approveReview(reviewID: current.id))
+            } else {
+                oldApproval = approval
+                if stage == "quota" {
+                    let current = try #require(approval)
+                    barrier.arm(agentID: automation.agentID)
+                    model.handleTranscriptCardIntent(.approveReview(reviewID: current.id))
+                    try await eventually { barrier.isWaiting }
+                }
+                let index = try #require(model.conversations.firstIndex { $0.id == id })
+                if revoked {
+                    let binding = model.conversations[index].agentBinding
+                    model.conversations[index].agentBinding = nil
+                    model.conversations[index].agentBinding = binding
+                } else { model.renameConversation(id: id, title: "Rename during routine settings") }
+                await gate.release()
+                if stage == "before-tool" {
+                    if revoked {
+                        let deadline = ContinuousClock.now + .seconds(2)
+                        while model.running.contains(id), model.pendingAutoReviewApprovals.isEmpty, ContinuousClock.now < deadline {
+                            try await Task.sleep(for: .milliseconds(5))
+                        }
+                        #expect(model.pendingAutoReviewApprovals.isEmpty)
+                        approval = model.pendingAutoReviewApprovals.first
+                    } else {
+                        try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "update_state" } }
+                        approval = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "update_state" })
+                    }
+                    oldApproval = approval
+                }
+                if stage == "approval", revoked, let approval {
+                    let deadline = ContinuousClock.now + .seconds(2)
+                    while model.pendingAutoReviewApprovals.contains(approval), ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                    #expect(!model.pendingAutoReviewApprovals.contains(approval))
+                }
+                if stage != "quota", let approval, model.pendingAutoReviewApprovals.contains(approval) {
+                    model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+                }
+            }
+            barrier.open()
+            await work.value
+            try await eventually { await probe.results.count == (fresh ? 2 : 1) }
+            #expect(!model.isConversationWorking(id) && model.pendingAutoReviewApprovals.isEmpty)
+            let results = await probe.results
+            expectNoDifference(results, fresh ? [!revoked, true] : [!revoked])
+            expectNoDifference(barrier.timedOut, false)
+            let run = try currentRun(in: root, automationID: automation.id)
+            runIDs.append(run.id)
+            expectNoDifference(run.trigger, manual ? .manual : .schedule)
+            if fresh || !revoked { expectNoDifference(run.status, .ok) }
+            else { #expect(run.status != .ok) }
+            let saved = try #require(try await store.conversation(id: id))
+            expectNoDifference(saved.agentBinding, before.agentBinding)
+            if let approval {
+                let card = try #require(saved.messages.flatMap(\.transcriptCards).first {
+                    if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
+                })
+                expectNoDifference(card.lifecycle, !fresh && revoked && stage == "approval" ? .cancelled : .approved)
+            }
+            for message in before.messages {
+                expectNoDifference(saved.messages.first { $0.id == message.id }, message)
+            }
+            #expect(!saved.messages.contains { $0.role == .user && $0.text.contains("DIRECT_ROUTINE_TASK") })
+            let durable = try AgentService(storeURL: root.appending(path: "agents.json"))
+            let owner = try #require(await durable.profile(id: automation.agentID))
+            expectNoDifference(owner.notifyOnAgentUpdates, !fresh && revoked ? !enabled : enabled)
+            expectNoDifference(owner.instructions, initial.instructions)
+            let snapshot = await durable.currentSnapshot()
+            expectNoDifference(snapshot.sidebarVisibility, [])
+        }
+        expectNoDifference(Set(runIDs).count, 2)
+        let requests = await probe.requests
+        expectNoDifference(requests.count, 2)
+        #expect(requests.allSatisfy { $0.conversationID == id && !$0.messages.contains { $0.text.contains("UNRELATED_PRIVATE_HISTORY") } })
+        expectNoDifference(model.automationDirectBindings, consent)
+        for chat in unrelated {
+            let saved = try await store.conversation(id: chat.id)
+            expectNoDifference(saved, chat)
+        }
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        let usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
+    }
+
     @Test(arguments: [false, true], ["stop", "account", "hidden", "rebind", "persona", "reasoning"])
     func lateRoutineReactionCannotReviveAfterAuthorityChanges(manual: Bool, change: String) async throws {
         let gate = RoutineDirectGate()
@@ -924,7 +1095,12 @@ private struct RoutineDirectProvider: InteractiveToolProvider {
         else { await model.runAutomationScheduleTick(at: nudgeAt) }
         let request = try #require(await probe.plain.first), text = request.messages.map(\.text).joined()
         expectNoDifference(text.contains("<system_reminder>"), !manual)
-        if !manual { #expect(text.contains("2027-01-17 22:00 HST")) }
+        if !manual {
+            // Exact local timestamps verify the current timezone preference
+            // independently of system timezone abbreviation data (HST/HAST).
+            #expect(text.contains("this chat since 2027-01-11 22:00 "))
+            #expect(text.contains("by 2027-01-17 22:00 "))
+        }
         #expect(!text.contains("REVIEWED_HISTORY"))
         #expect(!text.contains("UNREAD_FIXTURE_"))
         #expect(!text.contains("PRIVATE_SAVED_FACT"))

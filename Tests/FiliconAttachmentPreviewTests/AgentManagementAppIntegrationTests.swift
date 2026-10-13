@@ -1460,6 +1460,152 @@ private actor ManagementSettingsCallGate {
         expectNoDifference(usage.reservationCount, 0)
     }
 
+    @Test(arguments: [("peer", "origin-aba"), ("peer", "recipient-aba"), ("peer", "rename"),
+                      ("group", "origin-aba"), ("group", "recipient-aba"), ("group", "rename")],
+          [("before-tool", false), ("before-tool", true), ("approval", false), ("approval", true), ("quota", false), ("quota", true)])
+    func delegatedNotificationSettingsKeepOriginalOrigin(destination: (route: String, mutation: String),
+                                                         timing: (stage: String, enabled: Bool)) async throws {
+        let (route, mutation) = destination, (stage, enabled) = timing
+        let revoked = mutation == "origin-aba"
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-delegated-settings-origin-\(UUID())")
+        let barrier = AgentSettingsReservationBarrier(root: root)
+        let gate = ManagementSettingsCallGate()
+        defer { barrier.open(); Task { await gate.open() }; try? FileManager.default.removeItem(at: root) }
+        let (_, model, groupID, owner, peer) = try await fixture(root: root, quotaFaultInjector: { try barrier.inject($0) })
+        await model.bootstrap()
+        var initial = try #require(model.agents.first { $0.id == peer.id })
+        initial.notifyOnAgentUpdates = !enabled
+        #expect(await model.updateAgent(initial))
+        if route == "group" { await model.updateGroupMembers(groupID: groupID, memberIDs: [owner.id, peer.id]) }
+        let chatID = try #require(await model.addConversation(agentID: owner.id))
+        let peerChatID = try #require(await model.addConversation(agentID: peer.id))
+        let initialService = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let originalOwner = await initialService.profile(id: owner.id)
+        let taskPrefix = "Change your own notification preference: "
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            let isPeer = request.messages.first?.text.contains("DESIGNER_PRIVATE_PERSONA") == true
+            let fresh = request.messages.contains { $0.text.contains("FRESH_DELEGATED_SETTINGS_REQUEST") }
+            if isPeer {
+                if !fresh && stage == "before-tool" { await gate.hold() }
+                do {
+                    let result = try await execute(.init(id: "delegated-notification", name: "update_state",
+                        argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(enabled)}".utf8)))
+                    await gate.recordFailure(result.isError)
+                    return "PASS"
+                } catch { await gate.recordFailure(true); throw error }
+            }
+            if request.messages.last?.text.hasPrefix("Incoming peer message") == true { return "PASS" }
+            let message = taskPrefix + (fresh ? "FRESH_DELEGATED_SETTINGS_REQUEST" : "ORIGINAL_DELEGATED_SETTINGS_REQUEST")
+            let result = try await execute(.init(id: "delegate-settings", name: "SendToAgent",
+                argumentsJSON: JSONEncoder().encode(["recipientID": (route == "group" ? groupID : peer.id).uuidString,
+                    "message": message])))
+            #expect(!result.isError)
+            return "PASS"
+        })
+        var oldApproval: PendingApproval?
+        for fresh in [false, true] {
+            model.selection = chatID; model.route = .conversation(chatID)
+            await model.refreshModels()
+            model.draft = fresh ? "FRESH_DELEGATED_SETTINGS_REQUEST" : "ORIGINAL_DELEGATED_SETTINGS_REQUEST"
+            model.send()
+            let delegation = try await pending(model, tool: "SendToAgent")
+            model.handleTranscriptCardIntent(.approveReview(reviewID: delegation.id))
+            var approval: PendingApproval?
+            if !fresh && stage == "before-tool" {
+                let deadline = ContinuousClock.now + .seconds(5)
+                while await !gate.isWaiting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+                try #require(await gate.isWaiting)
+                #expect(model.pendingAutoReviewApprovals.isEmpty)
+            } else { approval = try await pending(model, tool: "update_state") }
+            if fresh {
+                let current = try #require(approval)
+                #expect(current.id != oldApproval?.id)
+                if let oldApproval { model.handleTranscriptCardIntent(.approveReview(reviewID: oldApproval.id)) }
+                #expect(model.pendingAutoReviewApprovals.contains(current))
+                model.handleTranscriptCardIntent(.approveReview(reviewID: current.id))
+            } else {
+                oldApproval = approval
+                if stage == "quota" {
+                    let current = try #require(approval)
+                    barrier.arm(agentID: peer.id)
+                    model.handleTranscriptCardIntent(.approveReview(reviewID: current.id))
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while !barrier.isWaiting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+                    try #require(barrier.isWaiting)
+                }
+                let index = try #require(model.conversations.firstIndex { $0.id == (revoked ? chatID : peerChatID) })
+                let binding = model.conversations[index].agentBinding
+                if mutation == "rename" { model.renameConversation(id: chatID, title: "Rename during delegated settings") }
+                else {
+                    model.conversations[index].agentBinding = nil
+                    model.conversations[index].agentBinding = binding
+                }
+                await gate.open()
+                if stage == "before-tool" {
+                    if revoked {
+                        let deadline = ContinuousClock.now + .seconds(2)
+                        while model.running.contains(chatID), model.pendingAutoReviewApprovals.isEmpty, ContinuousClock.now < deadline {
+                            try await Task.sleep(for: .milliseconds(5))
+                        }
+                        #expect(model.pendingAutoReviewApprovals.isEmpty)
+                        approval = model.pendingAutoReviewApprovals.first
+                    } else { approval = try await pending(model, tool: "update_state") }
+                    oldApproval = approval
+                }
+                if stage == "approval", revoked, let approval {
+                    let deadline = ContinuousClock.now + .seconds(2)
+                    while model.pendingAutoReviewApprovals.contains(approval), ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                    #expect(!model.pendingAutoReviewApprovals.contains(approval))
+                }
+                if stage != "quota", let approval, model.pendingAutoReviewApprovals.contains(approval) {
+                    model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+                }
+            }
+            barrier.open()
+            for _ in 0..<1_000 {
+                if !model.running.contains(chatID) { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(!model.running.contains(chatID) && !model.runningGroups.contains(groupID))
+            #expect(model.pendingAutoReviewApprovals.isEmpty)
+            let failures = await gate.failures
+            expectNoDifference(failures, fresh ? [revoked, false] : [revoked])
+            expectNoDifference(barrier.timedOut, false)
+            let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+            let saved = try #require(try await store.conversation(id: chatID))
+            expectNoDifference(saved.agentBinding, .init(accountID: "local", agentID: owner.id))
+            if let approval {
+                let card = try #require(saved.messages.flatMap(\.transcriptCards).first {
+                    if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
+                })
+                expectNoDifference(card.lifecycle, !fresh && revoked && stage == "approval" ? .cancelled : .approved)
+            }
+            let durable = try AgentService(storeURL: root.appending(path: "agents.json"))
+            let savedPeer = try #require(await durable.profile(id: peer.id))
+            expectNoDifference(savedPeer.notifyOnAgentUpdates, !fresh && revoked ? !enabled : enabled)
+            expectNoDifference(savedPeer.instructions, peer.instructions)
+            let savedOwner = await durable.profile(id: owner.id)
+            expectNoDifference(savedOwner, originalOwner)
+            let snapshot = await durable.currentSnapshot()
+            expectNoDifference(snapshot.sidebarVisibility, [])
+        }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let saved = try #require(try await store.conversation(id: chatID))
+        for marker in ["ORIGINAL_DELEGATED_SETTINGS_REQUEST", "FRESH_DELEGATED_SETTINGS_REQUEST"] {
+            expectNoDifference(saved.messages.filter { $0.role == .user && $0.text == marker }.count, 1)
+            if route == "group" {
+                expectNoDifference(model.groupMessages[groupID, default: []].filter { $0.senderID == owner.id && $0.text == taskPrefix + marker }.count, 1)
+            } else {
+                expectNoDifference(model.agentMessages.filter { $0.senderID == owner.id && $0.recipientID == peer.id && $0.text == taskPrefix + marker }.count, 1)
+            }
+        }
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        let usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
+    }
+
     @Test(arguments: ["preference-aba", "same-value", "sidebar", "peer"],
           [("group", false), ("group", true), ("direct", false), ("direct", true), ("mailbox", false), ("mailbox", true)])
     func notificationApprovalTracksManualPreference(kind: String, destination: (route: String, enabled: Bool)) async throws {

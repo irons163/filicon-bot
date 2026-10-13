@@ -1,5 +1,9 @@
 # 完成驗收入口（2026-09-27）
 
+## 背景任務與代理轉交的設定原始對話驗證（2026-10-13）
+
+接續 `b6d90fc`，產品程式未變，新增兩 methods／60 cases 驗證原 lease 的共用接線：真正 native Send → peer／delegated group 36 cases，已人工保存 consent 的 routine manual／schedule 24 cases，皆涵蓋工具前／核准中／quota 等待、通知兩方向、ABA 與對照、fresh request 及延遲舊點擊。原 owner／私人指令、canonical 卡片／delegation、完整原人類與其他聊天 history、實際 run trigger／executor 結果及零 reservations 均核對。完整 related v1 的 60 個新 cases 通過，但既有 Honolulu fixture 因系統顯示 HAST 而非寫死的 HST 失敗；保留失敗日誌，改為精確檢查當地最後開啟及到期時間。最後 related v2 terminal exit 0，完整 AgentManagementAppIntegrationTests 57 methods＋RoutineDirectSessionTests 33 methods，共 90 methods／兩 suites 通過。source hashes／staged diff check 通過，見 [背景與轉交設定驗收](Settings-background-approval-validation.md)。本批僅測試／文件，不宣稱新 native／standalone／全專案驗收；未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 原生對話設定請求的原始綁定（2026-10-13）
 
 接續 `d7869bf`，真正 native Send 重現原對話 account／agent binding ABA 讓舊 notification-only request 保存；工具呼叫前、核准等待與核准後 quota 等待皆受影響。現在 Send admission 捕捉原 origin lease，沿用至 review／最後同步保存，不重新取得；未點選失效核准自動取消，approved 保留人的同意紀錄，保存完成後的真實收據保留。新增兩 methods 及擴充兩 receipt methods，共新增 44 cases；解鎖後原產品紅燈 30 cases 中 12 個 ABA 共 48 issues、18 對照通過。最後 related v1 terminal exit 0，共 94 methods／六 suites 通過，fresh request、peer／rename／duplicate controls、atomic service guard 與保存後撤銷／quota 故障均核對。同一產品 source 的 native arm64 Debug／獨立 verify、全新 standalone Debug bundle／內建 verify、七語各 1,821 keys／0 missing、source hashes 與 diff check 通過，見 [原始對話綁定驗收](Settings-origin-approval-validation.md)。macOS 鎖定失敗另記為環境阻擋並保留 protection。本輪未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。
