@@ -1,5 +1,11 @@
 # 完成驗收入口（2026-09-27）
 
+## 收訊互動卡回覆後的設定核准（2026-10-13）
+
+接續 `4f6b9e4`，新增兩個實際 App methods／78 cases，涵蓋問題回答／提供及略過憑證、Stop／binding／hidden ABA／rename、工具前／等待核准／quota 等待、通知兩方向及六個真正 approved-card SQLite writer-lock cases。原產品 42 cases／60 issues 重現已接受核准丟失、卡片 timestamp 與取消工具結果在 fresh turn 被重寫；舊設定已有拒絕。現在 review 於第一次 await 前保留原 context run 的 continuation，成功 claim 後保留原 exact approved card，沿用既有 repository 清理；只同步原 run 的 durable cancellation metadata／tool activities 與 exact terminal card lifecycle／updatedAt。78 cases 修正後全數通過，原 accepted reply／native card／完整 history／review／anchor、fresh approval、原 incoming run、唯一 fake credential writer 次數及零外送逐一核對。
+
+首輪相關回歸唯一 existing native image OCR 的 zh-Hant／320／dark case 將 EXACT 辨識為 EXAT；保留失敗日誌，其餘 151 methods／九 suites 通過。同 source 完整收訊重跑 terminal exit 0，48 methods／一 suite 全數通過，合計 199 methods／十 suites；未放寬原比對。保存 72 張 native render PNG 與 hashes，原規格重跑圖肉眼核對文字完整；原次 bitmap 未保存，根因未確定。同一產品 source 的 native arm64 Debug／獨立 verify、全新 standalone Debug／內建 verify、七語各 1,821 keys／0 missing、source hashes／staged diff check 通過，見 [卡片回覆設定核准驗收](Settings-card-response-approval-validation.md)。未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 活動通知確認回合的設定核准（2026-10-13）
 
 接續 `0721340`，產品程式未變。新增兩個實際 App methods／52 cases：恢復／繼續暫停、Stop／binding／hidden ABA／rename、工具前／等待核准／quota 等待、通知兩方向，另含四個真正 approved-card SQLite writer-lock cases。36 個撤銷矩陣與四個鎖定 cases 拒絕舊設定，12 個 rename 對照及全部 fresh human turns 成功；每份設定仍須自己的明示核准。原已接受活動選擇、prompt／system receipt、確認 anchor／完整 review timestamps、automation definitions／原 automations.json bytes、原 consent 及 unrelated history 全部保留，重點擊舊活動卡不再喚醒，新回合也不借用舊核准；零 quota reservations。

@@ -310,6 +310,7 @@ final class AppModel: ObservableObject {
         let generation: UInt64
         let originLease: AgentWorkflowExecutionScope.Lease?
         let backgroundExecution: BackgroundDirectExecution?
+        let cardContinuation: DirectChannelCardContinuation?
         let bindingLease: ConversationBindingLease?
         let change: AgentSettingsChange
         let snapshotRevision: UInt64
@@ -320,10 +321,12 @@ final class AppModel: ObservableObject {
         var revoked = false
 
         init(context: ToolContext, generation: UInt64, originLease: AgentWorkflowExecutionScope.Lease?,
-             backgroundExecution: BackgroundDirectExecution?, bindingLease: ConversationBindingLease?,
+             backgroundExecution: BackgroundDirectExecution?, cardContinuation: DirectChannelCardContinuation?,
+             bindingLease: ConversationBindingLease?,
              change: AgentSettingsChange, snapshotRevision: UInt64) {
             self.context = context; self.generation = generation; self.originLease = originLease
             self.backgroundExecution = backgroundExecution
+            self.cardContinuation = cardContinuation
             self.bindingLease = bindingLease
             self.change = change; self.snapshotRevision = snapshotRevision
         }
@@ -636,6 +639,7 @@ final class AppModel: ObservableObject {
         var envelope: ChannelEnvelope?
         var runID: UUID?
         var registeredReviewIDs: Set<String> = []
+        var approvedSettingsReviewCards: [TranscriptCard] = []
         private var reviewActions: Set<UUID> = []
         private var reviewWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -3959,18 +3963,31 @@ final class AppModel: ObservableObject {
                 }
                 do {
                     if let retired = try await store.retireActivityAcknowledgment(conversationID: id, runID: assistantID,
-                        expectedBinding: binding.binding, reviewIDs: continuation.registeredReviewIDs),
+                        expectedBinding: binding.binding, reviewIDs: continuation.registeredReviewIDs,
+                        approvedReviewCards: continuation.approvedSettingsReviewCards),
                        publicationGeneration == autoReviewAccountGeneration, accountScope == (settings.accountScope ?? "local"),
                        let ci = conversations.firstIndex(where: { $0.id == id }), conversations[ci].agentBinding == binding.binding {
-                        let cancelled = retired.messages.flatMap(\.transcriptCards).filter {
-                            guard $0.lifecycle == .cancelled, case .autoReview(let review) = $0.payload else { return false }
-                            return continuation.registeredReviewIDs.contains(review.reviewID)
+                        // Keep durable cancellation metadata in the loaded
+                        // run so a later valid turn cannot write it back anew.
+                        if let mi = conversations[ci].messages.firstIndex(where: { $0.id == assistantID && $0.role == .assistant }),
+                           let canonical = retired.messages.first(where: { $0.id == assistantID && $0.role == .assistant }),
+                           canonical.deliveryStatus == .cancelled {
+                            conversations[ci].messages[mi].deliveryStatus = canonical.deliveryStatus
+                            conversations[ci].messages[mi].deliveryError = canonical.deliveryError
+                            conversations[ci].messages[mi].toolActivities = canonical.toolActivities
+                        }
+                        let terminal = retired.messages.flatMap(\.transcriptCards).filter { card in
+                            guard case .autoReview(let review) = card.payload,
+                                  continuation.registeredReviewIDs.contains(review.reviewID) else { return false }
+                            return card.lifecycle == .cancelled || (card.lifecycle == .approved &&
+                                continuation.approvedSettingsReviewCards.contains { $0.id == card.id && $0.payload == card.payload })
                         }
                         for mi in conversations[ci].messages.indices {
                             for ti in conversations[ci].messages[mi].transcriptCards.indices {
                                 let current = conversations[ci].messages[mi].transcriptCards[ti]
-                                if cancelled.contains(where: { $0.id == current.id && $0.payload == current.payload }) {
-                                    conversations[ci].messages[mi].transcriptCards[ti].lifecycle = .cancelled
+                                if let canonical = terminal.first(where: { $0.id == current.id && $0.payload == current.payload }) {
+                                    conversations[ci].messages[mi].transcriptCards[ti].lifecycle = canonical.lifecycle
+                                    conversations[ci].messages[mi].transcriptCards[ti].updatedAt = canonical.updatedAt
                                 }
                             }
                         }
@@ -8924,6 +8941,9 @@ final class AppModel: ObservableObject {
               isAgentMessagingScopeActive(context.conversationID) else { throw CancellationError() }
         let generation = autoReviewAccountGeneration
         let backgroundExecution = backgroundDirectExecutions[context.conversationID]
+        let cardContinuation = directChannelCardScopes[context.conversationID].flatMap {
+            $0.runID == context.runID ? $0 : nil
+        }
         var sidebarTitle: String?
         var bindingLease: ConversationBindingLease?
         var settingsReview: AgentSettingsReview?
@@ -8965,6 +8985,7 @@ final class AppModel: ObservableObject {
         }
         let review = AgentSettingsReview(context: context, generation: generation,
             originLease: originLease, backgroundExecution: backgroundExecution,
+            cardContinuation: cardContinuation,
             bindingLease: bindingLease, change: change, snapshotRevision: snapshot.revision)
         agentSettingsReviews[change.proposalID] = review
         settingsReview = review
@@ -8985,12 +9006,16 @@ final class AppModel: ObservableObject {
         try Task.checkCancellation()
         try checkAgentSettingsReview(review)
         review.wasApproved = true
-        if let execution = review.backgroundExecution, execution.registeredReviewIDs.contains(pending.id),
-           var card = review.nativeCard {
+        if var card = review.nativeCard {
             // The execution claim has succeeded. Keep the originally
             // registered decision before any save wait or UI pagination.
             card.lifecycle = .approved
-            execution.approvedSettingsReviewCards.append(card)
+            if let execution = review.backgroundExecution, execution.registeredReviewIDs.contains(pending.id) {
+                execution.approvedSettingsReviewCards.append(card)
+            }
+            if let continuation = review.cardContinuation, continuation.registeredReviewIDs.contains(pending.id) {
+                continuation.approvedSettingsReviewCards.append(card)
+            }
         }
         approved = true
     }
@@ -9085,6 +9110,10 @@ final class AppModel: ObservableObject {
             guard backgroundDirectExecutions[review.context.conversationID] === execution else { throw CancellationError() }
             try execution.lease.check()
         }
+        if let continuation = review.cardContinuation {
+            guard continuation.runID == review.context.runID else { throw CancellationError() }
+            try checkDirectChannelCardContinuation(continuation)
+        }
         try review.bindingLease?.withValidBinding {}
     }
 
@@ -9113,7 +9142,7 @@ final class AppModel: ObservableObject {
         guard let pending = review.pending else { return }
         let originID = review.context.conversationID
         let execution = review.backgroundExecution ?? backgroundDirectExecutions[originID]
-        let continuation = directChannelCardScopes[originID]
+        let continuation = review.cardContinuation ?? directChannelCardScopes[originID]
         let humanTurn = channelInboundHumanTurns[originID]
         let presented = pendingAutoReviewByID[pending.id] == pending
         if presented {

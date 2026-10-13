@@ -104,6 +104,38 @@ private struct AppInboundSettingsProvider: InteractiveToolProvider {
         }
     }
 }
+
+private struct AppInboundCardSettingsProvider: InteractiveToolProvider {
+    let descriptor = ProviderDescriptor(id: "app-inbound-fixture", displayName: "Offline card response settings", requiresAPIKey: false)
+    let probe: AppInboundProbe
+    let enabled: Bool
+    let gate: AppInboundSettingsGate?
+    func models() async throws -> [AIModel] { [.init(id: "fixture")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
+    }
+    func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.request(request)
+                // Deliberately attempt the tool after cancellation. Original
+                // host admission must reject it even if the provider does not.
+                await gate?.wait()
+                do {
+                    #expect(request.tools.contains { $0.name == "update_state" })
+                    let result = try await executeTool(.init(id: "incoming-card-settings", name: "update_state",
+                        argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(enabled)}".utf8)))
+                    await probe.settingsResult(!result.isError)
+                    if request.messages.last?.text != "FRESH_CARD_NOTIFICATION_REQUEST" {
+                        continuation.yield(.textDelta("PRIVATE_CARD_SETTINGS_DRAFT"))
+                    }
+                    continuation.yield(.completed(.stop)); continuation.finish()
+                } catch { await probe.settingsResult(false); continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
 /// An actual channel-CAS read can finish after its caller is cancelled. Keep
 /// that suspension deterministic and deliberately ignore task cancellation.
 private final class AppInboundImageReadGate: @unchecked Sendable {
@@ -3818,6 +3850,223 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         let reopened = try ChannelService(storeURL: root.appending(path: "channels.json"))
         let persisted = await reopened.inboundRuns()
         expectNoDifference(persisted, try persistedChannel(history))
+        let ledger = try StorageQuotaLedger.live(dataRoot: root), usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
+    }
+
+    @Test(arguments: ["question", "secret", "secret-dismiss"],
+        ["stop", "binding-ABA", "hidden-ABA", "rename"].flatMap { mutation in
+            ["before-tool", "approval", "quota"].flatMap { stage in [false, true].map { (mutation, stage, $0) } }
+        })
+    func incomingCardResponseSettingsKeepAcceptedHumanReply(kind: String,
+        scenario: (mutation: String, stage: String, enabled: Bool)) async throws {
+        try await exerciseIncomingCardResponseSettings(kind: kind, scenario: scenario)
+    }
+
+    @Test(arguments: ["question", "secret", "secret-dismiss"], [false, true])
+    func acceptedIncomingCardSettingsReviewSurvivesBlockedSave(kind: String, enabled: Bool) async throws {
+        try await exerciseIncomingCardResponseSettings(kind: kind, scenario: ("stop", "quota", enabled), lockApprovedCardSave: true)
+    }
+
+    private func exerciseIncomingCardResponseSettings(kind: String,
+        scenario: (mutation: String, stage: String, enabled: Bool), lockApprovedCardSave: Bool = false) async throws {
+        let (mutation, stage, enabled) = scenario
+        let revoked = mutation != "rename"
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-card-response-settings-\(UUID())")
+        let barrier = AgentSettingsReservationBarrier(root: root), gate = AppInboundSettingsGate()
+        defer { barrier.open(); Task { await gate.open() }; try? FileManager.default.removeItem(at: root) }
+        let f = try await fixture(mode: kind == "question" ? "card-question" : "card-secret",
+            quotaFaultInjector: { try barrier.inject($0) }, root: root, addressedHistory: true)
+        defer { f.feed.finish() }
+        let writer = AppInboundSecretWriter(); f.model.secretCredentialWriter = writer.write
+        var initial = try #require(f.model.agents.first { $0.id == f.owner.id })
+        initial.notifyOnAgentUpdates = !enabled
+        #expect(await f.model.updateAgent(initial))
+        f.feed.emit(event(f)); let admitted = try await settle(f)
+        expectNoDifference(admitted.status, .completed)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let before = try #require(try await store.conversation(id: admitted.conversationID))
+        let message = try #require(before.messages.first { $0.transcriptCards.contains { $0.directChannelInboundOrigin != nil } })
+        let card = try #require(message.transcriptCards.first { $0.directChannelInboundOrigin != nil })
+        expectNoDifference(card.directChannelInboundOrigin, .init(runID: admitted.id, messageID: admitted.messageID))
+        let initialRequests = await f.probe.requests
+        expectNoDifference(initialRequests.count, 1)
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let originalPeer = await agents.profile(id: f.peer.id)
+        await f.model.setAutoReviewEnabled(true)
+        await f.model.setAutoReviewRules(allow: ["update_state"], ask: [])
+        await f.model.registry.register(AppInboundCardSettingsProvider(probe: f.probe, enabled: enabled,
+            gate: stage == "before-tool" ? gate : nil))
+        f.model.selection = admitted.conversationID; f.model.route = .conversation(admitted.conversationID)
+        let hold = lockApprovedCardSave ? try SidebarApprovalWriteHold(databaseURL: root.appending(path: "conversations.sqlite3")) : nil
+        defer { hold?.close() }
+        var protectedReviewID: String?
+        let subscription = hold.map { hold in
+            f.model.$conversations.sink { chats in
+                guard let protectedReviewID, chats.flatMap(\.messages).flatMap(\.transcriptCards).contains(where: {
+                    guard $0.lifecycle == .approved, case .autoReview(let value) = $0.payload else { return false }
+                    return value.reviewID == protectedReviewID
+                }) else { return }
+                do { try hold.hold() } catch { Issue.record(error) }
+            }
+        }
+        defer { subscription?.cancel() }
+        if kind == "question" {
+            await f.model.directQuestionAnswered(conversationID: admitted.conversationID,
+                messageID: message.id, cardID: card.id, answer: .option(0))
+        } else {
+            let input = try #require(f.model.directSecretCard(conversationID: admitted.conversationID, messageID: message.id, cardID: card.id))
+            input.draft = "FAKE_CARD_SETTINGS_ONLY_SECRET"
+            if kind == "secret-dismiss" { await input.dismissButtonTapped() }
+            else { await input.submitButtonTapped() }
+            expectNoDifference(input.draft, "")
+        }
+        var approval: PendingApproval?
+        if stage == "before-tool" {
+            try await eventually { await gate.started }
+            #expect(f.model.pendingAutoReviewApprovals.isEmpty)
+        } else {
+            approval = try await review(f)
+            _ = try await storedPendingCard(try #require(approval), in: store)
+        }
+        let answered = try #require(try await store.conversation(id: admitted.conversationID))
+        let additions = Array(answered.messages.dropFirst(before.messages.count))
+        let response = try #require(additions.first { $0.role == .user })
+        let run = try #require(additions.first { $0.role == .assistant && [.queued, .streaming].contains($0.deliveryStatus) })
+        #expect(run.id != admitted.id && run.id != response.id)
+        expectNoDifference(response.replyToMessageID, message.id)
+        let resolved = try #require(answered.messages.first { $0.id == message.id }?.transcriptCards.first { $0.id == card.id })
+        let (expectedCard, responseText) = try resolvedIncomingCard(card, responseID: response.id, kind: kind, updatedAt: resolved.updatedAt)
+        expectNoDifference(resolved, expectedCard); expectNoDifference(response.text, responseText)
+        let preservedIDs = Set(before.messages.map(\.id)).union([response.id])
+        let preserved = answered.messages.filter { preservedIDs.contains($0.id) }
+        expectNoDifference(writer.count, kind == "secret" ? 1 : 0)
+        if let approval {
+            expectNoDifference(approval.fence.runID, run.id)
+            expectNoDifference(approval.action.context.conversationID, admitted.conversationID)
+            expectNoDifference(approval.action.context.metadata["tool"], "update_state")
+            expectNoDifference(approval.action.context.metadata["agentStateTarget"], "settings")
+            expectNoDifference(approval.action.context.metadata["agentSidebarConversationID"], nil)
+        }
+        if stage == "quota" {
+            let pending = try #require(approval)
+            protectedReviewID = pending.id
+            barrier.arm(agentID: f.owner.id)
+            f.model.handleTranscriptCardIntent(.approveReview(reviewID: pending.id))
+            try await eventually { barrier.isWaiting }
+            if let hold {
+                try #require(hold.isHolding)
+                let durable = try #require(try hold.reviewCard(pending.id))
+                expectNoDifference(durable.lifecycle, .running)
+            }
+        }
+        switch mutation {
+        case "stop": f.model.cancel()
+        case "binding-ABA":
+            let ci = try #require(f.model.conversations.firstIndex { $0.id == admitted.conversationID })
+            let binding = f.model.conversations[ci].agentBinding
+            f.model.conversations[ci].agentBinding = nil; f.model.conversations[ci].agentBinding = binding
+        case "hidden-ABA":
+            let ci = try #require(f.model.conversations.firstIndex { $0.id == admitted.conversationID })
+            f.model.conversations[ci].hiddenAt = date; f.model.conversations[ci].hiddenAt = nil
+        default: f.model.renameConversation(id: admitted.conversationID, title: "Renamed card response history")
+        }
+        hold?.release(); await gate.open()
+        if stage == "before-tool" {
+            if revoked {
+                try await eventually { await f.probe.settingsResults.count == 1 }
+                #expect(f.model.pendingAutoReviewApprovals.isEmpty)
+            } else { approval = try await review(f) }
+        }
+        if stage == "approval", revoked, let approval {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while f.model.pendingAutoReviewApprovals.contains(approval), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(!f.model.pendingAutoReviewApprovals.contains(approval))
+        }
+        if stage != "quota", let approval, f.model.pendingAutoReviewApprovals.contains(approval) {
+            // Clean a failing baseline only after recording its stale pending.
+            f.model.handleTranscriptCardIntent(revoked ? .rejectReview(reviewID: approval.id) : .approveReview(reviewID: approval.id))
+        }
+        barrier.open()
+        try await eventually { await f.probe.settingsResults.count == 1 && !f.model.isConversationWorking(admitted.conversationID) }
+        let results = await f.probe.settingsResults
+        expectNoDifference(results, [!revoked]); expectNoDifference(barrier.timedOut, false)
+        let settled = try #require(try await store.conversation(id: admitted.conversationID))
+        let anchor = try #require(settled.messages.first { $0.id == run.id })
+        expectNoDifference(anchor.deliveryStatus, revoked ? .cancelled : .succeeded)
+        expectNoDifference(anchor.transcriptCards, [])
+        var oldReviewRow: ChatMessage?
+        if let approval {
+            let row = try #require(settled.messages.first { $0.transcriptCards.contains {
+                if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
+            } })
+            let oldCard = try #require(row.transcriptCards.first)
+            expectNoDifference(oldCard.lifecycle, revoked && stage == "approval" ? .cancelled : .approved)
+            oldReviewRow = row
+        }
+        for row in preserved { expectNoDifference(settled.messages.first { $0.id == row.id }, row) }
+        let durable = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let current = try #require(await durable.profile(id: f.owner.id))
+        expectNoDifference(current.notifyOnAgentUpdates, revoked ? !enabled : enabled)
+        if kind == "question" {
+            await f.model.directQuestionAnswered(conversationID: admitted.conversationID,
+                messageID: message.id, cardID: card.id, answer: .option(0))
+        } else {
+            #expect(f.model.directSecretCard(conversationID: admitted.conversationID, messageID: message.id, cardID: card.id) == nil)
+        }
+        let noReplay = await f.probe.requests
+        expectNoDifference(noReplay.count, 2)
+
+        // A fresh ordinary human turn owns a new settings approval; it is not
+        // a second card response or authorization to send to the old thread.
+        f.model.selection = admitted.conversationID; f.model.route = .conversation(admitted.conversationID)
+        await f.model.refreshModels()
+        #expect(f.model.selectedConversationConfigurationError == nil)
+        f.model.draft = "FRESH_CARD_NOTIFICATION_REQUEST"; f.model.send()
+        let fresh = try await review(f, after: approval?.id)
+        _ = try await storedPendingCard(fresh, in: store)
+        #expect(fresh.fence.runID != run.id && fresh.id != approval?.id)
+        if let approval { f.model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id)) }
+        #expect(f.model.pendingAutoReviewApprovals.contains(fresh))
+        f.model.handleTranscriptCardIntent(.approveReview(reviewID: fresh.id))
+        try await eventually { await f.probe.settingsResults.count == 2 && !f.model.isConversationWorking(admitted.conversationID) }
+        let finalResults = await f.probe.settingsResults
+        expectNoDifference(finalResults, [!revoked, true])
+        #expect(f.model.pendingAutoReviewApprovals.isEmpty && f.model.pendingToolApprovals.isEmpty)
+        let saved = try #require(try await store.conversation(id: admitted.conversationID))
+        for row in preserved + [anchor] + [oldReviewRow].compactMap({ $0 }) {
+            expectNoDifference(saved.messages.first { $0.id == row.id }, row)
+        }
+        expectNoDifference(saved.agentBinding, before.agentBinding)
+        expectNoDifference(saved.messages.filter { $0.role == .user && $0.text == "FRESH_CARD_NOTIFICATION_REQUEST" }.count, 1)
+        #expect(!String(decoding: try JSONEncoder().encode(saved), as: UTF8.self).contains("FAKE_CARD_SETTINGS_ONLY_SECRET"))
+        #expect(!saved.messages.contains { $0.text.contains("PRIVATE_CARD_SETTINGS_DRAFT") })
+        let freshCard = try #require(saved.messages.flatMap(\.transcriptCards).first {
+            if case .autoReview(let value) = $0.payload { return value.reviewID == fresh.id }; return false
+        })
+        expectNoDifference(freshCard.lifecycle, .approved)
+        expectNoDifference(writer.count, kind == "secret" ? 1 : 0)
+        let reopened = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let owner = try #require(await reopened.profile(id: f.owner.id)), snapshot = await reopened.currentSnapshot()
+        expectNoDifference(owner.notifyOnAgentUpdates, enabled); expectNoDifference(owner.instructions, initial.instructions)
+        let peer = await reopened.profile(id: f.peer.id)
+        expectNoDifference(peer, originalPeer); expectNoDifference(snapshot.sidebarVisibility, [])
+        let deliveries = await f.service.deliveries(), sent = await f.probe.sent
+        expectNoDifference(deliveries, []); expectNoDifference(sent, [])
+        let runs = await f.service.inboundRuns()
+        expectNoDifference(runs, [admitted])
+        let reopenedChannels = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        let storedRuns = await reopenedChannels.inboundRuns()
+        expectNoDifference(storedRuns, [try persistedChannel(admitted)])
+        let requests = await f.probe.requests
+        expectNoDifference(requests.count, 3)
+        #expect(diff(Array(requests.prefix(1)), initialRequests) == nil)
+        #expect(requests.allSatisfy { !$0.messages.contains { $0.text.contains("FAKE_CARD_SETTINGS_ONLY_SECRET") || $0.text.contains("NEVER_LEAK_UNRELATED_HISTORY") || $0.text.contains("INBOUND_PEER_PERSONA") } })
+        expectNoDifference(requests.dropFirst().first?.attachmentsByMessageID, [:])
+        expectNoDifference(f.model.agentMessages, [])
+        try await assertUnrelatedUntouched(f)
         let ledger = try StorageQuotaLedger.live(dataRoot: root), usage = await ledger.usage()
         expectNoDifference(usage.reservationCount, 0)
     }
