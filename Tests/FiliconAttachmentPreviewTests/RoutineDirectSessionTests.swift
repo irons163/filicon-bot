@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import Testing
 import CustomDump
 import CSQLite
@@ -759,6 +760,17 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
             timing: (scenario.stage, scenario.enabled), delegation: scenario.route)
     }
 
+    @Test(arguments: [false, true], ["self", "peer", "group"].flatMap { route in
+        ["stop", "rename"].flatMap { mutation in
+            [false, true].map { (route, mutation, $0) }
+        }
+    })
+    func routineSettingsCardSaveKeepsOriginalLifetime(manual: Bool,
+        scenario: (route: String, mutation: String, enabled: Bool)) async throws {
+        try await exerciseRoutineNotificationSettings(manual: manual, mutation: scenario.mutation,
+            timing: ("card-save", scenario.enabled), delegation: scenario.route == "self" ? nil : scenario.route)
+    }
+
     private func editRoutinePrompt(_ model: AppModel, automationID: UUID, prompt: String) async throws {
         let current = try #require(model.automations.first { $0.id == automationID })
         let session = try #require(model.beginAutomationEdit(current))
@@ -807,6 +819,17 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
         let before = try #require(try await store.conversation(id: id))
         let unrelated = try await store.load().filter { $0.id != id && $0.id != peerChatID }
+        let hold = stage == "card-save" ? try SidebarApprovalWriteHold(databaseURL: root.appending(path: "conversations.sqlite3")) : nil
+        defer { hold?.close() }
+        let subscription = hold.map { hold in
+            model.$pendingAutoReviewApprovals.sink { requests in
+                guard requests.contains(where: {
+                    $0.action.context.conversationID == id && $0.action.context.metadata["agentStateTarget"] == "settings"
+                }) else { return }
+                do { try hold.hold() } catch { Issue.record(error) }
+            }
+        }
+        defer { subscription?.cancel() }
         let consent = model.automationDirectBindings
         var oldApproval: PendingApproval?
         var runIDs: [UUID] = []
@@ -855,6 +878,15 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
                 #expect(approval.fence.runID != parentApproval.fence.runID)
                 expectNoDifference(approval.action.context.conversationID, id)
             }
+            if !fresh, let hold {
+                let current = try #require(approval)
+                try #require(hold.isHolding)
+                #expect(try !hold.containsReview(current.id))
+                let card = try #require(model.conversations.first { $0.id == id }?.messages.flatMap(\.transcriptCards).first {
+                    if case .autoReview(let value) = $0.payload { return value.reviewID == current.id }; return false
+                })
+                expectNoDifference(card.lifecycle, .waiting)
+            }
             if fresh {
                 let current = try #require(approval)
                 #expect(current.id != oldApproval?.id)
@@ -888,6 +920,7 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
                     await model.setAutomationEnabled(id: other, enabled: false)
                 default: model.renameConversation(id: id, title: "Rename during routine settings")
                 }
+                hold?.release()
                 await gate.release()
                 if stage == "before-tool" {
                     if revoked {
@@ -903,7 +936,7 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
                     }
                     oldApproval = approval
                 }
-                if stage == "approval", revoked, let approval {
+                if ["approval", "card-save"].contains(stage), revoked, let approval {
                     let deadline = ContinuousClock.now + .seconds(2)
                     while model.pendingAutoReviewApprovals.contains(approval), ContinuousClock.now < deadline {
                         try await Task.sleep(for: .milliseconds(5))
@@ -965,10 +998,22 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
                 }
             }
             if let approval {
-                let card = try #require(saved.messages.flatMap(\.transcriptCards).first {
+                let card = saved.messages.flatMap(\.transcriptCards).first {
                     if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
-                })
-                expectNoDifference(card.lifecycle, !fresh && revoked && stage == "approval" ? .cancelled : .approved)
+                }
+                if !fresh, revoked, stage == "card-save" {
+                    // An unpublished card may stay absent. Any durable card
+                    // must be terminal; retirement must not add new content.
+                    if let card { expectNoDifference(card.lifecycle, .cancelled) }
+                    let visible = try #require(model.conversations.first { $0.id == id }?.messages.flatMap(\.transcriptCards).first {
+                        if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
+                    })
+                    expectNoDifference(visible.lifecycle, .cancelled)
+                    expectNoDifference(model.directManagementApproval(card: visible, conversationID: id), nil)
+                } else {
+                    let card = try #require(card)
+                    expectNoDifference(card.lifecycle, !fresh && revoked && stage == "approval" ? .cancelled : .approved)
+                }
             }
             for message in before.messages {
                 expectNoDifference(saved.messages.first { $0.id == message.id }, message)
@@ -1013,6 +1058,14 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
         } else { expectNoDifference(model.automationDirectBindings, consent) }
         if let unrelatedRoutineID {
             expectNoDifference(model.automationHistory[unrelatedRoutineID] ?? [], [])
+        }
+        if stage == "card-save", revoked, let oldApproval {
+            let final = try #require(try await store.conversation(id: id))
+            let oldCards = final.messages.flatMap(\.transcriptCards).filter {
+                if case .autoReview(let value) = $0.payload { return value.reviewID == oldApproval.id }; return false
+            }
+            #expect(oldCards.count <= 1)
+            #expect(oldCards.allSatisfy { $0.lifecycle == .cancelled })
         }
         for chat in unrelated {
             let saved = try await store.conversation(id: chat.id)

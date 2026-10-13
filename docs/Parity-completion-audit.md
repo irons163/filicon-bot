@@ -1,5 +1,9 @@
 # 完成驗收入口（2026-09-27）
 
+## 背景通知核准卡的 SQLite 保存競爭（2026-10-13）
+
+接續 `fddeff0`，產品程式未變。補入 manual／schedule × 原代理／peer／delegated group × Stop／rename × 通知兩方向共 24 cases，在 native pending publication 同步取得真正 SQLite writer lock，確認 waiting 卡片已顯示且尚未落盤後停止或改名。12 個 Stop cases 拒絕舊設定，取消 UI 卡片與原 timeline，尚未發表的卡片可保持缺席；保留 approved delegation 與成功送達。12 個對照及全部 fresh runs 可保存，舊 ID 點擊不影響新核准；history、完整原 owner、canonical delegation、原 consent 及零 reservations 均核對。首次 focused terminal exit 0，最後 related v1 terminal exit 0，共 93 methods／兩 suites 通過，產品 source hashes 與 staged diff check 通過，見 [核准卡保存競爭驗收](Settings-card-write-validation.md)。本批僅測試／文件，未作新 native／standalone build 或全專案無 filter suite；未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 背景任務轉交的通知核准收尾（2026-10-13）
 
 接續 `cfa9d1e`，真正 routine SendToAgent 的 peer／delegated group 設定使用獨立 child run ID，Stop 雖拒絕舊寫入，未點選核准仍可留 waiting。現在 settings proposal 在首次 await 前保留原 background execution reference，註冊與保存核對原 lease／同一 execution，只把真正屬於原任務的 child review ID 加入既有精確清理。新增 manual／schedule × peer／group × Stop／rename × 工具前／核准中／quota 等待 × 通知兩方向共 48 cases，核對 fresh run、延遲舊點擊、兩份 canonical delegation、完整原 owner／history、零 reservations，保留已核准轉交及成功送達結果。原產品最後 red 48 cases 僅八個 waiting 卡片缺陷；修正後 related v1 terminal exit 0，共 120 methods／六 suites 通過。同一產品 source 的 native arm64 Debug／獨立 verify、全新 standalone Debug／內建 verify、七語各 1,821 keys／0 missing、source hashes／staged diff check 通過，見 [背景子回合通知核准驗收](Settings-child-approval-validation.md)。紅燈與成功送達 fixture 修正均保留；未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。
