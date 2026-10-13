@@ -608,6 +608,21 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
                 if delegation == nil { expectNoDifference(approval.fence.runID, runID) }
                 else { #expect(approval.fence.runID != runID) }
             }
+            // Pending UI publication precedes its first SQL save. This matrix
+            // checks retirement of durable cards, so establish that boundary
+            // before Stop; it must not require a revoked scope to add a row.
+            if stage == "approval" {
+                let pendingCards = [parentApproval, approval].compactMap { $0 }
+                try await eventually {
+                    guard let canonical = try? await store.conversation(id: id) else { return false }
+                    return pendingCards.allSatisfy { pending in
+                        canonical.messages.flatMap(\.transcriptCards).contains {
+                            if case .autoReview(let value) = $0.payload { return value.reviewID == pending.id }
+                            return false
+                        }
+                    }
+                }
+            }
             if fresh {
                 let current = try #require(approval)
                 #expect(current.id != oldApproval?.id)

@@ -208,6 +208,8 @@ Cancellation during a later save wait preserves that accepted approval in histor
 A later turn keeps those completed review records unchanged.
 Replies to incoming questions and credential cards keep accepted responses and
 completed settings approvals when their continuation is stopped.
+Saved input and completed settings approvals also stay in history when a human
+message interrupts an incoming turn and that foreground turn is stopped.
 Reviewed routines in that direct chat and its delegated peer/group responses
 keep the same origin checks. Each settings proposal needs its own explicit approval.
 Stopping a reviewed background routine or editing its definition retires that

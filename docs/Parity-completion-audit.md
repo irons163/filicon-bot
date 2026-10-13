@@ -1,5 +1,11 @@
 # 完成驗收入口（2026-09-27）
 
+## 使用者接手收訊回合的設定核准（2026-10-14）
+
+接續 `d2316e7`，新增兩個實際 App methods／64 cases：既有／新建聊天、Stop／binding／hidden ABA／task cancellation／rename、工具前／等待核准／quota 等待、通知兩方向及四個真正 approved-card SQLite writer-lock cases。工具前 queued／streaming fixture 修正後，原產品仍有 32 cases／36 issues，重現已接受核准遺失與舊卡片 timestamp 在 fresh turn 改寫；舊設定已有拒絕，新輸入與 redrive 次數也正確。現在 review 第一次 await 前保留原 context run 的 human-turn reference，成功 claim 後保留 exact approved card，沿用既有 repository 清理及精確 lifecycle／updatedAt 同步。64 cases 修正後全數通過，原人類輸入／incoming source／完整 anchors／review／peer／unrelated、fresh approval、取消不 redrive、對照只一次 local redrive、零外送與 quota reservations 均核對。
+
+首輪相關回歸跨越夜間睡眠，出現 protected agents.json 讀取拒絕與等待逾時，保留失敗／Sleep-Wake 日誌；不改 file protection，同 source 重跑，僅在測試命令期間暫時防止閒置睡眠／螢幕關閉。v2 其餘 186 methods／九 suites 通過，唯一既有 workflow 案缺卡，其 fixture 在 Stop 前未確認 SQL 保存；補上 canonical card existence 等待，維持所有原嚴格結果，完整 workflow 15 methods／一 suite 重跑通過，合計 201 methods／十 suites。保留兩輪 392／443 份 render PNG 與 hashes；native arm64 Debug／獨立 verify、全新 standalone Debug／內建 verify、七語各 1,821 keys／0 missing、最終 source hashes／staged diff check 通過，見 [前景接手設定核准驗收](Settings-priority-approval-validation.md)。未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 收訊互動卡回覆後的設定核准（2026-10-13）
 
 接續 `4f6b9e4`，新增兩個實際 App methods／78 cases，涵蓋問題回答／提供及略過憑證、Stop／binding／hidden ABA／rename、工具前／等待核准／quota 等待、通知兩方向及六個真正 approved-card SQLite writer-lock cases。原產品 42 cases／60 issues 重現已接受核准丟失、卡片 timestamp 與取消工具結果在 fresh turn 被重寫；舊設定已有拒絕。現在 review 於第一次 await 前保留原 context run 的 continuation，成功 claim 後保留原 exact approved card，沿用既有 repository 清理；只同步原 run 的 durable cancellation metadata／tool activities 與 exact terminal card lifecycle／updatedAt。78 cases 修正後全數通過，原 accepted reply／native card／完整 history／review／anchor、fresh approval、原 incoming run、唯一 fake credential writer 次數及零外送逐一核對。

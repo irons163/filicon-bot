@@ -311,6 +311,7 @@ final class AppModel: ObservableObject {
         let originLease: AgentWorkflowExecutionScope.Lease?
         let backgroundExecution: BackgroundDirectExecution?
         let cardContinuation: DirectChannelCardContinuation?
+        let humanTurn: ChannelInboundHumanTurn?
         let bindingLease: ConversationBindingLease?
         let change: AgentSettingsChange
         let snapshotRevision: UInt64
@@ -322,11 +323,12 @@ final class AppModel: ObservableObject {
 
         init(context: ToolContext, generation: UInt64, originLease: AgentWorkflowExecutionScope.Lease?,
              backgroundExecution: BackgroundDirectExecution?, cardContinuation: DirectChannelCardContinuation?,
-             bindingLease: ConversationBindingLease?,
+             humanTurn: ChannelInboundHumanTurn?, bindingLease: ConversationBindingLease?,
              change: AgentSettingsChange, snapshotRevision: UInt64) {
             self.context = context; self.generation = generation; self.originLease = originLease
             self.backgroundExecution = backgroundExecution
             self.cardContinuation = cardContinuation
+            self.humanTurn = humanTurn
             self.bindingLease = bindingLease
             self.change = change; self.snapshotRevision = snapshotRevision
         }
@@ -893,6 +895,7 @@ final class AppModel: ObservableObject {
         var userMessageID: UUID?
         var inputIsDurable = false
         var registeredReviewIDs: Set<String> = []
+        var approvedSettingsReviewCards: [TranscriptCard] = []
         private var reviewActions: Set<UUID> = []
         private var reviewWaiters: [CheckedContinuation<Void, Never>] = []
         init(context: ChannelInboundContext, input: DirectSendInput, scope: AgentWorkflowExecutionScope) throws {
@@ -3926,18 +3929,22 @@ final class AppModel: ObservableObject {
                 }
                 do {
                     if let retired = try await store.retireActivityAcknowledgment(conversationID: id, runID: assistantID,
-                        expectedBinding: binding.binding, reviewIDs: humanTurn.registeredReviewIDs),
+                        expectedBinding: binding.binding, reviewIDs: humanTurn.registeredReviewIDs,
+                        approvedReviewCards: humanTurn.approvedSettingsReviewCards),
                        publicationGeneration == autoReviewAccountGeneration, accountScope == (settings.accountScope ?? "local"),
                        let ci = conversations.firstIndex(where: { $0.id == id }), conversations[ci].agentBinding == binding.binding {
-                        let cancelled = retired.messages.flatMap(\.transcriptCards).filter {
-                            guard $0.lifecycle == .cancelled, case .autoReview(let review) = $0.payload else { return false }
-                            return humanTurn.registeredReviewIDs.contains(review.reviewID)
+                        let terminal = retired.messages.flatMap(\.transcriptCards).filter { card in
+                            guard case .autoReview(let review) = card.payload,
+                                  humanTurn.registeredReviewIDs.contains(review.reviewID) else { return false }
+                            return card.lifecycle == .cancelled || (card.lifecycle == .approved &&
+                                humanTurn.approvedSettingsReviewCards.contains { $0.id == card.id && $0.payload == card.payload })
                         }
                         for mi in conversations[ci].messages.indices {
                             for ti in conversations[ci].messages[mi].transcriptCards.indices {
                                 let current = conversations[ci].messages[mi].transcriptCards[ti]
-                                if cancelled.contains(where: { $0.id == current.id && $0.payload == current.payload }) {
-                                    conversations[ci].messages[mi].transcriptCards[ti].lifecycle = .cancelled
+                                if let canonical = terminal.first(where: { $0.id == current.id && $0.payload == current.payload }) {
+                                    conversations[ci].messages[mi].transcriptCards[ti].lifecycle = canonical.lifecycle
+                                    conversations[ci].messages[mi].transcriptCards[ti].updatedAt = canonical.updatedAt
                                 }
                             }
                         }
@@ -8944,6 +8951,9 @@ final class AppModel: ObservableObject {
         let cardContinuation = directChannelCardScopes[context.conversationID].flatMap {
             $0.runID == context.runID ? $0 : nil
         }
+        let humanTurn = channelInboundHumanTurns[context.conversationID].flatMap {
+            $0.runID == context.runID ? $0 : nil
+        }
         var sidebarTitle: String?
         var bindingLease: ConversationBindingLease?
         var settingsReview: AgentSettingsReview?
@@ -8985,7 +8995,7 @@ final class AppModel: ObservableObject {
         }
         let review = AgentSettingsReview(context: context, generation: generation,
             originLease: originLease, backgroundExecution: backgroundExecution,
-            cardContinuation: cardContinuation,
+            cardContinuation: cardContinuation, humanTurn: humanTurn,
             bindingLease: bindingLease, change: change, snapshotRevision: snapshot.revision)
         agentSettingsReviews[change.proposalID] = review
         settingsReview = review
@@ -9015,6 +9025,9 @@ final class AppModel: ObservableObject {
             }
             if let continuation = review.cardContinuation, continuation.registeredReviewIDs.contains(pending.id) {
                 continuation.approvedSettingsReviewCards.append(card)
+            }
+            if let humanTurn = review.humanTurn, humanTurn.registeredReviewIDs.contains(pending.id) {
+                humanTurn.approvedSettingsReviewCards.append(card)
             }
         }
         approved = true
@@ -9114,6 +9127,10 @@ final class AppModel: ObservableObject {
             guard continuation.runID == review.context.runID else { throw CancellationError() }
             try checkDirectChannelCardContinuation(continuation)
         }
+        if let humanTurn = review.humanTurn {
+            guard humanTurn.runID == review.context.runID else { throw CancellationError() }
+            try checkChannelInboundHumanTurn(humanTurn)
+        }
         try review.bindingLease?.withValidBinding {}
     }
 
@@ -9143,7 +9160,7 @@ final class AppModel: ObservableObject {
         let originID = review.context.conversationID
         let execution = review.backgroundExecution ?? backgroundDirectExecutions[originID]
         let continuation = review.cardContinuation ?? directChannelCardScopes[originID]
-        let humanTurn = channelInboundHumanTurns[originID]
+        let humanTurn = review.humanTurn ?? channelInboundHumanTurns[originID]
         let presented = pendingAutoReviewByID[pending.id] == pending
         if presented {
             pendingAutoReviewByID.removeValue(forKey: pending.id)

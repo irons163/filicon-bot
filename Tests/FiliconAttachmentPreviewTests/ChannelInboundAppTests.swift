@@ -136,6 +136,50 @@ private struct AppInboundCardSettingsProvider: InteractiveToolProvider {
         }
     }
 }
+
+private struct AppInboundPrioritySettingsProvider: InteractiveToolProvider {
+    let descriptor = ProviderDescriptor(id: "app-inbound-fixture", displayName: "Offline priority settings", requiresAPIKey: false)
+    let probe: AppInboundProbe
+    let enabled: Bool
+    let priority: AppInboundPriorityGate
+    let settingsGate: AppInboundSettingsGate?
+    func models() async throws -> [AIModel] { [.init(id: "fixture")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
+    }
+    func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.request(request)
+                let incoming = request.messages.contains { $0.role == .system && $0.text == ChannelInboundPrompt.instructions }
+                let key = priority.enter(incoming: incoming)
+                do {
+                    if incoming {
+                        try await priority.wait(key)
+                        #expect(key == "incoming-1", "Only the single admitted redrive can reach this local reply")
+                        let result = try await executeTool(.init(id: "priority-settings-redrive", name: "SendMessage",
+                            argumentsJSON: Data("{\"type\":\"text\",\"content\":\"EXACT_PRIORITY_SETTINGS_REDRIVE_REPLY\"}".utf8)))
+                        await probe.result(result)
+                    } else {
+                        // Keep a late real tool attempt after cancellation;
+                        // host admission, not provider cooperation, fences it.
+                        if key == "human-0" { await settingsGate?.wait() }
+                        #expect(request.messages.last?.text == (key == "human-0"
+                            ? "PRIORITY_NOTIFICATION_ORIGINAL_HUMAN_TASK" : "PRIORITY_NOTIFICATION_FRESH_HUMAN_TASK"))
+                        do {
+                            let result = try await executeTool(.init(id: "priority-notification", name: "update_state",
+                                argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(enabled)}".utf8)))
+                            await probe.settingsResult(!result.isError)
+                        } catch { await probe.settingsResult(false); throw error }
+                    }
+                    continuation.yield(.textDelta("PRIVATE_PRIORITY_SETTINGS_DRAFT"))
+                    continuation.yield(.completed(.stop)); continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
 /// An actual channel-CAS read can finish after its caller is cancelled. Keep
 /// that suspension deterministic and deliberately ignore task cancellation.
 private final class AppInboundImageReadGate: @unchecked Sendable {
@@ -4065,6 +4109,227 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         #expect(diff(Array(requests.prefix(1)), initialRequests) == nil)
         #expect(requests.allSatisfy { !$0.messages.contains { $0.text.contains("FAKE_CARD_SETTINGS_ONLY_SECRET") || $0.text.contains("NEVER_LEAK_UNRELATED_HISTORY") || $0.text.contains("INBOUND_PEER_PERSONA") } })
         expectNoDifference(requests.dropFirst().first?.attachmentsByMessageID, [:])
+        expectNoDifference(f.model.agentMessages, [])
+        try await assertUnrelatedUntouched(f)
+        let ledger = try StorageQuotaLedger.live(dataRoot: root), usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
+    }
+
+    @Test(arguments: [false, true], ["stop", "binding-ABA", "hidden-ABA", "task-cancel", "rename"].flatMap { mutation in
+        ["before-tool", "approval", "quota"].flatMap { stage in [false, true].map { (mutation, stage, $0) } }
+    })
+    func priorityHumanNotificationSettingsKeepOriginalInput(existing: Bool,
+        scenario: (mutation: String, stage: String, enabled: Bool)) async throws {
+        try await exercisePriorityHumanNotificationSettings(existing: existing, scenario: scenario)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func acceptedPriorityHumanSettingsReviewSurvivesBlockedSave(existing: Bool, enabled: Bool) async throws {
+        try await exercisePriorityHumanNotificationSettings(existing: existing, scenario: ("stop", "quota", enabled), lockApprovedCardSave: true)
+    }
+
+    private func exercisePriorityHumanNotificationSettings(existing: Bool,
+        scenario: (mutation: String, stage: String, enabled: Bool), lockApprovedCardSave: Bool = false) async throws {
+        let (mutation, stage, enabled) = scenario
+        let revoked = mutation != "rename"
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-priority-settings-\(UUID())")
+        let barrier = AgentSettingsReservationBarrier(root: root), settingsGate = AppInboundSettingsGate()
+        let priority = AppInboundPriorityGate()
+        defer {
+            barrier.open(); Task { await settingsGate.open() }
+            for key in ["incoming-0", "incoming-1", "incoming-2", "human-0", "human-1"] { priority.open(key) }
+            try? FileManager.default.removeItem(at: root)
+        }
+        let f = try await fixture(existing: existing, mode: "silent", quotaFaultInjector: { try barrier.inject($0) },
+            root: root, addressedHistory: true)
+        defer { f.feed.finish() }
+        var initial = try #require(f.model.agents.first { $0.id == f.owner.id })
+        initial.notifyOnAgentUpdates = !enabled
+        #expect(await f.model.updateAgent(initial))
+        await f.model.setAutoReviewEnabled(true)
+        await f.model.setAutoReviewRules(allow: ["update_state"], ask: [])
+        await f.model.registry.register(AppInboundPrioritySettingsProvider(probe: f.probe, enabled: enabled,
+            priority: priority, settingsGate: stage == "before-tool" ? settingsGate : nil))
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let originalPeer = await agents.profile(id: f.peer.id)
+        f.feed.emit(event(f)); try await priorityBoundary("incoming-0", in: f, gate: priority)
+        let original = try #require(await f.service.inboundRuns().first)
+        let id = original.conversationID
+        f.model.selectRoute(.conversation(id)); await f.model.refreshModels()
+        #expect(f.model.canPrioritizeIncomingWithHumanMessage(id))
+        let hold = lockApprovedCardSave ? try SidebarApprovalWriteHold(databaseURL: root.appending(path: "conversations.sqlite3")) : nil
+        defer { hold?.close() }
+        var protectedReviewID: String?
+        let subscription = hold.map { hold in
+            f.model.$conversations.sink { chats in
+                guard let protectedReviewID, chats.flatMap(\.messages).flatMap(\.transcriptCards).contains(where: {
+                    guard $0.lifecycle == .approved, case .autoReview(let value) = $0.payload else { return false }
+                    return value.reviewID == protectedReviewID
+                }) else { return }
+                do { try hold.hold() } catch { Issue.record(error) }
+            }
+        }
+        defer { subscription?.cancel() }
+        f.model.draft = "PRIORITY_NOTIFICATION_ORIGINAL_HUMAN_TASK"
+        let human = Task { await sendHumanInput(f, conversationID: id) }
+        defer { human.cancel() }
+        try await priorityBoundary("human-0", in: f, gate: priority)
+        var approval: PendingApproval?
+        if stage == "before-tool" {
+            try await eventually { await settingsGate.started }
+            #expect(f.model.pendingAutoReviewApprovals.isEmpty)
+        } else {
+            approval = try await review(f)
+            _ = try await storedPendingCard(try #require(approval), in: store)
+        }
+        let interrupted = try #require(await f.service.inboundRuns().first)
+        expectNoDifference(interrupted.id, original.id); expectNoDifference(interrupted.status, .cancelled)
+        let before = try #require(try await store.conversation(id: id))
+        let input = try #require(before.messages.first { $0.role == .user && $0.text == "PRIORITY_NOTIFICATION_ORIGINAL_HUMAN_TASK" })
+        #expect(input.externalChannelSource == nil && input.replyToMessageID == nil)
+        let run = try #require(before.messages.first { $0.role == .assistant && [.queued, .streaming].contains($0.deliveryStatus) })
+        #expect(run.id != original.id && run.id != input.id)
+        let preserved = before.messages.filter { $0.id != run.id && $0.transcriptCards.isEmpty }
+        let source = try #require(preserved.first { $0.id == original.messageID })
+        #expect(source.hasValidExternalChannelSource)
+        expectNoDifference(preserved.first { $0.id == original.id }?.deliveryStatus, .cancelled)
+        if let approval {
+            expectNoDifference(approval.fence.runID, run.id)
+            expectNoDifference(approval.action.context.conversationID, id)
+            expectNoDifference(approval.action.context.metadata["tool"], "update_state")
+            expectNoDifference(approval.action.context.metadata["agentStateTarget"], "settings")
+            expectNoDifference(approval.action.context.metadata["agentSidebarConversationID"], nil)
+        }
+        if stage == "quota" {
+            let pending = try #require(approval)
+            protectedReviewID = pending.id
+            barrier.arm(agentID: f.owner.id)
+            f.model.handleTranscriptCardIntent(.approveReview(reviewID: pending.id))
+            try await eventually { barrier.isWaiting }
+            if let hold {
+                try #require(hold.isHolding)
+                let durable = try #require(try hold.reviewCard(pending.id))
+                expectNoDifference(durable.lifecycle, .running)
+            }
+        }
+        switch mutation {
+        case "stop": f.model.cancel()
+        case "task-cancel": human.cancel()
+        case "binding-ABA":
+            let ci = try #require(f.model.conversations.firstIndex { $0.id == id })
+            let binding = f.model.conversations[ci].agentBinding
+            f.model.conversations[ci].agentBinding = nil; f.model.conversations[ci].agentBinding = binding
+        case "hidden-ABA":
+            let ci = try #require(f.model.conversations.firstIndex { $0.id == id })
+            f.model.conversations[ci].hiddenAt = date; f.model.conversations[ci].hiddenAt = nil
+        default: f.model.renameConversation(id: id, title: "Renamed foreground settings")
+        }
+        hold?.release(); await settingsGate.open()
+        if stage == "before-tool" {
+            if revoked {
+                try await eventually { await f.probe.settingsResults.count == 1 }
+                #expect(f.model.pendingAutoReviewApprovals.isEmpty)
+            } else { approval = try await review(f) }
+        }
+        if stage == "approval", revoked, let approval {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while f.model.pendingAutoReviewApprovals.contains(approval), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(!f.model.pendingAutoReviewApprovals.contains(approval))
+        }
+        if stage != "quota", let approval, f.model.pendingAutoReviewApprovals.contains(approval) {
+            // Cleanup a failing baseline only after recording stale pending.
+            f.model.handleTranscriptCardIntent(revoked ? .rejectReview(reviewID: approval.id) : .approveReview(reviewID: approval.id))
+        }
+        barrier.open()
+        await human.value
+        try await eventually { await f.probe.settingsResults.count == 1 }
+        let results = await f.probe.settingsResults
+        expectNoDifference(results, [!revoked]); expectNoDifference(barrier.timedOut, false)
+        if revoked {
+            try await eventually { !f.model.isConversationWorking(id) }
+            #expect(!priority.isWaiting("incoming-1"))
+        } else {
+            try await priorityBoundary("incoming-1", in: f, gate: priority)
+            let child = try #require(await f.service.inboundRuns().last)
+            #expect(child.id != original.id && child.id != run.id)
+            expectNoDifference(child.receipt, original.receipt); expectNoDifference(child.messageID, original.messageID)
+            priority.open("incoming-1")
+            try await eventually {
+                let runs = await f.service.inboundRuns()
+                return runs.last?.status == .completed && !f.model.isConversationWorking(id)
+            }
+        }
+        let settled = try #require(try await store.conversation(id: id))
+        let anchor = try #require(settled.messages.first { $0.id == run.id })
+        expectNoDifference(anchor.deliveryStatus, revoked ? .cancelled : .succeeded)
+        expectNoDifference(anchor.transcriptCards, [])
+        var reviewRow: ChatMessage?
+        if let approval {
+            let row = try #require(settled.messages.first { $0.transcriptCards.contains {
+                if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
+            } })
+            let card = try #require(row.transcriptCards.first)
+            expectNoDifference(card.lifecycle, revoked && stage == "approval" ? .cancelled : .approved)
+            reviewRow = row
+        }
+        for row in preserved { expectNoDifference(settled.messages.first { $0.id == row.id }, row) }
+        let redriveRows = settled.messages.filter { $0.text == "EXACT_PRIORITY_SETTINGS_REDRIVE_REPLY" }
+        expectNoDifference(redriveRows.count, revoked ? 0 : 1)
+        let durable = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let current = try #require(await durable.profile(id: f.owner.id))
+        expectNoDifference(current.notifyOnAgentUpdates, revoked ? !enabled : enabled)
+
+        // The new ordinary human turn cannot borrow the original priority
+        // grant, nor restart an incoming redrive that Stop already retired.
+        f.model.selection = id; f.model.route = .conversation(id)
+        await f.model.refreshModels()
+        #expect(f.model.selectedConversationConfigurationError == nil)
+        f.model.draft = "PRIORITY_NOTIFICATION_FRESH_HUMAN_TASK"; f.model.send()
+        let fresh = try await review(f, after: approval?.id)
+        _ = try await storedPendingCard(fresh, in: store)
+        #expect(fresh.id != approval?.id && fresh.fence.runID != run.id)
+        if let approval { f.model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id)) }
+        #expect(f.model.pendingAutoReviewApprovals.contains(fresh))
+        f.model.handleTranscriptCardIntent(.approveReview(reviewID: fresh.id))
+        try await eventually { await f.probe.settingsResults.count == 2 && !f.model.isConversationWorking(id) }
+        let finalResults = await f.probe.settingsResults
+        expectNoDifference(finalResults, [!revoked, true])
+        #expect(f.model.pendingAutoReviewApprovals.isEmpty && f.model.pendingToolApprovals.isEmpty)
+        let saved = try #require(try await store.conversation(id: id))
+        for row in preserved + [anchor] + redriveRows + [reviewRow].compactMap({ $0 }) {
+            expectNoDifference(saved.messages.first { $0.id == row.id }, row)
+        }
+        expectNoDifference(saved.messages.filter { $0.role == .user && $0.text == "PRIORITY_NOTIFICATION_FRESH_HUMAN_TASK" }.count, 1)
+        expectNoDifference(saved.messages.filter { $0.externalChannelSource != nil }, [source])
+        expectNoDifference(saved.agentBinding, before.agentBinding)
+        #expect(!saved.messages.contains { $0.text.contains("PRIVATE_PRIORITY_SETTINGS_DRAFT") })
+        let freshCard = try #require(saved.messages.flatMap(\.transcriptCards).first {
+            if case .autoReview(let value) = $0.payload { return value.reviewID == fresh.id }; return false
+        })
+        expectNoDifference(freshCard.lifecycle, .approved)
+        let reopened = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let owner = try #require(await reopened.profile(id: f.owner.id)), snapshot = await reopened.currentSnapshot()
+        expectNoDifference(owner.notifyOnAgentUpdates, enabled); expectNoDifference(owner.instructions, initial.instructions)
+        let peer = await reopened.profile(id: f.peer.id)
+        expectNoDifference(peer, originalPeer); expectNoDifference(snapshot.sidebarVisibility, [])
+        for _ in 0..<3 { await f.model.reconcileChannelInbound() }
+        let requests = await f.probe.requests
+        expectNoDifference(requests.count, revoked ? 3 : 4)
+        #expect(!priority.isWaiting("incoming-2"))
+        #expect(requests.allSatisfy { $0.conversationID == id && $0.messages.first?.text.contains("INBOUND_OWNER_PERSONA") == true })
+        #expect(requests.allSatisfy { !$0.messages.contains { $0.text.contains("NEVER_LEAK_UNRELATED_HISTORY") || $0.text.contains("INBOUND_PEER_PERSONA") } })
+        #expect(requests.allSatisfy { $0.messages.contains(where: { $0.text == "OWN_LOCAL_HISTORY" }) == existing })
+        let runs = await f.service.inboundRuns()
+        expectNoDifference(runs.first, interrupted); expectNoDifference(runs.count, revoked ? 1 : 2)
+        if !revoked { expectNoDifference(runs.last?.status, .completed) }
+        let restoredChannels = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        let storedRuns = await restoredChannels.inboundRuns()
+        expectNoDifference(storedRuns, try persistedChannel(runs))
+        let deliveries = await f.service.deliveries(), sent = await f.probe.sent
+        expectNoDifference(deliveries, []); expectNoDifference(sent, [])
         expectNoDifference(f.model.agentMessages, [])
         try await assertUnrelatedUntouched(f)
         let ledger = try StorageQuotaLedger.live(dataRoot: root), usage = await ledger.usage()
