@@ -1,5 +1,9 @@
 # 完成驗收入口（2026-09-27）
 
+## Workflow 四種入口的通知設定核准（2026-10-13）
+
+接續 `ab86eef`，產品程式未變。新增兩 methods／144 cases，涵蓋 manual／event／schedule／replay、原代理／peer／delegated group、Stop／rename、工具前／等待核准／quota 等待與通知兩方向。全部使用實際 runner；重播先完成真正 seed run，再依既有一次規則重播，quota 使用真正 recipient reservation barrier。72 個 Stop cases 拒絕舊寫入，原 run／timeline cancelled；24 個未點選核准 cancelled 落盤，保留 approved delegation／設定卡與成功送達。72 個對照及全部 fresh runs 可保存，舊 ID 不影響新核准；完整原 owner／history、canonical delegation、實際 origin、原 consent 與零 reservations 均核對。初次 fixture 編譯的 async autoclosure 錯誤已修正並保留日誌；focused v2 的 144 cases 通過，最後 related v1 terminal exit 0，共 56 methods／三 suites（workflow／routine／background channel）通過。原產品 Sources 零差異、source hashes／staged diff check 通過，見 [Workflow 通知設定驗收](Settings-workflow-approval-validation.md)。本批僅測試／文件，未作新 native／standalone build 或全專案無 filter suite；未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 背景通知核准卡的 SQLite 保存競爭（2026-10-13）
 
 接續 `fddeff0`，產品程式未變。補入 manual／schedule × 原代理／peer／delegated group × Stop／rename × 通知兩方向共 24 cases，在 native pending publication 同步取得真正 SQLite writer lock，確認 waiting 卡片已顯示且尚未落盤後停止或改名。12 個 Stop cases 拒絕舊設定，取消 UI 卡片與原 timeline，尚未發表的卡片可保持缺席；保留 approved delegation 與成功送達。12 個對照及全部 fresh runs 可保存，舊 ID 點擊不影響新核准；history、完整原 owner、canonical delegation、原 consent 及零 reservations 均核對。首次 focused terminal exit 0，最後 related v1 terminal exit 0，共 93 methods／兩 suites 通過，產品 source hashes 與 staged diff check 通過，見 [核准卡保存競爭驗收](Settings-card-write-validation.md)。本批僅測試／文件，未作新 native／standalone build 或全專案無 filter suite；未 push／launch／改真實資料，整體 partial／48 分類不變。

@@ -7,6 +7,7 @@ import FiliconAutomations
 import FiliconDomain
 import FiliconProviderKit
 import FiliconLocalTools
+import FiliconAutoReview
 @testable import Filicon
 
 private actor WorkflowDirectProbe {
@@ -88,14 +89,70 @@ private struct WorkflowDirectProvider: InteractiveToolProvider {
     }
 }
 
+private actor WorkflowSettingsProbe {
+    var requests: [InferenceRequest] = []
+    var results: [Bool] = []
+    func record(_ request: InferenceRequest) { requests.append(request) }
+    func recordResult(_ succeeded: Bool) { results.append(succeeded) }
+}
+
+private struct WorkflowSettingsProvider: InteractiveToolProvider {
+    let descriptor = ProviderDescriptor(id: "workflow-direct-fixture", displayName: "Workflow settings fixture", requiresAPIKey: false)
+    let enabled: Bool
+    let probe: WorkflowSettingsProbe
+    let gate: WorkflowDirectGate?
+    let delegatedRecipientID: UUID?
+    func models() async throws -> [AIModel] { [.init(id: "fixture")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
+    }
+    func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                let isPeer = request.messages.first?.text.contains("WORKFLOW_PEER_PERSONA") == true
+                if let delegatedRecipientID, !isPeer {
+                    do {
+                        if request.messages.last?.text.hasPrefix("Incoming peer message") != true {
+                            let result = try await executeTool(.init(id: "workflow-settings-delegation", name: "SendToAgent",
+                                argumentsJSON: JSONEncoder().encode(["recipientID": delegatedRecipientID.uuidString,
+                                    "message": "Change your own notifications: DELEGATED_WORKFLOW_SETTINGS_TASK"])))
+                            #expect(!result.isError)
+                        }
+                        continuation.yield(.completed(.stop)); continuation.finish()
+                    } catch { continuation.finish(throwing: error) }
+                    return
+                }
+                await probe.record(request)
+                // Intentionally try the real tool even after cancellation.
+                // A provider that ignores Stop must not revive host authority.
+                await gate?.wait()
+                do {
+                    #expect(request.tools.contains { $0.name == "update_state" })
+                    if delegatedRecipientID == nil {
+                        #expect(request.messages.contains { $0.role == .system && $0.text.contains("host-bound background workflow wake") })
+                    } else {
+                        #expect(request.messages.contains { $0.text.contains("DELEGATED_WORKFLOW_SETTINGS_TASK") })
+                    }
+                    let result = try await executeTool(.init(id: "workflow-notification", name: "update_state",
+                        argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(enabled)}".utf8)))
+                    await probe.recordResult(!result.isError)
+                    continuation.yield(.completed(.stop)); continuation.finish()
+                } catch { await probe.recordResult(false); continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
 @Suite("Workflow direct sessions", .timeLimit(.minutes(1)))
 @MainActor struct WorkflowDirectSessionTests {
     private let base = Date(timeIntervalSince1970: 1_000)
     private let connector = UUID(uuidString: "00000000-0000-0000-0000-000000000092")!
     private func fixture(trigger: AgentWorkflowTrigger = .manual, twoSteps: Bool = false, reference: Bool = false,
                          question: Bool = false, silent: Bool = false, gate: WorkflowDirectGate? = nil,
-                         write: Bool = false, peer: Bool = false) async throws -> (URL, AppModel, AgentWorkflow, UUID, WorkflowDirectProbe) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-workflow-direct-\(UUID())")
+                         write: Bool = false, peer: Bool = false, addressedHistory: Bool = false,
+                         root: URL? = nil, quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in }) async throws -> (URL, AppModel, AgentWorkflow, UUID, WorkflowDirectProbe) {
+        let root = root ?? FileManager.default.temporaryDirectory.appending(path: "filicon-workflow-direct-\(UUID())")
         let service = try AgentService(storeURL: root.appending(path: "agents.json"))
         let agent = try await service.create(name: "Workflow owner", instructions: "WORKFLOW_PERSONA",
             providerID: "workflow-direct-fixture", modelID: "fixture", at: base)
@@ -115,6 +172,7 @@ private struct WorkflowDirectProvider: InteractiveToolProvider {
         var conversation = Conversation(id: UUID(uuidString: "00000000-0000-0000-0000-000000000093")!, title: "Reviewed workflow conversation",
             providerID: agent.providerID, modelID: agent.modelID, messages: [.init(role: .user, text: "WORKFLOW_REVIEWED_HISTORY", createdAt: base)], updatedAt: base)
         conversation.agentBinding = .init(accountID: "local", agentID: agent.id)
+        if addressedHistory { DirectMessageAddressing.assignMissing(in: &conversation) }
         let unrelated = Conversation(title: "Other", messages: [.init(role: .user, text: "WORKFLOW_UNRELATED_SECRET", createdAt: base)])
         try await ConversationStore(fileURL: root.appending(path: "conversations.json")).save([conversation, unrelated])
         let model: AppModel
@@ -124,10 +182,11 @@ private struct WorkflowDirectProvider: InteractiveToolProvider {
                 authenticate: { _ in true }, verifyReceipt: { authenticator.verify($0) })
             let runtime = LocalToolRuntime(workspaceStore: WorkspaceAuthorizationStore(fileURL: root.appending(path: "bookmarks.json")),
                 generation: generation, sessionKey: key, helper: host)
-            model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime)
+            model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime,
+                quotaFaultInjector: quotaFaultInjector)
             _ = try await runtime.workspaceStore.authorize(root)
             try await model.localToolPermissionPolicy.setChoice(.ask, for: .writeFile)
-        } else { model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false) }
+        } else { model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, quotaFaultInjector: quotaFaultInjector) }
         let probe = WorkflowDirectProbe()
         await model.registry.register(WorkflowDirectProvider(probe: probe, gate: gate, question: question, silent: silent, writeRoot: write ? root : nil))
         await model.bootstrap()
@@ -378,6 +437,229 @@ private struct WorkflowDirectProvider: InteractiveToolProvider {
         expectNoDifference(requests.count, allow ? 1 : 0)
         #expect(requests.allSatisfy { !$0.messages.map(\.text).joined().contains("WORKFLOW_PEER_PRIVATE_FACT") })
     }
+    @Test(arguments: ["manual", "event", "schedule", "replay"], ["stop", "rename"].flatMap { mutation in
+        ["before-tool", "approval", "quota"].flatMap { stage in [false, true].map { (mutation, stage, $0) } }
+    })
+    func workflowNotificationSettingsKeepOriginalLifetime(entry: String,
+        scenario: (mutation: String, stage: String, enabled: Bool)) async throws {
+        try await exerciseWorkflowNotificationSettings(entry: entry, mutation: scenario.mutation,
+            stage: scenario.stage, enabled: scenario.enabled)
+    }
+
+    @Test(arguments: ["manual", "event", "schedule", "replay"], ["peer", "group"].flatMap { route in
+        ["stop", "rename"].flatMap { mutation in
+            ["before-tool", "approval", "quota"].flatMap { stage in [false, true].map { (route, mutation, stage, $0) } }
+        }
+    })
+    func delegatedWorkflowNotificationSettingsKeepParentLifetime(entry: String,
+        scenario: (route: String, mutation: String, stage: String, enabled: Bool)) async throws {
+        try await exerciseWorkflowNotificationSettings(entry: entry, mutation: scenario.mutation,
+            stage: scenario.stage, enabled: scenario.enabled, delegation: scenario.route)
+    }
+
+    private func exerciseWorkflowNotificationSettings(entry: String, mutation: String, stage: String,
+                                                      enabled: Bool, delegation: String? = nil) async throws {
+        let revoked = mutation == "stop"
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-workflow-settings-\(UUID())")
+        let barrier = AgentSettingsReservationBarrier(root: root), gate = WorkflowDirectGate()
+        defer { barrier.open(); Task { await gate.release() }; try? FileManager.default.removeItem(at: root) }
+        let eventKey = "connector:\(connector.uuidString.lowercased()):fixture"
+        let trigger: AgentWorkflowTrigger = entry == "event" ? .event(eventKey) : entry == "schedule" ? .schedule("@hourly") : .manual
+        let (_, model, workflow, id, _) = try await fixture(trigger: trigger, peer: delegation != nil,
+            addressedHistory: true, root: root, quotaFaultInjector: { try barrier.inject($0) })
+        let ownerID = try #require(workflow.agentID)
+        let targetID = try #require(delegation == nil ? ownerID : model.agents.first { $0.id != ownerID }?.id)
+        var initial = try #require(model.agents.first { $0.id == targetID })
+        initial.notifyOnAgentUpdates = !enabled
+        #expect(await model.updateAgent(initial))
+        let peerChatID: UUID?, recipientID: UUID?
+        if let delegation {
+            peerChatID = try #require(await model.addConversation(agentID: targetID))
+            if delegation == "group" {
+                #expect(await model.createGroup(name: "Workflow delegated settings", summary: "", memberIDs: [ownerID, targetID]))
+                recipientID = try #require(model.groups.first { $0.name == "Workflow delegated settings" }?.id)
+            } else { recipientID = targetID }
+        } else { peerChatID = nil; recipientID = nil }
+        try await approve(model, workflow: workflow, id: id)
+        var replaySourceID: UUID?
+        if entry == "replay" {
+            // Replay an actual completed run, then replay the first test run
+            // for the fresh request. The runtime forbids replaying one ID twice.
+            await model.runWorkflowNow(id: workflow.id)
+            let seed = try #require(await model.workflowService?.runs(workflowID: workflow.id).first)
+            expectNoDifference(seed.status, .succeeded)
+            expectNoDifference(seed.origin, .manual)
+            replaySourceID = seed.id
+        }
+        let profiles = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let originalOwner = await profiles.profile(id: ownerID)
+        let probe = WorkflowSettingsProbe()
+        await model.registry.register(WorkflowSettingsProvider(enabled: enabled, probe: probe,
+            gate: stage == "before-tool" ? gate : nil, delegatedRecipientID: recipientID))
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let before = try #require(try await store.conversation(id: id))
+        let unrelated = try await store.load().filter { $0.id != id && $0.id != peerChatID }
+        let consent = model.workflowDirectBindings
+        var oldApproval: PendingApproval?, runIDs: [UUID] = []
+        for fresh in [false, true] {
+            model.selection = id; model.route = .conversation(id)
+            let replayID = replaySourceID
+            let due = entry == "schedule" ? try #require(model.workflowNextRuns["@hourly"]) : base
+            let work = Task {
+                switch entry {
+                case "event":
+                    await model.dispatchWorkflowAuthenticatedEvent(.init(connectorID: connector, kind: "fixture",
+                        externalEventID: fresh ? "settings-fresh" : "settings-original", payloadJSON: Data("{}".utf8), occurredAt: base))
+                case "schedule": await model.runWorkflowScheduleTick(now: due)
+                case "replay": await model.replayWorkflowRun(id: try #require(replayID))
+                default: await model.runWorkflowNow(id: workflow.id)
+                }
+            }
+            defer { work.cancel() }
+            var parentApproval: PendingApproval?
+            if delegation != nil {
+                try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "SendToAgent" } }
+                let pending = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "SendToAgent" })
+                parentApproval = pending
+                model.handleTranscriptCardIntent(.approveReview(reviewID: pending.id))
+            }
+            var approval: PendingApproval?
+            if !fresh, stage == "before-tool" {
+                try await eventually { await gate.started }
+                #expect(model.pendingAutoReviewApprovals.isEmpty)
+            } else {
+                try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "update_state" } }
+                approval = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "update_state" })
+            }
+            let runID = try #require(await model.workflowService?.runs(workflowID: workflow.id).first { $0.status == .running }?.id)
+            if let parentApproval { expectNoDifference(parentApproval.fence.runID, runID) }
+            if let approval {
+                expectNoDifference(approval.action.context.conversationID, id)
+                if delegation == nil { expectNoDifference(approval.fence.runID, runID) }
+                else { #expect(approval.fence.runID != runID) }
+            }
+            if fresh {
+                let current = try #require(approval)
+                #expect(current.id != oldApproval?.id)
+                if let oldApproval { model.handleTranscriptCardIntent(.approveReview(reviewID: oldApproval.id)) }
+                #expect(model.pendingAutoReviewApprovals.contains(current))
+                model.handleTranscriptCardIntent(.approveReview(reviewID: current.id))
+            } else {
+                oldApproval = approval
+                if stage == "quota" {
+                    let current = try #require(approval)
+                    barrier.arm(agentID: targetID)
+                    model.handleTranscriptCardIntent(.approveReview(reviewID: current.id))
+                    try await eventually { barrier.isWaiting }
+                }
+                if revoked { model.cancel() }
+                else { model.renameConversation(id: id, title: "Rename during workflow settings") }
+                await gate.release()
+                if stage == "before-tool" {
+                    if revoked {
+                        try await eventually { await probe.results.count == 1 }
+                        #expect(model.pendingAutoReviewApprovals.isEmpty)
+                    } else {
+                        try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "update_state" } }
+                        approval = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "update_state" })
+                    }
+                    oldApproval = approval
+                }
+                if stage == "approval", revoked, let approval {
+                    let deadline = ContinuousClock.now + .seconds(2)
+                    while model.pendingAutoReviewApprovals.contains(approval), ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                    #expect(!model.pendingAutoReviewApprovals.contains(approval))
+                }
+                if stage != "quota", let approval, model.pendingAutoReviewApprovals.contains(approval) {
+                    model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+                }
+            }
+            barrier.open()
+            try await work.value
+            try await eventually { await probe.results.count == (fresh ? 2 : 1) }
+            #expect(!model.isConversationWorking(id) && model.pendingAutoReviewApprovals.isEmpty)
+            let results = await probe.results
+            expectNoDifference(results, fresh ? [!revoked, true] : [!revoked])
+            expectNoDifference(barrier.timedOut, false)
+            let run = try #require(await model.workflowService?.runs(workflowID: workflow.id).first { $0.id == runID })
+            runIDs.append(run.id); replaySourceID = run.id
+            let expectedOrigin: AgentWorkflowRunOrigin
+            switch entry {
+            case "event": expectedOrigin = .trigger(eventKey)
+            case "schedule": expectedOrigin = .trigger("schedule:@hourly")
+            case "replay": expectedOrigin = .replay(try #require(replayID))
+            default: expectedOrigin = .manual
+            }
+            expectNoDifference(run.origin, expectedOrigin)
+            expectNoDifference(run.status, !fresh && revoked ? .cancelled : .succeeded)
+            var saved = try #require(try await store.conversation(id: id))
+            if !fresh, revoked, stage == "approval", let approval {
+                let deadline = ContinuousClock.now + .seconds(2)
+                while !saved.messages.flatMap(\.transcriptCards).contains(where: {
+                    if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id && $0.lifecycle == .cancelled }; return false
+                }), ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(5))
+                    saved = try #require(try await store.conversation(id: id))
+                }
+            }
+            expectNoDifference(saved.agentBinding, before.agentBinding)
+            if !fresh, revoked {
+                let anchor = try #require(saved.messages.first { $0.id == runID })
+                let timeline = try #require(anchor.transcriptCards.first { $0.id == runID })
+                expectNoDifference(timeline.lifecycle, .cancelled)
+                if delegation == nil { expectNoDifference(anchor.deliveryStatus, .cancelled) }
+                else { #expect([.succeeded, .cancelled].contains(anchor.deliveryStatus)) }
+            }
+            for pending in [parentApproval, approval].compactMap({ $0 }) {
+                let card = try #require(saved.messages.flatMap(\.transcriptCards).first {
+                    if case .autoReview(let value) = $0.payload { return value.reviewID == pending.id }; return false
+                })
+                expectNoDifference(card.lifecycle, !fresh && revoked && stage == "approval" && pending == approval ? .cancelled : .approved)
+            }
+            for message in before.messages { expectNoDifference(saved.messages.first { $0.id == message.id }, message) }
+            #expect(!saved.messages.contains { $0.role == .user && $0.text.contains("WORKFLOW_TASK_0") })
+            let durable = try AgentService(storeURL: root.appending(path: "agents.json"))
+            let target = try #require(await durable.profile(id: targetID))
+            expectNoDifference(target.notifyOnAgentUpdates, !fresh && revoked ? !enabled : enabled)
+            expectNoDifference(target.instructions, initial.instructions)
+            if delegation != nil {
+                let parent = await durable.profile(id: ownerID)
+                expectNoDifference(parent, originalOwner)
+            }
+            let snapshot = await durable.currentSnapshot()
+            expectNoDifference(snapshot.sidebarVisibility, [])
+        }
+        expectNoDifference(Set(runIDs).count, 2)
+        let history = try #require(await model.workflowService?.runs(workflowID: workflow.id))
+        expectNoDifference(history.count, entry == "replay" ? 3 : 2)
+        expectNoDifference(model.workflowDirectBindings, consent)
+        let requests = await probe.requests
+        expectNoDifference(requests.count, 2)
+        if delegation == nil {
+            #expect(requests.allSatisfy { $0.conversationID == id && $0.messages.contains { $0.text.contains("WORKFLOW_REVIEWED_HISTORY") }
+                && !$0.messages.contains { $0.text.contains("WORKFLOW_UNRELATED_SECRET") || $0.text.contains("WORKFLOW_PRIVATE_FACT") } })
+        } else {
+            #expect(requests.allSatisfy { !$0.messages.contains { $0.text.contains("WORKFLOW_REVIEWED_HISTORY") || $0.text.contains("WORKFLOW_UNRELATED_SECRET") || $0.text.contains("WORKFLOW_PRIVATE_FACT") || $0.text.contains("WORKFLOW_PEER_PRIVATE_FACT") } })
+            if delegation == "group" { #expect(requests.allSatisfy { $0.conversationID == recipientID }) }
+            #expect(model.runningGroups.isEmpty)
+            let task = "Change your own notifications: DELEGATED_WORKFLOW_SETTINGS_TASK"
+            if delegation == "group", let recipientID {
+                expectNoDifference(model.groupMessages[recipientID, default: []].filter { $0.senderID == ownerID && $0.text == task }.count, 2)
+            } else {
+                expectNoDifference(model.agentMessages.filter { $0.senderID == ownerID && $0.recipientID == targetID && $0.text == task }.count, 2)
+            }
+        }
+        for chat in unrelated {
+            let saved = try await store.conversation(id: chat.id)
+            expectNoDifference(saved, chat)
+        }
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        let usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
+    }
+
     @Test func silenceAndTypedActionsNeverClaimUnperformedEffects() async throws {
         let (root, model, workflow, id, _) = try await fixture(silent: true)
         defer { try? FileManager.default.removeItem(at: root) }
