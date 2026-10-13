@@ -1,5 +1,9 @@
 # 完成驗收入口（2026-09-27）
 
+## 失效側欄核准的自動收尾（2026-10-13）
+
+接續 `931c073`，已失效 lease 不會保存設定，但舊 broker waiter／核准卡仍可殘留到逾時。現在 exact review ID／fence 自動取消該等待，原生卡片保存 cancelled，後到的註冊／waiting 保存亦重驗原 reference；同 origin／run 的其他核准保持獨立。新三 methods／21 cases 覆蓋 group／direct／mailbox、fresh approval、延遲舊點擊及真正 SQLite writer lock 下的原保存競爭。最後 related v3 terminal exit 0，共 72 methods／五 suites 通過；同一產品 source 的增量 native arm64 Debug build／獨立 verify、全新 standalone Debug bundle／內建 verify、七語各 1,821 keys／0 missing、source hashes 與 diff check 通過。紅燈與 fixture 修正均保留，見 [失效側欄核准收尾驗收](Sidebar-approval-retirement-validation.md)。本輪未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 側欄核准的記憶體變更撤銷（2026-10-13）
 
 接續 `ea7d4bf`，實際 App group Send 的原產品紅燈確認等待核准與核准後 sidebar quota 等待皆會漏掉未落盤的 binding／legacy visibility／duplicate ABA：16 cases 共 96 issues，其餘 12 正案通過。現在載入的聊天 metadata 變更同步關閉原 review lease，分頁未載入／卸載仍依 durable repository binding 判定，改名與新訊息不撤銷。最後 related v2 terminal exit 0，共 65 methods／四 suites、新 32 cases 通過，完整 management、人工與資料庫 ABA 範圍保留。同一產品 source 的增量 arm64 native Debug build／獨立 verify、全新 standalone Debug bundle／內建 verify、七語各 1,821 keys／0 missing、source hashes 及 diff check 均通過。精確範圍及 fixture 補強見 [側欄設定核准驗收](Sidebar-settings-approval-validation.md)。本輪未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。

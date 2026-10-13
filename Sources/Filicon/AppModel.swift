@@ -304,10 +304,16 @@ final class AppModel: ObservableObject {
         }
     }
     private var sidebarVisibilityRevision: UInt64?
-    private struct SidebarSettingsReview {
+    @MainActor private final class SidebarSettingsReview {
         let context: ToolContext
         let generation: UInt64
         let bindingLease: ConversationBindingLease
+        var pending: PendingApproval?
+        var revoked = false
+
+        init(context: ToolContext, generation: UInt64, bindingLease: ConversationBindingLease) {
+            self.context = context; self.generation = generation; self.bindingLease = bindingLease
+        }
     }
     private var sidebarSettingsReviews: [UUID: SidebarSettingsReview] = [:]
     private var manualSidebarChanges: [UUID: AgentSettingsChangeLifetime] = [:]
@@ -8841,6 +8847,7 @@ final class AppModel: ObservableObject {
         let generation = autoReviewAccountGeneration
         var sidebarTitle: String?
         var sidebarReviewID: UUID?
+        var sidebarReview: SidebarSettingsReview?
         var approved = false
         defer {
             if !approved, let sidebarReviewID {
@@ -8859,8 +8866,10 @@ final class AppModel: ObservableObject {
             // would forget a binding/uniqueness/legacy-visibility edit-and-restore.
             let lease = try await store.leaseUniqueBinding(accountID: visibility.proposed.accountID,
                 agentID: sender.id, conversationID: chat.id)
-            sidebarSettingsReviews[visibility.proposed.revision] = .init(context: context,
+            let review = SidebarSettingsReview(context: context,
                 generation: generation, bindingLease: lease)
+            sidebarSettingsReviews[visibility.proposed.revision] = review
+            sidebarReview = review
             sidebarReviewID = visibility.proposed.revision
             guard generation == autoReviewAccountGeneration, isAgentMessagingScopeActive(context.conversationID),
                   !deletedConversationIDs.contains(chat.id), lease.legacyHiddenAt == chat.hiddenAt,
@@ -8874,13 +8883,21 @@ final class AppModel: ObservableObject {
         let fence = ApprovalFence(accountID: settings.accountScope ?? "local", agentID: context.conversationID.uuidString.lowercased(),
                                   runID: context.runID, generation: generation)
         await autoReviewBroker.activate(fence)
+        if let sidebarReview {
+            guard !sidebarReview.revoked else { throw CancellationError() }
+            try sidebarReview.bindingLease.withValidBinding {}
+        }
         let metadata = AgentSettingsApprovalPresentation.metadata(sender: sender, change: change, conversationTitle: sidebarTitle)
         let action = AutoReviewAction(summary: sender.name + " → " + l10n(change.visibility == nil ? "Agent update notifications" : "Agent settings"),
             target: .resource(kind: "agent", identifier: change.agentID.uuidString), risks: [.sensitive],
             context: .init(fence: fence, conversationID: context.conversationID, toolCallID: call.id.rawValue, metadata: metadata))
         let pending = PendingApproval(action: action, reason: "Approval required", expiresAt: Date().addingTimeInterval(300))
+        sidebarReview?.pending = pending
+        let registeredSidebarReview = sidebarReview
         // Muting must never inherit a general update_state allow rule.
-        try await autoReviewBroker.waitForApprovalToExecute(pending) { [weak self] in await self?.registerAutoReviewApproval($0) }
+        try await autoReviewBroker.waitForApprovalToExecute(pending) { [weak self, registeredSidebarReview] in
+            await self?.registerAutoReviewApproval($0, sidebarReview: registeredSidebarReview)
+        }
         try Task.checkCancellation()
         guard generation == autoReviewAccountGeneration, isAgentMessagingScopeActive(context.conversationID) else { throw CancellationError() }
         if let sidebarReviewID {
@@ -8953,8 +8970,39 @@ final class AppModel: ObservableObject {
 
     private func closeSidebarSettingsReviews(where matches: (SidebarSettingsReview) -> Bool) {
         let revisions = sidebarSettingsReviews.compactMap { matches($0.value) ? $0.key : nil }
-        for revision in revisions {
-            sidebarSettingsReviews.removeValue(forKey: revision)?.bindingLease.close()
+        let reviews = revisions.compactMap { sidebarSettingsReviews.removeValue(forKey: $0) }
+        for review in reviews {
+            review.revoked = true
+            review.bindingLease.close()
+        }
+        for review in reviews { retireSidebarSettingsApproval(review) }
+    }
+
+    private func retireSidebarSettingsApproval(_ review: SidebarSettingsReview) {
+        guard let pending = review.pending else { return }
+        let originID = review.context.conversationID
+        let execution = backgroundDirectExecutions[originID]
+        let continuation = directChannelCardScopes[originID]
+        let humanTurn = channelInboundHumanTurns[originID]
+        let presented = pendingAutoReviewByID[pending.id] == pending
+        if presented {
+            pendingAutoReviewByID.removeValue(forKey: pending.id)
+            pendingAutoReviewApprovals = pendingAutoReviewByID.values.sorted { $0.createdAt < $1.createdAt }
+            setAutoReviewCardLifecycle(reviewID: pending.id, conversationID: originID, lifecycle: .cancelled)
+        }
+        // Cancel only this exact waiter. Other tools can be awaiting approval
+        // under the same origin/run fence and must remain independently usable.
+        Task { [weak self, broker = autoReviewBroker] in
+            await broker.cancel(reviewID: pending.id, fence: pending.fence)
+            guard let self, presented, review.generation == self.autoReviewAccountGeneration,
+                  pending.fence.accountID == (self.settings.accountScope ?? "local"),
+                  self.conversations.contains(where: { $0.id == originID }) else { return }
+            do {
+                try await self.persistTranscriptCardConversation(originID, execution: execution,
+                    cardContinuation: continuation, humanTurn: humanTurn)
+            } catch {
+                if !(error is CancellationError) { self.errorMessage = error.localizedDescription }
+            }
         }
     }
 
@@ -13461,9 +13509,17 @@ final class AppModel: ObservableObject {
         pendingAutoReviewApprovals = pendingAutoReviewByID.values.sorted { $0.createdAt < $1.createdAt }
     }
 
-    private func registerAutoReviewApproval(_ pending: PendingApproval) async {
+    private func registerAutoReviewApproval(_ pending: PendingApproval, sidebarReview: SidebarSettingsReview? = nil) async {
         let conversationID = pending.action.context.conversationID
         let context = ToolContext(conversationID: conversationID, runID: pending.fence.runID)
+        if let sidebarReview {
+            let nativePending = await autoReviewBroker.pendingApprovals.contains(pending)
+            guard nativePending, !sidebarReview.revoked, sidebarReview.pending == pending,
+                  sidebarReview.generation == autoReviewAccountGeneration else {
+                await autoReviewBroker.cancel(reviewID: pending.id, fence: pending.fence)
+                return
+            }
+        }
         guard !interruptedGroupApprovalContexts.contains(context) else {
             await autoReviewBroker.cancel(reviewID: pending.id, fence: pending.fence)
             return
@@ -13478,6 +13534,7 @@ final class AppModel: ObservableObject {
             // cancelled. A still-running room alone is not this run's identity.
             let nativePending = await autoReviewBroker.pendingApprovals.contains(pending)
             guard nativePending, isAgentMessagingScopeActive(conversationID),
+                  sidebarReview?.revoked != true,
                   !interruptedGroupApprovalContexts.contains(context),
                   pendingAutoReviewByID[pending.id] == nil else {
                 await autoReviewBroker.cancel(reviewID: pending.id, fence: pending.fence)
@@ -13551,8 +13608,23 @@ final class AppModel: ObservableObject {
         conversations[index].messages.append(message)
         conversations[index].updatedAt = card.updatedAt
         loadedMessageIDs[conversationID, default: []].insert(message.id)
+        let execution = backgroundDirectExecutions[conversationID]
+        let continuation = directChannelCardScopes[conversationID]
+        let humanTurn = channelInboundHumanTurns[conversationID]
         do {
-            try await persistTranscriptCardConversation(conversationID)
+            try await persistTranscriptCardConversation(conversationID, execution: execution,
+                cardContinuation: continuation, humanTurn: humanTurn)
+            if let sidebarReview, sidebarReview.revoked {
+                guard sidebarReview.generation == autoReviewAccountGeneration,
+                      !deletedConversationIDs.contains(conversationID),
+                      conversations.contains(where: { $0.id == conversationID }) else { return }
+                // The first save may have captured a waiting card before
+                // revocation. Publish its cancelled state after that save ends.
+                setAutoReviewCardLifecycle(reviewID: pending.id, conversationID: conversationID, lifecycle: .cancelled)
+                try await persistTranscriptCardConversation(conversationID, execution: execution,
+                    cardContinuation: continuation, humanTurn: humanTurn)
+                return
+            }
             let delay = max(0, pending.expiresAt.timeIntervalSinceNow)
             Task { [weak self] in
                 try? await Task.sleep(for: .seconds(delay))
@@ -13562,7 +13634,7 @@ final class AppModel: ObservableObject {
             pendingAutoReviewByID.removeValue(forKey: pending.id)
             pendingAutoReviewApprovals = pendingAutoReviewByID.values.sorted { $0.createdAt < $1.createdAt }
             await autoReviewBroker.cancel(reviewID: pending.id, fence: pending.fence)
-            errorMessage = error.localizedDescription
+            if sidebarReview?.revoked != true || !(error is CancellationError) { errorMessage = error.localizedDescription }
         }
     }
 
