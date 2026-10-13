@@ -1,5 +1,9 @@
 # 完成驗收入口（2026-09-27）
 
+## 背景任務停止後的原生核准卡收尾（2026-10-13）
+
+接續 `956c804`，新 routine Stop／enabled／definition ABA 測試確認設定寫入已拒絕，但取消後的原生核准與執行卡可仍留 waiting／running。兩秒 durable polling 原產品仍八個核准卡缺陷，core 亦重現 timeline 未取消。現在 background execution 記錄原 origin／run 實際註冊的 review IDs，撤銷後沿用原生 storage-only exact-ID 清理，保留原 owner、已保存回覆、approved 人類決定、其他卡片及 history；卡片 snapshot 即使 finalizing 也維持原 execution lease，修正最後回歸抓到的 late snapshot 覆寫。新增 44 個 App cases 與一個 published core case，共 45 cases，包含 fresh request、舊 consent 在 provider 前被拒絕後重新人工檢視、其他 routine 對照及 SQL rollback。最後 related v3 terminal exit 0，119 methods／六 suites 通過，包含完整 workflow／background channel 回歸。同一產品 source 的 native arm64 Debug／獨立 verify、全新 standalone Debug／內建 verify、七語各 1,821 keys／0 missing、source hashes／staged diff check 通過，見 [背景任務卡片收尾驗收](Settings-task-retirement-validation.md)。紅燈、proposal failed／task cancelled 的 fixture 修正及 late snapshot 失敗均保留；未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 背景任務與代理轉交的設定原始對話驗證（2026-10-13）
 
 接續 `b6d90fc`，產品程式未變，新增兩 methods／60 cases 驗證原 lease 的共用接線：真正 native Send → peer／delegated group 36 cases，已人工保存 consent 的 routine manual／schedule 24 cases，皆涵蓋工具前／核准中／quota 等待、通知兩方向、ABA 與對照、fresh request 及延遲舊點擊。原 owner／私人指令、canonical 卡片／delegation、完整原人類與其他聊天 history、實際 run trigger／executor 結果及零 reservations 均核對。完整 related v1 的 60 個新 cases 通過，但既有 Honolulu fixture 因系統顯示 HAST 而非寫死的 HST 失敗；保留失敗日誌，改為精確檢查當地最後開啟及到期時間。最後 related v2 terminal exit 0，完整 AgentManagementAppIntegrationTests 57 methods＋RoutineDirectSessionTests 33 methods，共 90 methods／兩 suites 通過。source hashes／staged diff check 通過，見 [背景與轉交設定驗收](Settings-background-approval-validation.md)。本批僅測試／文件，不宣稱新 native／standalone／全專案驗收；未 push／launch／改真實資料，整體 partial／48 分類不變。

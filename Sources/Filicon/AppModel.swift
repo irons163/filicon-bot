@@ -950,6 +950,7 @@ final class AppModel: ObservableObject {
         let lease: AgentWorkflowExecutionScope.Lease
         let accountLease: AgentWorkflowExecutionScope.Lease
         var finalizing = false
+        var registeredReviewIDs: Set<String> = []
         var outcome: Result<AutomationExecutionResult, any Error>?
         var usage: Usage?
         var output = ""
@@ -3158,8 +3159,10 @@ final class AppModel: ObservableObject {
             throw TranscriptCardActionRoutingError.staleCard
         }
         var lastError: Error?
-        let lease = execution.map { $0.finalizing && $0.boundWake == nil ? $0.accountLease : $0.lease }
-            ?? cardContinuation?.lease ?? humanTurn?.lease
+        // Even while finalizing, a card snapshot requires its original turn.
+        // Revoked executions retire exact canonical IDs separately; falling
+        // back to the account lease would let a late snapshot revive a card.
+        let lease = execution?.lease ?? cardContinuation?.lease ?? humanTurn?.lease
         let bindingLease = execution?.boundWake?.bindingLease ?? cardContinuation?.bindingLease ?? humanTurn?.bindingLease
         for attempt in 0..<3 {
             do {
@@ -4009,6 +4012,46 @@ final class AppModel: ObservableObject {
                         errorMessage = error.localizedDescription
                     }
                 }
+                running.remove(id); turnTasks.removeValue(forKey: id)
+                return
+            }
+            if let routine, routine.boundWake == nil,
+               Task.isCancelled || !routine.lease.isActive {
+                // A stopped routine/workflow cannot save a chat snapshot.
+                // Retire only its already durable native run and review IDs,
+                // using the same storage-only cleanup as bound wake notices.
+                let owner = DirectConversationAgentBinding(accountID: routine.accountID, agentID: routine.agentID)
+                do {
+                    if let retired = try await store.retireActivityAcknowledgment(conversationID: id, runID: assistantID,
+                        expectedBinding: owner, reviewIDs: routine.registeredReviewIDs),
+                       publicationGeneration == autoReviewAccountGeneration, accountScope == (settings.accountScope ?? "local"),
+                       let ci = conversations.firstIndex(where: { $0.id == id }), conversations[ci].agentBinding == owner {
+                        if let mi = conversations[ci].messages.firstIndex(where: { $0.id == assistantID }),
+                           let canonical = retired.messages.first(where: { $0.id == assistantID }) {
+                            conversations[ci].messages[mi].deliveryStatus = canonical.deliveryStatus
+                            conversations[ci].messages[mi].deliveryError = canonical.deliveryError
+                        }
+                        let cancelled = retired.messages.flatMap(\.transcriptCards).filter { card in
+                            guard card.lifecycle == .cancelled else { return false }
+                            if case .autoReview(let review) = card.payload { return routine.registeredReviewIDs.contains(review.reviewID) }
+                            if case .timeline = card.payload { return card.id == assistantID }
+                            return false
+                        }
+                        for mi in conversations[ci].messages.indices {
+                            for ti in conversations[ci].messages[mi].transcriptCards.indices {
+                                let current = conversations[ci].messages[mi].transcriptCards[ti]
+                                if cancelled.contains(where: { $0.id == current.id && $0.payload == current.payload }) {
+                                    conversations[ci].messages[mi].transcriptCards[ti].lifecycle = .cancelled
+                                }
+                            }
+                        }
+                    }
+                } catch {
+                    if publicationGeneration == autoReviewAccountGeneration, accountScope == (settings.accountScope ?? "local") {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                routine.outcome = .failure(CancellationError())
                 running.remove(id); turnTasks.removeValue(forKey: id)
                 return
             }
@@ -13617,9 +13660,9 @@ final class AppModel: ObservableObject {
             await autoReviewBroker.cancel(reviewID: pending.id, fence: pending.fence)
             return
         }
-        if let execution = backgroundDirectExecutions[conversationID], let acknowledgment = execution.boundWake,
-           pending.fence.runID == execution.runID {
-            acknowledgment.registerReview(pending.id)
+        if let execution = backgroundDirectExecutions[conversationID], pending.fence.runID == execution.runID {
+            execution.registeredReviewIDs.insert(pending.id)
+            execution.boundWake?.registerReview(pending.id)
         }
         if let continuation = directChannelCardScopes[conversationID], pending.fence.runID == continuation.runID {
             continuation.registerReview(pending.id)

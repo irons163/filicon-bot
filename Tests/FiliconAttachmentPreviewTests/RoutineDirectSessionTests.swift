@@ -712,7 +712,35 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
           [("before-tool", false), ("before-tool", true), ("approval", false), ("approval", true), ("quota", false), ("quota", true)])
     func routineNotificationSettingsKeepOriginalOrigin(admission: (manual: Bool, revoked: Bool),
                                                        timing: (stage: String, enabled: Bool)) async throws {
-        let (manual, revoked) = admission, (stage, enabled) = timing
+        try await exerciseRoutineNotificationSettings(manual: admission.manual,
+            mutation: admission.revoked ? "binding-aba" : "rename", timing: timing)
+    }
+
+    @Test(arguments: [false, true],
+          ["stop", "enabled-aba", "definition-aba", "unrelated-routine"].flatMap { mutation in
+              (mutation == "definition-aba" ? ["before-tool", "approval"] : ["before-tool", "approval", "quota"]).flatMap { stage in
+                  [false, true].map { (mutation, stage, $0) }
+              }
+          })
+    func routineNotificationSettingsRespectTaskLifetime(manual: Bool,
+                                                        scenario: (mutation: String, stage: String, enabled: Bool)) async throws {
+        try await exerciseRoutineNotificationSettings(manual: manual, mutation: scenario.mutation,
+            timing: (scenario.stage, scenario.enabled))
+    }
+
+    private func editRoutinePrompt(_ model: AppModel, automationID: UUID, prompt: String) async throws {
+        let current = try #require(model.automations.first { $0.id == automationID })
+        let session = try #require(model.beginAutomationEdit(current))
+        defer { model.endAutomationEdit(session) }
+        var draft = RoutineEditDraft(current); draft.prompt = prompt
+        try await model.saveAutomationEdit(session, draft: draft)
+    }
+
+    private func exerciseRoutineNotificationSettings(manual: Bool, mutation: String,
+                                                      timing: (stage: String, enabled: Bool)) async throws {
+        let (stage, enabled) = timing
+        let revoked = !["rename", "unrelated-routine"].contains(mutation)
+        let changesDefinition = mutation == "enabled-aba" || mutation == "definition-aba"
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-routine-settings-origin-\(UUID())")
         let barrier = AgentSettingsReservationBarrier(root: root)
         let gate = RoutineDirectGate()
@@ -723,6 +751,14 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
         initial.notifyOnAgentUpdates = !enabled
         #expect(await model.updateAgent(initial))
         try await approve(model, automation: automation, id: id)
+        let unrelatedRoutineID: UUID?
+        if mutation == "unrelated-routine" {
+            await model.createAutomation(agentID: automation.agentID, name: "Unrelated routine",
+                prompt: "UNRELATED_ROUTINE_TASK", trigger: .cron(expression: "@hourly", timeZoneIdentifier: "UTC"))
+            let other = try #require(model.automations.first { $0.id != automation.id })
+            await model.setAutomationEnabled(id: other.id, enabled: false)
+            unrelatedRoutineID = other.id
+        } else { unrelatedRoutineID = nil }
         let probe = RoutineSettingsProbe()
         await model.registry.register(RoutineSettingsProvider(enabled: enabled, probe: probe,
             gate: stage == "before-tool" ? gate : nil))
@@ -733,6 +769,23 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
         var oldApproval: PendingApproval?
         var runIDs: [UUID] = []
         for fresh in [false, true] {
+            if fresh, changesDefinition {
+                let current = try #require(model.automations.first { $0.id == automation.id })
+                expectNoDifference(current.name, automation.name)
+                expectNoDifference(current.prompt, automation.prompt)
+                expectNoDifference(current.enabled, automation.enabled)
+                #expect(current.revision > automation.revision)
+                // Restoring the definition still requires new human consent.
+                // The stale binding must fail before any provider/tool request.
+                let due = try #require(current.nextRunAt)
+                if manual { await model.runAutomationNow(id: automation.id) }
+                else { await model.runAutomationScheduleTick(at: due) }
+                let requests = await probe.requests
+                expectNoDifference(requests.count, 1)
+                #expect(!model.isConversationWorking(id) && model.pendingAutoReviewApprovals.isEmpty)
+                let refreshed = try #require(model.automations.first { $0.id == automation.id })
+                try await approve(model, automation: refreshed, id: id)
+            }
             let due = try #require(model.automations.first { $0.id == automation.id }?.nextRunAt)
             let work = Task {
                 if manual { await model.runAutomationNow(id: automation.id) }
@@ -761,12 +814,25 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
                     model.handleTranscriptCardIntent(.approveReview(reviewID: current.id))
                     try await eventually { barrier.isWaiting }
                 }
-                let index = try #require(model.conversations.firstIndex { $0.id == id })
-                if revoked {
+                switch mutation {
+                case "binding-aba":
+                    let index = try #require(model.conversations.firstIndex { $0.id == id })
                     let binding = model.conversations[index].agentBinding
                     model.conversations[index].agentBinding = nil
                     model.conversations[index].agentBinding = binding
-                } else { model.renameConversation(id: id, title: "Rename during routine settings") }
+                case "stop": model.cancel()
+                case "enabled-aba":
+                    await model.setAutomationEnabled(id: automation.id, enabled: false)
+                    await model.setAutomationEnabled(id: automation.id, enabled: true)
+                case "definition-aba":
+                    try await editRoutinePrompt(model, automationID: automation.id, prompt: "CHANGED_ROUTINE_TASK")
+                    try await editRoutinePrompt(model, automationID: automation.id, prompt: automation.prompt)
+                case "unrelated-routine":
+                    let other = try #require(unrelatedRoutineID)
+                    await model.setAutomationEnabled(id: other, enabled: true)
+                    await model.setAutomationEnabled(id: other, enabled: false)
+                default: model.renameConversation(id: id, title: "Rename during routine settings")
+                }
                 await gate.release()
                 if stage == "before-tool" {
                     if revoked {
@@ -805,8 +871,33 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
             expectNoDifference(run.trigger, manual ? .manual : .schedule)
             if fresh || !revoked { expectNoDifference(run.status, .ok) }
             else { #expect(run.status != .ok) }
-            let saved = try #require(try await store.conversation(id: id))
+            var saved = try #require(try await store.conversation(id: id))
+            if !fresh, revoked, stage == "approval", let approval {
+                // Native cancellation can persist asynchronously. Wait for the
+                // exact card's durable terminal state, not just an empty UI list.
+                let deadline = ContinuousClock.now + .seconds(2)
+                while !saved.messages.flatMap(\.transcriptCards).contains(where: {
+                    if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id && $0.lifecycle == .cancelled }
+                    return false
+                }), ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(5))
+                    saved = try #require(try await store.conversation(id: id))
+                }
+            }
             expectNoDifference(saved.agentBinding, before.agentBinding)
+            if !fresh, revoked {
+                let anchor = try #require(saved.messages.first { $0.id == run.id })
+                let timeline = try #require(anchor.transcriptCards.first { $0.id == run.id })
+                if mutation == "binding-aba" {
+                    // Revoking one proposal can fail the run without stopping
+                    // its host task. Both results must be durably terminal.
+                    #expect([.failed, .cancelled].contains(anchor.deliveryStatus))
+                    #expect([.failed, .cancelled].contains(timeline.lifecycle))
+                } else {
+                    expectNoDifference(anchor.deliveryStatus, .cancelled)
+                    expectNoDifference(timeline.lifecycle, .cancelled)
+                }
+            }
             if let approval {
                 let card = try #require(saved.messages.flatMap(\.transcriptCards).first {
                     if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
@@ -828,7 +919,15 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
         let requests = await probe.requests
         expectNoDifference(requests.count, 2)
         #expect(requests.allSatisfy { $0.conversationID == id && !$0.messages.contains { $0.text.contains("UNRELATED_PRIVATE_HISTORY") } })
-        expectNoDifference(model.automationDirectBindings, consent)
+        if changesDefinition {
+            let replacement = try #require(model.automationDirectBindings.first { $0.automationID == automation.id })
+            #expect(replacement.id != consent.first?.id)
+            expectNoDifference(replacement.agentID, automation.agentID)
+            expectNoDifference(replacement.conversationID, id)
+        } else { expectNoDifference(model.automationDirectBindings, consent) }
+        if let unrelatedRoutineID {
+            expectNoDifference(model.automationHistory[unrelatedRoutineID] ?? [], [])
+        }
         for chat in unrelated {
             let saved = try await store.conversation(id: chat.id)
             expectNoDifference(saved, chat)

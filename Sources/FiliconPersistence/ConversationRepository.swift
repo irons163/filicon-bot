@@ -325,6 +325,10 @@ public actor ConversationRepository {
             }
             for ti in values[ci].messages[mi].transcriptCards.indices {
                 let card = values[ci].messages[mi].transcriptCards[ti]
+                if values[ci].messages[mi].id == runID, card.id == runID, case .timeline = card.payload,
+                   [.waiting, .running].contains(card.lifecycle) {
+                    values[ci].messages[mi].transcriptCards[ti].lifecycle = .cancelled
+                }
                 guard case .autoReview(let review) = card.payload, reviewIDs.contains(review.reviewID),
                       [.waiting, .running].contains(card.lifecycle) else { continue }
                 values[ci].messages[mi].transcriptCards[ti].lifecycle = .cancelled

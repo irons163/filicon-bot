@@ -10,7 +10,7 @@ import Testing
 struct DirectAgentBindingPersistenceTests {
     private let agentID = UUID(uuidString: "10000000-0000-0000-0000-000000000042")!
 
-    @Test(arguments: ["valid", "wrong-owner", "wrong-run", "human", "completed", "rebound", "deleted", "sql-failure"])
+    @Test(arguments: ["valid", "published", "wrong-owner", "wrong-run", "human", "completed", "rebound", "deleted", "sql-failure"])
     func nativeCancellationOnlyRetiresItsExactUnfinishedRows(change: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "direct-binding-cancel-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -21,11 +21,17 @@ struct DirectAgentBindingPersistenceTests {
         var chat = Conversation(title: "Latest canonical title", messages: [
             .init(role: .user, text: "Canonical human", createdAt: now),
             .init(id: runID, role: change == "human" ? .user : .assistant, text: "Retain existing body",
-                createdAt: now.addingTimeInterval(1), deliveryStatus: change == "completed" ? .succeeded : .streaming,
-                toolActivities: [.init(id: "pending-write", name: "local__write_file")]),
+                createdAt: now.addingTimeInterval(1), deliveryStatus: ["completed", "published"].contains(change) ? .succeeded : .streaming,
+                toolActivities: change == "published" ? [] : [.init(id: "pending-write", name: "local__write_file")],
+                transcriptCards: [
+                    .init(id: runID, lifecycle: change == "completed" ? .succeeded : .running,
+                        payload: .timeline(.init(eventKind: "Routine", name: "Original run"))),
+                    .init(lifecycle: .running, payload: .timeline(.init(eventKind: "Routine", name: "Other run")))
+                ]),
             .init(role: .assistant, text: "", createdAt: now.addingTimeInterval(2), transcriptCards: [
                 .init(lifecycle: .waiting, payload: .autoReview(.init(reviewID: "own-review", title: "Actual review"))),
-                .init(lifecycle: .waiting, payload: .autoReview(.init(reviewID: "other-review", title: "Unrelated review")))
+                .init(lifecycle: .waiting, payload: .autoReview(.init(reviewID: "other-review", title: "Unrelated review"))),
+                .init(lifecycle: .approved, payload: .autoReview(.init(reviewID: "approved-review", title: "Human decision")))
             ]),
             .init(role: .user, text: "New unrelated canonical content", createdAt: now.addingTimeInterval(3))
         ], updatedAt: now.addingTimeInterval(4))
@@ -44,7 +50,7 @@ struct DirectAgentBindingPersistenceTests {
         let target = change == "wrong-run" ? UUID() : runID
         // Run/card identities are independently exact; do not supply another
         // run's approval IDs when testing a non-eligible message.
-        let reviewIDs: Set<String> = ["valid", "sql-failure"].contains(change) ? ["own-review"] : []
+        let reviewIDs: Set<String> = ["valid", "published", "sql-failure"].contains(change) ? ["own-review", "approved-review"] : []
         if change == "sql-failure" {
             await #expect(throws: (any Error).self) {
                 _ = try await repository.retireActivityAcknowledgment(conversationID: chat.id, runID: target,
@@ -55,11 +61,14 @@ struct DirectAgentBindingPersistenceTests {
                 expectedBinding: owner, reviewIDs: reviewIDs)
         }
         let after = try await repository.load(), readAfter = try await repository.unreadState(conversationID: chat.id)
-        if change == "valid" {
+        if change == "valid" || change == "published" {
             var expected = try #require(before.first)
-            expected.messages[1].deliveryStatus = .cancelled
-            expected.messages[1].toolActivities[0].status = .failed
-            expected.messages[1].toolActivities[0].result = "Cancelled"
+            if change == "valid" {
+                expected.messages[1].deliveryStatus = .cancelled
+                expected.messages[1].toolActivities[0].status = .failed
+                expected.messages[1].toolActivities[0].result = "Cancelled"
+            }
+            expected.messages[1].transcriptCards[0].lifecycle = .cancelled
             expected.messages[2].transcriptCards[0].lifecycle = .cancelled
             expectNoDifference(after, [expected])
             _ = try await repository.retireActivityAcknowledgment(conversationID: chat.id, runID: target,
