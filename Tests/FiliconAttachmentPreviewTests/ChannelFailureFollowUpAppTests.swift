@@ -1,8 +1,10 @@
 import Foundation
+import Combine
 import Testing
 import CustomDump
 import FiliconAgents
 import FiliconAppServices
+import FiliconAutoReview
 import FiliconChannels
 import FiliconDomain
 import FiliconProviderKit
@@ -15,12 +17,14 @@ private actor ChannelFailureProbe {
     var attemptedTools = 0
     var toolFailures = 0
     var protocolRejections: [ToolLoopError] = []
+    var settingsResults: [Bool] = []
     func request(_ value: InferenceRequest) { requests.append(value) }
     func send(_ value: ChannelOutbound) { sends.append(value) }
     func result(_ value: NormalizedToolResult) { results.append(value) }
     func attempted() { attemptedTools += 1 }
     func failed() { toolFailures += 1 }
     func rejected(_ error: ToolLoopError) { protocolRejections.append(error) }
+    func settingsResult(_ succeeded: Bool) { settingsResults.append(succeeded) }
 }
 
 private actor ChannelFailureGate {
@@ -98,6 +102,40 @@ private struct ChannelFailureProvider: InteractiveToolProvider {
     }
 }
 
+private struct ChannelFailureSettingsProvider: InteractiveToolProvider {
+    let descriptor = ProviderDescriptor(id: "channel-failure-fixture", displayName: "Offline failure settings", requiresAPIKey: false)
+    let probe: ChannelFailureProbe
+    let enabled: Bool
+    let gate: ChannelFailureGate?
+    func models() async throws -> [AIModel] { [.init(id: "fixture")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
+    }
+    func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.request(request)
+                let failure = request.messages.contains { $0.role == .system && $0.text == ChannelFailureFollowUpNotice.instructions }
+                // This provider deliberately invokes the executor after Stop;
+                // cancellation of the host's original grant must reject it.
+                await gate?.wait()
+                do {
+                    #expect(failure || request.messages.last?.text == "FRESH_HUMAN_NOTIFICATION_REQUEST")
+                    #expect(request.tools.contains { $0.name == "update_state" })
+                    let result = try await executeTool(.init(id: "failure-settings", name: "update_state",
+                        argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(enabled)}".utf8)))
+                    await probe.settingsResult(!result.isError)
+                    if failure { continuation.yield(.textDelta("PRIVATE_FAILURE_SETTINGS_DRAFT")) }
+                    continuation.yield(.completed(.stop)); continuation.finish()
+                } catch {
+                    await probe.settingsResult(false); continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
 @Suite("Original direct member channel failure follow-up", .timeLimit(.minutes(1)))
 @MainActor struct ChannelFailureFollowUpAppTests {
     private let date = Date(timeIntervalSince1970: 1_900_000_000)
@@ -118,8 +156,9 @@ private struct ChannelFailureProvider: InteractiveToolProvider {
 
     private func fixture(terminalBeforeBootstrap: Bool = true, route: ChannelDeliveryOrigin.Route = .directConversation,
                          behavior: ChannelFailureProvider.Behavior = .correction, gate: ChannelFailureGate? = nil,
-                         memoryMode: String? = nil) async throws -> Fixture {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-channel-failure-\(UUID())")
+                         memoryMode: String? = nil, root: URL? = nil, addressedHistory: Bool = false,
+                         quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in }) async throws -> Fixture {
+        let root = root ?? FileManager.default.temporaryDirectory.appending(path: "filicon-channel-failure-\(UUID())")
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await agents.create(name: "Original owner", instructions: "FAILURE_ORIGINAL_PERSONA",
             providerID: "channel-failure-fixture", modelID: "fixture", at: date)
@@ -137,6 +176,7 @@ private struct ChannelFailureProvider: InteractiveToolProvider {
         var original = Conversation(id: conversationID, title: "Original", providerID: owner.providerID,
             modelID: owner.modelID, messages: [.init(role: .user, text: "ORIGINAL_REVIEWED_HISTORY", createdAt: date)], updatedAt: date)
         original.agentBinding = .init(accountID: "local", agentID: owner.id)
+        if addressedHistory { DirectMessageAddressing.assignMissing(in: &original) }
         let other = Conversation(id: UUID(uuidString: "38000000-0000-0000-0000-000000000002")!, title: "Unrelated",
             messages: [.init(id: UUID(uuidString: "38000000-0000-0000-0000-000000000003")!,
                              role: .user, text: "OTHER_CHAT_PRIVATE_HISTORY", createdAt: date)], updatedAt: date)
@@ -159,7 +199,7 @@ private struct ChannelFailureProvider: InteractiveToolProvider {
                 callID: "reviewed-original-send", intent: .init(kind: .text, text: proposal.outbound.text)))
         if terminalBeforeBootstrap { await channels.flush(now: date) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
-            channelService: channels, channelConnectors: [connector])
+            quotaFaultInjector: quotaFaultInjector, channelService: channels, channelConnectors: [connector])
         await model.registry.register(ChannelFailureProvider(probe: probe, behavior: behavior, gate: gate))
         await model.bootstrap()
         return .init(root: root, model: model, store: store, owner: owner, other: other,
@@ -374,6 +414,218 @@ private struct ChannelFailureProvider: InteractiveToolProvider {
         let canonical = try #require(try await f.store.conversation(id: conversationID))
         expectNoDifference(canonical.messages.filter { $0.role == .user }.map(\.text), ["ORIGINAL_REVIEWED_HISTORY"])
         #expect(canonical.messages.contains { $0.text.hasPrefix("That Slack message was not delivered.") })
+    }
+
+    @Test(arguments: ["stop", "binding-ABA", "acknowledge", "rename"].flatMap { mutation in
+        ["before-tool", "approval", "quota"].flatMap { stage in [false, true].map { (mutation, stage, $0) } }
+    })
+    func failureNotificationSettingsKeepOriginalWake(scenario: (mutation: String, stage: String, enabled: Bool)) async throws {
+        try await exerciseFailureNotificationSettings(scenario: scenario)
+    }
+
+    @Test(arguments: [false, true])
+    func acceptedFailureSettingsReviewSurvivesBlockedCardSave(enabled: Bool) async throws {
+        try await exerciseFailureNotificationSettings(scenario: ("stop", "quota", enabled), lockApprovedCardSave: true)
+    }
+
+    private func settingsReview(_ f: Fixture, after id: String? = nil) async throws -> PendingApproval {
+        try await waitUntil { f.model.pendingAutoReviewApprovals.contains { $0.id != id } }
+        let pending = try #require(f.model.pendingAutoReviewApprovals.first { $0.id != id })
+        expectNoDifference(pending.action.context.conversationID, conversationID)
+        expectNoDifference(pending.action.context.metadata["tool"], "update_state")
+        expectNoDifference(pending.action.context.metadata["agentStateTarget"], "settings")
+        expectNoDifference(pending.action.context.metadata["agentSidebarConversationID"], nil)
+        try await waitUntil {
+            guard let canonical = try await f.store.conversation(id: conversationID) else { return false }
+            return canonical.messages.contains { $0.id == pending.fence.runID && $0.toolActivities.contains {
+                $0.id.rawValue == pending.action.context.toolCallID && $0.status == .running
+            } } && canonical.messages.flatMap(\.transcriptCards).contains {
+                if case .autoReview(let value) = $0.payload { return value.reviewID == pending.id && $0.lifecycle == .waiting }
+                return false
+            }
+        }
+        return pending
+    }
+
+    private func exerciseFailureNotificationSettings(scenario: (mutation: String, stage: String, enabled: Bool),
+        lockApprovedCardSave: Bool = false) async throws {
+        let (mutation, stage, enabled) = scenario
+        let revoked = mutation != "rename"
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-failure-settings-\(UUID())")
+        let barrier = AgentSettingsReservationBarrier(root: root), gate = ChannelFailureGate()
+        defer { barrier.open(); Task { await gate.open() }; try? FileManager.default.removeItem(at: root) }
+        let f = try await fixture(terminalBeforeBootstrap: false, root: root, addressedHistory: true,
+            quotaFaultInjector: { try barrier.inject($0) })
+        var initial = try #require(f.model.agents.first { $0.id == f.owner.id })
+        initial.notifyOnAgentUpdates = !enabled
+        #expect(await f.model.updateAgent(initial))
+        await f.model.setAutoReviewEnabled(true)
+        await f.model.setAutoReviewRules(allow: ["update_state"], ask: [])
+        await f.model.registry.register(ChannelFailureSettingsProvider(probe: f.probe, enabled: enabled,
+            gate: stage == "before-tool" ? gate : nil))
+        let original = try #require(try await f.store.conversation(id: conversationID))
+        let humanRows = original.messages.filter { $0.role == .user }
+        f.model.selection = conversationID; f.model.route = .conversation(conversationID)
+
+        let hold = lockApprovedCardSave ? try SidebarApprovalWriteHold(databaseURL: root.appending(path: "conversations.sqlite3")) : nil
+        defer { hold?.close() }
+        var protectedReviewID: String?
+        let subscription = hold.map { hold in
+            f.model.$conversations.sink { chats in
+                guard let protectedReviewID, chats.flatMap(\.messages).flatMap(\.transcriptCards).contains(where: {
+                    guard $0.lifecycle == .approved, case .autoReview(let value) = $0.payload else { return false }
+                    return value.reviewID == protectedReviewID
+                }) else { return }
+                do { try hold.hold() } catch { Issue.record(error) }
+            }
+        }
+        defer { subscription?.cancel() }
+
+        await deliverFailure(f)
+        var approval: PendingApproval?
+        if stage == "before-tool" {
+            try await waitUntil { await gate.isWaiting }
+            #expect(f.model.pendingAutoReviewApprovals.isEmpty)
+        } else { approval = try await settingsReview(f) }
+        let wake = try #require(await f.channels.failureWakes().first)
+        let admitted = try #require(await f.channels.failureFollowUps().first)
+        expectNoDifference(admitted.id, wake.id)
+        expectNoDifference(admitted.deliveryID, f.queued.id)
+        expectNoDifference(admitted.connectionID, f.queued.connectionID)
+        expectNoDifference(admitted.accountID, "local")
+        expectNoDifference(admitted.agentID, f.owner.id)
+        expectNoDifference(admitted.conversationID, conversationID)
+        expectNoDifference(admitted.status, .running)
+        if let approval { expectNoDifference(approval.fence.runID, wake.id) }
+        let terminal = try #require(await f.channels.delivery(id: f.queued.id))
+        expectNoDifference(terminal.status, .deadLetter)
+        let before = try #require(try await f.store.conversation(id: conversationID))
+        let published = try #require(before.messages.first { $0.externalChannelPublication?.deliveryID == terminal.id })
+        expectNoDifference(published.externalChannelPublication?.delivery.status, .deadLetter)
+
+        if stage == "quota" {
+            let pending = try #require(approval)
+            protectedReviewID = pending.id
+            barrier.arm(agentID: f.owner.id)
+            f.model.handleTranscriptCardIntent(.approveReview(reviewID: pending.id))
+            try await waitUntil { barrier.isWaiting }
+            if let hold {
+                try #require(hold.isHolding)
+                let durable = try #require(try hold.reviewCard(pending.id))
+                expectNoDifference(durable.lifecycle, .running)
+            }
+        }
+        switch mutation {
+        case "stop": f.model.cancel()
+        case "binding-ABA":
+            let index = try #require(f.model.conversations.firstIndex { $0.id == conversationID })
+            let binding = f.model.conversations[index].agentBinding
+            f.model.conversations[index].agentBinding = nil; f.model.conversations[index].agentBinding = binding
+        case "acknowledge": await f.model.acknowledgeChannelFailure(id: wake.id)
+        default: f.model.renameConversation(id: conversationID, title: "Renamed failure history")
+        }
+        hold?.release()
+        await gate.open()
+        if stage == "before-tool" {
+            if revoked {
+                try await waitUntil { await f.probe.settingsResults.count == 1 }
+                #expect(f.model.pendingAutoReviewApprovals.isEmpty)
+            } else { approval = try await settingsReview(f) }
+        }
+        if stage == "approval", revoked, let approval {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while f.model.pendingAutoReviewApprovals.contains(approval), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(!f.model.pendingAutoReviewApprovals.contains(approval))
+        }
+        if stage != "quota", let approval, f.model.pendingAutoReviewApprovals.contains(approval) {
+            // Cleanup a failing baseline only after recording its stale request.
+            f.model.handleTranscriptCardIntent(revoked ? .rejectReview(reviewID: approval.id) : .approveReview(reviewID: approval.id))
+        }
+        barrier.open()
+        try await waitForCompletion(f)
+        try await waitUntil { await f.probe.settingsResults.count == 1 }
+        let results = await f.probe.settingsResults
+        expectNoDifference(results, [!revoked])
+        expectNoDifference(barrier.timedOut, false)
+        let finished = try #require(await f.channels.failureFollowUps().first)
+        expectNoDifference(finished.status, revoked ? .cancelled : .completed)
+        let settled = try #require(try await f.store.conversation(id: conversationID))
+        let anchor = try #require(settled.messages.first { $0.id == wake.id })
+        expectNoDifference(anchor.deliveryStatus, revoked ? .cancelled : .succeeded)
+        expectNoDifference(anchor.transcriptCards, [])
+        var oldReviewRow: ChatMessage?
+        if let approval {
+            let row = try #require(settled.messages.first { $0.transcriptCards.contains {
+                if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
+            } })
+            let card = try #require(row.transcriptCards.first {
+                if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
+            })
+            expectNoDifference(card.lifecycle, revoked && stage == "approval" ? .cancelled : .approved)
+            oldReviewRow = row
+        }
+        let durable = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let savedOwner = try #require(await durable.profile(id: f.owner.id))
+        expectNoDifference(savedOwner.notifyOnAgentUpdates, revoked ? !enabled : enabled)
+        for message in humanRows + [published] { expectNoDifference(settled.messages.first { $0.id == message.id }, message) }
+
+        // A new native human turn has a new grant. This is deliberately not a
+        // second failure wake and must not retry the original channel delivery.
+        f.model.selection = conversationID; f.model.route = .conversation(conversationID)
+        await f.model.refreshModels()
+        #expect(f.model.selectedConversationConfigurationError == nil)
+        f.model.draft = "FRESH_HUMAN_NOTIFICATION_REQUEST"; f.model.send()
+        let fresh = try await settingsReview(f, after: approval?.id)
+        #expect(fresh.fence.runID != wake.id)
+        #expect(fresh.id != approval?.id)
+        if let approval { f.model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id)) }
+        #expect(f.model.pendingAutoReviewApprovals.contains(fresh))
+        f.model.handleTranscriptCardIntent(.approveReview(reviewID: fresh.id))
+        try await waitUntil { await f.probe.settingsResults.count == 2 && !f.model.isConversationWorking(conversationID) }
+        let finalResults = await f.probe.settingsResults
+        expectNoDifference(finalResults, [!revoked, true])
+        #expect(f.model.pendingAutoReviewApprovals.isEmpty && f.model.pendingToolApprovals.isEmpty)
+        let saved = try #require(try await f.store.conversation(id: conversationID))
+        for message in humanRows + [published, anchor] + [oldReviewRow].compactMap({ $0 }) {
+            expectNoDifference(saved.messages.first { $0.id == message.id }, message)
+        }
+        expectNoDifference(saved.agentBinding, original.agentBinding)
+        expectNoDifference(saved.messages.filter { $0.role == .user && $0.text == "FRESH_HUMAN_NOTIFICATION_REQUEST" }.count, 1)
+        #expect(!saved.messages.contains { $0.text.contains("PRIVATE_FAILURE_SETTINGS_DRAFT") || $0.text.contains("Host failure facts") })
+        let freshCard = try #require(saved.messages.flatMap(\.transcriptCards).first {
+            if case .autoReview(let value) = $0.payload { return value.reviewID == fresh.id }; return false
+        })
+        expectNoDifference(freshCard.lifecycle, .approved)
+        let reopenedAgents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let owner = try #require(await reopenedAgents.profile(id: f.owner.id))
+        expectNoDifference(owner.notifyOnAgentUpdates, enabled)
+        expectNoDifference(owner.instructions, initial.instructions)
+        expectNoDifference(owner.providerID, initial.providerID); expectNoDifference(owner.modelID, initial.modelID)
+        let snapshot = await reopenedAgents.currentSnapshot()
+        expectNoDifference(snapshot.sidebarVisibility, [])
+        let other = try #require(try await f.store.conversation(id: f.other.id)); expectNoDifference(other, f.other)
+        expectNoDifference(f.model.agentMessages, []); #expect(f.model.runningGroups.isEmpty)
+        for _ in 0..<3 { await f.model.reconcileChannelFailureFollowUps() }
+        await f.channels.flush(now: date.addingTimeInterval(1_000))
+        let requests = await f.probe.requests, sends = await f.probe.sends
+        expectNoDifference(requests.count, 2)
+        #expect(requests.allSatisfy { $0.conversationID == conversationID && $0.messages.first?.text.contains("FAILURE_ORIGINAL_PERSONA") == true })
+        #expect(requests.allSatisfy { !$0.messages.contains { $0.text.contains("OTHER_CHAT_PRIVATE_HISTORY") || $0.text.contains("PRIVATE_CONNECTOR_TOKEN") } })
+        #expect(requests.first?.messages.contains { $0.role == .system && $0.text == ChannelFailureFollowUpNotice.instructions } == true)
+        #expect(requests.last?.messages.contains { $0.role == .system && $0.text == ChannelFailureFollowUpNotice.instructions } == false)
+        expectNoDifference(sends, [f.proposal.outbound])
+        let deliveries = await f.channels.deliveries(), followUps = await f.channels.failureFollowUps()
+        expectNoDifference(deliveries, [terminal]); expectNoDifference(followUps, [finished])
+        let reopened = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        let persistedDeliveries = await reopened.deliveries(), persistedFollowUps = await reopened.failureFollowUps()
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970; decoder.dateDecodingStrategy = .millisecondsSince1970
+        expectNoDifference(persistedDeliveries, try decoder.decode([ChannelDelivery].self, from: encoder.encode(deliveries)))
+        expectNoDifference(persistedFollowUps, try decoder.decode([ChannelFailureFollowUp].self, from: encoder.encode(followUps)))
+        let ledger = try StorageQuotaLedger.live(dataRoot: root), usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
     }
 
     @Test func presenceAndUnreadChangesDoNotRevokeOriginalPersona() async throws {

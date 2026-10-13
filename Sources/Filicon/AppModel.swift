@@ -4011,6 +4011,7 @@ final class AppModel: ObservableObject {
                                 let current = conversations[ci].messages[mi].transcriptCards[ti]
                                 if let canonical = terminal.first(where: { $0.id == current.id && $0.payload == current.payload }) {
                                     conversations[ci].messages[mi].transcriptCards[ti].lifecycle = canonical.lifecycle
+                                    conversations[ci].messages[mi].transcriptCards[ti].updatedAt = canonical.updatedAt
                                 }
                             }
                         }
@@ -4053,6 +4054,7 @@ final class AppModel: ObservableObject {
                                 let current = conversations[ci].messages[mi].transcriptCards[ti]
                                 if let canonical = terminal.first(where: { $0.id == current.id && $0.payload == current.payload }) {
                                     conversations[ci].messages[mi].transcriptCards[ti].lifecycle = canonical.lifecycle
+                                    conversations[ci].messages[mi].transcriptCards[ti].updatedAt = canonical.updatedAt
                                 }
                             }
                         }

@@ -1,5 +1,11 @@
 # 完成驗收入口（2026-09-27）
 
+## 頻道失敗喚醒的完成核准紀錄（2026-10-13）
+
+接續 `2a60ff8`，新增兩個實際 App methods／26 cases，涵蓋 Stop／binding ABA／確認失敗通知／rename、工具前／等待核准／quota 等待、通知兩方向及真正 approved-card SQLite writer lock。原產品已有正確設定與核准決定，但 14 cases 抓到下一個人類回合把暫存 UI 時間寫回，改動完整舊 review row。兩個背景取消收尾分支現在一起同步 exact canonical terminal card 的 lifecycle／updatedAt；原 account／binding／ID／payload 檢查保留。26 cases 修正後全數通過，逐一核對原 canonical human／terminal publication／anchor／完整 review、獨立 fresh human approval、唯一原 outbound／dead-letter delivery、不可 replay、重開持久資料與零 quota reservations。
+
+最後 related terminal exit 0，共 195 methods／十 suites 通過，包括完整設定、routine／workflow、incoming、failure follow-up、background channel、core 與 channels 持久回歸。同一最後產品 source 的 native arm64 Debug／獨立 verify、全新 standalone Debug／內建 verify、七語各 1,821 keys／0 missing、source hashes／staged diff check 通過，見 [失敗喚醒核准紀錄驗收](Settings-failure-approval-validation.md)。原產品紅燈日誌完整保留；未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 頻道收訊的已核准設定卡保存競爭（2026-10-13）
 
 接續 `f61045c`，48 個新 incoming settings cases 在 fixture 修正後抓到兩個真正 approved → cancelled 差異；真正 SQLite writer lock 的四個 cases 亦全數穩定重現。設定寫入已有拒絕，但已接受的同意紀錄尚未保存便被取消清理。現在 single-use claim 與原 review 檢查成功後，於下一次 await 前在原 execution 保留 exact approved card，原生收尾依原 durable owner／registered review IDs／card ID／payload 保存同意；不新增列或 grant，不改寫既有 terminal 決定、其他卡片或 history。新兩個 App methods／52 cases 加 core 一 method／15 cases，共 67 cases，涵蓋 Stop／connection／binding ABA、rename、existing／新對話、工具前／核准中／quota 等待、通知兩方向、固定 approved-card writer lock、fresh envelope、原輸入與完整 unrelated／peer 保存、SQL rollback。
