@@ -213,6 +213,42 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
     }
 }
 
+private struct ActivitySettingsProvider: InteractiveToolProvider {
+    let descriptor = ProviderDescriptor(id: "routine-direct-fixture", displayName: "Activity settings fixture", requiresAPIKey: false)
+    let enabled: Bool
+    let answer: SpendGuardAnswer
+    let probe: RoutineSettingsProbe
+    let gate: RoutineDirectGate?
+    func models() async throws -> [AIModel] { [.init(id: "fixture")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
+    }
+    func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.record(request)
+                let acknowledgment = request.messages.contains {
+                    $0.role == .system && $0.text.contains("host-bound automation activity answer")
+                }
+                // Continue into the real tool after cancellation so this tests
+                // the host's original grant, not provider cooperation.
+                do { try await gate?.wait() } catch {}
+                do {
+                    expectNoDifference(request.messages.last?.text,
+                        acknowledgment ? answer.modelAcknowledgmentReminder : "FRESH_ACTIVITY_SETTINGS_REQUEST")
+                    #expect(request.tools.contains { $0.name == "update_state" })
+                    let result = try await executeTool(.init(id: "activity-notification", name: "update_state",
+                        argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(enabled)}".utf8)))
+                    await probe.recordResult(!result.isError)
+                    if acknowledgment { continuation.yield(.textDelta("PRIVATE_ACTIVITY_SETTINGS_DRAFT")) }
+                    continuation.yield(.completed(.stop)); continuation.finish()
+                } catch { await probe.recordResult(false); continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
 @Suite("Routine direct sessions", .timeLimit(.minutes(1)))
 @MainActor struct RoutineDirectSessionTests {
     private let base = Date(timeIntervalSince1970: 1_000)
@@ -292,8 +328,10 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
         let snapshot = try decoder.decode(History.self, from: Data(contentsOf: root.appending(path: "automations.json")))
         return try #require(snapshot.runs.last { $0.automationID == automationID })
     }
-    private func pausedActivityFixture(gate: RoutineDirectGate? = nil, fails: Bool = false, ignoresCancellation: Bool = false, write: Bool = false) async throws -> (URL, AppModel, Automation, UUID, RoutineDirectProbe) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-activity-ack-\(UUID())")
+    private func pausedActivityFixture(gate: RoutineDirectGate? = nil, fails: Bool = false, ignoresCancellation: Bool = false, write: Bool = false,
+        root: URL? = nil, addressedHistory: Bool = false,
+        quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in }) async throws -> (URL, AppModel, Automation, UUID, RoutineDirectProbe) {
+        let root = root ?? FileManager.default.temporaryDirectory.appending(path: "filicon-activity-ack-\(UUID())")
         let profiles = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await profiles.create(name: "Activity owner", instructions: "DIRECT_PERSONA",
             providerID: "routine-direct-fixture", modelID: "fixture", at: base)
@@ -307,6 +345,7 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
             providerID: owner.providerID, modelID: owner.modelID,
             messages: [.init(role: .user, text: "ORIGINAL_ACTIVITY_HISTORY", createdAt: base)], updatedAt: base)
         chat.agentBinding = .init(accountID: "local", agentID: owner.id)
+        if addressedHistory { DirectMessageAddressing.assignMissing(in: &chat) }
         let unrelated = Conversation(id: UUID(uuidString: "00000000-0000-0000-0000-000000001272")!, title: "Other activity chat",
             messages: [.init(role: .user, text: "UNRELATED_ACTIVITY_HISTORY", createdAt: base)])
         try await ConversationStore(fileURL: root.appending(path: "conversations.json")).save([chat, unrelated])
@@ -318,10 +357,11 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
                 authenticate: { _ in true }, verifyReceipt: { authenticator.verify($0) })
             let runtime = LocalToolRuntime(workspaceStore: WorkspaceAuthorizationStore(fileURL: root.appending(path: "bookmarks.json")),
                 generation: generation, sessionKey: key, helper: host)
-            model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime)
+            model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime,
+                quotaFaultInjector: quotaFaultInjector)
             _ = try await runtime.workspaceStore.authorize(root)
             try await model.localToolPermissionPolicy.setChoice(.ask, for: .writeFile)
-        } else { model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false) }
+        } else { model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, quotaFaultInjector: quotaFaultInjector) }
         let probe = RoutineDirectProbe()
         await model.registry.register(RoutineDirectProvider(probe: probe, writeRoot: write ? root : nil, acknowledgmentGate: gate,
             acknowledgmentFails: fails, ignoresAcknowledgmentCancellation: ignoresCancellation))
@@ -725,6 +765,235 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
         let acknowledgment = try #require(await probe.acknowledgments.first)
         #expect(acknowledgment.messages.contains { $0.role == .user && $0.text == "Inspect only" })
         expectNoDifference(acknowledgment.messages.last?.text, SpendGuardAnswer.keep.modelAcknowledgmentReminder)
+    }
+
+    @Test(arguments: [SpendGuardAnswer.resume, .stayPaused],
+        ["stop", "binding-ABA", "hidden-ABA", "rename"].flatMap { mutation in
+            ["before-tool", "approval", "quota"].flatMap { stage in [false, true].map { (mutation, stage, $0) } }
+        })
+    func activityNotificationSettingsKeepAppliedHumanChoice(answer: SpendGuardAnswer,
+        scenario: (mutation: String, stage: String, enabled: Bool)) async throws {
+        try await exerciseActivityNotificationSettings(answer: answer, scenario: scenario)
+    }
+
+    @Test(arguments: [SpendGuardAnswer.resume, .stayPaused], [false, true])
+    func acceptedActivitySettingsReviewSurvivesBlockedCardSave(answer: SpendGuardAnswer, enabled: Bool) async throws {
+        try await exerciseActivityNotificationSettings(answer: answer, scenario: ("stop", "quota", enabled), lockApprovedCardSave: true)
+    }
+
+    private func activitySettingsReview(_ model: AppModel, id: UUID, store: ConversationStore,
+        after oldID: String? = nil) async throws -> PendingApproval {
+        try await eventually { model.pendingAutoReviewApprovals.contains { $0.id != oldID } }
+        let pending = try #require(model.pendingAutoReviewApprovals.first { $0.id != oldID })
+        expectNoDifference(pending.action.context.conversationID, id)
+        expectNoDifference(pending.action.context.metadata["tool"], "update_state")
+        expectNoDifference(pending.action.context.metadata["agentStateTarget"], "settings")
+        expectNoDifference(pending.action.context.metadata["agentSidebarConversationID"], nil)
+        try await eventually {
+            guard let canonical = try? await store.conversation(id: id) else { return false }
+            return canonical.messages.contains { $0.id == pending.fence.runID && $0.toolActivities.contains {
+                $0.id.rawValue == pending.action.context.toolCallID && $0.status == .running
+            } } && canonical.messages.flatMap(\.transcriptCards).contains {
+                if case .autoReview(let value) = $0.payload { return value.reviewID == pending.id && $0.lifecycle == .waiting }
+                return false
+            }
+        }
+        return pending
+    }
+
+    private func exerciseActivityNotificationSettings(answer: SpendGuardAnswer,
+        scenario: (mutation: String, stage: String, enabled: Bool), lockApprovedCardSave: Bool = false) async throws {
+        let (mutation, stage, enabled) = scenario
+        let revoked = mutation != "rename"
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-activity-settings-\(UUID())")
+        let barrier = AgentSettingsReservationBarrier(root: root), gate = RoutineDirectGate()
+        defer { barrier.open(); Task { await gate.release() }; try? FileManager.default.removeItem(at: root) }
+        let (_, model, routine, id, _) = try await pausedActivityFixture(root: root, addressedHistory: true,
+            quotaFaultInjector: { try barrier.inject($0) })
+        var initial = try #require(model.agents.first { $0.id == routine.agentID })
+        initial.notifyOnAgentUpdates = !enabled
+        #expect(await model.updateAgent(initial))
+        await model.setAutoReviewEnabled(true)
+        await model.setAutoReviewRules(allow: ["update_state"], ask: [])
+        let probe = RoutineSettingsProbe()
+        await model.registry.register(ActivitySettingsProvider(enabled: enabled, answer: answer, probe: probe,
+            gate: stage == "before-tool" ? gate : nil))
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let original = try #require(try await store.conversation(id: id))
+        let unrelated = try await store.load().filter { $0.id != id }
+        let grants = model.automationDirectBindings, groupGrants = model.automationGroupBindings
+        let presentation = try #require(model.conversationSpendGuardPresentation(id: id))
+        #expect(presentation.prompt.isPaused)
+        model.selection = id; model.route = .conversation(id)
+        let hold = lockApprovedCardSave ? try SidebarApprovalWriteHold(databaseURL: root.appending(path: "conversations.sqlite3")) : nil
+        defer { hold?.close() }
+        var protectedReviewID: String?
+        let subscription = hold.map { hold in
+            model.$conversations.sink { chats in
+                guard let protectedReviewID, chats.flatMap(\.messages).flatMap(\.transcriptCards).contains(where: {
+                    guard $0.lifecycle == .approved, case .autoReview(let value) = $0.payload else { return false }
+                    return value.reviewID == protectedReviewID
+                }) else { return }
+                do { try hold.hold() } catch { Issue.record(error) }
+            }
+        }
+        defer { subscription?.cancel() }
+
+        await model.answerConversationSpendGuard(answer, presentation: presentation, at: acknowledgmentAt)
+        var approval: PendingApproval?
+        if stage == "before-tool" {
+            try await eventually { await gate.started }
+            #expect(model.pendingAutoReviewApprovals.isEmpty)
+        } else { approval = try await activitySettingsReview(model, id: id, store: store) }
+        let answered = try #require(try await store.conversation(id: id))
+        let prompt = try #require(answered.messages.first { $0.id == presentation.transcriptEntryID })
+        let receipt = try #require(answered.messages.first { message in
+            message.transcriptCards.contains {
+                if case .widget(let widget) = $0.payload, let activity = widget.automationActivity {
+                    return activity.entryID == presentation.transcriptEntryID && activity.isAcknowledgment
+                }
+                return false
+            }
+        })
+        for row in [prompt, receipt] {
+            let card = try #require(row.transcriptCards.first)
+            expectNoDifference(card.lifecycle, .succeeded)
+            guard case .widget(let widget) = card.payload else { Issue.record("Missing native activity widget"); return }
+            let activity = try #require(widget.automationActivity)
+            expectNoDifference(activity.answer?.rawValue, answer.rawValue)
+            expectNoDifference(activity.binding, original.agentBinding)
+        }
+        let run = try #require(answered.messages.first { $0.deliveryStatus == .streaming })
+        #expect(run.id != prompt.id && run.id != receipt.id)
+        if let approval { expectNoDifference(approval.fence.runID, run.id) }
+        let definitions = model.automations
+        expectNoDifference(definitions.first { $0.id == routine.id }?.enabled, answer == .resume)
+        let automationURL = root.appending(path: "automations.json")
+        let acceptedBytes = try Data(contentsOf: automationURL)
+        struct ActivityState: Decodable { let spendGuardTranscriptEntries: [AutomationSpendGuardTranscriptEntry] }
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+        let entries = try decoder.decode(ActivityState.self, from: acceptedBytes).spendGuardTranscriptEntries
+        let entry = try #require(entries.first { $0.id == presentation.transcriptEntryID })
+        expectNoDifference(entry.acknowledgmentID, receipt.id)
+        expectNoDifference(entry.cardID, presentation.prompt.id)
+        expectNoDifference(entry.accountID, "local"); expectNoDifference(entry.agentID, routine.agentID)
+        expectNoDifference(entry.conversationID, id); expectNoDifference(entry.answer, answer)
+        expectNoDifference(entry.answeredAt, acknowledgmentAt)
+
+        if stage == "quota" {
+            let pending = try #require(approval)
+            protectedReviewID = pending.id
+            barrier.arm(agentID: routine.agentID)
+            model.handleTranscriptCardIntent(.approveReview(reviewID: pending.id))
+            try await eventually { barrier.isWaiting }
+            if let hold {
+                try #require(hold.isHolding)
+                let durable = try #require(try hold.reviewCard(pending.id))
+                expectNoDifference(durable.lifecycle, .running)
+            }
+        }
+        switch mutation {
+        case "stop": model.cancel()
+        case "binding-ABA":
+            let ci = try #require(model.conversations.firstIndex { $0.id == id })
+            let binding = model.conversations[ci].agentBinding
+            model.conversations[ci].agentBinding = nil; model.conversations[ci].agentBinding = binding
+        case "hidden-ABA":
+            let ci = try #require(model.conversations.firstIndex { $0.id == id })
+            model.conversations[ci].hiddenAt = base; model.conversations[ci].hiddenAt = nil
+        default: model.renameConversation(id: id, title: "Renamed activity history")
+        }
+        hold?.release()
+        await gate.release()
+        if stage == "before-tool" {
+            if revoked {
+                try await eventually { await probe.results.count == 1 }
+                #expect(model.pendingAutoReviewApprovals.isEmpty)
+            } else { approval = try await activitySettingsReview(model, id: id, store: store) }
+        }
+        if stage == "approval", revoked, let approval {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while model.pendingAutoReviewApprovals.contains(approval), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(!model.pendingAutoReviewApprovals.contains(approval))
+        }
+        if stage != "quota", let approval, model.pendingAutoReviewApprovals.contains(approval) {
+            // A failing baseline is cleaned up only after recording the leak.
+            model.handleTranscriptCardIntent(revoked ? .rejectReview(reviewID: approval.id) : .approveReview(reviewID: approval.id))
+        }
+        barrier.open()
+        try await eventually { await probe.results.count == 1 && !model.isConversationWorking(id) }
+        let results = await probe.results
+        expectNoDifference(results, [!revoked]); expectNoDifference(barrier.timedOut, false)
+        let settled = try #require(try await store.conversation(id: id))
+        let anchor = try #require(settled.messages.first { $0.id == run.id })
+        expectNoDifference(anchor.deliveryStatus, revoked ? .cancelled : .succeeded)
+        expectNoDifference(anchor.transcriptCards, [])
+        var oldReviewRow: ChatMessage?
+        if let approval {
+            let row = try #require(settled.messages.first { $0.transcriptCards.contains {
+                if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
+            } })
+            let card = try #require(row.transcriptCards.first)
+            expectNoDifference(card.lifecycle, revoked && stage == "approval" ? .cancelled : .approved)
+            oldReviewRow = row
+        }
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let current = try #require(await agents.profile(id: routine.agentID))
+        expectNoDifference(current.notifyOnAgentUpdates, revoked ? !enabled : enabled)
+        let preserved = original.messages.filter { $0.role == .user } + [prompt, receipt, anchor] + [oldReviewRow].compactMap { $0 }
+        for row in preserved { expectNoDifference(settled.messages.first { $0.id == row.id }, row) }
+        expectNoDifference(model.automations, definitions)
+        expectNoDifference(try Data(contentsOf: automationURL), acceptedBytes)
+
+        // The original applied choice cannot be replayed into new inference.
+        await model.answerConversationSpendGuard(answer, presentation: presentation, at: acknowledgmentAt.addingTimeInterval(1))
+        let noReplay = await probe.requests
+        expectNoDifference(noReplay.count, 1)
+        model.selection = id; model.route = .conversation(id)
+        await model.refreshModels()
+        #expect(model.selectedConversationConfigurationError == nil)
+        model.draft = "FRESH_ACTIVITY_SETTINGS_REQUEST"; model.send()
+        let fresh = try await activitySettingsReview(model, id: id, store: store, after: approval?.id)
+        #expect(fresh.fence.runID != run.id && fresh.id != approval?.id)
+        if let approval { model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id)) }
+        #expect(model.pendingAutoReviewApprovals.contains(fresh))
+        model.handleTranscriptCardIntent(.approveReview(reviewID: fresh.id))
+        try await eventually { await probe.results.count == 2 && !model.isConversationWorking(id) }
+        let finalResults = await probe.results
+        expectNoDifference(finalResults, [!revoked, true])
+        #expect(model.pendingAutoReviewApprovals.isEmpty && model.pendingToolApprovals.isEmpty)
+        let saved = try #require(try await store.conversation(id: id))
+        for row in preserved { expectNoDifference(saved.messages.first { $0.id == row.id }, row) }
+        expectNoDifference(saved.agentBinding, original.agentBinding)
+        expectNoDifference(saved.messages.filter { $0.role == .user && $0.text == "FRESH_ACTIVITY_SETTINGS_REQUEST" }.count, 1)
+        #expect(!saved.messages.contains { $0.text.contains("PRIVATE_ACTIVITY_SETTINGS_DRAFT") || $0.text.contains("<system_reminder>") })
+        let freshCard = try #require(saved.messages.flatMap(\.transcriptCards).first {
+            if case .autoReview(let value) = $0.payload { return value.reviewID == fresh.id }; return false
+        })
+        expectNoDifference(freshCard.lifecycle, .approved)
+        let reopened = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let owner = try #require(await reopened.profile(id: routine.agentID)), snapshot = await reopened.currentSnapshot()
+        expectNoDifference(owner.notifyOnAgentUpdates, enabled); expectNoDifference(owner.instructions, initial.instructions)
+        expectNoDifference(snapshot.sidebarVisibility, [])
+        let savedUnrelated = try await store.load().filter { $0.id != id }
+        expectNoDifference(savedUnrelated, unrelated)
+        expectNoDifference(model.automations, definitions); expectNoDifference(try Data(contentsOf: automationURL), acceptedBytes)
+        expectNoDifference(model.automationDirectBindings, grants); expectNoDifference(model.automationGroupBindings, groupGrants)
+        expectNoDifference(model.agentMessages, []); #expect(model.runningGroups.isEmpty)
+        let requests = await probe.requests
+        expectNoDifference(requests.count, 2)
+        #expect(requests.allSatisfy { $0.conversationID == id && $0.messages.first?.text.contains("DIRECT_PERSONA") == true })
+        #expect(requests.allSatisfy { !$0.messages.contains { $0.text.contains("UNRELATED_ACTIVITY_HISTORY") || $0.text.contains("DO_NOT_REPEAT_OLD_TASK") } })
+        let acknowledgment = try #require(requests.first)
+        #expect(acknowledgment.messages.contains { $0.text == "ORIGINAL_ACTIVITY_HISTORY" })
+        #expect(!acknowledgment.messages.contains { $0.text.contains("PRIVATE_SAVED_FACT") })
+        #expect(acknowledgment.attachmentsByMessageID.isEmpty)
+        expectNoDifference(acknowledgment.messages.last?.text, answer.modelAcknowledgmentReminder)
+        #expect(requests.last?.messages.contains { $0.role == .system && $0.text.contains("host-bound automation activity answer") } == false)
+        let ledger = try StorageQuotaLedger.live(dataRoot: root), usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
     }
 
     @Test(arguments: [(false, false), (false, true), (true, false), (true, true)],

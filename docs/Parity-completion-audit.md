@@ -1,5 +1,11 @@
 # 完成驗收入口（2026-09-27）
 
+## 活動通知確認回合的設定核准（2026-10-13）
+
+接續 `0721340`，產品程式未變。新增兩個實際 App methods／52 cases：恢復／繼續暫停、Stop／binding／hidden ABA／rename、工具前／等待核准／quota 等待、通知兩方向，另含四個真正 approved-card SQLite writer-lock cases。36 個撤銷矩陣與四個鎖定 cases 拒絕舊設定，12 個 rename 對照及全部 fresh human turns 成功；每份設定仍須自己的明示核准。原已接受活動選擇、prompt／system receipt、確認 anchor／完整 review timestamps、automation definitions／原 automations.json bytes、原 consent 及 unrelated history 全部保留，重點擊舊活動卡不再喚醒，新回合也不借用舊核准；零 quota reservations。
+
+最後 related terminal exit 0，完整 routine／workflow、failure follow-up 與 background channel 共 68 methods／四 suites 通過；新 52 cases、source hashes／staged diff check 均通過，見 [活動確認設定核准驗收](Settings-activity-approval-validation.md)。新測試的 async autoclosure 編譯失敗日誌保留，改為先讀取 canonical result 再完整比較；產品相對基線 Sources 零差異。只有測試／文件，未作新 native／standalone build 或全專案無 filter suite，不借前批結果；未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 頻道失敗喚醒的完成核准紀錄（2026-10-13）
 
 接續 `2a60ff8`，新增兩個實際 App methods／26 cases，涵蓋 Stop／binding ABA／確認失敗通知／rename、工具前／等待核准／quota 等待、通知兩方向及真正 approved-card SQLite writer lock。原產品已有正確設定與核准決定，但 14 cases 抓到下一個人類回合把暫存 UI 時間寫回，改動完整舊 review row。兩個背景取消收尾分支現在一起同步 exact canonical terminal card 的 lifecycle／updatedAt；原 account／binding／ID／payload 檢查保留。26 cases 修正後全數通過，逐一核對原 canonical human／terminal publication／anchor／完整 review、獨立 fresh human approval、唯一原 outbound／dead-letter delivery、不可 replay、重開持久資料與零 quota reservations。
