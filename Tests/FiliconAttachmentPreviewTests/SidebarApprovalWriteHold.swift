@@ -25,15 +25,18 @@ import Testing
         didHold = true; isHolding = true
     }
     func containsReview(_ id: String) throws -> Bool {
+        try reviewCard(id) != nil
+    }
+    func reviewCard(_ id: String) throws -> TranscriptCard? {
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, "SELECT transcript_cards_json FROM messages", -1, &statement, nil) == SQLITE_OK else { throw Failure.read }
         defer { sqlite3_finalize(statement) }
         while true {
             let code = sqlite3_step(statement)
-            if code == SQLITE_DONE { return false }
+            if code == SQLITE_DONE { return nil }
             guard code == SQLITE_ROW, let text = sqlite3_column_text(statement, 0) else { throw Failure.read }
             let cards = try JSONDecoder().decode([TranscriptCard].self, from: Data(String(cString: text).utf8))
-            if cards.contains(where: { if case .autoReview(let value) = $0.payload { return value.reviewID == id }; return false }) { return true }
+            if let card = cards.first(where: { if case .autoReview(let value) = $0.payload { return value.reviewID == id }; return false }) { return card }
         }
     }
     func release() {

@@ -79,6 +79,78 @@ struct DirectAgentBindingPersistenceTests {
         expectNoDifference(readAfter, readBefore)
     }
 
+    @Test(arguments: ["waiting", "running", "wrong-card", "wrong-payload", "wrong-owner", "missing",
+        "already-approved", "denied", "cancelled", "human", "sql-failure", "duplicate", "duplicate-review", "unregistered", "invalid-decision"])
+    func acceptedSettingsDecisionOnlyRetiresItsExactExistingCard(change: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "direct-binding-approved-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "conversations.sqlite3"), now = Date(timeIntervalSince1970: 1000)
+        let repository = try ConversationRepository(databaseURL: file)
+        let binding = DirectConversationAgentBinding(accountID: "account-a", agentID: agentID), runID = UUID()
+        let lifecycle: TranscriptCardLifecycle = change == "running" ? .running : change == "already-approved" ? .approved
+            : change == "denied" ? .denied : change == "cancelled" ? .cancelled : .waiting
+        let original = TranscriptCard(lifecycle: lifecycle,
+            payload: .autoReview(.init(reviewID: "own-review", title: "Exact human decision")))
+        let other = TranscriptCard(lifecycle: .waiting,
+            payload: .autoReview(.init(reviewID: "other-review", title: "Unrelated pending review")))
+        var chat = Conversation(messages: [
+            .init(role: .user, text: "Canonical human", createdAt: now),
+            .init(id: runID, role: .assistant, text: "", createdAt: now.addingTimeInterval(1), deliveryStatus: .streaming,
+                transcriptCards: [.init(id: runID, lifecycle: .running, payload: .timeline(.init(eventKind: "Routine", name: "Run")))]),
+            .init(role: change == "human" ? .user : .assistant, text: "Canonical review row", createdAt: now.addingTimeInterval(2),
+                transcriptCards: change == "missing" ? [other] : [original, other])
+        ], updatedAt: now.addingTimeInterval(3))
+        chat.agentBinding = binding
+        try await repository.save([chat], activityAt: now)
+        var receipt = original; receipt.lifecycle = .approved
+        if change == "wrong-card" { receipt.id = UUID() }
+        if change == "wrong-payload" { receipt.payload = .autoReview(.init(reviewID: "own-review", title: "Different payload")) }
+        if change == "invalid-decision" { receipt.lifecycle = .denied }
+        var receiptList = [receipt]
+        if change == "duplicate" { receiptList.append(receipt) }
+        if change == "duplicate-review" { var second = receipt; second.id = UUID(); receiptList.append(second) }
+        let receipts = receiptList, reviewIDs: Set<String> = change == "unregistered" ? [] : ["own-review"]
+        let owner = change == "wrong-owner" ? DirectConversationAgentBinding(accountID: "another-account", agentID: agentID) : binding
+        if change == "sql-failure" {
+            var handle: OpaquePointer?
+            try #require(sqlite3_open(file.path, &handle) == SQLITE_OK)
+            defer { sqlite3_close(handle) }
+            try #require(sqlite3_exec(handle, "CREATE TRIGGER reject_decision BEFORE INSERT ON messages WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'isolated decision failure'); END", nil, nil, nil) == SQLITE_OK)
+        }
+        let before = try await repository.load(), unreadBefore = try await repository.unreadState(conversationID: chat.id)
+        let invalid = ["duplicate", "duplicate-review", "unregistered", "invalid-decision"].contains(change)
+        if invalid {
+            await #expect(throws: CancellationError.self) {
+                _ = try await repository.retireActivityAcknowledgment(conversationID: chat.id, runID: runID,
+                    expectedBinding: owner, reviewIDs: reviewIDs, approvedReviewCards: receipts)
+            }
+        } else if change == "sql-failure" {
+            await #expect(throws: (any Error).self) {
+                _ = try await repository.retireActivityAcknowledgment(conversationID: chat.id, runID: runID,
+                    expectedBinding: owner, reviewIDs: reviewIDs, approvedReviewCards: receipts)
+            }
+        } else {
+            _ = try await repository.retireActivityAcknowledgment(conversationID: chat.id, runID: runID,
+                expectedBinding: owner, reviewIDs: reviewIDs, approvedReviewCards: receipts)
+        }
+        var expected = try #require(before.first)
+        if !invalid, change != "sql-failure", change != "wrong-owner" {
+            expected.messages[1].deliveryStatus = .cancelled
+            expected.messages[1].transcriptCards[0].lifecycle = .cancelled
+            if !["missing", "human"].contains(change), [.waiting, .running].contains(lifecycle) {
+                expected.messages[2].transcriptCards[0].lifecycle = ["wrong-card", "wrong-payload"].contains(change) ? .cancelled : .approved
+            }
+        }
+        let after = try await repository.load(), unreadAfter = try await repository.unreadState(conversationID: chat.id)
+        expectNoDifference(after, [expected]); expectNoDifference(unreadAfter, unreadBefore)
+        if !invalid, change != "sql-failure" {
+            _ = try await repository.retireActivityAcknowledgment(conversationID: chat.id, runID: runID,
+                expectedBinding: owner, reviewIDs: reviewIDs, approvedReviewCards: receipts)
+            let replay = try await repository.load()
+            expectNoDifference(replay, after)
+        }
+    }
+
     @Test(arguments: ["valid", "closed", "rebind-cycle", "hide-cycle", "duplicate", "delete", "provider", "model",
         "reasoning", "new-hidden", "wrong-target", "wrong-expected", "close-at-commit", "reject-at-commit", "sql-failure"])
     func leasedUpsertsFenceTheFinalSQLWriteWithoutReenteringOwnerRevocation(change: String) async throws {

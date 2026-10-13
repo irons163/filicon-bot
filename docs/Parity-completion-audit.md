@@ -1,5 +1,11 @@
 # 完成驗收入口（2026-09-27）
 
+## 頻道收訊的已核准設定卡保存競爭（2026-10-13）
+
+接續 `f61045c`，48 個新 incoming settings cases 在 fixture 修正後抓到兩個真正 approved → cancelled 差異；真正 SQLite writer lock 的四個 cases 亦全數穩定重現。設定寫入已有拒絕，但已接受的同意紀錄尚未保存便被取消清理。現在 single-use claim 與原 review 檢查成功後，於下一次 await 前在原 execution 保留 exact approved card，原生收尾依原 durable owner／registered review IDs／card ID／payload 保存同意；不新增列或 grant，不改寫既有 terminal 決定、其他卡片或 history。新兩個 App methods／52 cases 加 core 一 method／15 cases，共 67 cases，涵蓋 Stop／connection／binding ABA、rename、existing／新對話、工具前／核准中／quota 等待、通知兩方向、固定 approved-card writer lock、fresh envelope、原輸入與完整 unrelated／peer 保存、SQL rollback。
+
+收尾把卡片來源固定為註冊時的原始卡片；最後 related v2 terminal exit 0，共 178 methods／八 suites 通過，包括完整設定、routine／workflow、incoming、failure follow-up、background channel 與 core 回歸。同一最後產品 source 的 native arm64 Debug／獨立 verify、全新 standalone Debug／內建 verify、七語各 1,821 keys／0 missing、source hashes／staged diff check 通過，見 [頻道通知核准保存驗收](Settings-inbound-approval-validation.md)。fixture timeline 假設、真正卡片決定遺失及第一版修正的完整日誌均保留；未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## Workflow 第二步核准與第一步完成紀錄（2026-10-13）
 
 接續 `365d9d0`，產品程式未變。新增一 method／72 cases，涵蓋 manual／schedule、原代理／peer／delegated group、Stop／rename、工具前／核准中／quota 等待與通知兩方向。先經獨立原生核准完成第一步並真正保存回覆，再到第二步；核對第二步 assistant message ID 不同於 runtime run ID、第一步與自己的第二步核准共用原 runtime fence、轉交 child fence 獨立。36 個 Stop cases 拒絕舊寫入且只取消第二步 timeline；第一步完整成功回覆、timeline 與 approved review rows 在收尾及 fresh run 後都不變。36 個對照及全部 fresh runs 可保存，舊 ID 不影響新核准；原 consent、history、原 owner、canonical delegation、實際 origin 及零 reservations 均核對。首次 focused 72 cases 通過，最後 related v1 terminal exit 0，共 57 methods／三 suites（workflow／routine／background channel）通過，保留上一批完整 144 cases。原產品 Sources 零差異、source hashes／staged diff check 通過，見 [Workflow 第二步設定驗收](Settings-workflow-step-validation.md)。本批僅測試／文件，未作新 native／standalone build 或全專案無 filter suite；未 push／launch／改真實資料，整體 partial／48 分類不變。

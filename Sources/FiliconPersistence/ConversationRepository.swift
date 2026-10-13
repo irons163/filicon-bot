@@ -305,7 +305,15 @@ public actor ConversationRepository {
     /// adds content, revives a lease, or redirects to another bound chat.
     public func retireActivityAcknowledgment(conversationID: UUID, runID: UUID,
                                              expectedBinding: DirectConversationAgentBinding,
-                                             reviewIDs: Set<String>) throws -> Conversation? {
+                                             reviewIDs: Set<String>, approvedReviewCards: [TranscriptCard] = []) throws -> Conversation? {
+        guard Set(approvedReviewCards.map(\.id)).count == approvedReviewCards.count,
+              Set(approvedReviewCards.compactMap { card in
+                  if case .autoReview(let review) = card.payload { return review.reviewID }; return nil
+              }).count == approvedReviewCards.count,
+              approvedReviewCards.allSatisfy({ card in
+                  guard card.lifecycle == .approved, case .autoReview(let review) = card.payload else { return false }
+                  return reviewIDs.contains(review.reviewID)
+              }) else { throw CancellationError() }
         var values = try load()
         guard let ci = values.firstIndex(where: { $0.id == conversationID }),
               values[ci].agentBinding == expectedBinding else { return nil }
@@ -331,7 +339,12 @@ public actor ConversationRepository {
                 }
                 guard case .autoReview(let review) = card.payload, reviewIDs.contains(review.reviewID),
                       [.waiting, .running].contains(card.lifecycle) else { continue }
-                values[ci].messages[mi].transcriptCards[ti].lifecycle = .cancelled
+                // Only an exact, already existing unfinished card can retain
+                // the host's accepted settings decision. This creates no row
+                // or execution grant and cannot rewrite a terminal decision.
+                values[ci].messages[mi].transcriptCards[ti].lifecycle = approvedReviewCards.contains {
+                    $0.id == card.id && $0.payload == card.payload
+                } ? .approved : .cancelled
             }
         }
         if values[ci] != before { try persist(values, activityAt: Date(), historicalImport: false) }

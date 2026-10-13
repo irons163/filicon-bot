@@ -215,11 +215,11 @@ public actor ConversationStore {
     @discardableResult
     public func retireActivityAcknowledgment(conversationID: UUID, runID: UUID,
                                              expectedBinding: DirectConversationAgentBinding,
-                                             reviewIDs: Set<String>) async throws -> Conversation? {
+                                             reviewIDs: Set<String>, approvedReviewCards: [TranscriptCard] = []) async throws -> Conversation? {
         let repository = try resolveRepository()
         try await importLegacyIfNeeded(into: repository)
         if let value = try await repository.retireActivityAcknowledgment(conversationID: conversationID,
-            runID: runID, expectedBinding: expectedBinding, reviewIDs: reviewIDs) {
+            runID: runID, expectedBinding: expectedBinding, reviewIDs: reviewIDs, approvedReviewCards: approvedReviewCards) {
             try await transcriptService.reconcile(value)
             return value
         }

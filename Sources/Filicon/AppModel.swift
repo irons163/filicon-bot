@@ -315,6 +315,8 @@ final class AppModel: ObservableObject {
         let snapshotRevision: UInt64
         var committingLifetime: AgentSettingsChangeLifetime?
         var pending: PendingApproval?
+        var nativeCard: TranscriptCard?
+        var wasApproved = false
         var revoked = false
 
         init(context: ToolContext, generation: UInt64, originLease: AgentWorkflowExecutionScope.Lease?,
@@ -954,6 +956,7 @@ final class AppModel: ObservableObject {
         var finalizing = false
         var registeredReviewIDs: Set<String> = []
         var outcome: Result<AutomationExecutionResult, any Error>?
+        var approvedSettingsReviewCards: [TranscriptCard] = []
         var usage: Usage?
         var output = ""
         var awaitingReply = false
@@ -3990,21 +3993,24 @@ final class AppModel: ObservableObject {
                     accountID: accountScope, providerID: providerID)
                 do {
                     if let retired = try await store.retireActivityAcknowledgment(conversationID: id, runID: assistantID,
-                        expectedBinding: acknowledgment.bindingLease.binding, reviewIDs: acknowledgment.registeredReviewIDs),
+                        expectedBinding: acknowledgment.bindingLease.binding, reviewIDs: acknowledgment.registeredReviewIDs,
+                        approvedReviewCards: routine.approvedSettingsReviewCards),
                        publicationGeneration == autoReviewAccountGeneration, accountScope == (settings.accountScope ?? "local"),
                        let ci = conversations.firstIndex(where: { $0.id == id }),
                        conversations[ci].agentBinding == acknowledgment.bindingLease.binding {
-                        // Only project exact cancelled review cards, never a
+                        // Only project exact terminal review cards, never a
                         // canonical chat snapshot into a newer UI/account.
-                        let cancelled = retired.messages.flatMap(\.transcriptCards).filter {
-                            guard $0.lifecycle == .cancelled, case .autoReview(let review) = $0.payload else { return false }
-                            return acknowledgment.registeredReviewIDs.contains(review.reviewID)
+                        let terminal = retired.messages.flatMap(\.transcriptCards).filter { card in
+                            guard case .autoReview(let review) = card.payload,
+                                  acknowledgment.registeredReviewIDs.contains(review.reviewID) else { return false }
+                            return card.lifecycle == .cancelled || (card.lifecycle == .approved &&
+                                routine.approvedSettingsReviewCards.contains { $0.id == card.id && $0.payload == card.payload })
                         }
                         for mi in conversations[ci].messages.indices {
                             for ti in conversations[ci].messages[mi].transcriptCards.indices {
                                 let current = conversations[ci].messages[mi].transcriptCards[ti]
-                                if cancelled.contains(where: { $0.id == current.id && $0.payload == current.payload }) {
-                                    conversations[ci].messages[mi].transcriptCards[ti].lifecycle = .cancelled
+                                if let canonical = terminal.first(where: { $0.id == current.id && $0.payload == current.payload }) {
+                                    conversations[ci].messages[mi].transcriptCards[ti].lifecycle = canonical.lifecycle
                                 }
                             }
                         }
@@ -4025,7 +4031,8 @@ final class AppModel: ObservableObject {
                 let owner = DirectConversationAgentBinding(accountID: routine.accountID, agentID: routine.agentID)
                 do {
                     if let retired = try await store.retireActivityAcknowledgment(conversationID: id, runID: assistantID,
-                        expectedBinding: owner, reviewIDs: routine.registeredReviewIDs),
+                        expectedBinding: owner, reviewIDs: routine.registeredReviewIDs,
+                        approvedReviewCards: routine.approvedSettingsReviewCards),
                        publicationGeneration == autoReviewAccountGeneration, accountScope == (settings.accountScope ?? "local"),
                        let ci = conversations.firstIndex(where: { $0.id == id }), conversations[ci].agentBinding == owner {
                         if let mi = conversations[ci].messages.firstIndex(where: { $0.id == assistantID }),
@@ -4033,17 +4040,19 @@ final class AppModel: ObservableObject {
                             conversations[ci].messages[mi].deliveryStatus = canonical.deliveryStatus
                             conversations[ci].messages[mi].deliveryError = canonical.deliveryError
                         }
-                        let cancelled = retired.messages.flatMap(\.transcriptCards).filter { card in
-                            guard card.lifecycle == .cancelled else { return false }
-                            if case .autoReview(let review) = card.payload { return routine.registeredReviewIDs.contains(review.reviewID) }
-                            if case .timeline = card.payload { return card.id == assistantID }
+                        let terminal = retired.messages.flatMap(\.transcriptCards).filter { card in
+                            if case .autoReview(let review) = card.payload, routine.registeredReviewIDs.contains(review.reviewID) {
+                                return card.lifecycle == .cancelled || (card.lifecycle == .approved &&
+                                    routine.approvedSettingsReviewCards.contains { $0.id == card.id && $0.payload == card.payload })
+                            }
+                            if case .timeline = card.payload { return card.id == assistantID && card.lifecycle == .cancelled }
                             return false
                         }
                         for mi in conversations[ci].messages.indices {
                             for ti in conversations[ci].messages[mi].transcriptCards.indices {
                                 let current = conversations[ci].messages[mi].transcriptCards[ti]
-                                if cancelled.contains(where: { $0.id == current.id && $0.payload == current.payload }) {
-                                    conversations[ci].messages[mi].transcriptCards[ti].lifecycle = .cancelled
+                                if let canonical = terminal.first(where: { $0.id == current.id && $0.payload == current.payload }) {
+                                    conversations[ci].messages[mi].transcriptCards[ti].lifecycle = canonical.lifecycle
                                 }
                             }
                         }
@@ -8973,6 +8982,14 @@ final class AppModel: ObservableObject {
         }
         try Task.checkCancellation()
         try checkAgentSettingsReview(review)
+        review.wasApproved = true
+        if let execution = review.backgroundExecution, execution.registeredReviewIDs.contains(pending.id),
+           var card = review.nativeCard {
+            // The execution claim has succeeded. Keep the originally
+            // registered decision before any save wait or UI pagination.
+            card.lifecycle = .approved
+            execution.approvedSettingsReviewCards.append(card)
+        }
         approved = true
     }
 
@@ -9093,20 +9110,23 @@ final class AppModel: ObservableObject {
     private func retireAgentSettingsApproval(_ review: AgentSettingsReview) {
         guard let pending = review.pending else { return }
         let originID = review.context.conversationID
-        let execution = backgroundDirectExecutions[originID]
+        let execution = review.backgroundExecution ?? backgroundDirectExecutions[originID]
         let continuation = directChannelCardScopes[originID]
         let humanTurn = channelInboundHumanTurns[originID]
         let presented = pendingAutoReviewByID[pending.id] == pending
         if presented {
             pendingAutoReviewByID.removeValue(forKey: pending.id)
             pendingAutoReviewApprovals = pendingAutoReviewByID.values.sorted { $0.createdAt < $1.createdAt }
-            setAutoReviewCardLifecycle(reviewID: pending.id, conversationID: originID, lifecycle: .cancelled)
+        }
+        if presented || review.wasApproved {
+            setAutoReviewCardLifecycle(reviewID: pending.id, conversationID: originID,
+                lifecycle: review.wasApproved ? .approved : .cancelled)
         }
         // Cancel only this exact waiter. Other tools can be awaiting approval
         // under the same origin/run fence and must remain independently usable.
         Task { [weak self, broker = autoReviewBroker] in
             await broker.cancel(reviewID: pending.id, fence: pending.fence)
-            guard let self, presented, review.generation == self.autoReviewAccountGeneration,
+            guard let self, presented || review.wasApproved, review.generation == self.autoReviewAccountGeneration,
                   pending.fence.accountID == (self.settings.accountScope ?? "local"),
                   self.conversations.contains(where: { $0.id == originID }) else { return }
             do {
@@ -13723,6 +13743,7 @@ final class AppModel: ObservableObject {
                 .init(id: "reject", label: "Reject", role: "destructive", intent: .rejectReview(reviewID: pending.id)),
             ]
         )
+        settingsReview?.nativeCard = card
         let message = ChatMessage(role: .assistant, text: "", transcriptCards: [card])
         conversations[index].messages.append(message)
         conversations[index].updatedAt = card.updatedAt

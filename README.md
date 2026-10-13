@@ -204,6 +204,7 @@ restored before the tool call or during the storage wait after approval.
 Renaming the chat or editing another chat preserves notification-only requests;
 a fresh turn can request a new approval. An approved card records the human
 decision, while the final save still checks that the request remains valid.
+Cancellation during a later save wait preserves that accepted approval in history.
 Reviewed routines in that direct chat and its delegated peer/group responses
 keep the same origin checks. Each settings proposal needs its own explicit approval.
 Stopping a reviewed background routine or editing its definition retires that
