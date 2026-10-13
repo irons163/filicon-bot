@@ -92,8 +92,12 @@ private struct WorkflowDirectProvider: InteractiveToolProvider {
 private actor WorkflowSettingsProbe {
     var requests: [InferenceRequest] = []
     var results: [Bool] = []
+    var priorSteps: [InferenceRequest] = []
+    var priorStepResults: [Bool] = []
     func record(_ request: InferenceRequest) { requests.append(request) }
     func recordResult(_ succeeded: Bool) { results.append(succeeded) }
+    func recordPriorStep(_ request: InferenceRequest) { priorSteps.append(request) }
+    func recordPriorStepResult(_ succeeded: Bool) { priorStepResults.append(succeeded) }
 }
 
 private struct WorkflowSettingsProvider: InteractiveToolProvider {
@@ -102,6 +106,7 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
     let probe: WorkflowSettingsProbe
     let gate: WorkflowDirectGate?
     let delegatedRecipientID: UUID?
+    var laterStep = false
     func models() async throws -> [AIModel] { [.init(id: "fixture")] }
     func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
         AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
@@ -110,6 +115,20 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         AsyncThrowingStream { continuation in
             let task = Task {
                 let isPeer = request.messages.first?.text.contains("WORKFLOW_PEER_PERSONA") == true
+                if laterStep, !isPeer, request.messages.last?.text.hasPrefix("WORKFLOW_TASK_0") == true {
+                    await probe.recordPriorStep(request)
+                    do {
+                        let result = try await executeTool(.init(id: "workflow-first-step-settings", name: "update_state",
+                            argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(!enabled)}".utf8)))
+                        #expect(!result.isError)
+                        let publication = try await executeTool(.init(id: "workflow-first-step-reply", name: "SendMessage",
+                            argumentsJSON: JSONEncoder().encode(["text": "WORKFLOW_SETTINGS_FIRST_STEP_RESULT"])))
+                        #expect(!publication.isError)
+                        await probe.recordPriorStepResult(!result.isError && !publication.isError)
+                        continuation.yield(.completed(.stop)); continuation.finish()
+                    } catch { await probe.recordPriorStepResult(false); continuation.finish(throwing: error) }
+                    return
+                }
                 if let delegatedRecipientID, !isPeer {
                     do {
                         if request.messages.last?.text.hasPrefix("Incoming peer message") != true {
@@ -457,21 +476,38 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
             stage: scenario.stage, enabled: scenario.enabled, delegation: scenario.route)
     }
 
+    @Test(arguments: [false, true], ["self", "peer", "group"].flatMap { route in
+        ["stop", "rename"].flatMap { mutation in
+            ["before-tool", "approval", "quota"].flatMap { stage in [false, true].map { (route, mutation, stage, $0) } }
+        }
+    })
+    func laterWorkflowSettingsPreserveCompletedStep(manual: Bool,
+        scenario: (route: String, mutation: String, stage: String, enabled: Bool)) async throws {
+        try await exerciseWorkflowNotificationSettings(entry: manual ? "manual" : "schedule", mutation: scenario.mutation,
+            stage: scenario.stage, enabled: scenario.enabled, delegation: scenario.route == "self" ? nil : scenario.route,
+            laterStep: true)
+    }
+
     private func exerciseWorkflowNotificationSettings(entry: String, mutation: String, stage: String,
-                                                      enabled: Bool, delegation: String? = nil) async throws {
+                                                      enabled: Bool, delegation: String? = nil, laterStep: Bool = false) async throws {
         let revoked = mutation == "stop"
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-workflow-settings-\(UUID())")
         let barrier = AgentSettingsReservationBarrier(root: root), gate = WorkflowDirectGate()
         defer { barrier.open(); Task { await gate.release() }; try? FileManager.default.removeItem(at: root) }
         let eventKey = "connector:\(connector.uuidString.lowercased()):fixture"
         let trigger: AgentWorkflowTrigger = entry == "event" ? .event(eventKey) : entry == "schedule" ? .schedule("@hourly") : .manual
-        let (_, model, workflow, id, _) = try await fixture(trigger: trigger, peer: delegation != nil,
+        let (_, model, workflow, id, _) = try await fixture(trigger: trigger, twoSteps: laterStep, peer: delegation != nil,
             addressedHistory: true, root: root, quotaFaultInjector: { try barrier.inject($0) })
         let ownerID = try #require(workflow.agentID)
         let targetID = try #require(delegation == nil ? ownerID : model.agents.first { $0.id != ownerID }?.id)
         var initial = try #require(model.agents.first { $0.id == targetID })
         initial.notifyOnAgentUpdates = !enabled
         #expect(await model.updateAgent(initial))
+        if laterStep, targetID != ownerID {
+            var parent = try #require(model.agents.first { $0.id == ownerID })
+            parent.notifyOnAgentUpdates = !enabled
+            #expect(await model.updateAgent(parent))
+        }
         let peerChatID: UUID?, recipientID: UUID?
         if let delegation {
             peerChatID = try #require(await model.addConversation(agentID: targetID))
@@ -495,12 +531,13 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         let originalOwner = await profiles.profile(id: ownerID)
         let probe = WorkflowSettingsProbe()
         await model.registry.register(WorkflowSettingsProvider(enabled: enabled, probe: probe,
-            gate: stage == "before-tool" ? gate : nil, delegatedRecipientID: recipientID))
+            gate: stage == "before-tool" ? gate : nil, delegatedRecipientID: recipientID, laterStep: laterStep))
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
         let before = try #require(try await store.conversation(id: id))
         let unrelated = try await store.load().filter { $0.id != id && $0.id != peerChatID }
         let consent = model.workflowDirectBindings
         var oldApproval: PendingApproval?, runIDs: [UUID] = []
+        var completedStepRows: [ChatMessage] = []
         for fresh in [false, true] {
             model.selection = id; model.route = .conversation(id)
             let replayID = replaySourceID
@@ -516,6 +553,13 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
                 }
             }
             defer { work.cancel() }
+            var previousApproval: PendingApproval?
+            if laterStep {
+                try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "update_state" } }
+                let pending = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "update_state" })
+                previousApproval = pending
+                model.handleTranscriptCardIntent(.approveReview(reviewID: pending.id))
+            }
             var parentApproval: PendingApproval?
             if delegation != nil {
                 try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "SendToAgent" } }
@@ -528,10 +572,36 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
                 try await eventually { await gate.started }
                 #expect(model.pendingAutoReviewApprovals.isEmpty)
             } else {
-                try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "update_state" } }
-                approval = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "update_state" })
+                try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "update_state" && $0.id != previousApproval?.id } }
+                approval = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "update_state" && $0.id != previousApproval?.id })
             }
             let runID = try #require(await model.workflowService?.runs(workflowID: workflow.id).first { $0.status == .running }?.id)
+            var assistantID = runID
+            if laterStep {
+                let chat = try #require(model.conversations.first { $0.id == id })
+                let active = chat.messages.filter { message in
+                    message.transcriptCards.contains { card in
+                        guard card.id == message.id, card.lifecycle == .running else { return false }
+                        if case .timeline = card.payload { return true }; return false
+                    }
+                }
+                expectNoDifference(active.count, 1)
+                assistantID = try #require(active.first?.id)
+                #expect(assistantID != runID)
+                let canonical = try #require(try await store.conversation(id: id))
+                let firstStep = try #require(canonical.messages.first { $0.id == runID })
+                expectNoDifference(firstStep.text, "WORKFLOW_SETTINGS_FIRST_STEP_RESULT")
+                expectNoDifference(firstStep.deliveryStatus, .succeeded)
+                let firstTimeline = try #require(firstStep.transcriptCards.first { $0.id == runID })
+                expectNoDifference(firstTimeline.lifecycle, .succeeded)
+                let previous = try #require(previousApproval)
+                expectNoDifference(previous.fence.runID, runID)
+                let firstReview = try #require(canonical.messages.first { $0.transcriptCards.contains {
+                    if case .autoReview(let value) = $0.payload { return value.reviewID == previous.id && $0.lifecycle == .approved }; return false
+                } })
+                completedStepRows += [firstStep, firstReview]
+                if let approval { #expect(approval.id != previous.id) }
+            }
             if let parentApproval { expectNoDifference(parentApproval.fence.runID, runID) }
             if let approval {
                 expectNoDifference(approval.action.context.conversationID, id)
@@ -560,8 +630,8 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
                         try await eventually { await probe.results.count == 1 }
                         #expect(model.pendingAutoReviewApprovals.isEmpty)
                     } else {
-                        try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "update_state" } }
-                        approval = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "update_state" })
+                        try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "update_state" && $0.id != previousApproval?.id } }
+                        approval = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "update_state" && $0.id != previousApproval?.id })
                     }
                     oldApproval = approval
                 }
@@ -606,8 +676,8 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
             }
             expectNoDifference(saved.agentBinding, before.agentBinding)
             if !fresh, revoked {
-                let anchor = try #require(saved.messages.first { $0.id == runID })
-                let timeline = try #require(anchor.transcriptCards.first { $0.id == runID })
+                let anchor = try #require(saved.messages.first { $0.id == assistantID })
+                let timeline = try #require(anchor.transcriptCards.first { $0.id == assistantID })
                 expectNoDifference(timeline.lifecycle, .cancelled)
                 if delegation == nil { expectNoDifference(anchor.deliveryStatus, .cancelled) }
                 else { #expect([.succeeded, .cancelled].contains(anchor.deliveryStatus)) }
@@ -618,6 +688,7 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
                 })
                 expectNoDifference(card.lifecycle, !fresh && revoked && stage == "approval" && pending == approval ? .cancelled : .approved)
             }
+            for message in completedStepRows { expectNoDifference(saved.messages.first { $0.id == message.id }, message) }
             for message in before.messages { expectNoDifference(saved.messages.first { $0.id == message.id }, message) }
             #expect(!saved.messages.contains { $0.role == .user && $0.text.contains("WORKFLOW_TASK_0") })
             let durable = try AgentService(storeURL: root.appending(path: "agents.json"))
@@ -637,6 +708,9 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         expectNoDifference(model.workflowDirectBindings, consent)
         let requests = await probe.requests
         expectNoDifference(requests.count, 2)
+        let priorSteps = await probe.priorSteps, priorStepResults = await probe.priorStepResults
+        expectNoDifference(priorSteps.count, laterStep ? 2 : 0)
+        expectNoDifference(priorStepResults, laterStep ? [true, true] : [])
         if delegation == nil {
             #expect(requests.allSatisfy { $0.conversationID == id && $0.messages.contains { $0.text.contains("WORKFLOW_REVIEWED_HISTORY") }
                 && !$0.messages.contains { $0.text.contains("WORKFLOW_UNRELATED_SECRET") || $0.text.contains("WORKFLOW_PRIVATE_FACT") } })
