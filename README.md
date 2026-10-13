@@ -203,9 +203,12 @@ binding or editing legacy visibility invalidates the old proposal even if restor
 while approval is pending. Renaming the chat does not invalidate it.
 This also covers unsaved binding changes and the wait for storage after approval.
 Loading or paging out an unchanged chat preserves its durable binding.
-When a loaded binding invalidates a proposal, its pending approval is cancelled
-automatically. Direct-chat cards keep the cancelled result in history; a new
+When its binding or saved settings invalidate a sidebar proposal, its pending
+approval is cancelled automatically. Direct-chat cards keep the cancelled result in history; a new
 request needs a new approval, while other reviews remain independently usable.
+Manually saving that chat's visibility or changing its owner's notification
+preference invalidates the proposal even if the old value is restored. Saving
+unchanged notification preferences or editing another agent preserves it.
 
 Manual hide/restore controls target the chosen chat, so each history remains
 manageable when several chats share an agent. Changing that chat's binding or
