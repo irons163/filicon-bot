@@ -1,5 +1,9 @@
 # 完成驗收入口（2026-09-27）
 
+## 背景任務轉交的通知核准收尾（2026-10-13）
+
+接續 `cfa9d1e`，真正 routine SendToAgent 的 peer／delegated group 設定使用獨立 child run ID，Stop 雖拒絕舊寫入，未點選核准仍可留 waiting。現在 settings proposal 在首次 await 前保留原 background execution reference，註冊與保存核對原 lease／同一 execution，只把真正屬於原任務的 child review ID 加入既有精確清理。新增 manual／schedule × peer／group × Stop／rename × 工具前／核准中／quota 等待 × 通知兩方向共 48 cases，核對 fresh run、延遲舊點擊、兩份 canonical delegation、完整原 owner／history、零 reservations，保留已核准轉交及成功送達結果。原產品最後 red 48 cases 僅八個 waiting 卡片缺陷；修正後 related v1 terminal exit 0，共 120 methods／六 suites 通過。同一產品 source 的 native arm64 Debug／獨立 verify、全新 standalone Debug／內建 verify、七語各 1,821 keys／0 missing、source hashes／staged diff check 通過，見 [背景子回合通知核准驗收](Settings-child-approval-validation.md)。紅燈與成功送達 fixture 修正均保留；未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 背景任務停止後的原生核准卡收尾（2026-10-13）
 
 接續 `956c804`，新 routine Stop／enabled／definition ABA 測試確認設定寫入已拒絕，但取消後的原生核准與執行卡可仍留 waiting／running。兩秒 durable polling 原產品仍八個核准卡缺陷，core 亦重現 timeline 未取消。現在 background execution 記錄原 origin／run 實際註冊的 review IDs，撤銷後沿用原生 storage-only exact-ID 清理，保留原 owner、已保存回覆、approved 人類決定、其他卡片及 history；卡片 snapshot 即使 finalizing 也維持原 execution lease，修正最後回歸抓到的 late snapshot 覆寫。新增 44 個 App cases 與一個 published core case，共 45 cases，包含 fresh request、舊 consent 在 provider 前被拒絕後重新人工檢視、其他 routine 對照及 SQL rollback。最後 related v3 terminal exit 0，119 methods／六 suites 通過，包含完整 workflow／background channel 回歸。同一產品 source 的 native arm64 Debug／獨立 verify、全新 standalone Debug／內建 verify、七語各 1,821 keys／0 missing、source hashes／staged diff check 通過，見 [背景任務卡片收尾驗收](Settings-task-retirement-validation.md)。紅燈、proposal failed／task cancelled 的 fixture 修正及 late snapshot 失敗均保留；未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。

@@ -169,6 +169,7 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
     let enabled: Bool
     let probe: RoutineSettingsProbe
     let gate: RoutineDirectGate?
+    var delegatedRecipientID: UUID? = nil
     func models() async throws -> [AIModel] { [.init(id: "fixture")] }
     func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
         AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
@@ -176,13 +177,30 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
     func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
+                let isPeer = request.messages.first?.text.contains("PEER_PERSONA") == true
+                if let delegatedRecipientID, !isPeer {
+                    do {
+                        if request.messages.last?.text.hasPrefix("Incoming peer message") != true {
+                            let result = try await executeTool(.init(id: "routine-settings-delegation", name: "SendToAgent",
+                                argumentsJSON: JSONEncoder().encode(["recipientID": delegatedRecipientID.uuidString,
+                                    "message": "Change your own notifications: DELEGATED_ROUTINE_SETTINGS_TASK"])))
+                            #expect(!result.isError)
+                        }
+                        continuation.yield(.completed(.stop)); continuation.finish()
+                    } catch { continuation.finish(throwing: error) }
+                    return
+                }
                 await probe.record(request)
                 // Deliberately call the real executor even if the provider's
                 // wait was cancelled. Host admission must reject late tools.
                 do { try await gate?.wait() } catch {}
                 do {
                     #expect(request.tools.contains { $0.name == "update_state" })
-                    #expect(request.messages.contains { $0.role == .system && $0.text.contains("host-bound background routine wake") })
+                    if delegatedRecipientID == nil {
+                        #expect(request.messages.contains { $0.role == .system && $0.text.contains("host-bound background routine wake") })
+                    } else {
+                        #expect(request.messages.contains { $0.text.contains("DELEGATED_ROUTINE_SETTINGS_TASK") })
+                    }
                     let result = try await executeTool(.init(id: "routine-notification", name: "update_state",
                         argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(enabled)}".utf8)))
                     await probe.recordResult(!result.isError)
@@ -728,6 +746,19 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
             timing: (scenario.stage, scenario.enabled))
     }
 
+    @Test(arguments: [false, true], ["peer", "group"].flatMap { route in
+        ["stop", "rename"].flatMap { mutation in
+            ["before-tool", "approval", "quota"].flatMap { stage in
+                [false, true].map { (route, mutation, stage, $0) }
+            }
+        }
+    })
+    func delegatedRoutineNotificationSettingsKeepParentLifetime(manual: Bool,
+        scenario: (route: String, mutation: String, stage: String, enabled: Bool)) async throws {
+        try await exerciseRoutineNotificationSettings(manual: manual, mutation: scenario.mutation,
+            timing: (scenario.stage, scenario.enabled), delegation: scenario.route)
+    }
+
     private func editRoutinePrompt(_ model: AppModel, automationID: UUID, prompt: String) async throws {
         let current = try #require(model.automations.first { $0.id == automationID })
         let session = try #require(model.beginAutomationEdit(current))
@@ -737,7 +768,7 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
     }
 
     private func exerciseRoutineNotificationSettings(manual: Bool, mutation: String,
-                                                      timing: (stage: String, enabled: Bool)) async throws {
+                                                      timing: (stage: String, enabled: Bool), delegation: String? = nil) async throws {
         let (stage, enabled) = timing
         let revoked = !["rename", "unrelated-routine"].contains(mutation)
         let changesDefinition = mutation == "enabled-aba" || mutation == "definition-aba"
@@ -745,12 +776,23 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
         let barrier = AgentSettingsReservationBarrier(root: root)
         let gate = RoutineDirectGate()
         defer { barrier.open(); Task { await gate.release() }; try? FileManager.default.removeItem(at: root) }
-        let (_, model, automation, id, _) = try await fixture(addressedHistory: true, root: root,
+        let (_, model, automation, id, _) = try await fixture(peer: delegation != nil, addressedHistory: true, root: root,
             quotaFaultInjector: { try barrier.inject($0) })
-        var initial = try #require(model.agents.first { $0.id == automation.agentID })
+        let targetAgentID = try #require(delegation == nil ? automation.agentID : model.agents.first { $0.id != automation.agentID }?.id)
+        var initial = try #require(model.agents.first { $0.id == targetAgentID })
         initial.notifyOnAgentUpdates = !enabled
         #expect(await model.updateAgent(initial))
         try await approve(model, automation: automation, id: id)
+        let peerChatID: UUID?, delegatedRecipientID: UUID?, originalOwner: AgentProfile?
+        if let delegation {
+            peerChatID = try #require(await model.addConversation(agentID: targetAgentID))
+            if delegation == "group" {
+                #expect(await model.createGroup(name: "Routine delegated settings", summary: "", memberIDs: [automation.agentID, targetAgentID]))
+                delegatedRecipientID = try #require(model.groups.first { $0.name == "Routine delegated settings" }?.id)
+            } else { delegatedRecipientID = targetAgentID }
+            let service = try AgentService(storeURL: root.appending(path: "agents.json"))
+            originalOwner = await service.profile(id: automation.agentID)
+        } else { peerChatID = nil; delegatedRecipientID = nil; originalOwner = nil }
         let unrelatedRoutineID: UUID?
         if mutation == "unrelated-routine" {
             await model.createAutomation(agentID: automation.agentID, name: "Unrelated routine",
@@ -761,14 +803,15 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
         } else { unrelatedRoutineID = nil }
         let probe = RoutineSettingsProbe()
         await model.registry.register(RoutineSettingsProvider(enabled: enabled, probe: probe,
-            gate: stage == "before-tool" ? gate : nil))
+            gate: stage == "before-tool" ? gate : nil, delegatedRecipientID: delegatedRecipientID))
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
         let before = try #require(try await store.conversation(id: id))
-        let unrelated = try await store.load().filter { $0.id != id }
+        let unrelated = try await store.load().filter { $0.id != id && $0.id != peerChatID }
         let consent = model.automationDirectBindings
         var oldApproval: PendingApproval?
         var runIDs: [UUID] = []
         for fresh in [false, true] {
+            model.selection = id; model.route = .conversation(id)
             if fresh, changesDefinition {
                 let current = try #require(model.automations.first { $0.id == automation.id })
                 expectNoDifference(current.name, automation.name)
@@ -792,6 +835,14 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
                 else { await model.runAutomationScheduleTick(at: due) }
             }
             defer { work.cancel() }
+            var parentApproval: PendingApproval?
+            if delegation != nil {
+                try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "SendToAgent" } }
+                let current = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "SendToAgent" })
+                expectNoDifference(current.fence.runID, try currentRun(in: root, automationID: automation.id).id)
+                parentApproval = current
+                model.handleTranscriptCardIntent(.approveReview(reviewID: current.id))
+            }
             var approval: PendingApproval?
             if !fresh && stage == "before-tool" {
                 try await eventually { await gate.started }
@@ -799,6 +850,10 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
             } else {
                 try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "update_state" } }
                 approval = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "update_state" })
+            }
+            if let parentApproval, let approval {
+                #expect(approval.fence.runID != parentApproval.fence.runID)
+                expectNoDifference(approval.action.context.conversationID, id)
             }
             if fresh {
                 let current = try #require(approval)
@@ -810,7 +865,7 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
                 oldApproval = approval
                 if stage == "quota" {
                     let current = try #require(approval)
-                    barrier.arm(agentID: automation.agentID)
+                    barrier.arm(agentID: targetAgentID)
                     model.handleTranscriptCardIntent(.approveReview(reviewID: current.id))
                     try await eventually { barrier.isWaiting }
                 }
@@ -885,6 +940,12 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
                 }
             }
             expectNoDifference(saved.agentBinding, before.agentBinding)
+            if let parentApproval {
+                let parentCard = try #require(saved.messages.flatMap(\.transcriptCards).first {
+                    if case .autoReview(let value) = $0.payload { return value.reviewID == parentApproval.id }; return false
+                })
+                expectNoDifference(parentCard.lifecycle, .approved)
+            }
             if !fresh, revoked {
                 let anchor = try #require(saved.messages.first { $0.id == run.id })
                 let timeline = try #require(anchor.transcriptCards.first { $0.id == run.id })
@@ -893,6 +954,11 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
                     // its host task. Both results must be durably terminal.
                     #expect([.failed, .cancelled].contains(anchor.deliveryStatus))
                     #expect([.failed, .cancelled].contains(timeline.lifecycle))
+                } else if delegation != nil {
+                    // Delegation already posted successfully. Preserve that
+                    // delivery result while cancelling the unfinished run.
+                    #expect([.succeeded, .cancelled].contains(anchor.deliveryStatus))
+                    expectNoDifference(timeline.lifecycle, .cancelled)
                 } else {
                     expectNoDifference(anchor.deliveryStatus, .cancelled)
                     expectNoDifference(timeline.lifecycle, .cancelled)
@@ -909,16 +975,36 @@ private struct RoutineSettingsProvider: InteractiveToolProvider {
             }
             #expect(!saved.messages.contains { $0.role == .user && $0.text.contains("DIRECT_ROUTINE_TASK") })
             let durable = try AgentService(storeURL: root.appending(path: "agents.json"))
-            let owner = try #require(await durable.profile(id: automation.agentID))
+            let owner = try #require(await durable.profile(id: targetAgentID))
             expectNoDifference(owner.notifyOnAgentUpdates, !fresh && revoked ? !enabled : enabled)
             expectNoDifference(owner.instructions, initial.instructions)
+            if let originalOwner {
+                let parent = await durable.profile(id: automation.agentID)
+                expectNoDifference(parent, originalOwner)
+            }
             let snapshot = await durable.currentSnapshot()
             expectNoDifference(snapshot.sidebarVisibility, [])
         }
         expectNoDifference(Set(runIDs).count, 2)
         let requests = await probe.requests
         expectNoDifference(requests.count, 2)
-        #expect(requests.allSatisfy { $0.conversationID == id && !$0.messages.contains { $0.text.contains("UNRELATED_PRIVATE_HISTORY") } })
+        if delegation == nil {
+            #expect(requests.allSatisfy { $0.conversationID == id && !$0.messages.contains { $0.text.contains("UNRELATED_PRIVATE_HISTORY") } })
+        } else {
+            #expect(requests.allSatisfy { !$0.messages.contains { $0.text.contains("REVIEWED_HISTORY") || $0.text.contains("UNRELATED_PRIVATE_HISTORY") || $0.text.contains("PRIVATE_SAVED_FACT") || $0.text.contains("PRIVATE_PEER_FACT") } })
+            if delegation == "group" { #expect(requests.allSatisfy { $0.conversationID == delegatedRecipientID }) }
+            #expect(model.runningGroups.isEmpty)
+            let task = "Change your own notifications: DELEGATED_ROUTINE_SETTINGS_TASK"
+            if delegation == "group", let groupID = delegatedRecipientID {
+                expectNoDifference(model.groupMessages[groupID, default: []].filter {
+                    $0.senderID == automation.agentID && $0.text == task
+                }.count, 2)
+            } else {
+                expectNoDifference(model.agentMessages.filter {
+                    $0.senderID == automation.agentID && $0.recipientID == targetAgentID && $0.text == task
+                }.count, 2)
+            }
+        }
         if changesDefinition {
             let replacement = try #require(model.automationDirectBindings.first { $0.automationID == automation.id })
             #expect(replacement.id != consent.first?.id)

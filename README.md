@@ -207,7 +207,9 @@ decision, while the final save still checks that the request remains valid.
 Reviewed routines in that direct chat and its delegated peer/group responses
 keep the same origin checks. Each settings proposal needs its own explicit approval.
 Stopping a reviewed background routine or editing its definition retires that
-native run's unfinished review and activity cards. Restoring an edited definition
+native run's unfinished review and activity cards. Stopping the routine also retires
+unclicked notification approvals from its delegated peer/group responses.
+Restoring an edited definition
 requires reviewing its background-session consent again; saved replies and
 completed approvals remain in history.
 

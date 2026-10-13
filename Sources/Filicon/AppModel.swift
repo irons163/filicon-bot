@@ -309,6 +309,7 @@ final class AppModel: ObservableObject {
         let context: ToolContext
         let generation: UInt64
         let originLease: AgentWorkflowExecutionScope.Lease?
+        let backgroundExecution: BackgroundDirectExecution?
         let bindingLease: ConversationBindingLease?
         let change: AgentSettingsChange
         let snapshotRevision: UInt64
@@ -317,9 +318,10 @@ final class AppModel: ObservableObject {
         var revoked = false
 
         init(context: ToolContext, generation: UInt64, originLease: AgentWorkflowExecutionScope.Lease?,
-             bindingLease: ConversationBindingLease?,
+             backgroundExecution: BackgroundDirectExecution?, bindingLease: ConversationBindingLease?,
              change: AgentSettingsChange, snapshotRevision: UInt64) {
             self.context = context; self.generation = generation; self.originLease = originLease
+            self.backgroundExecution = backgroundExecution
             self.bindingLease = bindingLease
             self.change = change; self.snapshotRevision = snapshotRevision
         }
@@ -8910,6 +8912,7 @@ final class AppModel: ObservableObject {
               agentSettingsReviews[change.proposalID] == nil,
               isAgentMessagingScopeActive(context.conversationID) else { throw CancellationError() }
         let generation = autoReviewAccountGeneration
+        let backgroundExecution = backgroundDirectExecutions[context.conversationID]
         var sidebarTitle: String?
         var bindingLease: ConversationBindingLease?
         var settingsReview: AgentSettingsReview?
@@ -8950,7 +8953,8 @@ final class AppModel: ObservableObject {
             try bindingLease.withValidBinding {}
         }
         let review = AgentSettingsReview(context: context, generation: generation,
-            originLease: originLease, bindingLease: bindingLease, change: change, snapshotRevision: snapshot.revision)
+            originLease: originLease, backgroundExecution: backgroundExecution,
+            bindingLease: bindingLease, change: change, snapshotRevision: snapshot.revision)
         agentSettingsReviews[change.proposalID] = review
         settingsReview = review
         let fence = ApprovalFence(accountID: settings.accountScope ?? "local", agentID: context.conversationID.uuidString.lowercased(),
@@ -9058,6 +9062,10 @@ final class AppModel: ObservableObject {
               review.generation == autoReviewAccountGeneration,
               isAgentMessagingScopeActive(review.context.conversationID) else { throw CancellationError() }
         try review.originLease?.check()
+        if let execution = review.backgroundExecution {
+            guard backgroundDirectExecutions[review.context.conversationID] === execution else { throw CancellationError() }
+            try execution.lease.check()
+        }
         try review.bindingLease?.withValidBinding {}
     }
 
@@ -13622,7 +13630,8 @@ final class AppModel: ObservableObject {
             }
             let nativePending = await autoReviewBroker.pendingApprovals.contains(pending)
             guard nativePending, !settingsReview.revoked, settingsReview.pending == pending,
-                  settingsReview.generation == autoReviewAccountGeneration else {
+                  settingsReview.generation == autoReviewAccountGeneration,
+                  (try? checkAgentSettingsReview(settingsReview)) != nil else {
                 await autoReviewBroker.cancel(reviewID: pending.id, fence: pending.fence)
                 return
             }
@@ -13660,7 +13669,10 @@ final class AppModel: ObservableObject {
             await autoReviewBroker.cancel(reviewID: pending.id, fence: pending.fence)
             return
         }
-        if let execution = backgroundDirectExecutions[conversationID], pending.fence.runID == execution.runID {
+        // Delegated settings have their own tool run ID. Only the original
+        // authorized execution reference can attach them to parent cleanup.
+        if let execution = backgroundDirectExecutions[conversationID],
+           pending.fence.runID == execution.runID || settingsReview?.backgroundExecution === execution {
             execution.registeredReviewIDs.insert(pending.id)
             execution.boundWake?.registerReview(pending.id)
         }
