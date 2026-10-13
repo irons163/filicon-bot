@@ -193,6 +193,11 @@ not mute conversation alerts, hide approval cards, change unread counts/Dock bad
 stop work, hide agents or grant permissions. macOS notification permission is still
 required for delivery; enabling does not replay past alerts or remove existing ones.
 The notification preference belongs to the **local shared agent profile**.
+Changing its saved value cancels pending notification proposals, even if you
+restore the old value. Unchanged preference saves, sidebar visibility controls
+and other agents' settings preserve notification-only approvals. Groups can
+request notification changes without a unique bound direct chat; mailbox requests
+keep their existing conversation routing requirements.
 
 `hidden_from_sidebar` hides or restores the agent's unique bound direct chat in the
 current account. Missing or ambiguous bindings are rejected. It preserves history,

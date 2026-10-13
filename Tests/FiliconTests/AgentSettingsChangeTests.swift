@@ -183,7 +183,8 @@ struct AgentSettingsChangeTests {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         let session = f.session(authorize: { sender, change, _, context in
             expectNoDifference(sender, f.owner)
-            expectNoDifference(change, .init(agentID: f.owner.id, notifyOnUpdates: false, previousValue: true, previousRevision: nil))
+            expectNoDifference(change, .init(agentID: f.owner.id, notifyOnUpdates: false, previousValue: true,
+                previousRevision: nil, proposalID: change.proposalID))
             expectNoDifference(context.conversationID, f.context.conversationID)
             let before = await f.agents.profile(id: sender.id)
             expectNoDifference(before, f.owner)
@@ -311,6 +312,26 @@ struct AgentSettingsChangeTests {
         }
         let replay = try await tool.execute(call(), context: f.context)
         expectNoDifference(replay, result)
+    }
+
+    @Test func freshNoOpProposalCannotReuseAnEarlierReceipt() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let first = AgentSettingsChange(agentID: f.owner.id, notifyOnUpdates: true,
+            previousValue: true, previousRevision: nil)
+        let fresh = AgentSettingsChange(agentID: f.owner.id, notifyOnUpdates: true,
+            previousValue: true, previousRevision: nil)
+        #expect(first.proposalID != fresh.proposalID)
+        let lifetime = AgentSettingsChangeLifetime()
+        let saved = try await f.agents.applySettingsChange(first, lifetime: lifetime)
+        lifetime.close()
+        await #expect(throws: CancellationError.self) {
+            _ = try await f.agents.applySettingsChange(fresh, lifetime: lifetime)
+        }
+        expectNoDifference(lifetime.committedProfile(for: first), saved)
+        expectNoDifference(lifetime.committedProfile(for: fresh), nil)
+        let durable = try AgentService(storeURL: f.file)
+        let profile = await durable.profile(id: f.owner.id)
+        expectNoDifference(profile, f.owner)
     }
 
     @Test func migrationNoOpAndStaleEditorDoNotResetPreference() async throws {

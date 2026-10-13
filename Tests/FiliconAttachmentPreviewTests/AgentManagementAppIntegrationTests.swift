@@ -1022,7 +1022,7 @@ private actor ManagementWakeProbe {
     func committedSidebarApprovalSurvivesOwnSnapshot(quotaFailure: Bool, change: (hidden: Bool, notifications: Bool)) async throws {
         let (hidden, notifications) = change
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-sidebar-own-snapshot-\(UUID())")
-        let barrier = SidebarSettingsCommitBarrier(root: root)
+        let barrier = AgentSettingsCommitBarrier(root: root)
         defer { barrier.open(); try? FileManager.default.removeItem(at: root) }
         let (_, model, _, owner, peer) = try await fixture(root: root, quotaFaultInjector: { try barrier.inject($0) })
         await model.bootstrap()
@@ -1144,17 +1144,23 @@ private actor ManagementWakeProbe {
         expectNoDifference(model.agents.first { $0.id == peer.id }?.notifyOnAgentUpdates, true)
     }
 
-    @Test(arguments: [false, true])
-    func revokedSidebarApprovalCannotReappearAfterCardSave(hidden: Bool) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func revokedSettingsApprovalCannotReappearAfterCardSave(hidden: Bool, notificationOnly: Bool) async throws {
         let (root, model, _, owner, peer) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         await model.bootstrap()
+        if notificationOnly {
+            var profile = try #require(model.agents.first { $0.id == owner.id })
+            profile.notifyOnAgentUpdates = !hidden
+            #expect(await model.updateAgent(profile))
+        }
         let chatID = try #require(await model.addConversation(agentID: owner.id))
-        if !hidden { #expect(await model.saveBoundConversationVisibility(id: chatID, hidden: true)) }
+        if !hidden && !notificationOnly { #expect(await model.saveBoundConversationVisibility(id: chatID, hidden: true)) }
         let originalVisibility = model.agentSidebarVisibility
         await model.registry.register(ManagingAgentProvider { _, execute in
+            let fields = notificationOnly ? "\"notify_on_updates\":\(hidden)" : "\"notify_on_updates\":false,\"hidden_from_sidebar\":\(hidden)"
             let result = try await execute(.init(id: "sidebar-card-save-race", name: "update_state",
-                argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":false,\"hidden_from_sidebar\":\(hidden)}".utf8)))
+                argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\(fields)}".utf8)))
             #expect(result.isError)
             return "PASS"
         })
@@ -1164,19 +1170,27 @@ private actor ManagementWakeProbe {
         let hold = try SidebarApprovalWriteHold(databaseURL: root.appending(path: "conversations.sqlite3"))
         defer { hold.close() }
         let subscription = model.$pendingAutoReviewApprovals.sink { requests in
-            guard requests.contains(where: { $0.action.context.metadata["agentSidebarConversationID"] == chatID.uuidString }) else { return }
+            guard requests.contains(where: { $0.action.context.conversationID == chatID && $0.action.context.metadata["agentStateTarget"] == "settings" }) else { return }
             do { try hold.hold() } catch { Issue.record(error) }
         }
         defer { subscription.cancel() }
-        model.draft = "Change your sidebar visibility"
+        model.draft = "Change your settings"
         model.send()
         let approval = try await pending(model, tool: "update_state")
         try #require(hold.isHolding)
         #expect(try !hold.containsReview(approval.id))
         let index = try #require(model.conversations.firstIndex { $0.id == chatID })
-        let binding = model.conversations[index].agentBinding
-        model.conversations[index].agentBinding = nil
-        model.conversations[index].agentBinding = binding
+        if notificationOnly {
+            for enabled in [hidden, !hidden] {
+                var profile = try #require(model.agents.first { $0.id == owner.id })
+                profile.notifyOnAgentUpdates = enabled
+                #expect(await model.updateAgent(profile))
+            }
+        } else {
+            let binding = model.conversations[index].agentBinding
+            model.conversations[index].agentBinding = nil
+            model.conversations[index].agentBinding = binding
+        }
         #expect(!model.pendingAutoReviewApprovals.contains(approval))
         let card = try #require(model.conversations[index].messages.flatMap(\.transcriptCards).first {
             if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
@@ -1198,9 +1212,14 @@ private actor ManagementWakeProbe {
             if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
         })
         expectNoDifference(persistedCard.lifecycle, .cancelled)
+        expectNoDifference(saved.messages.filter { $0.role == .user && $0.text == "Change your settings" }.count, 1)
         expectNoDifference(model.agentSidebarVisibility, originalVisibility)
-        expectNoDifference(model.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, true)
+        expectNoDifference(model.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, notificationOnly ? !hidden : true)
         expectNoDifference(model.agents.first { $0.id == peer.id }?.notifyOnAgentUpdates, true)
+        let service = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let durable = await service.currentSnapshot()
+        expectNoDifference(durable.sidebarVisibility, originalVisibility)
+        expectNoDifference(durable.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, notificationOnly ? !hidden : true)
     }
 
     @Test(arguments: ["direct", "mailbox"])
@@ -1273,6 +1292,305 @@ private actor ManagementWakeProbe {
         await model.sendGroupMessage(groupID: groupID, text: "Hide your chat")
         #expect(model.pendingAutoReviewApprovals.isEmpty)
         #expect(model.agentSidebarVisibility.isEmpty)
+    }
+
+    @Test(arguments: ["preference-aba", "same-value", "sidebar", "peer"],
+          [("group", false), ("group", true), ("direct", false), ("direct", true), ("mailbox", false), ("mailbox", true)])
+    func notificationApprovalTracksManualPreference(kind: String, destination: (route: String, enabled: Bool)) async throws {
+        let (route, enabled) = destination
+        let revokes = kind == "preference-aba"
+        let (root, model, groupID, owner, peer) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await model.bootstrap()
+        var initial = try #require(model.agents.first { $0.id == owner.id })
+        initial.notifyOnAgentUpdates = !enabled
+        #expect(await model.updateAgent(initial))
+        let chatID = try #require(await model.addConversation(agentID: owner.id))
+        let peerChatID = try #require(await model.addConversation(agentID: peer.id))
+        let initialRevision = try #require(model.agents.first { $0.id == owner.id }).notificationSettingsRevision
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            let fresh = request.messages.last?.text.contains("FRESH_NOTIFICATION_REQUEST") == true
+            let result = try await execute(.init(id: "notification-retirement", name: "update_state",
+                argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(enabled)}".utf8)))
+            expectNoDifference(result.isError, !fresh && revokes)
+            return "PASS"
+        })
+        var oldApproval: PendingApproval?
+        for fresh in [false, true] {
+            let text = fresh ? "FRESH_NOTIFICATION_REQUEST" : "ORIGINAL_NOTIFICATION_REQUEST"
+            let run: Task<Void, Never>?
+            if route == "group" { run = Task { await model.sendGroupMessage(groupID: groupID, text: text) } }
+            else if route == "direct" {
+                run = nil
+                model.selection = chatID; model.route = .conversation(chatID)
+                await model.refreshModels()
+                model.draft = text; model.send()
+            } else {
+                run = nil
+                #expect(await model.sendAgentMessage(senderID: peer.id, recipientID: owner.id, text: text))
+            }
+            defer { run?.cancel() }
+            let approval = try await pending(model, tool: "update_state")
+            expectNoDifference(approval.action.context.metadata["agentStateTarget"], "settings")
+            expectNoDifference(approval.action.context.metadata["agentSidebarConversationID"], nil)
+            if !fresh {
+                oldApproval = approval
+                switch kind {
+                case "preference-aba":
+                    for value in [enabled, !enabled] {
+                        var profile = try #require(model.agents.first { $0.id == owner.id })
+                        profile.notifyOnAgentUpdates = value
+                        #expect(await model.updateAgent(profile))
+                    }
+                    #expect(model.agents.first { $0.id == owner.id }?.notificationSettingsRevision != initialRevision)
+                case "same-value":
+                    var profile = try #require(model.agents.first { $0.id == owner.id })
+                    profile.unreadCount = 7
+                    #expect(await model.updateAgent(profile))
+                    expectNoDifference(model.agents.first { $0.id == owner.id }?.notificationSettingsRevision, initialRevision)
+                case "sidebar":
+                    #expect(await model.saveBoundConversationVisibility(id: chatID, hidden: true))
+                    expectNoDifference(model.agents.first { $0.id == owner.id }?.notificationSettingsRevision, initialRevision)
+                    // Hiding navigates away. Reopen the exact history before
+                    // clicking its native card; selection is part of routing.
+                    if route == "direct" { model.selection = chatID; model.route = .conversation(chatID) }
+                default:
+                    var profile = try #require(model.agents.first { $0.id == peer.id })
+                    profile.notifyOnAgentUpdates = false
+                    #expect(await model.updateAgent(profile))
+                    #expect(await model.saveBoundConversationVisibility(id: peerChatID, hidden: true))
+                }
+                if revokes {
+                    let deadline = ContinuousClock.now + .seconds(2)
+                    while model.pendingAutoReviewApprovals.contains(approval), ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                    #expect(!model.pendingAutoReviewApprovals.contains(approval))
+                    // Failing-baseline cleanup only, after recording the dead
+                    // pending request. A passing run must retire it itself.
+                    if model.pendingAutoReviewApprovals.contains(approval) {
+                        await model.resolveGroupApproval(approval, groupID: approval.action.context.conversationID, approve: false)
+                    }
+                } else { #expect(model.pendingAutoReviewApprovals.contains(approval)) }
+            } else {
+                #expect(approval.id != oldApproval?.id)
+                if let oldApproval {
+                    await model.resolveGroupApproval(oldApproval, groupID: oldApproval.action.context.conversationID, approve: true)
+                    if route == "direct" { model.handleTranscriptCardIntent(.approveReview(reviewID: oldApproval.id)) }
+                }
+                #expect(model.pendingAutoReviewApprovals.contains(approval))
+            }
+            if fresh || !revokes {
+                if route == "direct" { model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id)) }
+                else { await model.resolveGroupApproval(approval, groupID: approval.action.context.conversationID, approve: true) }
+            }
+            await run?.value
+            if route == "mailbox" { try await waitForMailbox(model) }
+            if route == "direct" {
+                for _ in 0..<1_000 {
+                    if !model.running.contains(chatID) { break }
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                #expect(!model.running.contains(chatID))
+                let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+                let saved = try #require(try await store.conversation(id: chatID))
+                let card = try #require(saved.messages.flatMap(\.transcriptCards).first {
+                    if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
+                })
+                expectNoDifference(card.lifecycle, !fresh && revokes ? .cancelled : .approved)
+            }
+            #expect(model.pendingAutoReviewApprovals.isEmpty)
+            expectNoDifference(model.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, !fresh && revokes ? !enabled : enabled)
+        }
+        let reopened = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await reopened.bootstrap()
+        expectNoDifference(reopened.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, enabled)
+        expectNoDifference(reopened.agents.first { $0.id == owner.id }?.instructions, owner.instructions)
+        expectNoDifference(reopened.agents.first { $0.id == peer.id }?.instructions, peer.instructions)
+        expectNoDifference(reopened.agents.first { $0.id == peer.id }?.notifyOnAgentUpdates, kind != "peer")
+        expectNoDifference(reopened.hiddenConversations.contains { $0.id == chatID }, kind == "sidebar")
+        expectNoDifference(reopened.hiddenConversations.contains { $0.id == peerChatID }, kind == "peer")
+        if route == "direct" {
+            let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+            let saved = try #require(try await store.conversation(id: chatID))
+            for text in ["ORIGINAL_NOTIFICATION_REQUEST", "FRESH_NOTIFICATION_REQUEST"] {
+                expectNoDifference(saved.messages.filter { $0.role == .user && $0.text == text }.count, 1)
+            }
+        }
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        let usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
+    }
+
+    @Test func notificationRevocationPreservesProfileApprovalInSameRun() async throws {
+        let (root, model, groupID, owner, peer) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await model.bootstrap()
+        let originalService = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let originalPeer = try #require(await originalService.profile(id: peer.id))
+        await model.registry.register(ManagingAgentProvider { _, execute in
+            @Sendable func notificationWasRejected(_ execute: @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) async -> Bool {
+                do {
+                    return try await execute(.init(id: "retire-notification-only", name: "update_state",
+                        argumentsJSON: Data(#"{"target":"settings","action":"set","notify_on_updates":false}"#.utf8))).isError
+                } catch { return true }
+            }
+            async let notifications = notificationWasRejected(execute)
+            async let profile = execute(.init(id: "keep-profile-review", name: "update_state",
+                argumentsJSON: Data(#"{"target":"profile","action":"set","name":"Approved profile name"}"#.utf8)))
+            let results = try await (notifications, profile)
+            #expect(results.0)
+            #expect(!results.1.isError)
+            return "PASS"
+        })
+        let run = Task { await model.sendGroupMessage(groupID: groupID, text: "Review notification and profile changes separately") }
+        defer { run.cancel() }
+        for _ in 0..<1_000 {
+            if model.pendingAutoReviewApprovals.count == 2 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let notification = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["agentStateTarget"] == "settings" })
+        let profile = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["agentStateTarget"] == nil })
+        expectNoDifference(notification.fence, profile.fence)
+        for value in [false, true] {
+            var changed = try #require(model.agents.first { $0.id == owner.id })
+            changed.notifyOnAgentUpdates = value
+            #expect(await model.updateAgent(changed))
+        }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while model.pendingAutoReviewApprovals.contains(notification), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!model.pendingAutoReviewApprovals.contains(notification))
+        #expect(model.pendingAutoReviewApprovals.contains(profile))
+        if model.pendingAutoReviewApprovals.contains(notification) {
+            await model.resolveGroupApproval(notification, groupID: groupID, approve: false)
+        }
+        await model.resolveGroupApproval(profile, groupID: groupID, approve: true)
+        await run.value
+        #expect(model.pendingAutoReviewApprovals.isEmpty && model.runningGroups.isEmpty)
+        let service = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let saved = try #require(await service.profile(id: owner.id))
+        expectNoDifference(saved.name, "Approved profile name")
+        expectNoDifference(saved.notifyOnAgentUpdates, true)
+        expectNoDifference(saved.instructions, owner.instructions)
+        let other = await service.profile(id: peer.id)
+        expectNoDifference(other, originalPeer)
+    }
+
+    @Test(arguments: ["group", "mailbox"], ["missing", "duplicate"])
+    func notificationApprovalRespectsOriginHistoryRouting(route: String, history: String) async throws {
+        let (root, model, groupID, owner, peer) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await model.bootstrap()
+        if history == "duplicate" {
+            let first = try #require(await model.addConversation(agentID: owner.id))
+            #expect(await model.addConversation(agentID: owner.id) != nil)
+            #expect(await model.saveBoundConversationVisibility(id: first, hidden: true))
+        }
+        expectNoDifference(model.conversations.filter { $0.agentBinding?.agentID == owner.id }.count, history == "duplicate" ? 2 : 0)
+        let visibility = model.agentSidebarVisibility
+        let admitted = route != "mailbox" || history != "duplicate"
+        let probe = ManagementWakeProbe()
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            await probe.record(request)
+            let result = try await execute(.init(id: "notification-without-unique-chat", name: "update_state",
+                argumentsJSON: Data(#"{"target":"settings","action":"set","notify_on_updates":false}"#.utf8)))
+            #expect(!result.isError)
+            return "PASS"
+        })
+        let run: Task<Void, Never>?
+        if route == "group" { run = Task { await model.sendGroupMessage(groupID: groupID, text: "Mute your own notifications") } }
+        else {
+            run = nil
+            #expect(await model.sendAgentMessage(senderID: peer.id, recipientID: owner.id, text: "Mute your own notifications"))
+        }
+        defer { run?.cancel() }
+        if admitted {
+            let approval = try await pending(model, tool: "update_state")
+            expectNoDifference(approval.action.context.metadata["agentSidebarConversationID"], nil)
+            await model.resolveGroupApproval(approval, groupID: approval.action.context.conversationID, approve: true)
+        }
+        await run?.value
+        if route == "mailbox" { try await waitForMailbox(model) }
+        #expect(model.pendingAutoReviewApprovals.isEmpty)
+        let requests = await probe.requests
+        expectNoDifference(requests.isEmpty, !admitted)
+        if !admitted {
+            let incoming = try #require(model.agentMessages.first {
+                $0.senderID == peer.id && $0.recipientID == owner.id && $0.text == "Mute your own notifications"
+            })
+            expectNoDifference(incoming.delivery?.state, .failed)
+        }
+        let service = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let saved = await service.currentSnapshot()
+        expectNoDifference(saved.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, !admitted)
+        expectNoDifference(saved.agents.first { $0.id == owner.id }?.instructions, owner.instructions)
+        expectNoDifference(saved.agents.first { $0.id == peer.id }?.notifyOnAgentUpdates, true)
+        expectNoDifference(saved.sidebarVisibility, visibility)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func committedNotificationApprovalSurvivesOwnSnapshot(quotaFailure: Bool, enabled: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-notification-own-snapshot-\(UUID())")
+        let barrier = AgentSettingsCommitBarrier(root: root)
+        defer { barrier.open(); try? FileManager.default.removeItem(at: root) }
+        let (_, model, _, owner, peer) = try await fixture(root: root, quotaFaultInjector: { try barrier.inject($0) })
+        await model.bootstrap()
+        var initial = try #require(model.agents.first { $0.id == owner.id })
+        initial.notifyOnAgentUpdates = !enabled
+        #expect(await model.updateAgent(initial))
+        let chatID = try #require(await model.addConversation(agentID: owner.id))
+        let visibility = model.agentSidebarVisibility
+        await model.registry.register(ManagingAgentProvider { _, execute in
+            let result = try await execute(.init(id: "notification-own-snapshot", name: "update_state",
+                argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(enabled)}".utf8)))
+            #expect(!result.isError)
+            return "PASS"
+        })
+        model.selection = chatID; model.route = .conversation(chatID)
+        await model.refreshModels()
+        model.draft = "COMMIT_OWN_NOTIFICATION_SNAPSHOT"; model.send()
+        let approval = try await pending(model, tool: "update_state")
+        barrier.arm(agentID: owner.id, enabled: enabled, fail: quotaFailure)
+        model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !barrier.isWaiting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(barrier.isWaiting)
+        #expect(model.running.contains(chatID))
+        let projectionDeadline = ContinuousClock.now + .seconds(2)
+        while model.agents.first(where: { $0.id == owner.id })?.notifyOnAgentUpdates != enabled,
+              ContinuousClock.now < projectionDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        expectNoDifference(model.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, enabled)
+        expectNoDifference(model.agentSidebarVisibility, visibility)
+        #expect(model.pendingAutoReviewApprovals.isEmpty)
+        barrier.open()
+        for _ in 0..<1_000 {
+            if !model.running.contains(chatID) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!model.running.contains(chatID))
+        expectNoDifference(barrier.timedOut, false)
+        expectNoDifference(barrier.injectedCount, 1)
+        if quotaFailure { #expect(model.errorMessage != nil) }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let saved = try #require(try await store.conversation(id: chatID))
+        let card = try #require(saved.messages.flatMap(\.transcriptCards).first {
+            if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
+        })
+        expectNoDifference(card.lifecycle, .approved)
+        expectNoDifference(saved.messages.filter { $0.role == .user && $0.text == "COMMIT_OWN_NOTIFICATION_SNAPSHOT" }.count, 1)
+        let reopened = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await reopened.bootstrap()
+        expectNoDifference(reopened.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, enabled)
+        expectNoDifference(reopened.agents.first { $0.id == owner.id }?.instructions, owner.instructions)
+        expectNoDifference(reopened.agents.first { $0.id == peer.id }?.notifyOnAgentUpdates, true)
+        expectNoDifference(reopened.agentSidebarVisibility, visibility)
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        let usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
     }
 
     @Test(arguments: ["approve", "deny", "stop", "account", "aba", "archive"], [false, true])

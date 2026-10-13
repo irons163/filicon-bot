@@ -32,6 +32,9 @@ public struct AgentSidebarVisibilityChange: Sendable, Equatable {
 
 /// Notification and optional host-bound visibility changes share one durable save.
 public struct AgentSettingsChange: Sendable, Equatable {
+    /// Host-created identity for this proposal, including same-value requests.
+    /// It is transient and is never supplied through model tool arguments.
+    public let proposalID: UUID
     public let agentID: UUID
     public let notifyOnUpdates: Bool
     public let previousValue: Bool
@@ -39,7 +42,8 @@ public struct AgentSettingsChange: Sendable, Equatable {
     public let visibility: AgentSidebarVisibilityChange?
 
     public init(agentID: UUID, notifyOnUpdates: Bool, previousValue: Bool, previousRevision: UUID?,
-                visibility: AgentSidebarVisibilityChange? = nil) {
+                visibility: AgentSidebarVisibilityChange? = nil, proposalID: UUID = UUID()) {
+        self.proposalID = proposalID
         self.agentID = agentID
         self.notifyOnUpdates = notifyOnUpdates
         self.previousValue = previousValue
