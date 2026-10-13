@@ -198,6 +198,12 @@ restore the old value. Unchanged preference saves, sidebar visibility controls
 and other agents' settings preserve notification-only approvals. Groups can
 request notification changes without a unique bound direct chat; mailbox requests
 keep their existing conversation routing requirements.
+Direct-chat requests retain their original chat ownership from Send through saving.
+Changing its account or agent binding cancels an unsaved settings request even if
+restored before the tool call or during the storage wait after approval.
+Renaming the chat or editing another chat preserves notification-only requests;
+a fresh turn can request a new approval. An approved card records the human
+decision, while the final save still checks that the request remains valid.
 
 `hidden_from_sidebar` hides or restores the agent's unique bound direct chat in the
 current account. Missing or ambiguous bindings are rejected. It preserves history,

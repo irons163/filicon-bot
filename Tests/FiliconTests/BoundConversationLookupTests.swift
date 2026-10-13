@@ -62,6 +62,58 @@ struct BoundConversationLookupTests {
         expectNoDifference(profile?.notifyOnAgentUpdates, !succeeds)
     }
 
+    @Test(arguments: [false, true])
+    func originalOriginLeaseFencesAtomicSettingsSave(bound: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-settings-origin-lease-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let agent = try await agents.create(name: "Designer", at: Date(timeIntervalSince1970: 100))
+        var chat = Conversation(title: "Original", updatedAt: Date(timeIntervalSince1970: 100))
+        chat.agentBinding = .init(accountID: "local", agentID: agent.id)
+        try await store.upsert(chat, replacingLoadedMessageIDs: [], historyComplete: true)
+        let binding = try await store.leaseUniqueBinding(accountID: "local", agentID: agent.id, conversationID: chat.id)
+        defer { binding.close() }
+        let scope = AgentWorkflowExecutionScope()
+        let original = try scope.capture()
+        scope.invalidate()
+        let fresh = try scope.capture()
+        #expect(!original.isActive && fresh.isActive)
+        let visibility = AgentSidebarVisibility(accountID: "local", agentID: agent.id, conversationID: chat.id, hidden: true)
+        let change = AgentSettingsChange(agentID: agent.id, notifyOnUpdates: false, previousValue: true,
+            previousRevision: nil, visibility: bound ? .init(proposed: visibility, previous: nil) : nil)
+        let lifetime = AgentSettingsChangeLifetime()
+        await #expect(throws: CancellationError.self) {
+            if bound {
+                _ = try await agents.applyBoundSettingsChange(change, lifetime: lifetime,
+                    bindingLease: binding, originLease: original)
+            } else {
+                _ = try await agents.applySettingsChange(change, lifetime: lifetime, originLease: original)
+            }
+        }
+        expectNoDifference(lifetime.committedProfile(for: change), nil)
+        let rejectedStore = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let rejected = await rejectedStore.currentSnapshot()
+        expectNoDifference(rejected.agents, [agent])
+        expectNoDifference(rejected.sidebarVisibility, [])
+        // A newly admitted turn can save; it cannot make the original lease valid.
+        let saved: AgentProfile
+        if bound {
+            saved = try await agents.applyBoundSettingsChange(change, lifetime: lifetime,
+                bindingLease: binding, originLease: fresh)
+        } else {
+            saved = try await agents.applySettingsChange(change, lifetime: lifetime, originLease: fresh)
+        }
+        expectNoDifference(lifetime.committedProfile(for: change), saved)
+        #expect(!original.isActive && fresh.isActive)
+        let reopened = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let snapshot = await reopened.currentSnapshot()
+        expectNoDifference(snapshot.agents.first { $0.id == agent.id }?.notifyOnAgentUpdates, false)
+        expectNoDifference(snapshot.sidebarVisibility, bound ? [visibility] : [])
+        let durableChat = try await store.conversation(id: chat.id)
+        expectNoDifference(durableChat, chat)
+    }
+
     @Test func resolvesAllPagesAndRejectsAmbiguousHiddenHistory() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-bound-lookup-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

@@ -1,5 +1,9 @@
 # 完成驗收入口（2026-09-27）
 
+## 原生對話設定請求的原始綁定（2026-10-13）
+
+接續 `d7869bf`，真正 native Send 重現原對話 account／agent binding ABA 讓舊 notification-only request 保存；工具呼叫前、核准等待與核准後 quota 等待皆受影響。現在 Send admission 捕捉原 origin lease，沿用至 review／最後同步保存，不重新取得；未點選失效核准自動取消，approved 保留人的同意紀錄，保存完成後的真實收據保留。新增兩 methods 及擴充兩 receipt methods，共新增 44 cases；解鎖後原產品紅燈 30 cases 中 12 個 ABA 共 48 issues、18 對照通過。最後 related v1 terminal exit 0，共 94 methods／六 suites 通過，fresh request、peer／rename／duplicate controls、atomic service guard 與保存後撤銷／quota 故障均核對。同一產品 source 的 native arm64 Debug／獨立 verify、全新 standalone Debug bundle／內建 verify、七語各 1,821 keys／0 missing、source hashes 與 diff check 通過，見 [原始對話綁定驗收](Settings-origin-approval-validation.md)。macOS 鎖定失敗另記為環境阻擋並保留 protection。本輪未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 單獨通知核准的自動收尾（2026-10-13）
 
 接續 `94126ae`，單獨通知偏好 ABA 仍留下舊 pending，且不同同值 proposal 可混用 no-op 保存收據。現在每次請求保留暫存 proposalID，共用 settings review 的 exact reference／broker 收尾；通知核准不取得 sidebar lease，含 visibility 的原 binding 規則保留。新四個 App methods、一個 core method及原 SQLite method 的兩個新 cases，共新增 36 cases；同 run profile 核准、fresh request、canonical 卡片、通知保存後 quota 故障與 mailbox 原 routing 拒絕均核對。最後 related v2 terminal exit 0，共 92 methods／六 suites 通過，真正紅燈及 fixture 路由／Date 精度修正保留。同一產品 source 的增量 native arm64 Debug build／獨立 verify、全新 standalone Debug bundle／內建 verify、七語各 1,821 keys／0 missing、source hashes 與 diff check 通過，精確紀錄見 [單獨通知核准收尾驗收](Notification-approval-retirement-validation.md)。本輪未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。

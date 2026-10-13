@@ -1,9 +1,9 @@
 import FiliconAppServices
 import Foundation
 
-/// Pause only the requested sidebar reservation, after the real quota writer
+/// Pause only the requested settings reservation, after the real quota writer
 /// has persisted it and before the real agent service's synchronous save.
-final class SidebarSettingsReservationBarrier: @unchecked Sendable {
+final class AgentSettingsReservationBarrier: @unchecked Sendable {
     private struct Ledger: Decodable {
         let reservations: [UUID: StorageQuotaReservation]
     }
@@ -17,6 +17,7 @@ final class SidebarSettingsReservationBarrier: @unchecked Sendable {
     var isWaiting: Bool { lock.withLock { entered } }
     var timedOut: Bool { lock.withLock { expired } }
     func arm(conversationID: UUID) { lock.withLock { key = "sidebar-local-\(conversationID)" } }
+    func arm(agentID: UUID) { lock.withLock { key = "agent-\(agentID)" } }
     func inject(_ point: StorageQuotaFaultPoint) throws {
         let shouldWait = try lock.withLock {
             guard point == .afterReservationPersist, let key else { return false }

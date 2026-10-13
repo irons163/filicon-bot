@@ -136,7 +136,8 @@ final class AppModel: ObservableObject {
                     || before?.hiddenAt != after?.hiddenAt { lifetime.close() }
             }
             closeAgentSettingsReviews { review in
-                review.bindingLease.map { !sidebarSettingsBindingMatchesLoadedChats($0) } ?? false
+                if review.originLease?.isActive == false { return true }
+                return review.bindingLease.map { !sidebarSettingsBindingMatchesLoadedChats($0) } ?? false
             }
             invalidateDelegatedChannelScopes()
             invalidateChannelInboundExecutions()
@@ -307,6 +308,7 @@ final class AppModel: ObservableObject {
     @MainActor private final class AgentSettingsReview {
         let context: ToolContext
         let generation: UInt64
+        let originLease: AgentWorkflowExecutionScope.Lease?
         let bindingLease: ConversationBindingLease?
         let change: AgentSettingsChange
         let snapshotRevision: UInt64
@@ -314,9 +316,11 @@ final class AppModel: ObservableObject {
         var pending: PendingApproval?
         var revoked = false
 
-        init(context: ToolContext, generation: UInt64, bindingLease: ConversationBindingLease?,
+        init(context: ToolContext, generation: UInt64, originLease: AgentWorkflowExecutionScope.Lease?,
+             bindingLease: ConversationBindingLease?,
              change: AgentSettingsChange, snapshotRevision: UInt64) {
-            self.context = context; self.generation = generation; self.bindingLease = bindingLease
+            self.context = context; self.generation = generation; self.originLease = originLease
+            self.bindingLease = bindingLease
             self.change = change; self.snapshotRevision = snapshotRevision
         }
     }
@@ -3421,6 +3425,9 @@ final class AppModel: ObservableObject {
         directReactionScopes[id]?.invalidate()
         directReactionScopes[id] = reactionScope
         let reactionContext = ToolContext(conversationID: id, runID: routine?.runID ?? assistantID)
+        // Keep this admission through tool dispatch and saving. Capturing when
+        // the model calls the tool would forget an origin edit-and-restore.
+        let settingsOriginLease = try? reactionScope.capture()
         // Reviewed background tasks use the same original bound destination as
         // foreground turns. Bound notices and unbound chats get no capability.
         let channelLifetime: ChannelPublicationLifetime? = agentBinding != nil
@@ -3450,6 +3457,7 @@ final class AppModel: ObservableObject {
                 directPublicationIDs.removeValue(forKey: assistantID)
             }
             do {
+                if agentBinding != nil, settingsOriginLease == nil { throw CancellationError() }
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                 if let routine { try await validateBackgroundDirectExecution(routine) }
                 if let cardContinuation { try await validateDirectChannelCardContinuation(cardContinuation) }
@@ -3683,7 +3691,7 @@ final class AppModel: ObservableObject {
                         conversations: agentConversations, accountID: accountScope,
                         management: makeAgentManagementSession(originID: id,
                             allowsSavedMemory: routine.map { $0.memoryAccess == .savedFacts } ?? true,
-                            savedMemoryAudience: routine.map { [$0.agentID] }),
+                            savedMemoryAudience: routine.map { [$0.agentID] }, originLease: settingsOriginLease),
                         directOriginBinding: agentBinding,
                         directRequestImages: { [weak self] in
                             guard let self else { throw CancellationError() }
@@ -6609,7 +6617,8 @@ final class AppModel: ObservableObject {
     }
 
     private func makeAgentManagementSession(originID: UUID, allowsSavedMemory: Bool = true,
-                                            savedMemoryAudience: Set<UUID>? = nil) -> AgentManagementSession? {
+                                            savedMemoryAudience: Set<UUID>? = nil,
+                                            originLease: AgentWorkflowExecutionScope.Lease? = nil) -> AgentManagementSession? {
         guard let agentService else { return nil }
         let generation = autoReviewAccountGeneration
         let remoteBackend = remoteComputerBackend
@@ -6662,7 +6671,8 @@ final class AppModel: ObservableObject {
                 try await self.commitAgentWorkflowDeletion(change, lifetime: lifetime, originID: originID, generation: generation)
             }, authorizeSettings: { [weak self] sender, change, call, context in
                 guard let self else { throw CancellationError() }
-                try await self.authorizeAgentSettingsChange(sender: sender, change: change, call: call, context: context)
+                try await self.authorizeAgentSettingsChange(sender: sender, change: change, call: call,
+                    context: context, originLease: originLease)
             }, commitSettings: { [weak self] change, lifetime in
                 guard let self else { throw CancellationError() }
                 return try await self.commitAgentSettingsChange(change, lifetime: lifetime, originID: originID, generation: generation)
@@ -8850,7 +8860,9 @@ final class AppModel: ObservableObject {
     }
 
     private func authorizeAgentSettingsChange(sender: AgentProfile, change: AgentSettingsChange,
-                                              call: NormalizedToolCall, context: ToolContext) async throws {
+                                              call: NormalizedToolCall, context: ToolContext,
+                                              originLease: AgentWorkflowExecutionScope.Lease?) async throws {
+        try originLease?.check()
         guard let agentService, change.agentID == sender.id,
               agentSettingsReviews[change.proposalID] == nil,
               isAgentMessagingScopeActive(context.conversationID) else { throw CancellationError() }
@@ -8895,7 +8907,7 @@ final class AppModel: ObservableObject {
             try bindingLease.withValidBinding {}
         }
         let review = AgentSettingsReview(context: context, generation: generation,
-            bindingLease: bindingLease, change: change, snapshotRevision: snapshot.revision)
+            originLease: originLease, bindingLease: bindingLease, change: change, snapshotRevision: snapshot.revision)
         agentSettingsReviews[change.proposalID] = review
         settingsReview = review
         let fence = ApprovalFence(accountID: settings.accountScope ?? "local", agentID: context.conversationID.uuidString.lowercased(),
@@ -8929,6 +8941,7 @@ final class AppModel: ObservableObject {
             if agentSettingsReviews[change.proposalID] === settingsReview { agentSettingsReviews[change.proposalID] = nil }
         }
         try checkAgentSettingsReview(settingsReview)
+        let originLease = settingsReview.originLease
         guard let agentService, isAgentMessagingScopeActive(originID), generation == autoReviewAccountGeneration,
               var proposed = await agentService.profile(id: change.agentID) else { throw CancellationError() }
         proposed.notifyOnAgentUpdates = change.notifyOnUpdates
@@ -8954,11 +8967,12 @@ final class AppModel: ObservableObject {
                     return try await self.quotaWrite(scope: "workflow",
                         key: "sidebar-\(visibility.accountID)-\(visibility.conversationID)", data: JSONEncoder().encode(visibility)) {
                         try await self.checkAgentSettingsReview(settingsReview)
-                        return try await agentService.applyBoundSettingsChange(change, lifetime: lifetime, bindingLease: lease)
+                        return try await agentService.applyBoundSettingsChange(change, lifetime: lifetime,
+                            bindingLease: lease, originLease: originLease)
                     }
                 }
                 try await self.checkAgentSettingsReview(settingsReview)
-                return try await agentService.applySettingsChange(change, lifetime: lifetime)
+                return try await agentService.applySettingsChange(change, lifetime: lifetime, originLease: originLease)
             }
         } catch {
             guard let saved = lifetime.committedProfile(for: change) else { throw error }
@@ -9000,6 +9014,7 @@ final class AppModel: ObservableObject {
         guard !review.revoked, agentSettingsReviews[review.change.proposalID] === review,
               review.generation == autoReviewAccountGeneration,
               isAgentMessagingScopeActive(review.context.conversationID) else { throw CancellationError() }
+        try review.originLease?.check()
         try review.bindingLease?.withValidBinding {}
     }
 

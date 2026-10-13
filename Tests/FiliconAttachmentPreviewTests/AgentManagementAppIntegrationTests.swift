@@ -63,6 +63,17 @@ private actor ManagementWakeProbe {
     func record(_ request: InferenceRequest) { requests.append(request) }
 }
 
+private actor ManagementSettingsCallGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var isWaiting = false
+    private(set) var failures: [Bool] = []
+    func hold() async {
+        await withCheckedContinuation { continuation = $0; isWaiting = true }
+    }
+    func open() { continuation?.resume(); continuation = nil }
+    func recordFailure(_ failed: Bool) { failures.append(failed) }
+}
+
 @Suite("Agent profile tools app integration", .timeLimit(.minutes(1)))
 @MainActor struct AgentManagementAppIntegrationTests {
     private func fixture(root: URL? = nil, runtime: LocalToolRuntime? = nil,
@@ -671,7 +682,7 @@ private actor ManagementWakeProbe {
     func sidebarSettingsRevokeUnsavedOwnerChanges(mode: String, timing: (stage: String, hidden: Bool)) async throws {
         let (stage, hidden) = timing
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-sidebar-unsaved-owner-\(UUID())")
-        let barrier = SidebarSettingsReservationBarrier(root: root)
+        let barrier = AgentSettingsReservationBarrier(root: root)
         defer { barrier.open(); try? FileManager.default.removeItem(at: root) }
         let (_, model, groupID, owner, peer) = try await fixture(root: root, quotaFaultInjector: { try barrier.inject($0) })
         await model.bootstrap()
@@ -1018,8 +1029,11 @@ private actor ManagementWakeProbe {
         expectNoDifference(usage.reservationCount, 0)
     }
 
-    @Test(arguments: [false, true], [(false, false), (false, true), (true, false), (true, true)])
-    func committedSidebarApprovalSurvivesOwnSnapshot(quotaFailure: Bool, change: (hidden: Bool, notifications: Bool)) async throws {
+    @Test(arguments: [(false, false), (false, true), (true, false), (true, true)],
+          [(false, false), (false, true), (true, false), (true, true)])
+    func committedSidebarApprovalSurvivesOwnSnapshot(commit: (quotaFailure: Bool, originMutation: Bool),
+                                                    change: (hidden: Bool, notifications: Bool)) async throws {
+        let (quotaFailure, originMutation) = commit
         let (hidden, notifications) = change
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-sidebar-own-snapshot-\(UUID())")
         let barrier = AgentSettingsCommitBarrier(root: root)
@@ -1058,6 +1072,12 @@ private actor ManagementWakeProbe {
         expectNoDifference(model.hiddenConversations.contains { $0.id == chatID }, hidden)
         expectNoDifference(model.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, !notifications)
         #expect(model.pendingAutoReviewApprovals.isEmpty)
+        if originMutation {
+            let index = try #require(model.conversations.firstIndex { $0.id == chatID })
+            let binding = model.conversations[index].agentBinding
+            model.conversations[index].agentBinding = .init(accountID: "other", agentID: owner.id)
+            model.conversations[index].agentBinding = binding
+        }
         barrier.open()
         for _ in 0..<1_000 {
             if !model.running.contains(chatID) { break }
@@ -1292,6 +1312,152 @@ private actor ManagementWakeProbe {
         await model.sendGroupMessage(groupID: groupID, text: "Hide your chat")
         #expect(model.pendingAutoReviewApprovals.isEmpty)
         #expect(model.agentSidebarVisibility.isEmpty)
+    }
+
+    @Test(arguments: ["account-aba", "agent-aba", "rename", "peer-aba", "duplicate-aba"],
+          [("before-tool", false), ("before-tool", true), ("approval", false), ("approval", true), ("quota", false), ("quota", true)])
+    func directNotificationSettingsKeepOriginalOrigin(mode: String, timing: (stage: String, enabled: Bool)) async throws {
+        let (stage, enabled) = timing
+        let revoked = mode == "account-aba" || mode == "agent-aba"
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-settings-origin-\(UUID())")
+        let barrier = AgentSettingsReservationBarrier(root: root)
+        let gate = ManagementSettingsCallGate()
+        defer { barrier.open(); Task { await gate.open() }; try? FileManager.default.removeItem(at: root) }
+        let (_, model, _, owner, peer) = try await fixture(root: root, quotaFaultInjector: { try barrier.inject($0) })
+        await model.bootstrap()
+        var initial = try #require(model.agents.first { $0.id == owner.id })
+        initial.notifyOnAgentUpdates = !enabled
+        #expect(await model.updateAgent(initial))
+        let chatID = try #require(await model.addConversation(agentID: owner.id))
+        let peerChatID = try #require(await model.addConversation(agentID: peer.id))
+        let service = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let originalPeer = await service.profile(id: peer.id)
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            let fresh = request.messages.last?.text.contains("FRESH_ORIGIN_SETTINGS_REQUEST") == true
+            if !fresh && stage == "before-tool" { await gate.hold() }
+            do {
+                let result = try await execute(.init(id: "notification-origin", name: "update_state",
+                    argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(enabled)}".utf8)))
+                await gate.recordFailure(result.isError)
+                return "PASS"
+            } catch {
+                await gate.recordFailure(true)
+                throw error
+            }
+        })
+        var oldApproval: PendingApproval?
+        for fresh in [false, true] {
+            model.selection = chatID; model.route = .conversation(chatID)
+            await model.refreshModels()
+            model.draft = fresh ? "FRESH_ORIGIN_SETTINGS_REQUEST" : "ORIGINAL_ORIGIN_SETTINGS_REQUEST"
+            model.send()
+            var approval: PendingApproval?
+            if !fresh && stage == "before-tool" {
+                let deadline = ContinuousClock.now + .seconds(5)
+                while await !gate.isWaiting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+                try #require(await gate.isWaiting)
+                #expect(model.pendingAutoReviewApprovals.isEmpty)
+            } else { approval = try await pending(model, tool: "update_state") }
+            if fresh {
+                let current = try #require(approval)
+                #expect(current.id != oldApproval?.id)
+                if let oldApproval { model.handleTranscriptCardIntent(.approveReview(reviewID: oldApproval.id)) }
+                #expect(model.pendingAutoReviewApprovals.contains(current))
+                model.handleTranscriptCardIntent(.approveReview(reviewID: current.id))
+            } else {
+                oldApproval = approval
+                if stage == "quota" {
+                    let current = try #require(approval)
+                    barrier.arm(agentID: owner.id)
+                    model.handleTranscriptCardIntent(.approveReview(reviewID: current.id))
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while !barrier.isWaiting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+                    try #require(barrier.isWaiting)
+                }
+                let index = try #require(model.conversations.firstIndex { $0.id == chatID })
+                let binding = model.conversations[index].agentBinding
+                switch mode {
+                case "account-aba", "agent-aba":
+                    model.conversations[index].agentBinding = .init(accountID: mode == "account-aba" ? "other" : "local",
+                        agentID: mode == "agent-aba" ? peer.id : owner.id)
+                    model.conversations[index].agentBinding = binding
+                case "peer-aba":
+                    let peerIndex = try #require(model.conversations.firstIndex { $0.id == peerChatID })
+                    let peerBinding = model.conversations[peerIndex].agentBinding
+                    model.conversations[peerIndex].agentBinding = .init(accountID: "other", agentID: peer.id)
+                    model.conversations[peerIndex].agentBinding = peerBinding
+                case "duplicate-aba":
+                    var duplicate = Conversation(title: "Temporary duplicate")
+                    duplicate.agentBinding = binding
+                    model.conversations.append(duplicate)
+                    model.conversations.removeAll { $0.id == duplicate.id }
+                default: model.renameConversation(id: chatID, title: "Rename during settings request")
+                }
+                await gate.open()
+                if stage == "before-tool" {
+                    if revoked {
+                        let deadline = ContinuousClock.now + .seconds(2)
+                        while model.running.contains(chatID), model.pendingAutoReviewApprovals.isEmpty, ContinuousClock.now < deadline {
+                            try await Task.sleep(for: .milliseconds(5))
+                        }
+                        #expect(model.pendingAutoReviewApprovals.isEmpty)
+                        approval = model.pendingAutoReviewApprovals.first
+                    } else { approval = try await pending(model, tool: "update_state") }
+                    oldApproval = approval
+                }
+                if stage == "approval", revoked, let approval {
+                    let deadline = ContinuousClock.now + .seconds(2)
+                    while model.pendingAutoReviewApprovals.contains(approval), ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                    #expect(!model.pendingAutoReviewApprovals.contains(approval))
+                }
+                // A failing baseline may still expose the stale request.
+                // Approve it after recording the failure to test the real save
+                // fence too, and release the waiter without a five-minute wait.
+                if stage != "quota", let approval, model.pendingAutoReviewApprovals.contains(approval) {
+                    model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+                }
+            }
+            barrier.open()
+            for _ in 0..<1_000 {
+                if !model.running.contains(chatID) { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(!model.running.contains(chatID) && model.pendingAutoReviewApprovals.isEmpty)
+            let failures = await gate.failures
+            expectNoDifference(failures, fresh ? [revoked, false] : [revoked])
+            expectNoDifference(barrier.timedOut, false)
+            let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+            let saved = try #require(try await store.conversation(id: chatID))
+            expectNoDifference(saved.agentBinding, .init(accountID: "local", agentID: owner.id))
+            if mode == "rename" { expectNoDifference(saved.title, "Rename during settings request") }
+            if let approval {
+                let card = try #require(saved.messages.flatMap(\.transcriptCards).first {
+                    if case .autoReview(let value) = $0.payload { return value.reviewID == approval.id }; return false
+                })
+                // Approved records the human decision; the commit can still
+                // be cancelled while awaiting quota. An unclicked stale card
+                // is cancelled instead.
+                expectNoDifference(card.lifecycle, !fresh && revoked && stage == "approval" ? .cancelled : .approved)
+            }
+            let durable = try AgentService(storeURL: root.appending(path: "agents.json"))
+            let ownerProfile = try #require(await durable.profile(id: owner.id))
+            expectNoDifference(ownerProfile.notifyOnAgentUpdates, !fresh && revoked ? !enabled : enabled)
+            expectNoDifference(ownerProfile.instructions, owner.instructions)
+            let other = await durable.profile(id: peer.id)
+            expectNoDifference(other, originalPeer)
+            let snapshot = await durable.currentSnapshot()
+            expectNoDifference(snapshot.sidebarVisibility, [])
+        }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let saved = try #require(try await store.conversation(id: chatID))
+        for text in ["ORIGINAL_ORIGIN_SETTINGS_REQUEST", "FRESH_ORIGIN_SETTINGS_REQUEST"] {
+            expectNoDifference(saved.messages.filter { $0.role == .user && $0.text == text }.count, 1)
+        }
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        let usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
     }
 
     @Test(arguments: ["preference-aba", "same-value", "sidebar", "peer"],
@@ -1530,8 +1696,10 @@ private actor ManagementWakeProbe {
         expectNoDifference(saved.sidebarVisibility, visibility)
     }
 
-    @Test(arguments: [false, true], [false, true])
-    func committedNotificationApprovalSurvivesOwnSnapshot(quotaFailure: Bool, enabled: Bool) async throws {
+    @Test(arguments: [(false, false), (false, true), (true, false), (true, true)], [false, true])
+    func committedNotificationApprovalSurvivesOwnSnapshot(commit: (quotaFailure: Bool, originMutation: Bool),
+                                                         enabled: Bool) async throws {
+        let (quotaFailure, originMutation) = commit
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-notification-own-snapshot-\(UUID())")
         let barrier = AgentSettingsCommitBarrier(root: root)
         defer { barrier.open(); try? FileManager.default.removeItem(at: root) }
@@ -1566,6 +1734,12 @@ private actor ManagementWakeProbe {
         expectNoDifference(model.agents.first { $0.id == owner.id }?.notifyOnAgentUpdates, enabled)
         expectNoDifference(model.agentSidebarVisibility, visibility)
         #expect(model.pendingAutoReviewApprovals.isEmpty)
+        if originMutation {
+            let index = try #require(model.conversations.firstIndex { $0.id == chatID })
+            let binding = model.conversations[index].agentBinding
+            model.conversations[index].agentBinding = .init(accountID: "other", agentID: owner.id)
+            model.conversations[index].agentBinding = binding
+        }
         barrier.open()
         for _ in 0..<1_000 {
             if !model.running.contains(chatID) { break }

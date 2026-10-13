@@ -12,7 +12,7 @@ struct DirectAgentConversationCreationTests {
     @Test(arguments: ["account-binding-aba", "agent-binding-aba", "legacy-hide-aba", "rename", "duplicate", "messages", "cancel", "delete"], [false, true])
     func manualSidebarVisibilityRevokesChangedOwnerBeforeSaving(mode: String, hidden: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-manual-sidebar-fence-\(UUID())")
-        let gate = SidebarSettingsReservationBarrier(root: root)
+        let gate = AgentSettingsReservationBarrier(root: root)
         defer { gate.open(); try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
             quotaFaultInjector: { try gate.inject($0) })

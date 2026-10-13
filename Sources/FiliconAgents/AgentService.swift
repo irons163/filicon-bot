@@ -838,14 +838,20 @@ public actor AgentService {
     }
 
     public func applySettingsChange(_ change: AgentSettingsChange, lifetime: AgentSettingsChangeLifetime,
-                                    at: Date = Date()) throws -> AgentProfile {
-        try saveSettingsChange(change, lifetime: lifetime, at: at, allowArchived: false)
+                                    at: Date = Date(), originLease: AgentWorkflowExecutionScope.Lease? = nil) throws -> AgentProfile {
+        if let originLease {
+            return try originLease.commit {
+                try saveSettingsChange(change, lifetime: lifetime, at: at, allowArchived: false)
+            }
+        }
+        return try saveSettingsChange(change, lifetime: lifetime, at: at, allowArchived: false)
     }
 
-    /// Lock order is binding lease, then settings lifetime, then synchronous disk
-    /// save. No repository call or suspension is permitted inside these locks.
+    /// Lock order is binding lease, origin scope, settings lifetime, then
+    /// synchronous disk save. No repository call or suspension is permitted.
     public func applyBoundSettingsChange(_ change: AgentSettingsChange, lifetime: AgentSettingsChangeLifetime,
-                                        bindingLease: ConversationBindingLease, at: Date = Date()) throws -> AgentProfile {
+                                        bindingLease: ConversationBindingLease, at: Date = Date(),
+                                        originLease: AgentWorkflowExecutionScope.Lease? = nil) throws -> AgentProfile {
         guard let visibility = change.visibility?.proposed,
               visibility.agentID == change.agentID,
               visibility.conversationID == bindingLease.conversationID,
@@ -853,7 +859,7 @@ public actor AgentService {
             throw AgentSettingsChangeError.invalid
         }
         return try bindingLease.withValidBinding {
-            try saveSettingsChange(change, lifetime: lifetime, at: at, allowArchived: false)
+            try applySettingsChange(change, lifetime: lifetime, at: at, originLease: originLease)
         }
     }
 
