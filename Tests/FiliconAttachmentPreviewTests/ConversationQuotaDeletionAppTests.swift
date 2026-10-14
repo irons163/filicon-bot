@@ -199,6 +199,205 @@ private final class DeletionRecoveryQuotaFault: @unchecked Sendable {
         try #require(sqlite3_exec(database, statement, nil, nil, nil) == SQLITE_OK)
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func pendingDeletionStaysExcludedAfterActualRootReload(hidden: Bool, retainPeer: Bool) async throws {
+        let f = try await recoveryFixture(bound: true, retainPeer: retainPeer)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        var original = f.original
+        if hidden {
+            original.hiddenAt = Date(timeIntervalSince1970: 1_000)
+            try await f.store.upsert(original, replacingLoadedMessageIDs: Set(original.messages.map(\.id)), historyComplete: true)
+            f.model.conversations[0] = original
+            await f.model.reconcileQuota()
+        }
+        f.model.selection = original.id
+        f.model.route = .conversation(original.id)
+        let databaseURL = f.root.appending(path: "conversations.sqlite3")
+        try sql("CREATE TRIGGER reject_reload_deletion BEFORE DELETE ON conversations WHEN OLD.id='\(original.id.uuidString)' BEGIN SELECT RAISE(ABORT,'isolated reload deletion failure'); END", databaseURL: databaseURL)
+        f.model.deleteConversation(id: original.id)
+        try #require(try await eventually { f.model.conversationDeletionFailures.count == 1 })
+        let selectedID = try #require(f.model.selection)
+        let failure = try #require(f.model.conversationDeletionFailures.first)
+        f.model.draft = "DRAFT_MUST_SURVIVE_DELETION_RELOAD"
+        f.model.errorMessage = nil
+        await f.model.reloadRootWorkspace()
+        try #require(try await eventually { f.model.rootConnection.phase == .connected })
+        #expect(!f.model.conversations.contains { $0.id == original.id }, "A root reload must not restore a retired chat from its still-durable SQL row")
+        #expect(!f.model.visibleConversations.contains { $0.id == original.id })
+        #expect(!f.model.hiddenConversations.contains { $0.id == original.id })
+        #expect(f.model.selection == selectedID)
+        #expect(f.model.selectedConversation?.id == selectedID, "The last-chat replacement must survive a metadata reload before it has been persisted")
+        #expect(f.model.draft == "DRAFT_MUST_SURVIVE_DELETION_RELOAD")
+        expectNoDifference(f.model.conversationDeletionFailures, [failure])
+        let stored = try await f.store.conversation(id: original.id)
+        expectNoDifference(stored, original)
+        let failedLedger = try StorageQuotaLedger.live(dataRoot: f.root)
+        #expect(await failedLedger.record(scope: "conversation", key: original.id.uuidString) != nil)
+
+        try sql("DROP TRIGGER reject_reload_deletion", databaseURL: databaseURL)
+        f.model.retryConversationDeletion(id: original.id)
+        #expect(try await eventually { f.model.conversationDeletionFailures.isEmpty })
+        #expect(try await f.store.conversation(id: original.id) == nil)
+        await f.model.reloadRootWorkspace()
+        #expect(f.model.selection == selectedID && f.model.selectedConversation?.id == selectedID)
+        #expect(f.model.draft == "DRAFT_MUST_SURVIVE_DELETION_RELOAD")
+        if retainPeer {
+            let peer = try await f.store.conversation(id: f.peer.id)
+            expectNoDifference(peer, f.peer)
+        } else {
+            f.model.renameConversation(id: selectedID, title: "Replacement saved after root reload")
+            #expect(try await eventually { try await f.store.conversation(id: selectedID)?.title == "Replacement saved after root reload" })
+            let ledger = try StorageQuotaLedger.live(dataRoot: f.root)
+            #expect(await ledger.record(scope: "conversation", key: selectedID.uuidString)?.generation == 1)
+            var saved = try #require(try await f.store.conversation(id: selectedID))
+            saved.title = saved.title.uppercased()
+            try await f.store.upsert(saved, replacingLoadedMessageIDs: [], historyComplete: true)
+            await f.model.reloadRootWorkspace()
+            #expect(f.model.selectedConversation?.title == saved.title,
+                "After native persistence the replacement must accept fresh canonical metadata")
+        }
+        let final = try StorageQuotaLedger.live(dataRoot: f.root), usage = await final.usage()
+        #expect(usage.reservationCount == 0)
+        #expect(!f.model.conversations.contains { $0.id == original.id })
+        #expect(f.model.errorMessage == nil)
+    }
+
+    @Test(arguments: ["route", "search"], [false, true])
+    func capturedConversationEntryCannotReopenPendingDeletion(entry: String, bound: Bool) async throws {
+        let f = try await recoveryFixture(bound: bound)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let databaseURL = f.root.appending(path: "conversations.sqlite3")
+        try sql("CREATE TRIGGER reject_entry_deletion BEFORE DELETE ON conversations WHEN OLD.id='\(f.original.id.uuidString)' BEGIN SELECT RAISE(ABORT,'isolated entry deletion failure'); END", databaseURL: databaseURL)
+        f.model.deleteConversation(id: f.original.id)
+        try #require(try await eventually { f.model.conversationDeletionFailures.count == 1 })
+        f.model.errorMessage = nil
+        f.model.selectRoute(.search)
+        let beforeSelection = f.model.selection, beforeHistory = f.model.navigationHistory.entries
+        if entry == "route" { f.model.selectRoute(.conversation(f.original.id)) }
+        else { f.model.openSearchResult(f.original) }
+        #expect(f.model.route == .search && f.model.selection == beforeSelection)
+        expectNoDifference(f.model.navigationHistory.entries, beforeHistory)
+        #expect(!f.model.conversations.contains { $0.id == f.original.id })
+        #expect(f.model.conversationDeletionFailures.map(\.id) == [f.original.id])
+        try sql("DROP TRIGGER reject_entry_deletion", databaseURL: databaseURL)
+        f.model.retryConversationDeletion(id: f.original.id)
+        #expect(try await eventually { f.model.conversationDeletionFailures.isEmpty })
+        let peer = try await f.store.conversation(id: f.peer.id)
+        expectNoDifference(peer, f.peer)
+        #expect(try await f.store.conversation(id: f.original.id) == nil)
+        #expect(!f.model.conversations.contains { $0.id == f.original.id })
+        #expect(f.model.errorMessage == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func pendingDeletionStaysExcludedWhenLoadingRemainingPages(bound: Bool) async throws {
+        let f = try await recoveryFixture(bound: bound)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let fillers = (0..<52).map { index in
+            Conversation(title: "Untouched paged history \(index)", messages: [
+                .init(role: .user, text: "Untouched paged input \(index)", createdAt: Date(timeIntervalSince1970: 2_000 + Double(index)))
+            ], updatedAt: Date(timeIntervalSince1970: 2_000 + Double(index)))
+        }
+        try await f.store.save([f.original, f.peer] + fillers, activityAt: Date(timeIntervalSince1970: 3_000))
+        await f.model.reconcileQuota()
+        let databaseURL = f.root.appending(path: "conversations.sqlite3")
+        try sql("CREATE TRIGGER reject_paged_deletion BEFORE DELETE ON conversations WHEN OLD.id='\(f.original.id.uuidString)' BEGIN SELECT RAISE(ABORT,'isolated paged deletion failure'); END", databaseURL: databaseURL)
+        f.model.deleteConversation(id: f.original.id)
+        try #require(try await eventually { f.model.conversationDeletionFailures.count == 1 })
+        f.model.errorMessage = nil
+        await f.model.reloadRootWorkspace()
+        try #require(try await eventually { f.model.rootConnection.phase == .connected })
+        #expect(f.model.conversations.count == 50 && f.model.hasMoreConversations)
+        await f.model.loadMoreConversations()
+        #expect(!f.model.hasMoreConversations)
+        #expect(!f.model.conversations.contains { $0.id == f.original.id })
+        #expect(f.model.conversations.count == 53)
+        #expect(Set(f.model.conversations.map(\.id)) == Set(fillers.map(\.id) + [f.peer.id]))
+        #expect(f.model.conversationDeletionFailures.map(\.id) == [f.original.id])
+        let before = try StorageQuotaLedger.live(dataRoot: f.root)
+        #expect(await before.record(scope: "conversation", key: f.original.id.uuidString) != nil)
+        try sql("DROP TRIGGER reject_paged_deletion", databaseURL: databaseURL)
+        f.model.retryConversationDeletion(id: f.original.id)
+        #expect(try await eventually { f.model.conversationDeletionFailures.isEmpty })
+        let stored = try await f.store.load()
+        expectNoDifference(stored.first { $0.id == f.peer.id }, f.peer)
+        for filler in fillers { expectNoDifference(stored.first { $0.id == filler.id }, filler) }
+        let final = try StorageQuotaLedger.live(dataRoot: f.root), usage = await final.usage()
+        #expect(await final.record(scope: "conversation", key: f.original.id.uuidString) == nil)
+        #expect(usage.reservationCount == 0 && f.model.errorMessage == nil)
+    }
+
+    @Test(arguments: ["conversations", "messages", "files"], [false, true])
+    func pendingDeletionIsRemovedFromCurrentAndRefreshedSearch(mode: String, bound: Bool) async throws {
+        let f = try await recoveryFixture(bound: bound)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        try #require(bitmap.bitmapData).initialize(repeating: 128, count: bitmap.bytesPerRow * 8)
+        let png = try #require(bitmap.representation(using: .png, properties: [:]))
+        let lifecycle = try AttachmentLifecycle.live(applicationSupportDirectory: f.root)
+        var original = f.original, peer = f.peer
+        original.title = "DELETIONSEARCH original"; peer.title = "DELETIONSEARCH peer"
+        original.messages[0].text = "DELETIONSEARCH original accepted input"
+        peer.messages[0].text = "DELETIONSEARCH peer accepted input"
+        let originalUpload = try await lifecycle.stage(data: png, filename: "deletionsearch-original.png", declaredMIMEType: "image/png")
+        let originalAttachment = try await lifecycle.commit(originalUpload, to: .init(conversationID: original.id, messageID: original.messages[0].id))
+        original.messages[0].attachments = [originalAttachment]
+        let peerUpload = try await lifecycle.stage(data: png, filename: "deletionsearch-peer.png", declaredMIMEType: "image/png")
+        let peerAttachment = try await lifecycle.commit(peerUpload, to: .init(conversationID: peer.id, messageID: peer.messages[0].id))
+        peer.messages[0].attachments = [peerAttachment]
+        try await f.store.save([original, peer], activityAt: Date(timeIntervalSince1970: 1_000))
+        f.model.conversations = [original, peer]
+        await f.model.reconcileQuota()
+        if mode == "conversations" { f.model.globalSearchTab = .conversations }
+        else if mode == "messages" { f.model.globalSearchTab = .messages }
+        else { f.model.globalSearchTab = .files }
+        f.model.searchQuery = "DELETIONSEARCH"
+        await f.model.performGlobalSearch()
+        func ids() -> Set<UUID> {
+            if mode == "conversations" { return Set(f.model.searchResults.map(\.id)) }
+            if mode == "messages" { return Set(f.model.globalMessageSearchResults.map(\.conversationID)) }
+            return Set(f.model.globalMediaSearchResults.map(\.conversationID))
+        }
+        #expect(ids() == [original.id, peer.id])
+        let capturedMessage = GlobalMessageSearchHit(conversationID: original.id, messageID: original.messages[0].id,
+            role: .user, timestamp: original.messages[0].createdAt, snippet: original.messages[0].text)
+        let capturedFile = GlobalMediaSearchHit(conversationID: original.id, messageID: original.messages[0].id,
+            attachmentID: originalAttachment.id, name: originalAttachment.filename, mimeType: originalAttachment.mimeType,
+            kind: originalAttachment.kind, timestamp: original.messages[0].createdAt)
+        let databaseURL = f.root.appending(path: "conversations.sqlite3")
+        try sql("CREATE TRIGGER reject_search_deletion BEFORE DELETE ON conversations WHEN OLD.id='\(original.id.uuidString)' BEGIN SELECT RAISE(ABORT,'isolated search deletion failure'); END", databaseURL: databaseURL)
+        f.model.deleteConversation(id: original.id)
+        try #require(try await eventually { f.model.conversationDeletionFailures.count == 1 })
+        #expect(ids() == [peer.id], "Delete must remove the retired ID from results already visible on screen")
+        f.model.errorMessage = nil
+        await f.model.performGlobalSearch()
+        #expect(ids() == [peer.id], "Fresh queries must not publish the still-durable retired SQL row")
+        f.model.selectRoute(.search)
+        await f.model.openGlobalMessageSearchHit(capturedMessage)
+        await f.model.openGlobalMediaSearchHit(capturedFile)
+        #expect(f.model.route == .search && f.model.requestedMessageJumpID == nil && f.model.attachmentPreview == nil)
+        #expect(!f.model.conversations.contains { $0.id == original.id })
+        #expect(f.model.errorMessage == nil)
+        try sql("DROP TRIGGER reject_search_deletion", databaseURL: databaseURL)
+        f.model.retryConversationDeletion(id: original.id)
+        #expect(try await eventually { f.model.conversationDeletionFailures.isEmpty })
+        let savedPeer = try await f.store.conversation(id: peer.id)
+        expectNoDifference(savedPeer, peer)
+        let reference = try AttachmentReferenceRepository(databaseURL: f.root.appending(path: "attachment-index.sqlite"))
+        #expect(try await reference.referenceCount(blobID: peerAttachment.id) == 1)
+        #expect(try await reference.blob(id: peerAttachment.id)?.state == .active)
+        let files = AttachmentStore(rootURL: f.root.appending(path: "attachments", directoryHint: .isDirectory))
+        #expect(try await files.data(for: peerAttachment) == png)
+        let peerHit = GlobalMessageSearchHit(conversationID: peer.id, messageID: peer.messages[0].id,
+            role: .user, timestamp: peer.messages[0].createdAt, snippet: peer.messages[0].text)
+        await f.model.openGlobalMessageSearchHit(peerHit)
+        #expect(f.model.route == .conversation(peer.id) && f.model.selection == peer.id)
+        #expect(f.model.requestedMessageJumpID == peer.messages[0].id)
+        expectNoDifference(f.model.selectedConversation?.messages, peer.messages)
+    }
+
     @Test(arguments: ["conversation", "attachments"], [false, true])
     func failedStorageDeletionKeepsItsRecoveryUntilRetry(stage: String, bound: Bool) async throws {
         let f = try await recoveryFixture(bound: bound)

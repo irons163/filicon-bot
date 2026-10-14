@@ -1,5 +1,28 @@
 # 完成驗收入口（2026-09-27）
 
+## 刪除中的聊天與 reload／分頁／搜尋（2026-10-14）
+
+接續 `917188f`，真正 AppModel 重現刪除失敗的 SQLite row 在 root reload／
+分頁及搜尋中再次出現、舊入口重新開啟它，以及最後聊天的未保存替代 metadata
+被 reload 丟掉。現在以目前已退休 UUID 過濾首批／root retry／分頁／navigation
+與三種搜尋結果及入口；保留最後聊天替代 UUID 到真正保存完成，再接受新
+canonical metadata。pending SQL row／charge 仍計入 quota，直到真正刪除成功。
+
+新增四 methods／16 cases：visible／hidden 與最後聊天、舊 route／search、
+54 筆實際分頁、三種搜尋與共享真實 PNG。基線八個 red cases 共 28 issues，
+測試不變的 initial green 通過；root 修正後另取 search red 六 cases／12 issues，
+原 search source 不變的四 methods 全通過。peer 完整 history／共享附件 bytes、
+正常 peer 開啟、替代保存後 canonical 更新與零 reservations 均核對。
+
+相關 69 methods／11 suites 通過；完整串行回歸 **2377 Swift Testing methods／
+271 suites，另 135 XCTest** terminal exit 0，兩個外部 live methods 未啟用。
+原生 Debug／雙架構 Release build／verify、獨立 ad-hoc Release package 均通過。
+七語各 1822 keys／零缺漏、765 sources／2333 full PNG／三份 bundle hashes
+與固定證據保留，見 [刪除與重新載入驗收](Conversation-deletion-reload-validation.md)。
+這批取代下節上述 reload／搜尋的缺口；跨重啟 queue、其餘生命週期、fallback、
+最低 macOS 14 runtime、外部帳號、公證及完整人工 UI／VoiceOver 等仍待，
+整體 partial／48 分類不變。
+
 ## 原生刪除的故障恢復入口（2026-10-14）
 
 接續 `2559a12`，真正 AppModel 重現刪除失敗後原 binding 遺失、quota 已刪除卻

@@ -1288,6 +1288,7 @@ final class AppModel: ObservableObject {
     private var conversationLoadFence = ConversationLoadFence()
     private var messageLoadGenerationByID: [UUID: Int] = [:]
     private var deletedConversationIDs: Set<UUID> = []
+    private var deletionReplacementIDs: Set<UUID> = []
     private struct ConversationDeletionIntent {
         let id: UUID
         let title: String
@@ -1555,8 +1556,17 @@ final class AppModel: ObservableObject {
     func isConversationHidden(_ conversation: Conversation) -> Bool {
         ConversationVisibilityOverride.isHidden(conversation, overrides: conversationVisibilityOverrides)
     }
-    var visibleConversations: [Conversation] { conversations.filter { !isConversationHidden($0) } }
-    var hiddenConversations: [Conversation] { conversations.filter { isConversationHidden($0) } }
+    var visibleConversations: [Conversation] { conversations.filter { !deletedConversationIDs.contains($0.id) && !isConversationHidden($0) } }
+    var hiddenConversations: [Conversation] { conversations.filter { !deletedConversationIDs.contains($0.id) && isConversationHidden($0) } }
+
+    private func replaceLoadedConversationPage(_ items: [Conversation]) {
+        // Preserve the last-chat replacement until its native save succeeds.
+        // A metadata refresh must neither discard this local draft nor restore
+        // a retired conversation whose SQL deletion is still being retried.
+        let replacements = conversations.filter { deletionReplacementIDs.contains($0.id) && !deletedConversationIDs.contains($0.id) }
+        let replacementIDs = Set(replacements.map(\.id))
+        conversations = replacements + items.filter { !deletedConversationIDs.contains($0.id) && !replacementIDs.contains($0.id) }
+    }
     var selectedConversationHasOlderMessages: Bool {
         selection.map { messageContinuations[$0] != nil } ?? false
     }
@@ -1617,7 +1627,7 @@ final class AppModel: ObservableObject {
         await refreshPersistenceRecoveryStatus()
         do {
             let page = try await store.conversationPage()
-            conversations = page.items
+            replaceLoadedConversationPage(page.items)
             conversationContinuation = page.continuation
             hasMoreConversations = page.continuation != nil
             await reloadConversationUnreadStates()
@@ -1816,6 +1826,7 @@ final class AppModel: ObservableObject {
     }
 
     func selectRoute(_ value: WorkspaceRoute?) {
+        if case .conversation(let id) = value, deletedConversationIDs.contains(id) { return }
         setRoute(value, recordingHistory: true)
         if value == .agents { Task { await markAgentsViewed() } }
         if value == .sharedRooms { Task { await refreshSharedRooms() } }
@@ -1857,8 +1868,9 @@ final class AppModel: ObservableObject {
 
     private func restoreWorkspaceNavigation() async {
         navigationHistory = await navigationStore.load()
-        let canonical = (try? await store.load()) ?? conversations
-        let validIDs = Set(canonical.map(\.id))
+        let canonical = ((try? await store.load()) ?? conversations).filter { !deletedConversationIDs.contains($0.id) }
+        let replacements = conversations.filter { deletionReplacementIDs.contains($0.id) && !deletedConversationIDs.contains($0.id) }
+        let validIDs = Set(canonical.map(\.id)).union(replacements.map(\.id))
         navigationHistory.reconcile(validConversationIDs: validIDs)
         if case .conversation(let id) = navigationHistory.current,
            !conversations.contains(where: { $0.id == id }),
@@ -1878,6 +1890,7 @@ final class AppModel: ObservableObject {
     }
 
     private func selectHistoricalRoute(_ value: WorkspaceRoute) {
+        if case .conversation(let id) = value, deletedConversationIDs.contains(id) { return }
         setRoute(value, recordingHistory: false)
         if case .conversation(let id) = value, id != selection {
             persistCurrentDraftImmediately()
@@ -2036,6 +2049,7 @@ final class AppModel: ObservableObject {
         let original = conversations.first { $0.id == id }
         let deletion = ConversationDeletionIntent(id: id, title: original?.title ?? l10n("Conversation"), binding: original?.agentBinding)
         conversationDeletionIntents[id] = deletion
+        deletionReplacementIDs.remove(id)
         backgroundDirectExecutions[id]?.scope.invalidate()
         closeAgentSettingsReviews { $0.context.conversationID == id || $0.bindingLease?.conversationID == id }
         manualSidebarChanges[id]?.close()
@@ -2050,6 +2064,10 @@ final class AppModel: ObservableObject {
         Task { await invalidateMCPAuthorization(conversationID: id) }
         conversations.removeAll { $0.id == id }
         deletedConversationIDs.insert(id)
+        searchResults.removeAll { $0.id == id }
+        globalMessageSearchResults.removeAll { $0.conversationID == id }
+        globalMediaSearchResults.removeAll { $0.conversationID == id }
+        scheduleGlobalSearch()
         loadedMessageIDs.removeValue(forKey: id)
         messageContinuations.removeValue(forKey: id)
         completeMessageHistories.remove(id)
@@ -2065,7 +2083,10 @@ final class AppModel: ObservableObject {
         })
         navigationHistory.reconcile(validConversationIDs: remainingHistoryIDs)
         scheduleNavigationPersistence()
-        if conversations.isEmpty { addConversationUnchecked() }
+        if conversations.isEmpty {
+            addConversationUnchecked()
+            if let selection { deletionReplacementIDs.insert(selection) }
+        }
         let draftSelection = selection, draftGeneration = draftLoadGeneration
         let task = startConversationDeletion(deletion)
         Task {
@@ -2137,7 +2158,7 @@ final class AppModel: ObservableObject {
         do {
             let page = try await store.conversationPage(after: continuation)
             let existingIDs = Set(conversations.map(\.id))
-            conversations.append(contentsOf: page.items.filter { !existingIDs.contains($0.id) })
+            conversations.append(contentsOf: page.items.filter { !deletedConversationIDs.contains($0.id) && !existingIDs.contains($0.id) })
             conversationContinuation = page.continuation
             hasMoreConversations = page.continuation != nil
             await reloadConversationUnreadStates()
@@ -4987,6 +5008,7 @@ final class AppModel: ObservableObject {
         } else {
             try await operation()
         }
+        deletionReplacementIDs.remove(conversation.id)
         await reloadConversationUnreadState(id: conversation.id)
     }
 
@@ -5482,10 +5504,11 @@ final class AppModel: ObservableObject {
             case .conversations:
                 let results = try await store.search(query, includeHidden: false, visibility: conversationVisibilityOverrides)
                 guard generation == globalSearchGeneration, !Task.isCancelled else { return }
-                searchResults = results
-                globalSearchState = results.isEmpty ? .empty : .results
+                let visible = results.filter { !deletedConversationIDs.contains($0.id) }
+                searchResults = visible
+                globalSearchState = visible.isEmpty ? .empty : .results
             case .messages:
-                let liveInputs = conversations.flatMap { conversation in
+                let liveInputs = conversations.filter { !deletedConversationIDs.contains($0.id) }.flatMap { conversation in
                     conversation.messages.map { message in
                         LiveMessageSearchInput(
                             conversationID: conversation.id,
@@ -5504,13 +5527,15 @@ final class AppModel: ObservableObject {
                     visibility: conversationVisibilityOverrides
                 )
                 guard generation == globalSearchGeneration, !Task.isCancelled else { return }
-                globalMessageSearchResults = results
-                globalSearchState = results.isEmpty ? .empty : .results
+                let visible = results.filter { !deletedConversationIDs.contains($0.conversationID) }
+                globalMessageSearchResults = visible
+                globalSearchState = visible.isEmpty ? .empty : .results
             case .files:
                 let results = try await store.searchGlobalMedia(query, includeHidden: false, visibility: conversationVisibilityOverrides)
                 guard generation == globalSearchGeneration, !Task.isCancelled else { return }
-                globalMediaSearchResults = results
-                globalSearchState = results.isEmpty ? .empty : .results
+                let visible = results.filter { !deletedConversationIDs.contains($0.conversationID) }
+                globalMediaSearchResults = visible
+                globalSearchState = visible.isEmpty ? .empty : .results
             }
         } catch {
             guard generation == globalSearchGeneration, !Task.isCancelled else { return }
@@ -5528,6 +5553,7 @@ final class AppModel: ObservableObject {
     }
 
     func openSearchResult(_ result: Conversation) {
+        guard !deletedConversationIDs.contains(result.id) else { return }
         if !conversations.contains(where: { $0.id == result.id }) {
             var metadata = result
             metadata.messages = []
@@ -5537,10 +5563,11 @@ final class AppModel: ObservableObject {
     }
 
     func openGlobalMessageSearchHit(_ hit: GlobalMessageSearchHit) async {
+        guard !deletedConversationIDs.contains(hit.conversationID) else { return }
         do {
             try await prepareGlobalSearchDestination(conversationID: hit.conversationID)
             requestedMessageJumpID = hit.messageID
-        } catch {
+        } catch is CancellationError {} catch {
             errorMessage = error.localizedDescription
         }
     }
@@ -5550,6 +5577,7 @@ final class AppModel: ObservableObject {
     }
 
     func openGlobalMediaSearchHit(_ hit: GlobalMediaSearchHit) async {
+        guard !deletedConversationIDs.contains(hit.conversationID) else { return }
         do {
             try await prepareGlobalSearchDestination(conversationID: hit.conversationID)
             guard let metadata = selectedConversation?.messages
@@ -5559,14 +5587,16 @@ final class AppModel: ObservableObject {
             }
             requestedMessageJumpID = hit.messageID
             openAttachment(metadata)
-        } catch {
+        } catch is CancellationError {} catch {
             errorMessage = error.localizedDescription
         }
     }
 
     private func prepareGlobalSearchDestination(conversationID: UUID) async throws {
+        guard !deletedConversationIDs.contains(conversationID) else { throw CancellationError() }
         if !conversations.contains(where: { $0.id == conversationID }),
            var conversation = try await store.conversation(id: conversationID) {
+            guard !deletedConversationIDs.contains(conversationID) else { throw CancellationError() }
             conversation.messages = []
             conversations.append(conversation)
         }
@@ -5576,6 +5606,7 @@ final class AppModel: ObservableObject {
         selectRoute(.conversation(conversationID))
         await loadLatestMessages(for: conversationID)
         try await loadAllMessages(for: conversationID)
+        guard !deletedConversationIDs.contains(conversationID) else { throw CancellationError() }
     }
 
     func publishNotificationError(
@@ -5848,7 +5879,7 @@ final class AppModel: ObservableObject {
             let page = try await store.conversationPage()
             guard ticket.rootGeneration == rootResilience.generation,
                   ticket.accountGeneration == rootResilience.accountGeneration else { return }
-            conversations = page.items
+            replaceLoadedConversationPage(page.items)
             conversationContinuation = page.continuation
             hasMoreConversations = page.continuation != nil
             persistenceRecoveryReport = try await store.recoveryReport()
