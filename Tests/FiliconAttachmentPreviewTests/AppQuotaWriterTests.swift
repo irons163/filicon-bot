@@ -28,6 +28,33 @@ private actor QuotaWriteProbe {
     func record(_ value: String) { operations.append(value) }
 }
 
+private actor QueuedQuotaWriteProbe {
+    var started: Set<Int> = []
+    var operations: [Int] = []
+    func start(_ index: Int) { started.insert(index) }
+    func execute(_ index: Int) { operations.append(index) }
+}
+
+private enum InjectedQuotaWriteFailure: Error, Equatable { case operation, persisted }
+
+private final class SingleQuotaWriteFault: @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed: StorageQuotaFaultPoint?
+    private var fired = 0
+    private var observed: StorageQuotaFaultPoint?
+    var count: Int { lock.withLock { fired } }
+    var point: StorageQuotaFaultPoint? { lock.withLock { observed } }
+    func arm(_ point: StorageQuotaFaultPoint) { lock.withLock { armed = point } }
+    func inject(_ point: StorageQuotaFaultPoint) throws {
+        let fire = lock.withLock {
+            guard armed == point else { return false }
+            armed = nil; fired += 1; observed = point
+            return true
+        }
+        if fire { throw InjectedQuotaWriteFailure.persisted }
+    }
+}
+
 @Suite("App quota write sequencing", .serialized, .timeLimit(.minutes(1)))
 struct AppQuotaWriterTests {
     private struct BoundFixture {
@@ -43,9 +70,9 @@ struct AppQuotaWriterTests {
         var key: String { original.id.uuidString }
     }
 
-    private func boundFixture() async throws -> BoundFixture {
+    private func boundFixture(quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in }) async throws -> BoundFixture {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-queued-binding-\(UUID())")
-        let ledger = try StorageQuotaLedger.live(dataRoot: root), writer = AppQuotaWriter(ledger: ledger)
+        let ledger = try StorageQuotaLedger.live(dataRoot: root, faultInjector: quotaFaultInjector), writer = AppQuotaWriter(ledger: ledger)
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
         let date = Date(timeIntervalSince1970: 1_000)
         let binding = DirectConversationAgentBinding(accountID: "original-account", agentID: UUID())
@@ -442,5 +469,182 @@ struct AppQuotaWriterTests {
             let replica = try await reopened.subscribeTranscript(conversationID: f.original.id)
             expectNoDifference(replica.snapshot.messages, expected.messages)
         }
+    }
+
+    @Test(arguments: [1, 2, 3], [false, true])
+    func severalQueuedWritesKeepOrderWhenAWaiterIsCancelled(cancelledIndex: Int, firstFails: Bool) async throws {
+        let f = try await boundFixture(), gate = QuotaWriteGate(), probe = QueuedQuotaWriteProbe()
+        defer { Task { await gate.open() }; try? FileManager.default.removeItem(at: f.root) }
+        let first = Task {
+            try await f.writer.perform(scope: "conversation", key: f.key, data: JSONEncoder().encode(f.original)) {
+                try await f.store.upsert(f.original, replacingLoadedMessageIDs: [], historyComplete: true)
+                await probe.execute(0); await gate.wait()
+                if firstFails { throw InjectedQuotaWriteFailure.operation }
+            }
+        }
+        defer { first.cancel() }
+        try await waitUntil { await gate.entered }
+        let account = AgentWorkflowExecutionScope(), lease = try account.capture()
+        let binding = try await f.store.leaseUniqueBinding(accountID: f.binding.accountID, agentID: f.binding.agentID,
+            conversationID: f.original.id)
+        defer { binding.close() }
+        let ri = try #require(f.original.messages.firstIndex { $0.id == f.runID })
+        let ci = try #require(f.original.messages.firstIndex { $0.transcriptCards.contains { $0.id == f.acceptedReview.id } })
+        var proposals: [Conversation] = []
+        var queued: [Task<Void, any Error>] = []
+        defer { for task in queued { task.cancel() } }
+        for index in 1...3 {
+            var value = f.original
+            value.messages[ri].text = "MULTI_QUEUE_VALUE_\(index)"
+            value.messages[ri].deliveryStatus = .succeeded
+            value.messages[ri].toolActivities[0].status = .succeeded
+            value.messages[ri].toolActivities[0].result = "Saved queue item \(index)"
+            value.messages[ci].transcriptCards = [f.acceptedReview]
+            value.updatedAt = Date(timeIntervalSince1970: Double(1_100 + index))
+            let proposed = value
+            proposals.append(proposed)
+            queued.append(Task {
+                await probe.start(index)
+                try await f.writer.perform(scope: "conversation", key: f.key, data: JSONEncoder().encode(proposed)) {
+                    await probe.execute(index)
+                    try await f.store.upsert(proposed, replacingLoadedMessageIDs: Set(f.original.messages.map(\.id)),
+                        historyComplete: true, expectedBinding: f.binding, bindingLease: binding, commit: { try lease.commit($0) })
+                }
+            })
+            try await waitUntil { await probe.started.contains(index) }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        queued[cancelledIndex - 1].cancel()
+        await #expect(throws: CancellationError.self) { try await queued[cancelledIndex - 1].value }
+        let waitingOperations = await probe.operations
+        expectNoDifference(waitingOperations, [0])
+        await gate.open()
+        if firstFails { await #expect(throws: InjectedQuotaWriteFailure.operation) { try await first.value } }
+        else { try await first.value }
+        let survivors = (1...3).filter { $0 != cancelledIndex }
+        for index in survivors { try await queued[index - 1].value }
+        let operations = await probe.operations
+        expectNoDifference(operations, [0] + survivors)
+        let expected = proposals[try #require(survivors.last) - 1]
+        let reopened = ConversationStore(fileURL: f.root.appending(path: "conversations.json"))
+        let saved = try await reopened.conversation(id: f.original.id), peer = try await reopened.conversation(id: f.peer.id)
+        let replica = try await reopened.subscribeTranscript(conversationID: f.original.id)
+        expectNoDifference(saved, expected); expectNoDifference(peer, f.peer)
+        expectNoDifference(replica.snapshot.messages, expected.messages)
+        let disk = try StorageQuotaLedger.live(dataRoot: f.root), record = await disk.record(scope: "conversation", key: f.key)
+        let generation: UInt64 = firstFails ? 2 : 3
+        expectNoDifference(record?.generation, generation)
+        expectNoDifference(record?.byteCount, Int64(try JSONEncoder().encode(expected).count))
+        let usage = await disk.usage(); expectNoDifference(usage.reservationCount, 0)
+        try await freshBoundSave(f, preserving: expected, account: account)
+        let freshRecord = await f.ledger.record(scope: "conversation", key: f.key)
+        expectNoDifference(freshRecord?.generation, generation + 1)
+    }
+
+    @Test(arguments: ["before-save", "after-save", "after-commit", "after-release"], [false, true])
+    func queuedSavePreservesDurableReceiptsAfterReportedFailure(stage: String, historyComplete: Bool) async throws {
+        let fault = SingleQuotaWriteFault()
+        let f = try await boundFixture(quotaFaultInjector: { try fault.inject($0) })
+        let predecessorGate = QuotaWriteGate(), failedGate = QuotaWriteGate(), nextGate = QuotaWriteGate()
+        let probe = QueuedQuotaWriteProbe()
+        defer {
+            Task { await predecessorGate.open(); await failedGate.open(); await nextGate.open() }
+            try? FileManager.default.removeItem(at: f.root)
+        }
+        let first = holdOriginalWrite(f, gate: predecessorGate)
+        defer { first.cancel() }
+        try await waitUntil { await predecessorGate.entered }
+        let account = AgentWorkflowExecutionScope(), lease = try account.capture()
+        let binding = try await f.store.leaseUniqueBinding(accountID: f.binding.accountID, agentID: f.binding.agentID,
+            conversationID: f.original.id)
+        defer { binding.close() }
+        let date = Date(timeIntervalSince1970: 1_100)
+        let failedRows: [ChatMessage] = [
+            .init(role: .assistant, text: "DURABLE_BEFORE_REPORTED_FAILURE", createdAt: date),
+            .init(role: .assistant, text: "", createdAt: date.addingTimeInterval(1), transcriptCards: [
+                .init(lifecycle: .approved, createdAt: date, updatedAt: date,
+                    payload: .autoReview(.init(reviewID: "boundary-completed-review", title: "Completed boundary decision")))
+            ])
+        ]
+        var fullFailed = f.original
+        fullFailed.messages += failedRows; fullFailed.updatedAt = date.addingTimeInterval(1)
+        let failedCanonical = fullFailed
+        var partialFailed = failedCanonical
+        if !historyComplete { partialFailed.messages = failedRows }
+        let failedRequest = partialFailed
+        let failed = Task {
+            await probe.start(1)
+            try await f.writer.perform(scope: "conversation", key: f.key, data: JSONEncoder().encode(failedCanonical)) {
+                await probe.execute(1); await failedGate.wait()
+                if ["before-save", "after-release"].contains(stage) { throw InjectedQuotaWriteFailure.operation }
+                try await f.store.upsert(failedRequest, replacingLoadedMessageIDs: Set(failedRequest.messages.map(\.id)),
+                    historyComplete: historyComplete, expectedBinding: f.binding, bindingLease: binding, commit: { try lease.commit($0) })
+                if stage == "after-save" { throw InjectedQuotaWriteFailure.operation }
+            }
+        }
+        defer { failed.cancel() }
+        try await waitUntil { await probe.started.contains(1) }
+        await predecessorGate.open(); try await first.value
+        try await waitUntil { await failedGate.entered }
+        let sqlSaved = ["after-save", "after-commit"].contains(stage)
+        let beforeNext = sqlSaved ? failedCanonical : f.original
+        let nextRows: [ChatMessage] = [
+            .init(role: .user, text: "New accepted input after reported failure", createdAt: Date(timeIntervalSince1970: 1_150)),
+            .init(role: .assistant, text: "NEXT_QUEUED_SAVE", createdAt: Date(timeIntervalSince1970: 1_151))
+        ]
+        var fullNext = beforeNext
+        fullNext.messages += nextRows; fullNext.updatedAt = Date(timeIntervalSince1970: 1_151)
+        let expected = fullNext
+        var partialNext = expected
+        if !historyComplete { partialNext.messages = nextRows }
+        let nextRequest = partialNext
+        let next = Task {
+            await probe.start(2)
+            try await f.writer.perform(scope: "conversation", key: f.key, data: JSONEncoder().encode(expected)) {
+                await probe.execute(2); await nextGate.wait()
+                try await f.store.upsert(nextRequest, replacingLoadedMessageIDs: Set(nextRequest.messages.map(\.id)),
+                    historyComplete: historyComplete, expectedBinding: f.binding, bindingLease: binding, commit: { try lease.commit($0) })
+            }
+        }
+        defer { next.cancel() }
+        try await waitUntil { await probe.started.contains(2) }
+        try await Task.sleep(for: .milliseconds(100))
+        let waitingOperations = await probe.operations
+        expectNoDifference(waitingOperations, [1])
+        if stage == "after-commit" { fault.arm(.afterCommitPersist) }
+        if stage == "after-release" { fault.arm(.afterReleasePersist) }
+        await failedGate.open()
+        let reported: InjectedQuotaWriteFailure = stage == "after-commit" ? .persisted : .operation
+        await #expect(throws: reported) { try await failed.value }
+        try await waitUntil { await nextGate.entered }
+        let actualBeforeNext = try await f.store.conversation(id: f.original.id)
+        let replicaBeforeNext = try await f.store.subscribeTranscript(conversationID: f.original.id)
+        expectNoDifference(actualBeforeNext, beforeNext)
+        expectNoDifference(replicaBeforeNext.snapshot.messages, beforeNext.messages)
+        expectNoDifference(fault.count, ["after-commit", "after-release"].contains(stage) ? 1 : 0)
+        if stage == "after-commit" { expectNoDifference(fault.point, .afterCommitPersist) }
+        if stage == "after-release" { expectNoDifference(fault.point, .afterReleasePersist) }
+        let diskDuring = try StorageQuotaLedger.live(dataRoot: f.root)
+        let recordDuring = await diskDuring.record(scope: "conversation", key: f.key), usageDuring = await diskDuring.usage()
+        expectNoDifference(recordDuring?.generation, stage == "after-commit" ? 2 : 1)
+        let charged = stage == "after-commit" ? failedCanonical : f.original
+        expectNoDifference(recordDuring?.byteCount, Int64(try JSONEncoder().encode(charged).count))
+        expectNoDifference(usageDuring.reservationCount, 1)
+        await nextGate.open(); try await next.value
+        let reopened = ConversationStore(fileURL: f.root.appending(path: "conversations.json"))
+        let saved = try await reopened.conversation(id: f.original.id), peer = try await reopened.conversation(id: f.peer.id)
+        let replica = try await reopened.subscribeTranscript(conversationID: f.original.id)
+        expectNoDifference(saved, expected); expectNoDifference(peer, f.peer)
+        expectNoDifference(replica.snapshot.messages, expected.messages)
+        let operations = await probe.operations; expectNoDifference(operations, [1, 2])
+        let diskAfter = try StorageQuotaLedger.live(dataRoot: f.root)
+        let recordAfter = await diskAfter.record(scope: "conversation", key: f.key), usageAfter = await diskAfter.usage()
+        let generation: UInt64 = stage == "after-commit" ? 3 : 2
+        expectNoDifference(recordAfter?.generation, generation)
+        expectNoDifference(recordAfter?.byteCount, Int64(try JSONEncoder().encode(expected).count))
+        expectNoDifference(usageAfter.reservationCount, 0)
+        try await freshBoundSave(f, preserving: expected, account: account)
+        let freshRecord = await f.ledger.record(scope: "conversation", key: f.key)
+        expectNoDifference(freshRecord?.generation, generation + 1)
     }
 }

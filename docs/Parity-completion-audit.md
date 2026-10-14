@@ -1,5 +1,11 @@
 # 完成驗收入口（2026-09-27）
 
+## 多份排隊保存與保存後故障（2026-10-14）
+
+接續 `0b6c210`，產品 Sources 零差異。新增 writer 兩 methods／14 cases：三份等待者的首／中／尾取消 × predecessor 成功／SQL 後失敗六 cases，完整／分頁 × 保存前／SQL 後／quota commit 後／release 後錯誤八 cases。被取消的等待者在 predecessor 仍暫停時退出，其餘 FIFO、各執行一次；已落盤 reply／approved review 不因晚到錯誤消失，release 故障保留原錯誤，重開 ledger 確認 commit 後 generation 已前進，後續與 fresh bound saves 使用正確下一代。canonical／replica、完整原 history／human inputs／completed result／review／peer、完整 payload byteCount 與零 reservations 均核對。
+
+首次完整 writer focused 九 methods／43 cases terminal exit 0，來源 hashes／staged diff check／固定證據均通過，見 [多份排隊與保存故障驗收](Quota-queue-failure-validation.md)。先提交這批測試／文件，再繼續當前版本的全專案串行回歸；沒有新 native／standalone build，未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 配額排隊後的原始保存檢查（2026-10-14）
 
 接續 `c2b8f67`，產品 Sources 零差異。新增 writer 三 methods／24 cases，真正 quota reservation 暫停於 SQL 完成後、quota commit 前，讓同筆保存自然排隊；完整／分頁快照下的原 turn／account／binding／hidden ABA 十 cases 拒絕舊寫入，四個 unchanged／unrelated-chat 對照及全部 20 份新 dispatch 可保存，舊 lease 不因恢復原值或新 lease 而復活。六個呼叫前已取消的模型保存，雖進入 writer 的既有 cleanup admission，仍在原 commit guard 拒絕。另四個取消清理 cases 核對較新 input／unrelated review／human reaction、原完整完成紀錄與 peer；只清理自己的 unfinished run／review，保留較新 succeeded／denied 結果，binding 已改變或聊天已刪除時不寫入或重建。canonical／replica／unread state 與零 reservations 均核對。
