@@ -1,5 +1,11 @@
 # 完成驗收入口（2026-09-27）
 
+## 配額排隊後的原始保存檢查（2026-10-14）
+
+接續 `c2b8f67`，產品 Sources 零差異。新增 writer 三 methods／24 cases，真正 quota reservation 暫停於 SQL 完成後、quota commit 前，讓同筆保存自然排隊；完整／分頁快照下的原 turn／account／binding／hidden ABA 十 cases 拒絕舊寫入，四個 unchanged／unrelated-chat 對照及全部 20 份新 dispatch 可保存，舊 lease 不因恢復原值或新 lease 而復活。六個呼叫前已取消的模型保存，雖進入 writer 的既有 cleanup admission，仍在原 commit guard 拒絕。另四個取消清理 cases 核對較新 input／unrelated review／human reaction、原完整完成紀錄與 peer；只清理自己的 unfinished run／review，保留較新 succeeded／denied 結果，binding 已改變或聊天已刪除時不寫入或重建。canonical／replica／unread state 與零 reservations 均核對。
+
+首次 focused 與最後明確 --no-parallel 相關回歸皆 terminal exit 0；最後 **92 methods／六 suites** 全數通過，包含完整 writer／代理管理／啟動恢復、core commit guards／binding persistence／storage quota。保存 371 份原生管理 UI PNG、最後 source hashes／staged diff check／固定證據清單，見 [排隊保存期限驗收](Quota-queue-lifetime-validation.md)。本批為儲存串接測試，完整 AppModel Send／帳號切換 UI 的新矩陣仍待；沒有新 native／standalone build 或全專案無 filter 驗收，未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 第二次接手收訊與配額寫入排序（2026-10-14）
 
 接續 `4a5b0b1`，新增兩個實際 App methods／64 cases，先經真正核准完成第一次設定，再由第二次 native Send 接手唯一 redrive，涵蓋既有／新建聊天、Stop／binding／hidden ABA／task cancellation／rename、工具前／等待核准／quota 等待、通知兩方向及四個真正 approved-card writer-lock cases。第一次完整輸入／成功 anchor／approved review、原 source／history 均保留；第二次與 fresh 核准獨立，沒有第三個 incoming run 或外送。首次 focused 128 cases 通過，但完整 incoming 抓到兩個 rename／quota cases 的第二次 assistant／tool activity 未完成，四個 issues 留證。獨立實際 quota writer 測試穩定重現同筆 reservationConflict，現在依 scope／key 排序預留到 commit／release，保留不同 records 並行、排隊取消與呼叫前已取消的 native terminal cleanup；唯一產品變更為 StartupCoordinator。新增 writer 四 methods／五 cases，前次成功／失敗接續、canonical／replica 完整保存、取消清理及零 reservations 均通過。
