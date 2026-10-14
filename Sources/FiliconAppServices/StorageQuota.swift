@@ -224,19 +224,27 @@ public actor StorageQuotaLedger {
 
     /// Replays startup against an authoritative scan of actual stores and
     /// expires abandoned reservations. Passing nil preserves committed rows.
+    /// Protected identities use scope + U+001F + key and retain their live
+    /// record (or its absence) instead of the captured inventory row.
     @discardableResult
-    public func reconcile(authoritativeRecords: [StorageQuotaRecord]? = nil, now: Date? = nil) throws -> StorageQuotaUsage {
+    public func reconcile(authoritativeRecords: [StorageQuotaRecord]? = nil, now: Date? = nil, preservingRecordIDs: Set<String> = []) throws -> StorageQuotaUsage {
         let instant = now ?? clock()
         var reconciledRecords = state.records
         if let authoritativeRecords {
             var replacement: [String: StorageQuotaRecord] = [:]
             for record in authoritativeRecords {
                 try validate(record)
+                guard !preservingRecordIDs.contains(record.recordID) else { continue }
                 if let prior = replacement[record.recordID] {
                     if prior.generation == record.generation, prior != record { throw StorageQuotaError.corruptLedger }
                     if prior.generation > record.generation { continue }
                 }
                 replacement[record.recordID] = record
+            }
+            // Resolve protected identities against the live ledger in this
+            // transaction. A caller-side read could race a commit or removal.
+            for id in preservingRecordIDs {
+                if let record = state.records[id] { replacement[id] = record }
             }
             guard Self.chargedBytes(Array(replacement.values)) <= configuration.totalBytes else {
                 throw StorageQuotaError.totalExceeded(limit: configuration.totalBytes, projected: Self.chargedBytes(Array(replacement.values)))
@@ -253,10 +261,16 @@ public actor StorageQuotaLedger {
         guard projected <= configuration.totalBytes else {
             throw StorageQuotaError.totalExceeded(limit: configuration.totalBytes, projected: projected)
         }
+        let previous = state
         state.records = reconciledRecords
         state.reservations = reconciledReservations
         trimCompleted()
-        try persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
         try injectFault(.afterReconcilePersist)
         return usage()
     }

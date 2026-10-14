@@ -650,6 +650,208 @@ struct AppQuotaWriterTests {
 }
 
 extension AppQuotaWriterTests {
+    private func conversationInventory(_ store: ConversationStore) async throws -> [StorageQuotaRecord] {
+        let conversations = try await store.load(), encoder = JSONEncoder()
+        return try conversations.map { conversation in
+            .init(scope: "conversation", key: conversation.id.uuidString,
+                byteCount: Int64(try encoder.encode(conversation).count), generation: 1)
+        }
+    }
+
+    @Test(arguments: ["save", "delete", "fail-before-delete", "fail-after-delete"])
+    func inventoryScanKeepsChangesThatFinishBeforeItReturns(mutation: String) async throws {
+        let f = try await boundFixture(), scanGate = QuotaWriteGate()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        for conversation in [f.original, f.peer] {
+            try await f.writer.perform(scope: "conversation", key: conversation.id.uuidString, data: JSONEncoder().encode(conversation)) {
+                try await f.store.upsert(conversation, replacingLoadedMessageIDs: [], historyComplete: true)
+            }
+        }
+        let originalCharge = try #require(await f.ledger.record(scope: "conversation", key: f.key))
+        let peerCharge = try #require(await f.ledger.record(scope: "conversation", key: f.peer.id.uuidString))
+        let scan = Task {
+            try await f.writer.reconcile {
+                let records = try await conversationInventory(f.store)
+                await scanGate.wait()
+                return records
+            }
+        }
+        defer { scan.cancel(); Task { await scanGate.open() } }
+        try await waitUntil { await scanGate.entered }
+        let complete = completedProposal(f, historyComplete: true)
+        if mutation == "save" {
+            try await f.writer.perform(scope: "conversation", key: f.key, data: JSONEncoder().encode(complete)) {
+                try await f.store.upsert(complete, replacingLoadedMessageIDs: Set(f.original.messages.map(\.id)), historyComplete: true)
+            }
+        } else if mutation == "delete" {
+            try await f.writer.retire(scope: "conversation", key: f.key) { try await f.store.delete(id: f.original.id) }
+        } else {
+            await #expect(throws: InjectedQuotaWriteFailure.operation) {
+                try await f.writer.retire(scope: "conversation", key: f.key) {
+                    if mutation == "fail-after-delete" { try await f.store.delete(id: f.original.id) }
+                    throw InjectedQuotaWriteFailure.operation
+                }
+            }
+        }
+        let completedCharge = await f.ledger.record(scope: "conversation", key: f.key)
+        await scanGate.open(); _ = try await scan.value
+        let disk = try StorageQuotaLedger.live(dataRoot: f.root)
+        let targetCharge = await disk.record(scope: "conversation", key: f.key), diskPeer = await disk.record(scope: "conversation", key: f.peer.id.uuidString)
+        expectNoDifference(targetCharge, completedCharge); expectNoDifference(diskPeer, peerCharge)
+        let usage = await disk.usage(), liveUsage = await f.ledger.usage()
+        expectNoDifference(usage, liveUsage)
+        #expect(usage.reservationCount == 0)
+        let saved = try await f.store.conversation(id: f.original.id), peer = try await f.store.conversation(id: f.peer.id)
+        expectNoDifference(peer, f.peer)
+        if mutation == "save" {
+            expectNoDifference(saved, complete)
+            let byteCount = Int64(try JSONEncoder().encode(complete).count)
+            #expect(targetCharge?.generation == 2 && targetCharge?.byteCount == byteCount)
+            try await f.writer.perform(scope: "conversation", key: f.key, data: JSONEncoder().encode(complete)) {
+                try await f.store.upsert(complete, replacingLoadedMessageIDs: Set(complete.messages.map(\.id)), historyComplete: true)
+            }
+            #expect(await f.ledger.record(scope: "conversation", key: f.key)?.generation == 3)
+        } else {
+            expectNoDifference(saved, mutation == "fail-before-delete" ? f.original : nil)
+            expectNoDifference(targetCharge, mutation == "delete" ? nil : originalCharge)
+            try await f.writer.retire(scope: "conversation", key: f.key) { try await f.store.delete(id: f.original.id) }
+            _ = try await f.writer.reconcile { try await conversationInventory(f.store) }
+            #expect(await f.ledger.record(scope: "conversation", key: f.key) == nil)
+        }
+        let replica = try await f.store.subscribeTranscript(conversationID: f.peer.id)
+        expectNoDifference(replica.snapshot.messages, f.peer.messages)
+    }
+
+    @Test(arguments: [false, true])
+    func scanStartedDuringActiveWriteKeepsItsFinishedRecord(firstFails: Bool) async throws {
+        let f = try await boundFixture(), writeGate = QuotaWriteGate(), scanGate = QuotaWriteGate()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        for conversation in [f.original, f.peer] {
+            try await f.writer.perform(scope: "conversation", key: conversation.id.uuidString, data: JSONEncoder().encode(conversation)) {
+                try await f.store.upsert(conversation, replacingLoadedMessageIDs: [], historyComplete: true)
+            }
+        }
+        let peerCharge = try #require(await f.ledger.record(scope: "conversation", key: f.peer.id.uuidString))
+        let complete = completedProposal(f, historyComplete: true)
+        let first = Task {
+            try await f.writer.perform(scope: "conversation", key: f.key, data: JSONEncoder().encode(complete)) {
+                try await f.store.upsert(complete, replacingLoadedMessageIDs: Set(f.original.messages.map(\.id)), historyComplete: true)
+                await writeGate.wait()
+                if firstFails { throw InjectedQuotaWriteFailure.operation }
+            }
+        }
+        defer { first.cancel(); Task { await writeGate.open() } }
+        try await waitUntil { await writeGate.entered }
+        let scan = Task {
+            try await f.writer.reconcile {
+                let records = try await conversationInventory(f.store)
+                await scanGate.wait()
+                return records
+            }
+        }
+        defer { scan.cancel(); Task { await scanGate.open() } }
+        try await waitUntil { await scanGate.entered }
+        await writeGate.open()
+        if firstFails { await #expect(throws: InjectedQuotaWriteFailure.operation) { try await first.value } }
+        else { try await first.value }
+        let finishedCharge = try #require(await f.ledger.record(scope: "conversation", key: f.key))
+        await scanGate.open(); _ = try await scan.value
+        let disk = try StorageQuotaLedger.live(dataRoot: f.root)
+        let finalCharge = await disk.record(scope: "conversation", key: f.key), finalPeer = await disk.record(scope: "conversation", key: f.peer.id.uuidString)
+        expectNoDifference(finalCharge, finishedCharge); expectNoDifference(finalPeer, peerCharge)
+        #expect(finalCharge?.generation == (firstFails ? 1 : 2))
+        #expect(await disk.usage().reservationCount == 0)
+        let saved = try await f.store.conversation(id: f.original.id), peer = try await f.store.conversation(id: f.peer.id)
+        expectNoDifference(saved, complete); expectNoDifference(peer, f.peer)
+        _ = try await f.writer.reconcile { try await conversationInventory(f.store) }
+        let refreshed = try #require(await f.ledger.record(scope: "conversation", key: f.key))
+        let byteCount = Int64(try JSONEncoder().encode(complete).count)
+        #expect(refreshed.generation == 1 && refreshed.byteCount == byteCount)
+        try await f.writer.perform(scope: "conversation", key: f.key, data: JSONEncoder().encode(complete)) {
+            try await f.store.upsert(complete, replacingLoadedMessageIDs: Set(complete.messages.map(\.id)), historyComplete: true)
+        }
+        #expect(await f.ledger.record(scope: "conversation", key: f.key)?.generation == 2)
+    }
+
+    @Test(arguments: [false, true])
+    func retiredInventoryCannotRestoreChargeAfterSuccessfulRetry(failureBeforeRetry: Bool) async throws {
+        let f = try await boundFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        for conversation in [f.original, f.peer] {
+            try await f.writer.perform(scope: "conversation", key: conversation.id.uuidString, data: JSONEncoder().encode(conversation)) {
+                try await f.store.upsert(conversation, replacingLoadedMessageIDs: [], historyComplete: true)
+            }
+        }
+        let targetCharge = try #require(await f.ledger.record(scope: "conversation", key: f.key))
+        let peerCharge = try #require(await f.ledger.record(scope: "conversation", key: f.peer.id.uuidString))
+        let capturedInventory = [targetCharge, peerCharge]
+        if failureBeforeRetry {
+            await #expect(throws: InjectedQuotaWriteFailure.operation) {
+                try await f.writer.retire(scope: "conversation", key: f.key) { throw InjectedQuotaWriteFailure.operation }
+            }
+            _ = try await f.writer.reconcile(capturedInventory)
+            let retained = await f.ledger.record(scope: "conversation", key: f.key)
+            expectNoDifference(retained, targetCharge)
+            let stored = try await f.store.conversation(id: f.original.id)
+            expectNoDifference(stored, f.original)
+        }
+        try await f.writer.retire(scope: "conversation", key: f.key) { try await f.store.delete(id: f.original.id) }
+        _ = try await f.writer.reconcile(capturedInventory)
+        let disk = try StorageQuotaLedger.live(dataRoot: f.root)
+        let record = await disk.record(scope: "conversation", key: f.key), peer = await disk.record(scope: "conversation", key: f.peer.id.uuidString)
+        let usage = await disk.usage(), liveUsage = await f.ledger.usage()
+        expectNoDifference(record, nil)
+        expectNoDifference(peer, peerCharge)
+        expectNoDifference(usage, liveUsage)
+        #expect(usage.recordCount == 1 && usage.reservationCount == 0)
+        #expect(usage.committedBytes == peerCharge.byteCount && usage.projectedBytes == peerCharge.byteCount)
+        #expect(try await f.store.conversation(id: f.original.id) == nil)
+        let storedPeer = try await f.store.conversation(id: f.peer.id)
+        expectNoDifference(storedPeer, f.peer)
+        await #expect(throws: CancellationError.self) {
+            try await f.writer.perform(scope: "conversation", key: f.key, data: JSONEncoder().encode(f.original)) {
+                Issue.record("Inventory must not reopen a retired UUID")
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func inventoryDuringFirstSaveDoesNotDiscardOwnedReservation(includesActiveRecord: Bool) async throws {
+        let f = try await boundFixture(), gate = QuotaWriteGate()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let complete = completedProposal(f, historyComplete: true), bytes = try JSONEncoder().encode(complete)
+        let first = Task {
+            try await f.writer.perform(scope: "conversation", key: f.key, data: bytes) {
+                try await f.store.upsert(complete, replacingLoadedMessageIDs: Set(f.original.messages.map(\.id)), historyComplete: true)
+                await gate.wait()
+            }
+        }
+        defer { first.cancel(); Task { await gate.open() } }
+        try await waitUntil { await gate.entered }
+        let peerCharge = StorageQuotaRecord(scope: "conversation", key: f.peer.id.uuidString,
+            byteCount: Int64(try JSONEncoder().encode(f.peer).count), generation: 1)
+        let targetInventory = StorageQuotaRecord(scope: "conversation", key: f.key, byteCount: Int64(bytes.count), generation: 1)
+        _ = try await f.writer.reconcile([peerCharge] + (includesActiveRecord ? [targetInventory] : []))
+        let pending = await f.ledger.usage()
+        #expect(pending.reservationCount == 1, "An inventory row must not consume a live writer's reservation")
+        #expect(pending.projectedBytes == peerCharge.byteCount + Int64(bytes.count))
+        await gate.open()
+        do { try await first.value }
+        catch { Issue.record("The native first save must still commit after inventory: \(error)") }
+        let disk = try StorageQuotaLedger.live(dataRoot: f.root)
+        let record = await disk.record(scope: "conversation", key: f.key), usage = await disk.usage()
+        #expect(record?.generation == 1 && record?.byteCount == Int64(bytes.count))
+        #expect(usage.recordCount == 2 && usage.reservationCount == 0)
+        let saved = try await f.store.conversation(id: f.original.id), peer = try await f.store.conversation(id: f.peer.id)
+        expectNoDifference(saved, complete); expectNoDifference(peer, f.peer)
+        let replica = try await f.store.subscribeTranscript(conversationID: f.original.id)
+        expectNoDifference(replica.snapshot.messages, complete.messages)
+        try await f.writer.perform(scope: "conversation", key: f.key, data: bytes) {
+            try await f.store.upsert(complete, replacingLoadedMessageIDs: Set(complete.messages.map(\.id)), historyComplete: true)
+        }
+        #expect(await f.ledger.record(scope: "conversation", key: f.key)?.generation == 2)
+    }
+
     @Test(arguments: [false, true])
     func retirementWaitsForActiveSaveAndRejectsCapturedQueue(firstFails: Bool) async throws {
         let f = try await boundFixture(), gate = QuotaWriteGate(), probe = QuotaWriteProbe()

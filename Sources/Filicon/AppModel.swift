@@ -5895,6 +5895,15 @@ final class AppModel: ObservableObject {
 
     func reconcileQuota() async {
         guard let quotaWriter else { return }
+        do {
+            quotaUsage = try await quotaWriter.reconcile { [self] in try await quotaInventory() }
+        } catch {
+            startupBanner = Self.quotaMessage(error)
+            errorMessage = startupBanner
+        }
+    }
+
+    private func quotaInventory() async throws -> [StorageQuotaRecord] {
         let filenames = [
             "composer-drafts.json", "agents.json", "agent-messages.json", "groups.json", "automations.json",
             "channels.json", "mcp-servers.json", "mcp-accounts.json", "mcp-approval-policies.json", "settings.json",
@@ -5908,10 +5917,11 @@ final class AppModel: ObservableObject {
         }
         // The SQLite file is an aggregate container, not one logical record. Count
         // conversations independently so the per-record ceiling remains meaningful.
-        if let conversations = try? await store.load() {
+        let conversations = try await store.load()
+        do {
             let encoder = JSONEncoder()
-            records += conversations.compactMap { conversation in
-                guard let data = try? encoder.encode(conversation) else { return nil }
+            records += try conversations.map { conversation in
+                let data = try encoder.encode(conversation)
                 return .init(
                     scope: "conversation",
                     // Match the identity used by native conversation saves so
@@ -5937,11 +5947,7 @@ final class AppModel: ObservableObject {
             records += try agentAvatarStore.storageInventory().map {
                 StorageQuotaRecord(scope: "avatar-blob", key: $0.relativePath, byteCount: $0.byteCount, generation: 1)
             }
-            quotaUsage = try await quotaWriter.reconcile(records)
-        }
-        catch {
-            startupBanner = Self.quotaMessage(error)
-            errorMessage = startupBanner
+            return records
         }
     }
 

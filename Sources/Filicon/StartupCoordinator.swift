@@ -132,7 +132,8 @@ final class WorkspaceRootResilience {
 
 actor AppQuotaWriter {
     private let ledger: StorageQuotaLedger
-    private var generations: [String: UInt64] = [:]
+    private var writeRevision: UInt64 = 0
+    private var writeRevisions: [String: UInt64] = [:]
     private struct WaitingWrite {
         let id: UUID
         let continuation: CheckedContinuation<Void, any Error>
@@ -144,8 +145,17 @@ actor AppQuotaWriter {
     init(ledger: StorageQuotaLedger) { self.ledger = ledger }
 
     func reconcile(_ records: [StorageQuotaRecord]) async throws -> StorageQuotaUsage {
-        for record in records { generations[record.scope + "\u{1f}" + record.key] = record.generation }
-        return try await ledger.reconcile(authoritativeRecords: records)
+        try await reconcile { records }
+    }
+
+    func reconcile(_ inventory: @Sendable () async throws -> [StorageQuotaRecord]) async throws -> StorageQuotaUsage {
+        // Capture the fence before the first store read, then preserve both
+        // active operations and operations that finish while the scan awaits.
+        let revision = writeRevision, startingWrites = activeWrites
+        let records = try await inventory()
+        let changed = Set(writeRevisions.filter { $0.value > revision }.map(\.key))
+        let protected = startingWrites.union(activeWrites).union(changed).union(retiredRecords)
+        return try await ledger.reconcile(authoritativeRecords: records, preservingRecordIDs: protected)
     }
 
     func perform<T: Sendable>(scope: String, key: String, data: Data, operation: @Sendable () async throws -> T) async throws -> T {
@@ -158,12 +168,13 @@ actor AppQuotaWriter {
         // native terminal cleanup. Keep its existing commit guards in charge.
         let allowsCancelledCleanup = Task.isCancelled
         try await acquireWrite(identity, allowsCancelledCleanup: allowsCancelledCleanup)
-        defer { releaseWrite(identity) }
+        noteWrite(identity)
+        defer { noteWrite(identity); releaseWrite(identity) }
         guard !retiredRecords.contains(identity) else { throw CancellationError() }
         if !allowsCancelledCleanup { try Task.checkCancellation() }
-        let current: UInt64
-        if let known = generations[identity] { current = known }
-        else { current = await ledger.record(scope: scope, key: key)?.generation ?? 0 }
+        // Inventory may legitimately reset an untouched record's generation.
+        // Read the authority after acquiring this record's write permit.
+        let current = await ledger.record(scope: scope, key: key)?.generation ?? 0
         let generation = current + 1
         // Own the token before reserve: a durable reservation may exist even
         // when reserve throws after its write. Release only our own attempt.
@@ -173,15 +184,9 @@ actor AppQuotaWriter {
             guard !retiredRecords.contains(identity) else { throw CancellationError() }
             let value = try await operation()
             _ = try await ledger.commit(reservation.id)
-            generations[identity] = generation
             return value
         } catch {
             try? await ledger.release(token)
-            // Commit can also persist before reporting an error. Never retry
-            // using a cached generation older than the ledger's actual record.
-            if let record = await ledger.record(scope: scope, key: key) {
-                generations[identity] = max(generations[identity] ?? 0, record.generation)
-            }
             throw error
         }
     }
@@ -193,12 +198,17 @@ actor AppQuotaWriter {
         retiredRecords.insert(identity)
         let allowsCancelledCleanup = Task.isCancelled
         try await acquireWrite(identity, allowsCancelledCleanup: allowsCancelledCleanup)
-        defer { releaseWrite(identity) }
+        noteWrite(identity)
+        defer { noteWrite(identity); releaseWrite(identity) }
         if !allowsCancelledCleanup { try Task.checkCancellation() }
         // Keep the charge if storage deletion fails. A retry is idempotent.
         try await operation()
         try await ledger.remove(scope: scope, key: key)
-        generations.removeValue(forKey: identity)
+    }
+
+    private func noteWrite(_ identity: String) {
+        writeRevision &+= 1
+        writeRevisions[identity] = writeRevision
     }
 
     private func acquireWrite(_ identity: String, allowsCancelledCleanup: Bool) async throws {

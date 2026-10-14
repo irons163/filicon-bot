@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import CustomDump
+import CSQLite
 import FiliconAppServices
 import FiliconDomain
 @testable import Filicon
@@ -21,6 +22,46 @@ import FiliconDomain
             try await Task.sleep(for: .milliseconds(5))
         }
         throw CancellationError()
+    }
+
+    @Test(arguments: ["missing-table", "oversized-record"])
+    func failedCanonicalInventoryPreservesNativeQuotaAndReportsTheFailure(fault: String) async throws {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+            .appending(path: ".build/filicon-quota-inventory-tests/\(UUID())", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json")), date = Date(timeIntervalSince1970: 1_000)
+        let original = Conversation(title: "Original inventory", messages: [
+            .init(role: .user, text: "Accepted original input", createdAt: date),
+            .init(role: .assistant, text: "Completed original reply", createdAt: date)
+        ], updatedAt: date)
+        let peer = Conversation(title: "Peer inventory", messages: [.init(role: .user, text: "Keep peer input", createdAt: date)], updatedAt: date)
+        try await store.save([original, peer], activityAt: date)
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        model.conversations = [original, peer]
+        await model.reconcileQuota()
+        let before = try snapshot(root), usage = model.quotaUsage
+        let ledgerURL = root.appending(path: "quota/storage-quota-v1.json"), bytes = try Data(contentsOf: ledgerURL)
+        if fault == "missing-table" {
+            var database: OpaquePointer?
+            try #require(sqlite3_open_v2(root.appending(path: "conversations.sqlite3").path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+            defer { sqlite3_close(database) }
+            try #require(sqlite3_exec(database, "DROP TABLE conversations", nil, nil, nil) == SQLITE_OK)
+        } else {
+            var oversized = original
+            oversized.messages[0].text = String(repeating: "X", count: 9 * 1_024 * 1_024)
+            try await store.upsert(oversized, replacingLoadedMessageIDs: Set(original.messages.map(\.id)), historyComplete: true)
+        }
+        await model.reconcileQuota()
+        let failed = try snapshot(root)
+        expectNoDifference(failed.records, before.records)
+        expectNoDifference(failed.reservations, before.reservations)
+        expectNoDifference(model.quotaUsage, usage)
+        #expect(try Data(contentsOf: ledgerURL) == bytes)
+        #expect(model.errorMessage != nil && model.errorMessage == model.startupBanner)
+        if fault == "oversized-record" {
+            let storedPeer = try await store.conversation(id: peer.id)
+            expectNoDifference(storedPeer, peer)
+        }
     }
 
     @Test(arguments: ["letters", "numeric"], [false, true])

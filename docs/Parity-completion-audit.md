@@ -1,5 +1,31 @@
 # 完成驗收入口（2026-09-27）
 
+## 配額盤點與保存／刪除交錯（2026-10-14）
+
+接續 `8551f27`，真正 writer／SQLite 重現舊盤點重新計入已刪除聊天、移除
+active first-save reservation；真正 ledger JSON 亦重現 reconcile 在 rename 前
+失敗後 memory／disk 不同。現在從掃描開始追蹤 writer revisions，在 ledger
+transaction 內保留 active／期間已完成／retired identities 的 actual record 或
+absence，其他 rows 正常採用 authoritative inventory。保存改讀 ledger actual
+generation；AppModel 完整掃描位於 writer closure，canonical 讀取／編碼失敗
+中止並報錯。rename 前恢復原 State，成功落盤後的錯誤保留已完成結果。
+
+新增六 methods／14 cases：writer 原 red 四 cases／八 issues、storage 原 red
+兩 cases／六 issues，同份原測試的 initial green 三 methods／六 cases 通過。
+另六個掃描／已完成操作與兩個真正 AppModel 失敗情境，peer 完整 history／
+replica、target charge／generation、後續 inventory／保存、memory／disk／
+原 bytes 與零 reservations 核對。focused v2 六 methods／三 suites、相關
+75 methods／11 suites 通過；測試編譯失敗另外留證，不混作產品 red。
+
+完整串行回歸 **2383 Swift Testing methods／271 suites，另 135 XCTest**
+terminal exit 0，兩個外部 live methods 未啟用。原生 Debug／雙架構 Release
+build／verify、獨立 ad-hoc Release package 均通過；七語各 1822 keys／零缺漏、
+765 sources／2333 full PNG／三份 bundle hashes 與固定證據保留，見
+[配額盤點交錯驗收](Quota-reconciliation-overlap-validation.md)。
+防護限同一 writer 與開始 revision 後的實際掃描；其他 ledger operations、
+跨程序／repository ownership、nested operations、跨重啟 state、最低 macOS 14
+runtime、外部帳號、公證及完整人工 UI／VoiceOver 等仍待，整體 partial／48 不變。
+
 ## 刪除中的聊天與 reload／分頁／搜尋（2026-10-14）
 
 接續 `917188f`，真正 AppModel 重現刪除失敗的 SQLite row 在 root reload／

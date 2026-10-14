@@ -144,6 +144,48 @@ struct StorageQuotaTests {
         }
     }
 
+    @Test(arguments: [StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename, .afterReconcilePersist])
+    func reconciliationPersistenceFailureKeepsMemoryAndDiskConsistent(point: StorageQuotaFaultPoint) async throws {
+        let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let fault = OneShotQuotaRemovalFault(), now = Date(timeIntervalSince1970: 1_000)
+        let configuration = StorageQuotaConfiguration(perRecordBytes: 16, totalBytes: 16)
+        let ledger = try StorageQuotaLedger(rootURL: root, configuration: configuration, clock: { now }, faultInjector: { try fault.inject($0) })
+        let original = StorageQuotaRecord(scope: "records", key: "target", byteCount: 4, generation: 3)
+        let peer = StorageQuotaRecord(scope: "records", key: "peer", byteCount: 3, generation: 8)
+        let first = try await ledger.reserve(original); _ = try await ledger.commit(first.id)
+        let second = try await ledger.reserve(peer); _ = try await ledger.commit(second.id)
+        _ = try await ledger.reserve(.init(scope: "records", key: "target", byteCount: 5, generation: 4))
+        let before = await ledger.usage(), ledgerURL = root.appending(path: "storage-quota-v1.json")
+        let beforeBytes = try Data(contentsOf: ledgerURL)
+        let replacement = StorageQuotaRecord(scope: "records", key: "target", byteCount: 6, generation: 5)
+        fault.arm(point)
+        await #expect(throws: InjectedQuotaCrash.self) {
+            _ = try await ledger.reconcile(authoritativeRecords: [replacement, peer])
+        }
+        #expect(fault.count == 1)
+        let disk = try StorageQuotaLedger(rootURL: root, configuration: configuration, clock: { now })
+        let liveUsage = await ledger.usage(), diskUsage = await disk.usage()
+        let liveRecord = await ledger.record(scope: "records", key: "target"), diskRecord = await disk.record(scope: "records", key: "target")
+        let diskPeer = await disk.record(scope: "records", key: "peer")
+        let persisted = point == .afterReconcilePersist
+        #expect(liveUsage == diskUsage)
+        #expect(liveRecord == diskRecord && liveRecord == (persisted ? replacement : original))
+        #expect(diskPeer == peer)
+        #expect(liveUsage.committedBytes == (persisted ? 9 : 7))
+        #expect(liveUsage.projectedBytes == (persisted ? 9 : 8))
+        #expect(liveUsage.reservationCount == (persisted ? 0 : 1))
+        #expect(liveUsage.ledgerGeneration == before.ledgerGeneration + (persisted ? 1 : 0))
+        #expect((try Data(contentsOf: ledgerURL) == beforeBytes) == !persisted)
+        let settled = try await ledger.reconcile(authoritativeRecords: [replacement, peer])
+        #expect(settled.committedBytes == 9 && settled.projectedBytes == 9 && settled.reservationCount == 0)
+        let replay = try await ledger.commit(first.id)
+        #expect(replay == original)
+        #expect(await ledger.usage() == settled)
+        let final = try StorageQuotaLedger(rootURL: root, configuration: configuration, clock: { now })
+        #expect(await final.usage() == settled)
+        #expect(await final.record(scope: "records", key: "target") == replacement)
+    }
+
     @Test func reconcileUsesAuthoritativeRecordsAndExpiresReservations() async throws {
         let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
         let start = Date(timeIntervalSince1970: 2_000)
