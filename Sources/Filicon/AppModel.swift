@@ -232,6 +232,7 @@ final class AppModel: ObservableObject {
     }
     @Published var errorMessage: String? {
         didSet {
+            conversationDeletionErrorID = nil
             guard let message = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !message.isEmpty, message != oldValue else { return }
             Task { [weak self] in await self?.publishNotificationError(message) }
@@ -242,6 +243,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var persistenceRecoveryReport: PersistenceRecoveryReport?
     @Published private(set) var rootConnection = WorkspaceRootConnection()
     @Published private(set) var quotaUsage: StorageQuotaUsage?
+    struct ConversationDeletionFailure: Identifiable, Equatable {
+        let id: UUID
+        let title: String
+        let message: String
+        var isRetrying: Bool
+    }
+    @Published private(set) var conversationDeletionFailures: [ConversationDeletionFailure] = []
     @Published var running: Set<UUID> = [] {
         didSet { if !oldValue.subtracting(running).isEmpty { drainActivityAcknowledgments() } }
     }
@@ -1280,6 +1288,14 @@ final class AppModel: ObservableObject {
     private var conversationLoadFence = ConversationLoadFence()
     private var messageLoadGenerationByID: [UUID: Int] = [:]
     private var deletedConversationIDs: Set<UUID> = []
+    private struct ConversationDeletionIntent {
+        let id: UUID
+        let title: String
+        let binding: DirectConversationAgentBinding?
+    }
+    private var conversationDeletionIntents: [UUID: ConversationDeletionIntent] = [:]
+    private var conversationDeletionTasks: [UUID: Task<Void, Never>] = [:]
+    private var conversationDeletionErrorID: UUID?
     private let transcriptCardActionRouter = TranscriptCardActionRouter()
     private var sharedRoomClient: SharedRoomClient?
     private var sharedRoomLocalStateURL: URL!
@@ -2013,10 +2029,16 @@ final class AppModel: ObservableObject {
     }
 
     func deleteConversation(id: UUID) {
+        if conversationDeletionIntents[id] != nil {
+            retryConversationDeletion(id: id)
+            return
+        }
+        let original = conversations.first { $0.id == id }
+        let deletion = ConversationDeletionIntent(id: id, title: original?.title ?? l10n("Conversation"), binding: original?.agentBinding)
+        conversationDeletionIntents[id] = deletion
         backgroundDirectExecutions[id]?.scope.invalidate()
         closeAgentSettingsReviews { $0.context.conversationID == id || $0.bindingLease?.conversationID == id }
         manualSidebarChanges[id]?.close()
-        let wasBound = conversations.first(where: { $0.id == id })?.agentBinding != nil
         if let peer = directPeerExecutions[id] { cancelConversationWork(peer.originID) }
         invalidateDirectSecrets(conversationID: id)
         cancelDirectMessaging(conversationID: id)
@@ -2045,24 +2067,9 @@ final class AppModel: ObservableObject {
         scheduleNavigationPersistence()
         if conversations.isEmpty { addConversationUnchecked() }
         let draftSelection = selection, draftGeneration = draftLoadGeneration
+        let task = startConversationDeletion(deletion)
         Task {
-            do {
-                let deletion: @Sendable () async throws -> Void = { [store, agentConversations] in
-                    if wasBound {
-                        guard let agentConversations else { throw AgentMessagingError.scopeMismatch }
-                        try await agentConversations.retireProjection(conversationID: id)
-                    }
-                    try await store.delete(id: id)
-                }
-                if let quotaWriter {
-                    try await quotaWriter.retire(scope: "conversation", key: id.uuidString, operation: deletion)
-                    if let quotaLedger { quotaUsage = await quotaLedger.usage() }
-                } else {
-                    try await deletion()
-                }
-                try await attachmentLifecycle?.removeReferences(conversationID: id)
-            }
-            catch { errorMessage = error.localizedDescription }
+            await task.value
             if let selection = draftSelection {
                 await loadLatestMessages(for: selection)
                 guard self.selection == selection else { return }
@@ -2070,6 +2077,57 @@ final class AppModel: ObservableObject {
                 await refreshModels()
             }
         }
+    }
+
+    func retryConversationDeletion(id: UUID) {
+        guard let deletion = conversationDeletionIntents[id], conversationDeletionTasks[id] == nil,
+              conversationDeletionFailures.contains(where: { $0.id == id }) else { return }
+        startConversationDeletion(deletion)
+    }
+
+    @discardableResult
+    private func startConversationDeletion(_ intent: ConversationDeletionIntent) -> Task<Void, Never> {
+        if let task = conversationDeletionTasks[intent.id] { return task }
+        if conversationDeletionErrorID == intent.id { errorMessage = nil }
+        if let index = conversationDeletionFailures.firstIndex(where: { $0.id == intent.id }) {
+            conversationDeletionFailures[index].isRetrying = true
+        }
+        let task = Task {
+            var failureMessage: String?
+            do {
+                let deletion: @Sendable () async throws -> Void = { [store, agentConversations] in
+                    if intent.binding != nil {
+                        guard let agentConversations else { throw AgentMessagingError.scopeMismatch }
+                        try await agentConversations.retireProjection(conversationID: intent.id)
+                    }
+                    try await store.delete(id: intent.id)
+                }
+                if let quotaWriter {
+                    try await quotaWriter.retire(scope: "conversation", key: intent.id.uuidString, operation: deletion)
+                } else {
+                    try await deletion()
+                }
+                try await attachmentLifecycle?.removeReferences(conversationID: intent.id)
+            } catch { failureMessage = error.localizedDescription }
+            // A quota write can complete before it reports a failure. Always
+            // publish its actual usage, including on failed deletion attempts.
+            if let quotaLedger { quotaUsage = await quotaLedger.usage() }
+            conversationDeletionTasks[intent.id] = nil
+            if let failureMessage {
+                let failure = ConversationDeletionFailure(id: intent.id, title: intent.title, message: failureMessage, isRetrying: false)
+                if let index = conversationDeletionFailures.firstIndex(where: { $0.id == intent.id }) {
+                    conversationDeletionFailures[index] = failure
+                } else { conversationDeletionFailures.append(failure) }
+                errorMessage = failureMessage
+                conversationDeletionErrorID = intent.id
+            } else {
+                conversationDeletionIntents[intent.id] = nil
+                conversationDeletionFailures.removeAll { $0.id == intent.id }
+                if conversationDeletionErrorID == intent.id { errorMessage = nil }
+            }
+        }
+        conversationDeletionTasks[intent.id] = task
+        return task
     }
 
     func loadMoreConversations() async {

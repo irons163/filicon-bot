@@ -1832,3 +1832,4 @@
 "Only the first image is sent to the channel. The remaining images are not sent." = "最初の画像だけがチャンネルに送信されます。残りの画像は送信されません。";
 "Images not sent" = "送信されない画像";
 "External channel message" = "外部チャンネルのメッセージ";
+"Conversation deletion failed." = "会話の削除に失敗しました。";

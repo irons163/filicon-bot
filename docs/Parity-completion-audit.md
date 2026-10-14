@@ -1,5 +1,27 @@
 # 完成驗收入口（2026-09-27）
 
+## 原生刪除的故障恢復入口（2026-10-14）
+
+接續 `2559a12`，真正 AppModel 重現刪除失敗後原 binding 遺失、quota 已刪除卻
+顯示舊 usage，以及重試成功後保留舊錯誤。現在保存原 ID／標題／binding 的
+intent，失敗側欄保留 Retry，dismiss alert 後仍可操作；同 ID 一次一個 attempt，
+retry 中停用按鈕。成功／失敗均更新真正 usage；只清除自己的 deletion error，
+不因相同文字清掉另一份錯誤。原 writer 退休與晚到保存防護保留。
+
+新增六 methods／41 cases：六個正式 red cases 共 10 issues，相同測試來源的
+initial green 全通過；另七個 SQL／附件故障、重複 retry／同文 unrelated error／
+兩份 deletion 情境，peer／原 history／replica、quarantine 實體移動、唯一最後
+聊天替代 UUID 與零 reservations 核對。七語明暗／224 與 260 寬的實際側欄
+28 cases／56 PNG 通過，OCR 確認原 title，八張七語代表畫面目視。
+
+相關 60 methods／九 suites 通過；完整串行回歸 **2373 Swift Testing methods／
+271 suites，另 135 XCTest** terminal exit 0，兩個外部 live methods 未啟用。
+原生 Debug／Release build／verify、獨立 ad-hoc Release package 均通過，
+七語各 1822 keys／零缺漏、765 sources／2333 full PNG／三份 bundle hashes
+與固定證據保留，見 [原生刪除恢復驗收](Conversation-deletion-retry-validation.md)。
+intent 限目前 AppModel；跨重啟 queue、其他 reload routes、fallback、最低
+macOS 14 runtime、外部帳號、公證及完整人工 UI／VoiceOver 等仍待，整體 partial／48 不變。
+
 ## 配額刪除落盤故障與重試（2026-10-14）
 
 接續 `fc4fa95`，真正 quota JSON 重現 remove 在 rename 前失敗時，記憶體提前

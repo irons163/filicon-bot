@@ -1832,3 +1832,4 @@
 "Only the first image is sent to the channel. The remaining images are not sent." = "Seule la première image est envoyée au canal. Les autres images ne sont pas envoyées.";
 "Images not sent" = "Images non envoyées";
 "External channel message" = "Message du canal externe";
+"Conversation deletion failed." = "La suppression de la conversation a échoué.";

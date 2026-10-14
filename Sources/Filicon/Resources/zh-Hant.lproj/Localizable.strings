@@ -1832,3 +1832,4 @@
 "Only the first image is sent to the channel. The remaining images are not sent." = "只會將第一張圖片傳送到頻道，其餘圖片不會傳送。";
 "Images not sent" = "不會傳送的圖片";
 "External channel message" = "外部頻道訊息";
+"Conversation deletion failed." = "無法完成聊天刪除。";

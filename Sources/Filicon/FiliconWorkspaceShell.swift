@@ -114,6 +114,12 @@ struct FiliconSidebar: View {
                             .buttonStyle(.plain).padding(.horizontal, 12).padding(.vertical, 12)
                     }
                     sidebarCaption(l10n("Direct Chats")).padding(.top, 14)
+                    ForEach(model.conversationDeletionFailures) { failure in
+                        ConversationDeletionRecoveryRow(failure: failure) {
+                            model.retryConversationDeletion(id: failure.id)
+                        }
+                        .padding(.horizontal, 4).padding(.bottom, 5)
+                    }
                     ForEach(model.visibleConversations) { conversation in
                         ConversationSidebarRow(conversation: conversation)
                     }
@@ -193,6 +199,33 @@ struct FiliconSidebar: View {
     }
 
     private func loadMore() { Task { await model.loadMoreConversations() } }
+}
+
+struct ConversationDeletionRecoveryRow: View {
+    let failure: AppModel.ConversationDeletionFailure
+    let onRetry: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label(l10n("Conversation deletion failed."), systemImage: "exclamationmark.triangle")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(FiliconTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(failure.title)
+                .font(.system(size: 12)).foregroundStyle(FiliconTheme.textSecondary)
+                .lineLimit(2)
+            Button(failure.isRetrying ? l10n("Retrying") : l10n("Retry"), action: onRetry)
+                .font(.system(size: 12))
+                .disabled(failure.isRetrying)
+                .accessibilityLabel(Text(verbatim: (failure.isRetrying ? l10n("Retrying") : l10n("Retry")) + " " + failure.title))
+                .accessibilityIdentifier("retry-conversation-deletion-\(failure.id.uuidString)")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(FiliconTheme.input, in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .contain)
+        .help(FiliconLocalization.message(failure.message))
+    }
 }
 
 struct ChatListRow<Avatar: View>: View {
