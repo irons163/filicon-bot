@@ -143,6 +143,7 @@ private struct AppInboundPrioritySettingsProvider: InteractiveToolProvider {
     let enabled: Bool
     let priority: AppInboundPriorityGate
     let settingsGate: AppInboundSettingsGate?
+    let secondPreemption: Bool
     func models() async throws -> [AIModel] { [.init(id: "fixture")] }
     func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
         AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
@@ -157,18 +158,22 @@ private struct AppInboundPrioritySettingsProvider: InteractiveToolProvider {
                     if incoming {
                         try await priority.wait(key)
                         #expect(key == "incoming-1", "Only the single admitted redrive can reach this local reply")
+                        #expect(!secondPreemption, "A second human preemption must cancel the admitted redrive")
                         let result = try await executeTool(.init(id: "priority-settings-redrive", name: "SendMessage",
                             argumentsJSON: Data("{\"type\":\"text\",\"content\":\"EXACT_PRIORITY_SETTINGS_REDRIVE_REPLY\"}".utf8)))
                         await probe.result(result)
                     } else {
                         // Keep a late real tool attempt after cancellation;
                         // host admission, not provider cooperation, fences it.
-                        if key == "human-0" { await settingsGate?.wait() }
-                        #expect(request.messages.last?.text == (key == "human-0"
-                            ? "PRIORITY_NOTIFICATION_ORIGINAL_HUMAN_TASK" : "PRIORITY_NOTIFICATION_FRESH_HUMAN_TASK"))
+                        let targetKey = secondPreemption ? "human-1" : "human-0"
+                        if key == targetKey { await settingsGate?.wait() }
+                        let expectedInput = key == "human-0" ? "PRIORITY_NOTIFICATION_ORIGINAL_HUMAN_TASK"
+                            : key == targetKey ? "PRIORITY_NOTIFICATION_SECOND_HUMAN_TASK" : "PRIORITY_NOTIFICATION_FRESH_HUMAN_TASK"
+                        #expect(request.messages.last?.text == expectedInput)
+                        let value = secondPreemption && key == "human-0" ? !enabled : enabled
                         do {
                             let result = try await executeTool(.init(id: "priority-notification", name: "update_state",
-                                argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(enabled)}".utf8)))
+                                argumentsJSON: Data("{\"target\":\"settings\",\"action\":\"set\",\"notify_on_updates\":\(value)}".utf8)))
                             await probe.settingsResult(!result.isError)
                         } catch { await probe.settingsResult(false); throw error }
                     }
@@ -4128,28 +4133,45 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         try await exercisePriorityHumanNotificationSettings(existing: existing, scenario: ("stop", "quota", enabled), lockApprovedCardSave: true)
     }
 
+    @Test(arguments: [false, true], ["stop", "binding-ABA", "hidden-ABA", "task-cancel", "rename"].flatMap { mutation in
+        ["before-tool", "approval", "quota"].flatMap { stage in [false, true].map { (mutation, stage, $0) } }
+    })
+    func secondPriorityHumanSettingsKeepFirstCompletedTurn(existing: Bool,
+        scenario: (mutation: String, stage: String, enabled: Bool)) async throws {
+        try await exercisePriorityHumanNotificationSettings(existing: existing, scenario: scenario, secondPreemption: true)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func acceptedSecondPrioritySettingsReviewSurvivesBlockedSave(existing: Bool, enabled: Bool) async throws {
+        try await exercisePriorityHumanNotificationSettings(existing: existing, scenario: ("stop", "quota", enabled),
+            lockApprovedCardSave: true, secondPreemption: true)
+    }
+
     private func exercisePriorityHumanNotificationSettings(existing: Bool,
-        scenario: (mutation: String, stage: String, enabled: Bool), lockApprovedCardSave: Bool = false) async throws {
+        scenario: (mutation: String, stage: String, enabled: Bool), lockApprovedCardSave: Bool = false,
+        secondPreemption: Bool = false) async throws {
         let (mutation, stage, enabled) = scenario
         let revoked = mutation != "rename"
+        let resultCount = secondPreemption ? 2 : 1
+        let inputText = secondPreemption ? "PRIORITY_NOTIFICATION_SECOND_HUMAN_TASK" : "PRIORITY_NOTIFICATION_ORIGINAL_HUMAN_TASK"
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-priority-settings-\(UUID())")
         let barrier = AgentSettingsReservationBarrier(root: root), settingsGate = AppInboundSettingsGate()
         let priority = AppInboundPriorityGate()
         defer {
             barrier.open(); Task { await settingsGate.open() }
-            for key in ["incoming-0", "incoming-1", "incoming-2", "human-0", "human-1"] { priority.open(key) }
+            for key in ["incoming-0", "incoming-1", "incoming-2", "human-0", "human-1", "human-2"] { priority.open(key) }
             try? FileManager.default.removeItem(at: root)
         }
         let f = try await fixture(existing: existing, mode: "silent", quotaFaultInjector: { try barrier.inject($0) },
             root: root, addressedHistory: true)
         defer { f.feed.finish() }
         var initial = try #require(f.model.agents.first { $0.id == f.owner.id })
-        initial.notifyOnAgentUpdates = !enabled
+        initial.notifyOnAgentUpdates = secondPreemption ? enabled : !enabled
         #expect(await f.model.updateAgent(initial))
         await f.model.setAutoReviewEnabled(true)
         await f.model.setAutoReviewRules(allow: ["update_state"], ask: [])
         await f.model.registry.register(AppInboundPrioritySettingsProvider(probe: f.probe, enabled: enabled,
-            priority: priority, settingsGate: stage == "before-tool" ? settingsGate : nil))
+            priority: priority, settingsGate: stage == "before-tool" ? settingsGate : nil, secondPreemption: secondPreemption))
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let originalPeer = await agents.profile(id: f.peer.id)
@@ -4172,29 +4194,76 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         }
         defer { subscription?.cancel() }
         f.model.draft = "PRIORITY_NOTIFICATION_ORIGINAL_HUMAN_TASK"
-        let human = Task { await sendHumanInput(f, conversationID: id) }
+        var human = Task { await sendHumanInput(f, conversationID: id) }
         defer { human.cancel() }
         try await priorityBoundary("human-0", in: f, gate: priority)
+        var firstApproval: PendingApproval?
+        var firstCompletedRows: [ChatMessage] = []
+        var interruptedRedrive: ChannelInboundRun?
+        if secondPreemption {
+            let pending = try await review(f)
+            _ = try await storedPendingCard(pending, in: store)
+            firstApproval = pending
+            f.model.handleTranscriptCardIntent(.approveReview(reviewID: pending.id))
+            try await priorityBoundary("incoming-1", in: f, gate: priority)
+            await human.value
+            let firstResults = await f.probe.settingsResults
+            expectNoDifference(firstResults, [true])
+            let child = try #require(await f.service.inboundRuns().last)
+            #expect(child.id != original.id && child.id != pending.fence.runID)
+            expectNoDifference(child.receipt, original.receipt); expectNoDifference(child.messageID, original.messageID)
+            let completed = try #require(try await store.conversation(id: id))
+            firstCompletedRows = completed.messages.filter { $0.id != child.id }
+            let firstInput = try #require(firstCompletedRows.first {
+                $0.role == .user && $0.text == "PRIORITY_NOTIFICATION_ORIGINAL_HUMAN_TASK"
+            })
+            #expect(firstInput.externalChannelSource == nil && firstInput.replyToMessageID == nil)
+            expectNoDifference(firstCompletedRows.first { $0.id == pending.fence.runID }?.deliveryStatus, .succeeded)
+            let firstCard = try #require(firstCompletedRows.flatMap(\.transcriptCards).first {
+                if case .autoReview(let value) = $0.payload { return value.reviewID == pending.id }; return false
+            })
+            expectNoDifference(firstCard.lifecycle, .approved)
+            let firstSavedAgents = try AgentService(storeURL: root.appending(path: "agents.json"))
+            let savedOwner = try #require(await firstSavedAgents.profile(id: f.owner.id))
+            expectNoDifference(savedOwner.notifyOnAgentUpdates, !enabled)
+            #expect(f.model.canPrioritizeIncomingWithHumanMessage(id))
+            f.model.draft = inputText
+            human = Task { await sendHumanInput(f, conversationID: id) }
+            try await priorityBoundary("human-1", in: f, gate: priority)
+            let cancelledChild = try #require(await f.service.inboundRuns().last)
+            expectNoDifference(cancelledChild.id, child.id); expectNoDifference(cancelledChild.status, .cancelled)
+            interruptedRedrive = cancelledChild
+        }
         var approval: PendingApproval?
         if stage == "before-tool" {
             try await eventually { await settingsGate.started }
             #expect(f.model.pendingAutoReviewApprovals.isEmpty)
         } else {
-            approval = try await review(f)
+            approval = try await review(f, after: firstApproval?.id)
             _ = try await storedPendingCard(try #require(approval), in: store)
+            if let firstApproval {
+                f.model.handleTranscriptCardIntent(.approveReview(reviewID: firstApproval.id))
+                #expect(f.model.pendingAutoReviewApprovals.contains(try #require(approval)))
+            }
         }
         let interrupted = try #require(await f.service.inboundRuns().first)
         expectNoDifference(interrupted.id, original.id); expectNoDifference(interrupted.status, .cancelled)
         let before = try #require(try await store.conversation(id: id))
-        let input = try #require(before.messages.first { $0.role == .user && $0.text == "PRIORITY_NOTIFICATION_ORIGINAL_HUMAN_TASK" })
+        let input = try #require(before.messages.first { $0.role == .user && $0.text == inputText })
         #expect(input.externalChannelSource == nil && input.replyToMessageID == nil)
         let run = try #require(before.messages.first { $0.role == .assistant && [.queued, .streaming].contains($0.deliveryStatus) })
         #expect(run.id != original.id && run.id != input.id)
-        let preserved = before.messages.filter { $0.id != run.id && $0.transcriptCards.isEmpty }
+        let preserved = before.messages.filter { row in
+            row.id != run.id && !row.transcriptCards.contains {
+                if case .autoReview(let value) = $0.payload { return value.reviewID == approval?.id }; return false
+            }
+        }
+        for row in firstCompletedRows { expectNoDifference(before.messages.first { $0.id == row.id }, row) }
         let source = try #require(preserved.first { $0.id == original.messageID })
         #expect(source.hasValidExternalChannelSource)
         expectNoDifference(preserved.first { $0.id == original.id }?.deliveryStatus, .cancelled)
         if let approval {
+            #expect(approval.id != firstApproval?.id && approval.fence.runID != firstApproval?.fence.runID)
             expectNoDifference(approval.fence.runID, run.id)
             expectNoDifference(approval.action.context.conversationID, id)
             expectNoDifference(approval.action.context.metadata["tool"], "update_state")
@@ -4228,9 +4297,9 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         hold?.release(); await settingsGate.open()
         if stage == "before-tool" {
             if revoked {
-                try await eventually { await f.probe.settingsResults.count == 1 }
+                try await eventually { await f.probe.settingsResults.count == resultCount }
                 #expect(f.model.pendingAutoReviewApprovals.isEmpty)
-            } else { approval = try await review(f) }
+            } else { approval = try await review(f, after: firstApproval?.id) }
         }
         if stage == "approval", revoked, let approval {
             let deadline = ContinuousClock.now + .seconds(2)
@@ -4245,12 +4314,12 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         }
         barrier.open()
         await human.value
-        try await eventually { await f.probe.settingsResults.count == 1 }
+        try await eventually { await f.probe.settingsResults.count == resultCount }
         let results = await f.probe.settingsResults
-        expectNoDifference(results, [!revoked]); expectNoDifference(barrier.timedOut, false)
-        if revoked {
+        expectNoDifference(results, (secondPreemption ? [true] : []) + [!revoked]); expectNoDifference(barrier.timedOut, false)
+        if revoked || secondPreemption {
             try await eventually { !f.model.isConversationWorking(id) }
-            #expect(!priority.isWaiting("incoming-1"))
+            #expect(!priority.isWaiting(secondPreemption ? "incoming-2" : "incoming-1"))
         } else {
             try await priorityBoundary("incoming-1", in: f, gate: priority)
             let child = try #require(await f.service.inboundRuns().last)
@@ -4277,7 +4346,7 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         }
         for row in preserved { expectNoDifference(settled.messages.first { $0.id == row.id }, row) }
         let redriveRows = settled.messages.filter { $0.text == "EXACT_PRIORITY_SETTINGS_REDRIVE_REPLY" }
-        expectNoDifference(redriveRows.count, revoked ? 0 : 1)
+        expectNoDifference(redriveRows.count, revoked || secondPreemption ? 0 : 1)
         let durable = try AgentService(storeURL: root.appending(path: "agents.json"))
         let current = try #require(await durable.profile(id: f.owner.id))
         expectNoDifference(current.notifyOnAgentUpdates, revoked ? !enabled : enabled)
@@ -4290,19 +4359,23 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         f.model.draft = "PRIORITY_NOTIFICATION_FRESH_HUMAN_TASK"; f.model.send()
         let fresh = try await review(f, after: approval?.id)
         _ = try await storedPendingCard(fresh, in: store)
-        #expect(fresh.id != approval?.id && fresh.fence.runID != run.id)
+        #expect(fresh.id != approval?.id && fresh.fence.runID != run.id && fresh.id != firstApproval?.id)
+        #expect(fresh.fence.runID != firstApproval?.fence.runID)
         if let approval { f.model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id)) }
+        if let firstApproval { f.model.handleTranscriptCardIntent(.approveReview(reviewID: firstApproval.id)) }
         #expect(f.model.pendingAutoReviewApprovals.contains(fresh))
         f.model.handleTranscriptCardIntent(.approveReview(reviewID: fresh.id))
-        try await eventually { await f.probe.settingsResults.count == 2 && !f.model.isConversationWorking(id) }
+        try await eventually { await f.probe.settingsResults.count == resultCount + 1 && !f.model.isConversationWorking(id) }
         let finalResults = await f.probe.settingsResults
-        expectNoDifference(finalResults, [!revoked, true])
+        expectNoDifference(finalResults, (secondPreemption ? [true] : []) + [!revoked, true])
         #expect(f.model.pendingAutoReviewApprovals.isEmpty && f.model.pendingToolApprovals.isEmpty)
         let saved = try #require(try await store.conversation(id: id))
         for row in preserved + [anchor] + redriveRows + [reviewRow].compactMap({ $0 }) {
             expectNoDifference(saved.messages.first { $0.id == row.id }, row)
         }
         expectNoDifference(saved.messages.filter { $0.role == .user && $0.text == "PRIORITY_NOTIFICATION_FRESH_HUMAN_TASK" }.count, 1)
+        expectNoDifference(saved.messages.filter { $0.role == .user && $0.text == inputText }.count, 1)
+        for row in firstCompletedRows { expectNoDifference(saved.messages.first { $0.id == row.id }, row) }
         expectNoDifference(saved.messages.filter { $0.externalChannelSource != nil }, [source])
         expectNoDifference(saved.agentBinding, before.agentBinding)
         #expect(!saved.messages.contains { $0.text.contains("PRIVATE_PRIORITY_SETTINGS_DRAFT") })
@@ -4317,14 +4390,15 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         expectNoDifference(peer, originalPeer); expectNoDifference(snapshot.sidebarVisibility, [])
         for _ in 0..<3 { await f.model.reconcileChannelInbound() }
         let requests = await f.probe.requests
-        expectNoDifference(requests.count, revoked ? 3 : 4)
+        expectNoDifference(requests.count, secondPreemption ? 5 : revoked ? 3 : 4)
         #expect(!priority.isWaiting("incoming-2"))
         #expect(requests.allSatisfy { $0.conversationID == id && $0.messages.first?.text.contains("INBOUND_OWNER_PERSONA") == true })
         #expect(requests.allSatisfy { !$0.messages.contains { $0.text.contains("NEVER_LEAK_UNRELATED_HISTORY") || $0.text.contains("INBOUND_PEER_PERSONA") } })
         #expect(requests.allSatisfy { $0.messages.contains(where: { $0.text == "OWN_LOCAL_HISTORY" }) == existing })
         let runs = await f.service.inboundRuns()
-        expectNoDifference(runs.first, interrupted); expectNoDifference(runs.count, revoked ? 1 : 2)
-        if !revoked { expectNoDifference(runs.last?.status, .completed) }
+        expectNoDifference(runs.first, interrupted); expectNoDifference(runs.count, secondPreemption || !revoked ? 2 : 1)
+        if let interruptedRedrive { expectNoDifference(runs.last, interruptedRedrive) }
+        else if !revoked { expectNoDifference(runs.last?.status, .completed) }
         let restoredChannels = try ChannelService(storeURL: root.appending(path: "channels.json"))
         let storedRuns = await restoredChannels.inboundRuns()
         expectNoDifference(storedRuns, try persistedChannel(runs))

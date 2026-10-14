@@ -1,5 +1,11 @@
 # 完成驗收入口（2026-09-27）
 
+## 第二次接手收訊與配額寫入排序（2026-10-14）
+
+接續 `4a5b0b1`，新增兩個實際 App methods／64 cases，先經真正核准完成第一次設定，再由第二次 native Send 接手唯一 redrive，涵蓋既有／新建聊天、Stop／binding／hidden ABA／task cancellation／rename、工具前／等待核准／quota 等待、通知兩方向及四個真正 approved-card writer-lock cases。第一次完整輸入／成功 anchor／approved review、原 source／history 均保留；第二次與 fresh 核准獨立，沒有第三個 incoming run 或外送。首次 focused 128 cases 通過，但完整 incoming 抓到兩個 rename／quota cases 的第二次 assistant／tool activity 未完成，四個 issues 留證。獨立實際 quota writer 測試穩定重現同筆 reservationConflict，現在依 scope／key 排序預留到 commit／release，保留不同 records 並行、排隊取消與呼叫前已取消的 native terminal cleanup；唯一產品變更為 StartupCoordinator。新增 writer 四 methods／五 cases，前次成功／失敗接續、canonical／replica 完整保存、取消清理及零 reservations 均通過。
+
+最後明確 --no-parallel 完整相關回歸 terminal exit 0，**258 methods／16 suites** 全數通過；中間並行逾時／pixel 失敗、主動中止、Swift 型別推斷、日期 fixture 與取消清理紅燈日誌均保留，不混作成功。最後 source 的 native arm64 Debug／獨立 verify、全新 standalone Debug／內建 verify、七語各 1,821 keys／0 missing、source hashes／staged diff check 通過；保留各輪 72／418／405／443 份 PNG 與最後四份 gallery PNG hashes，見 [第二次接手與配額排序驗收](Settings-second-priority-approval-validation.md)。未重跑全專案無 filter suite，未 push／launch／改真實資料，整體 partial／48 分類不變。
+
 ## 使用者接手收訊回合的設定核准（2026-10-14）
 
 接續 `d2316e7`，新增兩個實際 App methods／64 cases：既有／新建聊天、Stop／binding／hidden ABA／task cancellation／rename、工具前／等待核准／quota 等待、通知兩方向及四個真正 approved-card SQLite writer-lock cases。工具前 queued／streaming fixture 修正後，原產品仍有 32 cases／36 issues，重現已接受核准遺失與舊卡片 timestamp 在 fresh turn 改寫；舊設定已有拒絕，新輸入與 redrive 次數也正確。現在 review 第一次 await 前保留原 context run 的 human-turn reference，成功 claim 後保留 exact approved card，沿用既有 repository 清理及精確 lifecycle／updatedAt 同步。64 cases 修正後全數通過，原人類輸入／incoming source／完整 anchors／review／peer／unrelated、fresh approval、取消不 redrive、對照只一次 local redrive、零外送與 quota reservations 均核對。

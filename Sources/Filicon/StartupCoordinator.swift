@@ -133,6 +133,12 @@ final class WorkspaceRootResilience {
 actor AppQuotaWriter {
     private let ledger: StorageQuotaLedger
     private var generations: [String: UInt64] = [:]
+    private struct WaitingWrite {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+    private var activeWrites: Set<String> = []
+    private var waitingWrites: [String: [WaitingWrite]] = [:]
 
     init(ledger: StorageQuotaLedger) { self.ledger = ledger }
 
@@ -143,6 +149,15 @@ actor AppQuotaWriter {
 
     func perform<T: Sendable>(scope: String, key: String, data: Data, operation: @Sendable () async throws -> T) async throws -> T {
         let identity = scope + "\u{1f}" + key
+        // Actor reentrancy permits another write while reserve/operation/commit
+        // is suspended. Keep one reservation per record through its release;
+        // otherwise a rename can reject the final turn's quota reservation.
+        // A turn that is already cancelled still uses this writer to persist
+        // native terminal cleanup. Keep its existing commit guards in charge.
+        let allowsCancelledCleanup = Task.isCancelled
+        try await acquireWrite(identity, allowsCancelledCleanup: allowsCancelledCleanup)
+        defer { releaseWrite(identity) }
+        if !allowsCancelledCleanup { try Task.checkCancellation() }
         let current: UInt64
         if let known = generations[identity] { current = known }
         else { current = await ledger.record(scope: scope, key: key)?.generation ?? 0 }
@@ -165,5 +180,35 @@ actor AppQuotaWriter {
             }
             throw error
         }
+    }
+
+    private func acquireWrite(_ identity: String, allowsCancelledCleanup: Bool) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                guard allowsCancelledCleanup || !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                if activeWrites.insert(identity).inserted { continuation.resume(); return }
+                waitingWrites[identity, default: []].append(.init(id: id, continuation: continuation))
+            }
+        } onCancel: {
+            guard !allowsCancelledCleanup else { return }
+            Task { await self.cancelWaitingWrite(identity, id: id) }
+        }
+    }
+
+    private func releaseWrite(_ identity: String) {
+        guard var waiting = waitingWrites[identity], !waiting.isEmpty else {
+            activeWrites.remove(identity); return
+        }
+        let next = waiting.removeFirst()
+        waitingWrites[identity] = waiting.isEmpty ? nil : waiting
+        next.continuation.resume()
+    }
+
+    private func cancelWaitingWrite(_ identity: String, id: UUID) {
+        guard var waiting = waitingWrites[identity], let index = waiting.firstIndex(where: { $0.id == id }) else { return }
+        let cancelled = waiting.remove(at: index)
+        waitingWrites[identity] = waiting.isEmpty ? nil : waiting
+        cancelled.continuation.resume(throwing: CancellationError())
     }
 }
