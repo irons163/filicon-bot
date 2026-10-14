@@ -2047,11 +2047,19 @@ final class AppModel: ObservableObject {
         let draftSelection = selection, draftGeneration = draftLoadGeneration
         Task {
             do {
-                if wasBound {
-                    guard let agentConversations else { throw AgentMessagingError.scopeMismatch }
-                    try await agentConversations.retireProjection(conversationID: id)
+                let deletion: @Sendable () async throws -> Void = { [store, agentConversations] in
+                    if wasBound {
+                        guard let agentConversations else { throw AgentMessagingError.scopeMismatch }
+                        try await agentConversations.retireProjection(conversationID: id)
+                    }
+                    try await store.delete(id: id)
                 }
-                try await store.delete(id: id)
+                if let quotaWriter {
+                    try await quotaWriter.retire(scope: "conversation", key: id.uuidString, operation: deletion)
+                    if let quotaLedger { quotaUsage = await quotaLedger.usage() }
+                } else {
+                    try await deletion()
+                }
                 try await attachmentLifecycle?.removeReferences(conversationID: id)
             }
             catch { errorMessage = error.localizedDescription }
@@ -4882,7 +4890,10 @@ final class AppModel: ObservableObject {
 
     private func persist(conversationID: UUID?) async {
         do { try await persistOrThrow(conversationID: conversationID) }
-        catch { errorMessage = error.localizedDescription }
+        catch {
+            if let conversationID, deletedConversationIDs.contains(conversationID) { return }
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func persistOrThrow(conversationID: UUID?, commit: @escaping ConversationCommitGuard = { try $0() }) async throws {

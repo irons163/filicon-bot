@@ -1,5 +1,25 @@
 # 完成驗收入口（2026-09-27）
 
+## 刪除回收配額與拒絕晚到保存（2026-10-14）
+
+接續 `ba9f21e`，真正 AppModel 重現刪除後仍占配額、排隊 rename 把已刪除聊天
+寫回 SQLite。AppQuotaWriter.retire 先拒絕原 UUID 的尚未開始保存，再等待 active
+保存收尾，成功刪除後才回收 charge／cache 並更新 usage；刪除失敗保留 charge，
+重試可回收。bound projection retirement／附件參考清理保留。
+
+新增五 methods／12 cases：AppModel bound／unbound 與最後聊天四 cases，
+reservation／commit 暫停兩 cases，writer active 成功／失敗、SQL 前／後刪除錯誤、
+重複 retire／取消等待者六 cases。正式 red 六 cases／14 issues，測試不變的 green
+全數通過，peer／其 quota、SQL／replica、generation／bytes 與零 reservations 核對。
+
+相關 43 methods／七 suites 通過；修正後完整回歸 **2363 Swift Testing methods／
+271 suites，另 135 XCTest** terminal exit 0，兩個外部 live methods 未啟用。
+原生 Debug／Release build／verify、獨立 ad-hoc Release package 均通過，
+765 source files／2277 render PNG／三份 bundle hashes 與固定證據保留，
+見 [聊天刪除配額驗收](Conversation-quota-deletion-validation.md)。
+沒有 push／launch／改真實資料，保留 file protection；fallback、最低 macOS 14
+runtime、外部帳號、公證及人工 UI／VoiceOver 等邊界仍待，整體 partial／48 不變。
+
 ## 聊天盤點與保存的配額鍵值（2026-10-14）
 
 接續本機提交 `0714325`，以真正 AppModel 重現聊天 UUID 大小寫分成兩筆配額。

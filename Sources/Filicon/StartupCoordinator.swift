@@ -139,6 +139,7 @@ actor AppQuotaWriter {
     }
     private var activeWrites: Set<String> = []
     private var waitingWrites: [String: [WaitingWrite]] = [:]
+    private var retiredRecords: Set<String> = []
 
     init(ledger: StorageQuotaLedger) { self.ledger = ledger }
 
@@ -149,6 +150,7 @@ actor AppQuotaWriter {
 
     func perform<T: Sendable>(scope: String, key: String, data: Data, operation: @Sendable () async throws -> T) async throws -> T {
         let identity = scope + "\u{1f}" + key
+        guard !retiredRecords.contains(identity) else { throw CancellationError() }
         // Actor reentrancy permits another write while reserve/operation/commit
         // is suspended. Keep one reservation per record through its release;
         // otherwise a rename can reject the final turn's quota reservation.
@@ -157,6 +159,7 @@ actor AppQuotaWriter {
         let allowsCancelledCleanup = Task.isCancelled
         try await acquireWrite(identity, allowsCancelledCleanup: allowsCancelledCleanup)
         defer { releaseWrite(identity) }
+        guard !retiredRecords.contains(identity) else { throw CancellationError() }
         if !allowsCancelledCleanup { try Task.checkCancellation() }
         let current: UInt64
         if let known = generations[identity] { current = known }
@@ -167,6 +170,7 @@ actor AppQuotaWriter {
         let token = UUID()
         do {
             let reservation = try await ledger.reserve(.init(scope: scope, key: key, byteCount: Int64(data.count), generation: generation), token: token)
+            guard !retiredRecords.contains(identity) else { throw CancellationError() }
             let value = try await operation()
             _ = try await ledger.commit(reservation.id)
             generations[identity] = generation
@@ -180,6 +184,21 @@ actor AppQuotaWriter {
             }
             throw error
         }
+    }
+
+    func retire(scope: String, key: String, operation: @Sendable () async throws -> Void) async throws {
+        let identity = scope + "\u{1f}" + key
+        // Fence captured and future saves before waiting for the active write.
+        // A retired conversation UUID stays closed for this writer's lifetime.
+        retiredRecords.insert(identity)
+        let allowsCancelledCleanup = Task.isCancelled
+        try await acquireWrite(identity, allowsCancelledCleanup: allowsCancelledCleanup)
+        defer { releaseWrite(identity) }
+        if !allowsCancelledCleanup { try Task.checkCancellation() }
+        // Keep the charge if storage deletion fails. A retry is idempotent.
+        try await operation()
+        try await ledger.remove(scope: scope, key: key)
+        generations.removeValue(forKey: identity)
     }
 
     private func acquireWrite(_ identity: String, allowsCancelledCleanup: Bool) async throws {
