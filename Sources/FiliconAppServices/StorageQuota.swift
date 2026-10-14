@@ -51,6 +51,7 @@ public enum StorageQuotaFaultPoint: String, Sendable {
     case afterReservationPersist
     case afterCommitPersist
     case afterReleasePersist
+    case afterRemovePersist
     case afterReconcilePersist
 }
 
@@ -195,8 +196,18 @@ public actor StorageQuotaLedger {
         if let expectedGeneration, current.generation != expectedGeneration {
             throw StorageQuotaError.staleGeneration(current: current.generation, proposed: expectedGeneration)
         }
+        let previous = state
         state.records.removeValue(forKey: id)
-        try persist()
+        do {
+            try persist()
+        } catch {
+            // persist only throws before the atomic rename. Keep the live
+            // charge and generation consistent with the durable ledger so
+            // another reservation or removal retry sees the original state.
+            state = previous
+            throw error
+        }
+        try injectFault(.afterRemovePersist)
     }
 
     public func usage() -> StorageQuotaUsage {

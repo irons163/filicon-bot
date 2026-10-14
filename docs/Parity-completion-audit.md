@@ -1,5 +1,27 @@
 # 完成驗收入口（2026-09-27）
 
+## 配額刪除落盤故障與重試（2026-10-14）
+
+接續 `fc4fa95`，真正 quota JSON 重現 remove 在 rename 前失敗時，記憶體提前
+回收 charge／前進 generation、重試未更新磁碟的問題。現在 persist 失敗會恢復
+原 State；成功落盤後回報錯誤則保留已刪除結果，重試不再寫檔或重建 target。
+
+新增四 methods／12 cases：unique／CAS shared、generation guards、未完成
+reservation、超額容量拒絕、completed receipt replay，以及真正 writer／SQLite
+刪除的兩種落盤故障。正式 red 六個 fault cases／36 issues、兩個 stale 對照無
+issue；相同測試來源的八 cases green 通過，後續全部新 cases 與 peer 完整 history／
+replica、memory／disk charge／generation、fresh UUID 保存均核對。
+
+相關 54 methods／九 suites 通過；完整串行回歸 **2367 Swift Testing methods／
+271 suites，另 135 XCTest** terminal exit 0，兩個外部 live methods 未啟用。
+原生 Debug／Release build／verify、獨立 ad-hoc Release package 均通過，
+765 source files／2277 render PNG／三份 bundle hashes 與固定證據保留。
+Debug 補充檢查誤用 Release runtime 要求的初版結果保留，正式 Debug verifier
+一直通過；Release 八 slices／standalone 四 slices 的 runtime 旗標正常核對。
+見 [配額刪除故障驗收](Quota-removal-failure-validation.md)。
+AppModel 刪除 retry UX、fallback、其他 ledger operations 的故障語意、最低
+macOS 14 runtime、外部帳號、公證及人工 UI／VoiceOver 等仍待，整體 partial／48 不變。
+
 ## 刪除回收配額與拒絕晚到保存（2026-10-14）
 
 接續 `ba9f21e`，真正 AppModel 重現刪除後仍占配額、排隊 rename 把已刪除聊天

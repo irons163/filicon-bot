@@ -5,6 +5,22 @@ import FiliconAppServices
 
 private enum InjectedQuotaCrash: Error { case crash }
 
+private final class OneShotQuotaRemovalFault: @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed: StorageQuotaFaultPoint?
+    private var hits = 0
+    var count: Int { lock.withLock { hits } }
+    func arm(_ point: StorageQuotaFaultPoint = .afterTemporaryWriteBeforeRename) { lock.withLock { armed = point } }
+    func inject(_ point: StorageQuotaFaultPoint) throws {
+        let fire = lock.withLock {
+            guard armed == point else { return false }
+            armed = nil; hits += 1
+            return true
+        }
+        if fire { throw InjectedQuotaCrash.crash }
+    }
+}
+
 @Suite("App-wide storage quota")
 struct StorageQuotaTests {
     @Test func enforcesEightMiBRecordAndTwoHundredFiftySixMiBTotalDefaults() async throws {
@@ -163,6 +179,143 @@ struct StorageQuotaTests {
         await #expect(throws: StorageQuotaError.invalidRecord) {
             _ = try await ledger.reserve(.init(scope: "a", key: "b", byteCount: 1, contentID: "", generation: 1))
         }
+    }
+
+    @Test(arguments: [false, true], ["none", "matching", "stale"])
+    func failedRemovalKeepsDurableChargeAndCanRetry(sharedContent: Bool, guardMode: String) async throws {
+        let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(timeIntervalSince1970: 1_000), fault = OneShotQuotaRemovalFault()
+        let configuration = StorageQuotaConfiguration(perRecordBytes: 20, totalBytes: 20)
+        let ledger = try StorageQuotaLedger(rootURL: root, configuration: configuration, clock: { now },
+            faultInjector: { try fault.inject($0) })
+        let target = StorageQuotaRecord(scope: "conversation", key: "target", byteCount: 8,
+            contentID: sharedContent ? "shared-content" : nil, generation: 3)
+        let peer = StorageQuotaRecord(scope: "conversation", key: "peer", byteCount: sharedContent ? 8 : 2,
+            contentID: sharedContent ? "shared-content" : nil, generation: 7)
+        let targetToken = UUID(), peerToken = UUID(), pendingToken = UUID()
+        _ = try await ledger.reserve(target, token: targetToken); _ = try await ledger.commit(targetToken)
+        _ = try await ledger.reserve(peer, token: peerToken); _ = try await ledger.commit(peerToken)
+        let pendingRecord = StorageQuotaRecord(scope: "pending", key: "untouched", byteCount: 4, generation: 1)
+        let pending = try await ledger.reserve(pendingRecord, token: pendingToken)
+        let before = await ledger.usage()
+        let ledgerURL = root.appending(path: "storage-quota-v1.json")
+        let durableBefore = try Data(contentsOf: ledgerURL)
+        fault.arm()
+        if guardMode == "stale" {
+            await #expect(throws: StorageQuotaError.staleGeneration(current: 3, proposed: 2)) {
+                try await ledger.remove(scope: target.scope, key: target.key, expectedGeneration: 2)
+            }
+            #expect(fault.count == 0)
+            #expect(await ledger.usage() == before)
+            #expect(try Data(contentsOf: ledgerURL) == durableBefore)
+            return
+        }
+        let expectedGeneration: UInt64? = guardMode == "matching" ? 3 : nil
+        await #expect(throws: InjectedQuotaCrash.self) {
+            try await ledger.remove(scope: target.scope, key: target.key, expectedGeneration: expectedGeneration)
+        }
+        #expect(fault.count == 1)
+        #expect(await ledger.usage() == before)
+        #expect(await ledger.record(scope: target.scope, key: target.key) == target)
+        #expect(await ledger.record(scope: peer.scope, key: peer.key) == peer)
+        #expect(try await ledger.reserve(pendingRecord, token: pendingToken) == pending)
+        #expect(try Data(contentsOf: ledgerURL) == durableBefore)
+        let reopenedBefore = try StorageQuotaLedger(rootURL: root, configuration: configuration, clock: { now })
+        #expect(await reopenedBefore.usage() == before)
+
+        try await ledger.remove(scope: target.scope, key: target.key, expectedGeneration: expectedGeneration)
+        let reopened = try StorageQuotaLedger(rootURL: root, configuration: configuration, clock: { now })
+        let after = await reopened.usage()
+        #expect(await ledger.record(scope: target.scope, key: target.key) == nil)
+        #expect(await reopened.record(scope: target.scope, key: target.key) == nil)
+        #expect(await reopened.record(scope: peer.scope, key: peer.key) == peer)
+        #expect(await ledger.usage() == after)
+        #expect(after.recordCount == 1 && after.reservationCount == 1)
+        #expect(after.committedBytes == (sharedContent ? 8 : 2))
+        #expect(after.projectedBytes == (sharedContent ? 12 : 6))
+        #expect(after.ledgerGeneration == before.ledgerGeneration + 1)
+        #expect(try await reopened.reserve(pendingRecord, token: pendingToken) == pending)
+        #expect(try await reopened.commit(targetToken) == target)
+        #expect(try await reopened.commit(peerToken) == peer)
+        #expect(await reopened.record(scope: target.scope, key: target.key) == nil)
+        try await ledger.remove(scope: peer.scope, key: peer.key, expectedGeneration: peer.generation)
+        let last = try StorageQuotaLedger(rootURL: root, configuration: configuration, clock: { now })
+        let final = await last.usage()
+        #expect(final.committedBytes == 0 && final.projectedBytes == 4)
+        #expect(final.recordCount == 0 && final.reservationCount == 1)
+        #expect(final.ledgerGeneration == before.ledgerGeneration + 2)
+        #expect(try await last.reserve(pendingRecord, token: pendingToken) == pending)
+    }
+
+    @Test(arguments: [false, true])
+    func failedRemovalCannotFundAnotherReservation(heldReservation: Bool) async throws {
+        let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let fault = OneShotQuotaRemovalFault()
+        let ledger = try StorageQuotaLedger(rootURL: root, configuration: .init(perRecordBytes: 20, totalBytes: 20),
+            faultInjector: { try fault.inject($0) })
+        let target = try await ledger.reserve(.init(scope: "records", key: "target", byteCount: 14, generation: 1))
+        _ = try await ledger.commit(target.id)
+        let peer = try await ledger.reserve(.init(scope: "records", key: "peer", byteCount: 2, generation: 1))
+        _ = try await ledger.commit(peer.id)
+        if heldReservation { _ = try await ledger.reserve(.init(scope: "pending", key: "untouched", byteCount: 2, generation: 1)) }
+        let before = await ledger.usage()
+        fault.arm()
+        await #expect(throws: InjectedQuotaCrash.self) { try await ledger.remove(scope: "records", key: "target") }
+        await #expect(throws: StorageQuotaError.totalExceeded(limit: 20, projected: 21)) {
+            _ = try await ledger.reserve(.init(scope: "records", key: "new", byteCount: heldReservation ? 3 : 5, generation: 1))
+        }
+        #expect(await ledger.usage() == before)
+    }
+
+    @Test(arguments: [false, true])
+    func durableRemovalErrorKeepsCommittedStateAndRetryIsIdempotent(sharedContent: Bool) async throws {
+        let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(timeIntervalSince1970: 1_000), fault = OneShotQuotaRemovalFault()
+        let configuration = StorageQuotaConfiguration(perRecordBytes: 20, totalBytes: 20)
+        let ledger = try StorageQuotaLedger(rootURL: root, configuration: configuration, clock: { now },
+            faultInjector: { try fault.inject($0) })
+        let target = StorageQuotaRecord(scope: "conversation", key: "target", byteCount: 8,
+            contentID: sharedContent ? "shared-content" : nil, generation: 3)
+        let peer = StorageQuotaRecord(scope: "conversation", key: "peer", byteCount: sharedContent ? 8 : 2,
+            contentID: sharedContent ? "shared-content" : nil, generation: 7)
+        let targetToken = UUID(), peerToken = UUID(), pendingToken = UUID()
+        _ = try await ledger.reserve(target, token: targetToken); _ = try await ledger.commit(targetToken)
+        _ = try await ledger.reserve(peer, token: peerToken); _ = try await ledger.commit(peerToken)
+        let pendingRecord = StorageQuotaRecord(scope: "pending", key: "untouched", byteCount: 4, generation: 1)
+        let pending = try await ledger.reserve(pendingRecord, token: pendingToken)
+        let before = await ledger.usage(), ledgerURL = root.appending(path: "storage-quota-v1.json")
+        let durableBefore = try Data(contentsOf: ledgerURL)
+        fault.arm(.afterRemovePersist)
+        await #expect(throws: InjectedQuotaCrash.self) {
+            try await ledger.remove(scope: target.scope, key: target.key, expectedGeneration: target.generation)
+        }
+        #expect(fault.count == 1)
+        let reopened = try StorageQuotaLedger(rootURL: root, configuration: configuration, clock: { now })
+        let after = await reopened.usage(), durableAfter = try Data(contentsOf: ledgerURL)
+        #expect(durableAfter != durableBefore)
+        #expect(await ledger.record(scope: target.scope, key: target.key) == nil)
+        #expect(await reopened.record(scope: target.scope, key: target.key) == nil)
+        #expect(await reopened.record(scope: peer.scope, key: peer.key) == peer)
+        #expect(await ledger.usage() == after)
+        #expect(after.recordCount == 1 && after.reservationCount == 1)
+        #expect(after.committedBytes == (sharedContent ? 8 : 2))
+        #expect(after.projectedBytes == (sharedContent ? 12 : 6))
+        #expect(after.ledgerGeneration == before.ledgerGeneration + 1)
+        #expect(try await ledger.reserve(pendingRecord, token: pendingToken) == pending)
+        #expect(try await reopened.commit(targetToken) == target)
+        #expect(try await reopened.commit(peerToken) == peer)
+        #expect(await reopened.record(scope: target.scope, key: target.key) == nil)
+
+        // Repeating an already durable removal must neither persist again nor
+        // invoke its post-persist fault, even with an expected generation.
+        fault.arm(.afterRemovePersist)
+        try await ledger.remove(scope: target.scope, key: target.key, expectedGeneration: target.generation)
+        #expect(fault.count == 1)
+        #expect(await ledger.usage() == after)
+        #expect(try Data(contentsOf: ledgerURL) == durableAfter)
+        let final = try StorageQuotaLedger(rootURL: root, configuration: configuration, clock: { now })
+        #expect(await final.usage() == after)
+        #expect(try await final.reserve(pendingRecord, token: pendingToken) == pending)
     }
 
     private func makeSandbox() throws -> URL {
