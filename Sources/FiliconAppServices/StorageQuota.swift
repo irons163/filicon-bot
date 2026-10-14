@@ -227,14 +227,15 @@ public actor StorageQuotaLedger {
     /// Protected identities use scope + U+001F + key and retain their live
     /// record (or its absence) instead of the captured inventory row.
     @discardableResult
-    public func reconcile(authoritativeRecords: [StorageQuotaRecord]? = nil, now: Date? = nil, preservingRecordIDs: Set<String> = []) throws -> StorageQuotaUsage {
+    public func reconcile(authoritativeRecords: [StorageQuotaRecord]? = nil, now: Date? = nil, preservingRecordIDs: Set<String> = [], seedingRecordIDs: Set<String> = []) throws -> StorageQuotaUsage {
         let instant = now ?? clock()
         var reconciledRecords = state.records
         if let authoritativeRecords {
             var replacement: [String: StorageQuotaRecord] = [:]
             for record in authoritativeRecords {
                 try validate(record)
-                guard !preservingRecordIDs.contains(record.recordID) else { continue }
+                if preservingRecordIDs.contains(record.recordID),
+                   !(seedingRecordIDs.contains(record.recordID) && state.records[record.recordID] == nil) { continue }
                 if let prior = replacement[record.recordID] {
                     if prior.generation == record.generation, prior != record { throw StorageQuotaError.corruptLedger }
                     if prior.generation > record.generation { continue }

@@ -74,6 +74,21 @@ private final class DeletionRecoveryQuotaFault: @unchecked Sendable {
     }
 }
 
+private final class RestartAttachmentFault: @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed: AttachmentLifecycleFaultPoint?
+    private var hits = 0
+    var count: Int { lock.withLock { hits } }
+    func arm(_ point: AttachmentLifecycleFaultPoint) { lock.withLock { armed = point } }
+    func inject(_ point: AttachmentLifecycleFaultPoint) throws {
+        let fail = lock.withLock {
+            guard armed == point else { return false }
+            armed = nil; hits += 1; return true
+        }
+        if fail { throw CocoaError(.fileWriteUnknown) }
+    }
+}
+
 @Suite("Conversation deletion quota recovery", .serialized, .timeLimit(.minutes(1)))
 @MainActor struct ConversationQuotaDeletionAppTests {
     private struct LedgerSnapshot: Decodable {
@@ -101,7 +116,8 @@ private final class DeletionRecoveryQuotaFault: @unchecked Sendable {
         let peer: Conversation
     }
     private func recoveryFixture(bound: Bool, retainPeer: Bool = true,
-                                 fault: DeletionRecoveryQuotaFault = .init()) async throws -> RecoveryFixture {
+                                 fault: DeletionRecoveryQuotaFault = .init(),
+                                 attachmentFaultInjector: @escaping AttachmentLifecycle.FaultInjector = { _ in }) async throws -> RecoveryFixture {
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
             .appending(path: ".build/filicon-deletion-recovery-tests/\(UUID())", directoryHint: .isDirectory)
         let date = Date(timeIntervalSince1970: 1_000)
@@ -121,7 +137,7 @@ private final class DeletionRecoveryQuotaFault: @unchecked Sendable {
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
         try await store.save(values, activityAt: date)
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
-            quotaFaultInjector: { try fault.inject($0) })
+            quotaFaultInjector: { try fault.inject($0) }, attachmentFaultInjector: attachmentFaultInjector)
         await model.registry.register(FakeProvider())
         model.conversations = values
         await model.reconcileQuota()
@@ -199,6 +215,166 @@ private final class DeletionRecoveryQuotaFault: @unchecked Sendable {
         try #require(sqlite3_exec(database, statement, nil, nil, nil) == SQLITE_OK)
     }
 
+    @Test(arguments: [(AttachmentLifecycleFaultPoint.afterRemoveReferenceDatabase, false), (.afterRemoveReferenceDatabase, true), (.afterQuarantineFileMove, false)])
+    func reopenedDeletionFinishesIndexedFileTransitionsAndKeepsPeerBytes(scenario: (AttachmentLifecycleFaultPoint, Bool)) async throws {
+        let fault = RestartAttachmentFault()
+        let f = try await recoveryFixture(bound: true, attachmentFaultInjector: { try fault.inject($0) })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let lifecycle = try AttachmentLifecycle.live(applicationSupportDirectory: f.root)
+        let files = AttachmentStore(rootURL: f.root.appending(path: "attachments", directoryHint: .isDirectory))
+        let bytes = Data("owned deletion recovery bytes".utf8), legacyBytes = Data("retain legacy peer bytes".utf8)
+        var original = f.original, peer = f.peer
+        let upload = try await lifecycle.stage(data: bytes, filename: "owned.txt", declaredMIMEType: "text/plain")
+        let owned = try await lifecycle.commit(upload, to: .init(conversationID: original.id, messageID: original.messages[0].id))
+        original.messages[0].attachments = [owned]
+        var shared: AttachmentMetadata?
+        if scenario.1 {
+            let peerUpload = try await lifecycle.stage(data: bytes, filename: "shared-peer.txt", declaredMIMEType: "text/plain")
+            shared = try await lifecycle.commit(peerUpload, to: .init(conversationID: peer.id, messageID: peer.messages[0].id))
+            peer.messages[0].attachments.append(try #require(shared))
+        }
+        let legacy = try await files.ingest(data: legacyBytes, filename: "legacy-peer.txt", declaredMIMEType: "text/plain")
+        peer.messages[0].attachments.append(legacy)
+        try await f.store.save([original, peer])
+        f.model.conversations = [original, peer]
+        await f.model.reconcileQuota()
+        fault.arm(scenario.0)
+        f.model.deleteConversation(id: original.id)
+        try #require(try await eventually { f.model.conversationDeletionFailures.count == 1 })
+        #expect(fault.count == 1)
+        #expect(try await f.store.pendingDeletions().map(\.id) == [original.id])
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.reloadRootWorkspace()
+        try #require(try await eventually { reopened.rootConnection.phase == .connected })
+        reopened.retryConversationDeletion(id: original.id)
+        #expect(try await eventually { reopened.conversationDeletionFailures.isEmpty })
+        let references = try AttachmentReferenceRepository(databaseURL: f.root.appending(path: "attachment-index.sqlite"))
+        let state = try await references.blob(id: owned.id)?.state, inventory = try await files.inventory()
+        if let shared {
+            #expect(state == .active)
+            #expect(try await references.referenceCount(blobID: owned.id) == 1)
+            #expect(try await files.data(for: shared) == bytes)
+        } else {
+            #expect(state == .quarantined)
+            #expect(inventory.active[owned.id] == nil && inventory.quarantined[owned.id] == Int64(bytes.count))
+            let quarantined = f.root.appending(path: "attachments/quarantine/\(owned.id.prefix(2))/\(owned.id)")
+            #expect(try Data(contentsOf: quarantined) == bytes)
+        }
+        #expect(try await files.data(for: legacy) == legacyBytes)
+        let storedPeer = try await f.store.conversation(id: peer.id)
+        expectNoDifference(storedPeer, peer)
+        #expect(try await f.store.pendingDeletions().isEmpty)
+    }
+
+    @Test(arguments: ["conversation", "quota", "attachments"], [false, true])
+    func interruptedDeletionReturnsAfterReopeningTheNativeModel(stage: String, bound: Bool) async throws {
+        let fault = DeletionRecoveryQuotaFault(), f = try await recoveryFixture(bound: bound, fault: fault)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let databaseURL = f.root.appending(path: "conversations.sqlite3")
+        let attachmentURL = f.root.appending(path: "attachment-index.sqlite")
+        var original = f.original
+        if stage == "attachments" {
+            let lifecycle = try AttachmentLifecycle.live(applicationSupportDirectory: f.root)
+            let upload = try await lifecycle.stage(data: Data("restart-recovery-file".utf8), filename: "restart.txt", declaredMIMEType: "text/plain")
+            original.messages[0].attachments = [try await lifecycle.commit(upload, to: .init(conversationID: original.id, messageID: original.messages[0].id))]
+            try await f.store.upsert(original, replacingLoadedMessageIDs: Set(original.messages.map(\.id)), historyComplete: true)
+            f.model.conversations[0] = original
+            await f.model.reconcileQuota()
+            try sql("CREATE TRIGGER reject_restart_attachment BEFORE DELETE ON attachment_references BEGIN SELECT RAISE(ABORT,'isolated restart attachment failure'); END", databaseURL: attachmentURL)
+        } else if stage == "conversation" {
+            try sql("CREATE TRIGGER reject_restart_conversation BEFORE DELETE ON conversations WHEN OLD.id='\(original.id.uuidString)' BEGIN SELECT RAISE(ABORT,'isolated restart conversation failure'); END", databaseURL: databaseURL)
+        } else { fault.arm(.afterTemporaryWriteBeforeRename) }
+        f.model.deleteConversation(id: original.id)
+        try #require(try await eventually { f.model.conversationDeletionFailures.count == 1 })
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.registry.register(FakeProvider())
+        await reopened.reloadRootWorkspace()
+        try #require(try await eventually { reopened.rootConnection.phase == .connected })
+        #expect(reopened.conversationDeletionFailures.map(\.id) == [original.id], "The original deletion must remain retryable after reopening")
+        #expect(!reopened.conversations.contains { $0.id == original.id }, "A pending deletion must stay out of the reopened workspace")
+        guard let restored = reopened.conversationDeletionFailures.first else { return }
+        #expect(restored.title == original.title && !restored.isRetrying)
+        if stage == "conversation" { try sql("DROP TRIGGER reject_restart_conversation", databaseURL: databaseURL) }
+        if stage == "attachments" { try sql("DROP TRIGGER reject_restart_attachment", databaseURL: attachmentURL) }
+        reopened.retryConversationDeletion(id: original.id)
+        #expect(try await eventually { reopened.conversationDeletionFailures.isEmpty })
+        #expect(try await f.store.conversation(id: original.id) == nil)
+        let peer = try await f.store.conversation(id: f.peer.id)
+        expectNoDifference(peer, f.peer)
+        let ledger = try StorageQuotaLedger.live(dataRoot: f.root)
+        #expect(await ledger.record(scope: "conversation", key: original.id.uuidString) == nil)
+        #expect(await ledger.usage().reservationCount == 0)
+        if bound {
+            let contexts = try AgentConversationStore(url: f.root.appending(path: "agent-conversations.json"))
+            #expect(await contexts.isProjectionRetired(conversationID: original.id))
+        }
+        let second = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await second.reloadRootWorkspace()
+        #expect(try await eventually { second.rootConnection.phase == .connected })
+        #expect(second.conversationDeletionFailures.isEmpty)
+        #expect(!second.conversations.contains { $0.id == original.id })
+    }
+
+    @Test(arguments: ["admit", "complete"], [false, true])
+    func durableDeletionDatabaseFailuresKeepTheOriginalContext(stage: String, bound: Bool) async throws {
+        let f = try await recoveryFixture(bound: bound)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let database = f.root.appending(path: "conversations.sqlite3")
+        let operation = stage == "admit" ? "INSERT" : "DELETE"
+        try sql("CREATE TRIGGER reject_durable_deletion BEFORE \(operation) ON pending_conversation_deletions BEGIN SELECT RAISE(ABORT,'isolated durable deletion failure'); END", databaseURL: database)
+        f.model.deleteConversation(id: f.original.id)
+        try #require(try await eventually { f.model.conversationDeletionFailures.count == 1 })
+        let marker = try await f.store.pendingDeletions(), original = try await f.store.conversation(id: f.original.id)
+        if stage == "admit" {
+            expectNoDifference(marker, []); expectNoDifference(original, f.original)
+        } else {
+            #expect(marker.map(\.id) == [f.original.id]); expectNoDifference(original, nil)
+        }
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.reloadRootWorkspace()
+        try #require(try await eventually { reopened.rootConnection.phase == .connected })
+        if stage == "admit" {
+            #expect(reopened.conversationDeletionFailures.isEmpty)
+            #expect(reopened.conversations.contains { $0.id == f.original.id })
+        } else {
+            #expect(reopened.conversationDeletionFailures.map(\.id) == [f.original.id])
+        }
+        try sql("DROP TRIGGER reject_durable_deletion", databaseURL: database)
+        let retryModel = stage == "admit" ? f.model : reopened
+        retryModel.retryConversationDeletion(id: f.original.id)
+        #expect(try await eventually { retryModel.conversationDeletionFailures.isEmpty })
+        let pending = try await f.store.pendingDeletions(), peer = try await f.store.conversation(id: f.peer.id)
+        expectNoDifference(pending, []); expectNoDifference(peer, f.peer)
+        #expect(try await f.store.conversation(id: f.original.id) == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func reopenedPendingDeletionRebuildsMissingQuotaWithoutReopeningTheTarget(bound: Bool) async throws {
+        let f = try await recoveryFixture(bound: bound)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let database = f.root.appending(path: "conversations.sqlite3")
+        try sql("CREATE TRIGGER reject_missing_quota BEFORE DELETE ON conversations WHEN OLD.id='\(f.original.id.uuidString)' BEGIN SELECT RAISE(ABORT,'isolated missing quota deletion'); END", databaseURL: database)
+        f.model.deleteConversation(id: f.original.id)
+        try #require(try await eventually { f.model.conversationDeletionFailures.count == 1 })
+        try FileManager.default.removeItem(at: f.root.appending(path: "quota/storage-quota-v1.json"))
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.reloadRootWorkspace()
+        try #require(try await eventually { reopened.rootConnection.phase == .connected })
+        await reopened.reconcileQuota()
+        let rebuilt = try StorageQuotaLedger.live(dataRoot: f.root)
+        #expect(await rebuilt.record(scope: "conversation", key: f.original.id.uuidString) != nil)
+        #expect(await rebuilt.record(scope: "conversation", key: f.peer.id.uuidString) != nil)
+        #expect(!reopened.conversations.contains { $0.id == f.original.id })
+        try sql("DROP TRIGGER reject_missing_quota", databaseURL: database)
+        reopened.retryConversationDeletion(id: f.original.id)
+        #expect(try await eventually { reopened.conversationDeletionFailures.isEmpty })
+        await reopened.reconcileQuota()
+        let final = try StorageQuotaLedger.live(dataRoot: f.root), peer = try await f.store.conversation(id: f.peer.id)
+        #expect(await final.record(scope: "conversation", key: f.original.id.uuidString) == nil)
+        #expect(await final.usage().reservationCount == 0)
+        expectNoDifference(peer, f.peer)
+    }
+
     @Test(arguments: [false, true], [false, true])
     func pendingDeletionStaysExcludedAfterActualRootReload(hidden: Bool, retainPeer: Bool) async throws {
         let f = try await recoveryFixture(bound: true, retainPeer: retainPeer)
@@ -260,6 +436,33 @@ private final class DeletionRecoveryQuotaFault: @unchecked Sendable {
         #expect(usage.reservationCount == 0)
         #expect(!f.model.conversations.contains { $0.id == original.id })
         #expect(f.model.errorMessage == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func interruptedProjectionRetirementKeepsItsBindingAcrossReopen(retainPeer: Bool) async throws {
+        let f = try await recoveryFixture(bound: true, retainPeer: retainPeer)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let projection = f.root.appending(path: "agent-conversations.json")
+        try FileManager.default.createDirectory(at: projection, withIntermediateDirectories: false)
+        f.model.deleteConversation(id: f.original.id)
+        try #require(try await eventually { f.model.conversationDeletionFailures.count == 1 })
+        let marker = try #require(try await f.store.pendingDeletions().first)
+        #expect(marker.binding == f.original.agentBinding)
+        try FileManager.default.removeItem(at: projection)
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.reloadRootWorkspace()
+        try #require(try await eventually { reopened.rootConnection.phase == .connected })
+        #expect(reopened.conversationDeletionFailures.map(\.id) == [f.original.id])
+        reopened.retryConversationDeletion(id: f.original.id)
+        #expect(try await eventually { reopened.conversationDeletionFailures.isEmpty })
+        #expect(try await f.store.conversation(id: f.original.id) == nil)
+        let contexts = try AgentConversationStore(url: projection)
+        #expect(await contexts.isProjectionRetired(conversationID: f.original.id))
+        #expect(try await f.store.pendingDeletions().isEmpty)
+        if retainPeer {
+            let peer = try await f.store.conversation(id: f.peer.id)
+            expectNoDifference(peer, f.peer)
+        }
     }
 
     @Test(arguments: ["route", "search"], [false, true])
@@ -511,6 +714,48 @@ private final class DeletionRecoveryQuotaFault: @unchecked Sendable {
         let ledger = try StorageQuotaLedger.live(dataRoot: f.root), usage = await ledger.usage()
         expectNoDifference(f.model.quotaUsage, usage)
         #expect(usage.reservationCount == 0 && f.model.errorMessage == nil)
+    }
+
+    @Test(arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"],
+          [(224.0, false), (224.0, true), (260.0, false), (260.0, true)])
+    func actualSidebarShowsTheRestoredDeletionAfterReopen(language: String, appearance: (Double, Bool)) async throws {
+        let f = try await recoveryFixture(bound: false)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        f.model.conversations[0].title = "RESTART RETRY TARGET — Original deletion context"
+        let database = f.root.appending(path: "conversations.sqlite3")
+        try sql("CREATE TRIGGER reject_sidebar_restart BEFORE DELETE ON conversations WHEN OLD.id='\(f.original.id.uuidString)' BEGIN SELECT RAISE(ABORT,'isolated sidebar restart'); END", databaseURL: database)
+        f.model.deleteConversation(id: f.original.id)
+        try #require(try await eventually { f.model.conversationDeletionFailures.count == 1 })
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.reloadRootWorkspace()
+        try #require(try await eventually { reopened.rootConnection.phase == .connected })
+        #expect(reopened.errorMessage == nil && reopened.conversationDeletionFailures.count == 1)
+        let (width, dark) = appearance
+        try await withUIRenderTurn(language: language) {
+            let view = FiliconSidebar(onNewGroup: {}).environmentObject(reopened)
+                .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light)
+                .frame(width: width, height: 720)
+            let host = NSHostingView(rootView: view)
+            host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            host.frame = NSRect(x: 0, y: 0, width: width, height: 720)
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let png = try #require(bitmap.representation(using: .png, properties: [:]))
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate; request.usesLanguageCorrection = false; request.recognitionLanguages = ["en-US"]
+            try VNImageRequestHandler(data: png).perform([request])
+            let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined().uppercased().filter(\.isLetter)
+            #expect(text.contains("RESTARTRETRYTARGET"), "The cold workspace must render the original durable retry target")
+            if let path = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"] {
+                let output = URL(fileURLWithPath: path, isDirectory: true)
+                try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                try png.write(to: output.appending(path: "deletion-restart-\(language)-\(Int(width))-\(dark ? "dark" : "light").png"))
+            }
+        }
+        try sql("DROP TRIGGER reject_sidebar_restart", databaseURL: database)
+        reopened.retryConversationDeletion(id: f.original.id)
+        #expect(try await eventually { reopened.conversationDeletionFailures.isEmpty })
     }
 
     @Test(arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"],

@@ -9,6 +9,29 @@ private enum InjectedAttachmentFailure: Error { case crash }
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: ["none", "reference", "upload"])
+    func quarantineCompletionCannotOverwriteAReferenceOrUpload(kind: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, repository, lifecycle) = try fixture(at: sandbox, now: now)
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        let bytes = Data("retain reachable quarantine bytes".utf8)
+        let upload = try await lifecycle.stage(data: bytes, filename: "reachable.txt", declaredMIMEType: "text/plain")
+        let metadata = try await lifecycle.commit(upload, to: owner)
+        _ = try await repository.removeReference(blobID: metadata.id, owner: owner, now: now)
+        if kind == "reference" {
+            try await repository.addReference(metadata: metadata, owner: .init(conversationID: UUID(), messageID: UUID()), now: now)
+        } else if kind == "upload" {
+            _ = try await lifecycle.stage(data: bytes, filename: "new-upload.txt", declaredMIMEType: "text/plain")
+        }
+        let marked = try await repository.markQuarantinedIfUnreachable(id: metadata.id, at: now)
+        #expect(marked == (kind == "none"))
+        if kind != "none" {
+            #expect(try await store.data(for: metadata) == bytes)
+            #expect(try await repository.blob(id: metadata.id)?.state != .quarantined)
+        }
+    }
+
     private func fixture(
         at sandbox: URL,
         now: Date,

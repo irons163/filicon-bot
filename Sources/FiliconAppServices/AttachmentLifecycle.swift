@@ -169,6 +169,13 @@ public actor AttachmentLifecycle {
         return try await store.data(for: metadata)
     }
 
+    /// Replay indexed removals without adopting or quarantining other files.
+    public func finishPendingRemovals() async throws {
+        for blob in try await references.blobs() where blob.state == .quarantinePending {
+            try await finishQuarantine(id: blob.id)
+        }
+    }
+
     public func usage() async throws -> AttachmentStorageUsage { try await references.usage() }
 
     /// Replays every cross-resource transition and adopts unindexed CAS files
@@ -267,7 +274,12 @@ public actor AttachmentLifecycle {
         do { try await store.quarantine(id: id) }
         catch AttachmentStoreError.missing { /* reconciliation will clean the stale index */ }
         try injectFault(.afterQuarantineFileMove)
-        try await references.markQuarantined(id: id, at: clock())
+        if try await !references.markQuarantinedIfUnreachable(id: id, at: clock()) {
+            // A new committed reference or upload can arrive during the file
+            // hop. Restore its bytes before reporting cleanup as complete.
+            try await store.restore(id: id)
+            try await references.markActive(id: id)
+        }
     }
 
     private func checkQuota(requestedBytes: Int64) async throws {

@@ -212,6 +212,23 @@ public actor ConversationStore {
         try await transcriptService.delete(conversationID: id)
     }
 
+    public func pendingDeletions() async throws -> [PendingConversationDeletion] {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        return try await repository.pendingDeletions()
+    }
+
+    public func enqueueDeletion(_ intent: PendingConversationDeletion) async throws {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        try await repository.enqueueDeletion(intent)
+    }
+
+    public func completeDeletion(id: UUID) async throws {
+        let repository = try resolveRepository()
+        try await repository.completeDeletion(id: id)
+    }
+
     @discardableResult
     public func retireActivityAcknowledgment(conversationID: UUID, runID: UUID,
                                              expectedBinding: DirectConversationAgentBinding,

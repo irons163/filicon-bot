@@ -6,6 +6,131 @@ import FiliconAppServices
 import CSQLite
 import CustomDump
 
+private func deletionJournalSQL(_ statement: String, url: URL) throws {
+    var database: OpaquePointer?
+    try #require(sqlite3_open(url.path, &database) == SQLITE_OK)
+    defer { sqlite3_close(database) }
+    try #require(sqlite3_exec(database, statement, nil, nil, nil) == SQLITE_OK)
+}
+
+@Test(arguments: ["admit", "complete"])
+func pendingDeletionDatabaseFailuresLeaveARecoverableResult(stage: String) async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "deletion-failure.sqlite3"), repository = try ConversationRepository(databaseURL: url)
+    let date = Date(timeIntervalSince1970: 1_000)
+    let original = Conversation(title: "Deletion target", messages: [.init(role: .user, text: "Accepted input", createdAt: date)], updatedAt: date)
+    let peer = Conversation(title: "Untouched peer", messages: [.init(role: .assistant, text: "Completed peer result", createdAt: date)], updatedAt: date)
+    try await repository.save([original, peer])
+    let intent = PendingConversationDeletion(id: original.id, title: original.title, binding: nil)
+    if stage == "admit" {
+        try deletionJournalSQL("CREATE TRIGGER reject_intent BEFORE INSERT ON pending_conversation_deletions BEGIN SELECT RAISE(ABORT,'isolated intent failure'); END", url: url)
+        await #expect(throws: PersistenceError.self) { try await repository.enqueueDeletion(intent) }
+        let pending = try await repository.pendingDeletions(), saved = try await repository.conversation(id: original.id)
+        expectNoDifference(pending, []); expectNoDifference(saved, original)
+        try deletionJournalSQL("DROP TRIGGER reject_intent", url: url)
+    }
+    try await repository.enqueueDeletion(intent)
+    try await repository.delete(id: original.id)
+    if stage == "complete" {
+        try deletionJournalSQL("CREATE TRIGGER reject_completion BEFORE DELETE ON pending_conversation_deletions BEGIN SELECT RAISE(ABORT,'isolated completion failure'); END", url: url)
+        await #expect(throws: PersistenceError.self) { try await repository.completeDeletion(id: original.id) }
+        let reopened = try ConversationRepository(databaseURL: url), pending = try await reopened.pendingDeletions()
+        expectNoDifference(pending, [intent])
+        try deletionJournalSQL("DROP TRIGGER reject_completion", url: url)
+    }
+    try await repository.completeDeletion(id: original.id)
+    let final = try await repository.pendingDeletions(), savedPeer = try await repository.conversation(id: peer.id)
+    expectNoDifference(final, []); expectNoDifference(savedPeer, peer)
+}
+
+@Test(arguments: ["message", "intent"])
+func pendingDeletionRecoveryPreservesValidAuthorityAndRejectsInvalidPayload(damage: String) async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "deletion-recovery.sqlite3"), repository = try ConversationRepository(databaseURL: url)
+    let date = Date(timeIntervalSince1970: 1_000)
+    let original = Conversation(title: "Recovered target", messages: [.init(role: .user, text: "Original input", createdAt: date)], updatedAt: date)
+    let peer = Conversation(title: "Recovered peer", messages: [.init(role: .assistant, text: "Completed peer reply", createdAt: date)], updatedAt: date)
+    try await repository.save([original, peer])
+    let intent = PendingConversationDeletion(id: original.id, title: original.title, binding: nil)
+    try await repository.enqueueDeletion(intent)
+    if damage == "message" {
+        try deletionJournalSQL("UPDATE messages SET attachments_json='invalid-json' WHERE id='\(original.messages[0].id.uuidString)'", url: url)
+        let recovered = try ConversationRepository(databaseURL: url), pending = try await recovered.pendingDeletions()
+        expectNoDifference(pending, [intent])
+        let savedPeer = try await recovered.conversation(id: peer.id)
+        expectNoDifference(savedPeer, peer)
+        #expect(recovered.initialRecoveryReport?.kind == .salvaged)
+    } else {
+        try deletionJournalSQL("UPDATE pending_conversation_deletions SET payload_json='invalid-json'", url: url)
+        #expect(throws: PersistenceError.self) { _ = try ConversationRepository(databaseURL: url) }
+        let savedPeer = try await repository.conversation(id: peer.id), savedOriginal = try await repository.conversation(id: original.id)
+        expectNoDifference(savedPeer, peer); expectNoDifference(savedOriginal, original)
+        await #expect(throws: PersistenceError.self) { _ = try await repository.pendingDeletions() }
+    }
+}
+
+@Test(arguments: [false, true])
+func pendingDeletionSurvivesCanonicalDeletionAndReopen(bound: Bool) async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "deletion.sqlite3"), repository = try ConversationRepository(databaseURL: url)
+    let date = Date(timeIntervalSince1970: 1_000)
+    var original = Conversation(title: "Original ' deletion target", messages: [.init(role: .user, text: "Accepted original input", createdAt: date)], updatedAt: date)
+    if bound { original.agentBinding = .init(accountID: "local", agentID: UUID()) }
+    let peer = Conversation(title: "Retained peer", messages: [.init(role: .user, text: "Retained peer input", createdAt: date)], updatedAt: date)
+    try await repository.save([original, peer])
+    let intent = PendingConversationDeletion(id: original.id, title: original.title, binding: original.agentBinding)
+    let other = PendingConversationDeletion(id: peer.id, title: peer.title, binding: peer.agentBinding)
+    try await repository.enqueueDeletion(intent); try await repository.enqueueDeletion(intent)
+    try await repository.enqueueDeletion(other)
+    try await repository.delete(id: original.id)
+    let reopened = try ConversationRepository(databaseURL: url)
+    let pending = try await reopened.pendingDeletions(), values = try await reopened.load()
+    expectNoDifference(pending, [intent, other])
+    expectNoDifference(values, [peer])
+    let process = Process(), output = Pipe()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+    process.arguments = ["-readonly", url.path, "SELECT payload_json FROM pending_conversation_deletions ORDER BY requested_at,id"]
+    process.standardOutput = output
+    try process.run()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    #expect(process.terminationStatus == 0)
+    let childRows = try String(decoding: data, as: UTF8.self).split(separator: "\n").map {
+        try JSONDecoder().decode(PendingConversationDeletion.self, from: Data($0.utf8))
+    }
+    expectNoDifference(childRows, [intent, other])
+    var conflicting = original; conflicting.title = "Changed deletion context"
+    await #expect(throws: PersistenceError.self) {
+        try await reopened.enqueueDeletion(.init(id: conflicting.id, title: conflicting.title, binding: conflicting.agentBinding))
+    }
+    try await reopened.completeDeletion(id: original.id)
+    let remaining = try await reopened.pendingDeletions()
+    expectNoDifference(remaining, [other])
+    try await reopened.completeDeletion(id: original.id)
+    let finalPeer = try await reopened.conversation(id: peer.id)
+    expectNoDifference(finalPeer, peer)
+}
+
+@Test func pendingDeletionMigrationPreservesVersionEighteenHistory() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "deletion-migration.sqlite3"), date = Date(timeIntervalSince1970: 1_000)
+    let original = Conversation(title: "Version eighteen", messages: [.init(role: .user, text: "Original migration input", createdAt: date)], updatedAt: date)
+    let repository = try ConversationRepository(databaseURL: url)
+    try await repository.save([original])
+    var database: OpaquePointer?
+    try #require(sqlite3_open(url.path, &database) == SQLITE_OK)
+    defer { sqlite3_close(database) }
+    try #require(sqlite3_exec(database, "DROP TABLE pending_conversation_deletions; UPDATE schema_version SET version=18", nil, nil, nil) == SQLITE_OK)
+    let migrated = try ConversationRepository(databaseURL: url)
+    #expect(try await migrated.schemaVersion() == 19)
+    let values = try await migrated.load(), pending = try await migrated.pendingDeletions()
+    expectNoDifference(values, [original]); expectNoDifference(pending, [])
+    let intent = PendingConversationDeletion(id: original.id, title: original.title, binding: nil)
+    try await migrated.enqueueDeletion(intent)
+    let stored = try await migrated.pendingDeletions()
+    expectNoDifference(stored, [intent])
+}
+
 @Test func remoteGallerySQLiteMigrationAndPaging() async throws {
     let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
     let url = directory.appending(path: "gallery.sqlite3")

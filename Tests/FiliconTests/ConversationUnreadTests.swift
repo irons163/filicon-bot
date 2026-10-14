@@ -516,7 +516,7 @@ struct ConversationUnreadTests {
         try sql("DROP TABLE conversation_read_state; DROP TABLE conversation_activity_receipts; ALTER TABLE messages DROP COLUMN external_channel_source_json; UPDATE schema_version SET version=16", at: url)
         let migrated = try ConversationRepository(databaseURL: url)
         let schema = try await migrated.schemaVersion(), migratedState = try await migrated.unreadState(conversationID: value.id)
-        expectNoDifference(schema, 18); expectNoDifference(migratedState, .init())
+        expectNoDifference(schema, ConversationRepository.currentSchemaVersion); expectNoDifference(migratedState, .init())
         try await migrated.save([value], activityAt: now.addingTimeInterval(1))
         let unchanged = try await migrated.unreadState(conversationID: value.id)
         expectNoDifference(unchanged, .init())

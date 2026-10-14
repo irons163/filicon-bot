@@ -141,8 +141,15 @@ actor AppQuotaWriter {
     private var activeWrites: Set<String> = []
     private var waitingWrites: [String: [WaitingWrite]] = [:]
     private var retiredRecords: Set<String> = []
+    private var restoredRetirements: Set<String> = []
 
     init(ledger: StorageQuotaLedger) { self.ledger = ledger }
+
+    func restoreRetirements(conversationIDs: Set<UUID>) {
+        let identities = Set(conversationIDs.map { "conversation\u{1f}" + $0.uuidString })
+        restoredRetirements.formUnion(identities.subtracting(retiredRecords))
+        retiredRecords.formUnion(identities)
+    }
 
     func reconcile(_ records: [StorageQuotaRecord]) async throws -> StorageQuotaUsage {
         try await reconcile { records }
@@ -155,7 +162,7 @@ actor AppQuotaWriter {
         let records = try await inventory()
         let changed = Set(writeRevisions.filter { $0.value > revision }.map(\.key))
         let protected = startingWrites.union(activeWrites).union(changed).union(retiredRecords)
-        return try await ledger.reconcile(authoritativeRecords: records, preservingRecordIDs: protected)
+        return try await ledger.reconcile(authoritativeRecords: records, preservingRecordIDs: protected, seedingRecordIDs: restoredRetirements)
     }
 
     func perform<T: Sendable>(scope: String, key: String, data: Data, operation: @Sendable () async throws -> T) async throws -> T {
@@ -203,6 +210,9 @@ actor AppQuotaWriter {
         if !allowsCancelledCleanup { try Task.checkCancellation() }
         // Keep the charge if storage deletion fails. A retry is idempotent.
         try await operation()
+        // Once storage deletion succeeds, even a later quota error must not
+        // let a captured startup inventory seed this retired identity again.
+        restoredRetirements.remove(identity)
         try await ledger.remove(scope: scope, key: key)
     }
 

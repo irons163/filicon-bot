@@ -198,13 +198,14 @@ enum ConversationRecovery {
         guard version <= ConversationRepository.currentSchemaVersion else {
             throw PersistenceError.recoveryRequired("database schema \(version) is newer than supported schema \(ConversationRepository.currentSchemaVersion)")
         }
-        if version < ConversationRepository.currentSchemaVersion {
+        if version < 18 {
             guard try check(database, pragma: "quick_check"), try check(database, pragma: "integrity_check") else {
                 throw PersistenceError.recoveryRequired("a damaged legacy schema cannot be salvaged without guessing its authority")
             }
             return .init(authorityHealthy: true, integrityHealthy: true, searchHealthy: true, conversationCount: 0, messageCount: 0)
         }
-        try validateCurrentSchema(database)
+        try validateCurrentSchema(database, includesPendingDeletions: version >= 19)
+        if version >= 19 { _ = try ConversationRepository.pendingDeletionRows(database) }
         let scan = scanRows(database, tolerateInvalidRows: true)
         let counts = (scan.values.count, scan.values.reduce(0) { $0 + $1.messages.count })
         let authorityHealthy = scan.rejected.isEmpty && scan.completed
@@ -213,6 +214,24 @@ enum ConversationRecovery {
     }
 
     private static func quarantineAndSalvage(databaseURL: URL, markerURL: URL, rawSnapshot: URL, sourceSchemaTrusted: Bool) throws -> PersistenceRecoveryReport {
+        // Validate and capture deletion authority before writing a recovery
+        // marker or replacing any files. Invalid intents must fail closed.
+        var pending: [PendingConversationDeletionRow] = []
+        let sqliteHeader = Data("SQLite format 3\0".utf8)
+        let hasSQLiteHeader = (try? Data(contentsOf: databaseURL, options: .mappedIfSafe).prefix(16)) == sqliteHeader
+        if sourceSchemaTrusted || (hasSQLiteHeader && (try? validateSalvageSchema(databaseURL)) == true) {
+            let source = try SQLiteDatabase(url: databaseURL, readOnly: true)
+            try source.configureReadOnly()
+            let schema = try source.prepare("PRAGMA table_info(pending_conversation_deletions)", operation: "inspect recovery deletion journal")
+            var columns: [String] = []
+            while try schema.step() == SQLITE_ROW { columns.append(schema.text(1)) }
+            if !columns.isEmpty {
+                guard columns == ["id", "payload_json", "requested_at"] else {
+                    throw PersistenceError.recoveryRequired("pending conversation deletion schema is untrusted")
+                }
+                pending = try ConversationRepository.pendingDeletionRows(source)
+            }
+        }
         let generation = UUID()
         let directory = databaseURL.deletingLastPathComponent()
         let quarantineRoot = directory.appending(path: "Recovery Quarantine", directoryHint: .isDirectory)
@@ -256,7 +275,7 @@ enum ConversationRecovery {
             rejected.append(.init(table: "database", rowIdentifier: "schema", reason: "Schema authority was unavailable; row salvage was not attempted"))
         }
 
-        try writeRecovered(recovered, to: staging)
+        try writeRecovered(recovered, pendingDeletions: pending, to: staging)
         var stagedMarker = marker; stagedMarker.phase = "staged"; try write(stagedMarker, to: markerURL)
         for source in companionURLs(databaseURL) where FileManager.default.fileExists(atPath: source.path) { try FileManager.default.removeItem(at: source) }
         for companion in companionURLs(staging).dropFirst() where FileManager.default.fileExists(atPath: companion.path) { try FileManager.default.removeItem(at: companion) }
@@ -375,7 +394,7 @@ enum ConversationRecovery {
         return (ordered, rejected, completed)
     }
 
-    private static func writeRecovered(_ values: [SalvageConversation], to url: URL) throws {
+    private static func writeRecovered(_ values: [SalvageConversation], pendingDeletions: [PendingConversationDeletionRow], to url: URL) throws {
         guard !FileManager.default.fileExists(atPath: url.path) else { throw PersistenceError.unsafePath(url.path) }
         let database = try SQLiteDatabase(url: url)
         try database.configure()
@@ -403,19 +422,29 @@ enum ConversationRecovery {
                     try activity.bind(receipt.at.timeIntervalSince1970, at: 3); _ = try activity.step(); activity.reset()
                 }
             }
+            let deletion = try database.prepare("INSERT INTO pending_conversation_deletions(id,payload_json,requested_at) VALUES(?,?,?)", operation: "recover pending deletion")
+            for row in pendingDeletions {
+                try deletion.bind(row.intent.id.uuidString, at: 1)
+                try deletion.bind(String(decoding: JSONEncoder().encode(row.intent), as: UTF8.self), at: 2)
+                try deletion.bind(row.requestedAt, at: 3)
+                _ = try deletion.step(); deletion.reset()
+            }
             try ConversationRepository.seedUnreadHistory(database)
         }
         try database.execute("PRAGMA wal_checkpoint(TRUNCATE)", operation: "checkpoint recovered database")
         guard try check(database, pragma: "integrity_check") else { throw PersistenceError.corrupt(operation: "verify recovered database") }
     }
 
-    private static func validateCurrentSchema(_ database: SQLiteDatabase) throws {
-        let expected: [String: [String]] = [
+    private static func validateCurrentSchema(_ database: SQLiteDatabase, includesPendingDeletions: Bool = true) throws {
+        var expected: [String: [String]] = [
             "conversations": ["id", "title", "provider_id", "model_id", "updated_at", "hidden_at", "next_message_ordinal", "reasoning_effort", "message_addresses_json", "agent_binding_json"],
             "messages": ["id", "conversation_id", "ordinal", "role", "text", "created_at", "attachments_json", "delivery_status", "delivery_error", "reasoning_text", "tool_activities_json", "reply_to_message_id", "reactions_json", "transcript_cards_json", "short_address", "agent_message_source_json", "remote_attachment_json", "remote_images_json", "image_gallery_layout_json", "external_channel_source_json"],
             "conversation_read_state": ["conversation_id", "last_activity_at", "last_viewed_at", "manual_unread", "unread_count"],
             "conversation_activity_receipts": ["conversation_id", "message_id", "activity_at"],
         ]
+        if includesPendingDeletions {
+            expected["pending_conversation_deletions"] = ["id", "payload_json", "requested_at"]
+        }
         for (table, columns) in expected {
             let statement = try database.prepare("PRAGMA table_info(\(table))", operation: "validate \(table) schema")
             var actual: [String] = []

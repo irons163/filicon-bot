@@ -650,6 +650,42 @@ struct AppQuotaWriterTests {
 }
 
 extension AppQuotaWriterTests {
+    @Test(arguments: [false, true])
+    func restoredRetirementSeedsMissingQuotaUntilStorageDeletionSucceeds(quotaReportsLateError: Bool) async throws {
+        let fault = SingleQuotaWriteFault(), f = try await boundFixture(quotaFaultInjector: { try fault.inject($0) }), gate = QuotaWriteGate()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        await f.writer.restoreRetirements(conversationIDs: [f.original.id])
+        _ = try await f.writer.reconcile { try await conversationInventory(f.store) }
+        let target = try #require(await f.ledger.record(scope: "conversation", key: f.key))
+        let peerCharge = try #require(await f.ledger.record(scope: "conversation", key: f.peer.id.uuidString))
+        #expect(target.generation == 1)
+        let oldScan = Task {
+            try await f.writer.reconcile {
+                let records = try await conversationInventory(f.store)
+                await gate.wait()
+                return records
+            }
+        }
+        defer { oldScan.cancel(); Task { await gate.open() } }
+        try await waitUntil { await gate.entered }
+        if quotaReportsLateError { fault.arm(.afterRemovePersist) }
+        if quotaReportsLateError {
+            await #expect(throws: InjectedQuotaWriteFailure.persisted) {
+                try await f.writer.retire(scope: "conversation", key: f.key) { try await f.store.delete(id: f.original.id) }
+            }
+        } else { try await f.writer.retire(scope: "conversation", key: f.key) { try await f.store.delete(id: f.original.id) } }
+        await gate.open(); _ = try await oldScan.value
+        #expect(await f.ledger.record(scope: "conversation", key: f.key) == nil)
+        let finalPeer = await f.ledger.record(scope: "conversation", key: f.peer.id.uuidString), savedPeer = try await f.store.conversation(id: f.peer.id)
+        expectNoDifference(finalPeer, peerCharge); expectNoDifference(savedPeer, f.peer)
+        #expect(await f.ledger.usage().reservationCount == 0)
+        await #expect(throws: CancellationError.self) {
+            try await f.writer.perform(scope: "conversation", key: f.key, data: JSONEncoder().encode(f.original)) {
+                Issue.record("A restored retired UUID must stay fenced")
+            }
+        }
+    }
+
     private func conversationInventory(_ store: ConversationStore) async throws -> [StorageQuotaRecord] {
         let conversations = try await store.load(), encoder = JSONEncoder()
         return try conversations.map { conversation in

@@ -1289,11 +1289,8 @@ final class AppModel: ObservableObject {
     private var messageLoadGenerationByID: [UUID: Int] = [:]
     private var deletedConversationIDs: Set<UUID> = []
     private var deletionReplacementIDs: Set<UUID> = []
-    private struct ConversationDeletionIntent {
-        let id: UUID
-        let title: String
-        let binding: DirectConversationAgentBinding?
-    }
+    private typealias ConversationDeletionIntent = PendingConversationDeletion
+    private var deletionRecoveryStoppedBootstrap = false
     private var conversationDeletionIntents: [UUID: ConversationDeletionIntent] = [:]
     private var conversationDeletionTasks: [UUID: Task<Void, Never>] = [:]
     private var conversationDeletionErrorID: UUID?
@@ -1335,6 +1332,7 @@ final class AppModel: ObservableObject {
         mcpOAuthTransport: any MCPOAuthTokenTransport = URLSessionMCPOAuthTokenTransport(),
         mcpOAuthBrowserOpener: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) },
         quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in },
+        attachmentFaultInjector: @escaping AttachmentLifecycle.FaultInjector = { _ in },
         channelService: ChannelService? = nil,
         channelConnectors: [any ChannelConnector]? = nil,
         channelInboundImageReader: ChannelInboundImageInput.Read? = nil,
@@ -1349,6 +1347,7 @@ final class AppModel: ObservableObject {
             mcpOAuthTransport: mcpOAuthTransport,
             mcpOAuthBrowserOpener: mcpOAuthBrowserOpener,
             quotaFaultInjector: quotaFaultInjector,
+            attachmentFaultInjector: attachmentFaultInjector,
             channelService: channelService,
             channelConnectors: channelConnectors,
             channelInboundImageReader: channelInboundImageReader,
@@ -1363,6 +1362,7 @@ final class AppModel: ObservableObject {
         mcpOAuthTransport: any MCPOAuthTokenTransport = URLSessionMCPOAuthTokenTransport(),
         mcpOAuthBrowserOpener: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) },
         quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in },
+        attachmentFaultInjector: @escaping AttachmentLifecycle.FaultInjector = { _ in },
         channelService: ChannelService? = nil,
         channelConnectors: [any ChannelConnector]? = nil,
         channelInboundImageReader: ChannelInboundImageInput.Read? = nil,
@@ -1387,7 +1387,8 @@ final class AppModel: ObservableObject {
             applicationSupportDirectory: root,
             configuration: .init(quotaCheck: { usage, requested in
                 try AppModel.checkAttachmentQuota(usage: usage, requested: requested)
-            })
+            }),
+            faultInjector: attachmentFaultInjector
         )
         let workspaceStore = WorkspaceAuthorizationStore(fileURL: root.appending(path: "workspace-bookmarks.json"))
         self.localToolRuntime = localToolRuntime ?? LocalToolRuntime(workspaceStore: workspaceStore)
@@ -1591,6 +1592,14 @@ final class AppModel: ObservableObject {
         channelFailureRecoveryReady = false
         let rootTicket = rootResilience.begin(accountGeneration: sharedRoomIdentity.accountGeneration)
         rootConnection = rootResilience.connection
+        do { try await restorePendingConversationDeletions() }
+        catch {
+            deletionRecoveryStoppedBootstrap = true
+            rootResilience.fail(error, ticket: rootTicket)
+            rootConnection = rootResilience.connection
+            errorMessage = error.localizedDescription
+            return
+        }
         await reconcileQuota()
         do { settings = try await settingsStore.load() }
         catch { errorMessage = error.localizedDescription }
@@ -2117,6 +2126,7 @@ final class AppModel: ObservableObject {
             var failureMessage: String?
             do {
                 let deletion: @Sendable () async throws -> Void = { [store, agentConversations] in
+                    try await store.enqueueDeletion(intent)
                     if intent.binding != nil {
                         guard let agentConversations else { throw AgentMessagingError.scopeMismatch }
                         try await agentConversations.retireProjection(conversationID: intent.id)
@@ -2128,7 +2138,10 @@ final class AppModel: ObservableObject {
                 } else {
                     try await deletion()
                 }
-                try await attachmentLifecycle?.removeReferences(conversationID: intent.id)
+                guard let attachmentLifecycle else { throw AttachmentStoreError.missing("lifecycle") }
+                try await attachmentLifecycle.removeReferences(conversationID: intent.id)
+                try await attachmentLifecycle.finishPendingRemovals()
+                try await store.completeDeletion(id: intent.id)
             } catch { failureMessage = error.localizedDescription }
             // A quota write can complete before it reports a failure. Always
             // publish its actual usage, including on failed deletion attempts.
@@ -2149,6 +2162,17 @@ final class AppModel: ObservableObject {
         }
         conversationDeletionTasks[intent.id] = task
         return task
+    }
+
+    private func restorePendingConversationDeletions() async throws {
+        let pending = try await store.pendingDeletions()
+        await quotaWriter?.restoreRetirements(conversationIDs: Set(pending.map(\.id)))
+        for intent in pending where conversationDeletionIntents[intent.id] == nil {
+            conversationDeletionIntents[intent.id] = intent
+            deletedConversationIDs.insert(intent.id)
+            conversationDeletionFailures.append(.init(id: intent.id, title: intent.title,
+                message: l10n("Conversation deletion failed."), isRetrying: false))
+        }
     }
 
     func loadMoreConversations() async {
@@ -5875,7 +5899,13 @@ final class AppModel: ObservableObject {
     }
 
     private func performRootRetry(ticket: WorkspaceRootTicket) async {
+        if deletionRecoveryStoppedBootstrap {
+            deletionRecoveryStoppedBootstrap = false
+            await bootstrap()
+            return
+        }
         do {
+            try await restorePendingConversationDeletions()
             let page = try await store.conversationPage()
             guard ticket.rootGeneration == rootResilience.generation,
                   ticket.accountGeneration == rootResilience.accountGeneration else { return }

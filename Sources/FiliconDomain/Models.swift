@@ -278,6 +278,16 @@ public struct ConversationVisibilityOverride: Sendable, Equatable {
     }
 }
 
+public struct PendingConversationDeletion: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public let title: String
+    public let binding: DirectConversationAgentBinding?
+
+    public init(id: UUID, title: String, binding: DirectConversationAgentBinding?) {
+        self.id = id; self.title = title; self.binding = binding
+    }
+}
+
 public struct Conversation: Identifiable, Codable, Hashable, Sendable {
     public let id: UUID
     public var title: String

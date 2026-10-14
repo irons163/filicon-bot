@@ -120,7 +120,7 @@ struct ExternalChannelMessageSourceTests {
         try await repository.save([chat], activityAt: date)
         try sql("ALTER TABLE messages DROP COLUMN external_channel_source_json; UPDATE schema_version SET version=17", at: url)
         let upgraded = try ConversationRepository(databaseURL: url), loaded = try await upgraded.load()
-        expectNoDifference(loaded, [chat]); let version = try await upgraded.schemaVersion(); expectNoDifference(version, 18)
+        expectNoDifference(loaded, [chat]); let version = try await upgraded.schemaVersion(); expectNoDifference(version, ConversationRepository.currentSchemaVersion)
     }
 
     @Test(arguments: ["healthy", "search", "damaged-local", "wrong-owner"])

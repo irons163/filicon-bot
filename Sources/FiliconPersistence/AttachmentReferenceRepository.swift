@@ -199,6 +199,14 @@ public actor AttachmentReferenceRepository {
         try s.bind(id, at: 1); _ = try s.step()
     }
 
+    public func markQuarantinedIfUnreachable(id: String, at date: Date) throws -> Bool {
+        let statement = try database.prepare("UPDATE attachment_blobs SET state='quarantined',quarantine_at=? WHERE id=? AND NOT EXISTS(SELECT 1 FROM attachment_references WHERE blob_id=?) AND NOT EXISTS(SELECT 1 FROM attachment_uploads WHERE blob_id=?)", operation: "finish unreachable attachment quarantine")
+        try statement.bind(date.timeIntervalSince1970, at: 1)
+        try statement.bind(id, at: 2); try statement.bind(id, at: 3); try statement.bind(id, at: 4)
+        _ = try statement.step()
+        return database.changes == 1
+    }
+
     public func recordUnindexedBlob(id: String, byteCount: Int64, at date: Date) throws {
         let s = try database.prepare("INSERT INTO attachment_blobs(id,byte_count,state,quarantine_at) VALUES(?,?,'quarantined',?) ON CONFLICT(id) DO UPDATE SET byte_count=excluded.byte_count,state='quarantined',quarantine_at=excluded.quarantine_at", operation: "record unindexed attachment")
         try s.bind(id, at: 1); try s.bind(Int(byteCount), at: 2); try s.bind(date.timeIntervalSince1970, at: 3); _ = try s.step()

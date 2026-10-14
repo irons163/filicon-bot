@@ -1,5 +1,36 @@
 # 完成驗收入口（2026-09-27）
 
+## 刪除意圖在重新開啟後的恢復（2026-10-15）
+
+接續 `e22ee4d`，真正 AppModel 重現 SQL／quota／附件清理失敗後，重新建立
+模型即失去原 Retry，未刪除 SQL row 再次顯示。schema 19 的獨立 pending 表
+在 projection／SQL 刪除前保存原 UUID／title／binding；bootstrap／root retry
+恢復退休防護與原側欄入口，直到 quota、附件 index／file transitions 及 completion
+都成功才移除意圖。意圖入庫失敗不開始刪除；journal 不可信時停止開啟 workspace。
+有效 recovery 保留原 pending authority；缺失 ledger 可重建仍存在 target 的 charge，
+storage deletion 成功後禁止舊 inventory 再 seed。附件 replay 限已索引 pending blobs，
+conditional quarantine completion 保護新 references／uploads 與 peer bytes。
+
+新增 12 methods／57 cases；正式 red 六 cases／八 issues，原測試不變的 initial
+green 通過。最後 focused 12 methods／三 suites、相關 128 methods／19 suites
+通過，涵蓋原 context／peer 完整歷史、原 bytes、共享／未索引附件、late quota
+error、SQLite migration／故障／recovery 及另一唯讀程序。七語明暗／224 與
+260 寬的實際側欄保存 28 PNG、OCR 核對原標題，八張七語代表已目視。
+原 quarantine recovery 兩輪失敗、Date fixture 精度修正與完整 v1 舊 schema
+預期失敗／中止均保留。只更新兩處 supported schema 預期後，external／journal
+八 methods 與 unread 28 methods 通過；產品／歷史／未讀比對未改。
+
+最後完整串行 **2395 Swift Testing methods／271 suites，另 135 XCTest**
+terminal exit 0，兩個外部 live methods 未啟用。原生 Debug／雙架構 Release
+build／verify 與獨立 ad-hoc Release package 均通過；三份 bundle 的七語各
+1822 keys／零缺漏、765 sources／2361 full PNG／三份 bundle hashes 與固定
+證據保存，見 [刪除重啟恢復驗收](Conversation-deletion-restart-validation.md)。
+額外 catalog checker 的空鍵／UTF-16 初版失敗與修正亦保留，未改產品或翻譯。
+這批關閉上述跨重開意圖入口；不宣稱實際 App 強制終止／斷電或跨 store 原子交易。
+未保存替代草稿跨重啟、其餘 metadata／message cache、nested operations、跨
+repository ownership、quota fallback、最低 macOS 14 runtime、外部帳號、公證
+及完整真人 UI／VoiceOver 等仍待，整體 partial／48 分類不變。
+
 ## 配額盤點與保存／刪除交錯（2026-10-14）
 
 接續 `8551f27`，真正 writer／SQLite 重現舊盤點重新計入已刪除聊天、移除

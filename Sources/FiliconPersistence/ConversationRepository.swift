@@ -15,8 +15,13 @@ struct WeakConversationUnreadObservation {
     weak var value: ConversationUnreadObservation?
 }
 
+struct PendingConversationDeletionRow {
+    let intent: PendingConversationDeletion
+    let requestedAt: Double
+}
+
 public actor ConversationRepository {
-    public static let currentSchemaVersion = 18
+    public static let currentSchemaVersion = 19
     let database: SQLiteDatabase
     private var bindingLeases: [ConversationBindingLease] = []
     var unreadObservations: [WeakConversationUnreadObservation] = []
@@ -262,6 +267,52 @@ public actor ConversationRepository {
 
     public func delete(id: UUID) throws {
         try save(load().filter { $0.id != id })
+    }
+
+    public func pendingDeletions() throws -> [PendingConversationDeletion] {
+        try Self.pendingDeletions(database)
+    }
+
+    static func pendingDeletions(_ database: SQLiteDatabase) throws -> [PendingConversationDeletion] {
+        try pendingDeletionRows(database).map(\.intent)
+    }
+
+    static func pendingDeletionRows(_ database: SQLiteDatabase) throws -> [PendingConversationDeletionRow] {
+        let rows = try database.prepare("SELECT id,payload_json,requested_at FROM pending_conversation_deletions ORDER BY requested_at,id", operation: "load pending conversation deletions")
+        var result: [PendingConversationDeletionRow] = []
+        while try rows.step() == SQLITE_ROW {
+            let id = rows.text(0)
+            guard let payload = try? JSONDecoder().decode(PendingConversationDeletion.self, from: Data(rows.text(1).utf8)),
+                  payload.id.uuidString == id, rows.double(2).isFinite else {
+                throw PersistenceError.recoveryRequired("pending conversation deletion authority is invalid")
+            }
+            result.append(.init(intent: payload, requestedAt: rows.double(2)))
+        }
+        return result
+    }
+
+    public func enqueueDeletion(_ intent: PendingConversationDeletion) throws {
+        let data = try JSONEncoder().encode(intent)
+        guard data.count <= 8 * 1_024 * 1_024 else {
+            throw PersistenceError.invalidData(table: "pending_conversation_deletions", row: intent.id.uuidString, field: "payload_json")
+        }
+        try database.transaction("enqueue conversation deletion") {
+            if let existing = try Self.pendingDeletions(database).first(where: { $0.id == intent.id }) {
+                guard existing == intent else { throw PersistenceError.recoveryRequired("pending conversation deletion context changed") }
+                return
+            }
+            let insert = try database.prepare("INSERT INTO pending_conversation_deletions(id,payload_json,requested_at) VALUES(?,?,?)", operation: "persist conversation deletion intent")
+            try insert.bind(intent.id.uuidString, at: 1)
+            try insert.bind(String(decoding: data, as: UTF8.self), at: 2)
+            try insert.bind(Date().timeIntervalSince1970, at: 3)
+            _ = try insert.step()
+        }
+    }
+
+    public func completeDeletion(id: UUID) throws {
+        let remove = try database.prepare("DELETE FROM pending_conversation_deletions WHERE id=?", operation: "complete conversation deletion intent")
+        try remove.bind(id.uuidString, at: 1)
+        _ = try remove.step()
     }
 
     public func toggleModelReaction(expectedMessage: ChatMessage, emoji: String,
@@ -841,6 +892,14 @@ public actor ConversationRepository {
                 try database.transaction("migration 18") {
                     try database.execute("ALTER TABLE messages ADD COLUMN external_channel_source_json TEXT NOT NULL DEFAULT 'null'", operation: "migration 18 remote human provenance")
                     try database.execute("UPDATE schema_version SET version=18 WHERE singleton=1", operation: "finish migration 18")
+                }
+            }
+            if version < 19 {
+                try database.transaction("migration 19") {
+                    // No cascading foreign key: cleanup can remain pending
+                    // after its canonical conversation has already been deleted.
+                    try database.execute("CREATE TABLE IF NOT EXISTS pending_conversation_deletions(id TEXT PRIMARY KEY NOT NULL,payload_json TEXT NOT NULL,requested_at REAL NOT NULL) STRICT", operation: "migration 19 pending deletions")
+                    try database.execute("UPDATE schema_version SET version=19 WHERE singleton=1", operation: "finish migration 19")
                 }
             }
         } catch let error as PersistenceError { throw error }
