@@ -1,5 +1,24 @@
 # 完成驗收入口（2026-09-27）
 
+## 聊天盤點與保存的配額鍵值（2026-10-14）
+
+接續本機提交 `0714325`，以真正 AppModel 重現聊天 UUID 大小寫分成兩筆配額。
+盤點現在使用與原生保存相同的 UUID.uuidString；舊小寫紀錄由 authoritative
+inventory 取代。新增一 method／四 cases，含字母兩 cases 修正前 red、純數字對照
+沒有 issue，修正後全數通過；連續保存、再盤點、完整原輸入／完成回覆／approved
+review、peer、SQLite／replica、byteCount／generation 與零 reservations 均核對。
+
+相關 20 methods／三 suites 通過；修正後全專案明確 --no-parallel 回歸
+**2358 Swift Testing methods／270 suites，另 135 XCTest** terminal exit 0，
+兩個外部 live methods 未啟用。原生 Debug／Release build／verify 與獨立 ad-hoc
+Release package 均通過，來源／2277 render PNG／bundle hashes 與固定證據清單保留。
+詳見 [聊天配額鍵值驗收](Conversation-quota-identity-validation.md)。
+
+修正前完整回歸的唯一 AVIF 像素 issue 及相同來源重跑結果均保留；修正後完整
+回歸包含未改動的 AVIF 比較並通過，首次失敗原因尚未確定。
+沒有 push／launch／改真實資料，保留 file protection；最低 macOS 14 runtime、
+Developer ID／公證、外部帳號及人工 UI／VoiceOver 仍待，整體 partial／48 分類不變。
+
 ## 多份排隊保存與保存後故障（2026-10-14）
 
 接續 `0b6c210`，產品 Sources 零差異。新增 writer 兩 methods／14 cases：三份等待者的首／中／尾取消 × predecessor 成功／SQL 後失敗六 cases，完整／分頁 × 保存前／SQL 後／quota commit 後／release 後錯誤八 cases。被取消的等待者在 predecessor 仍暫停時退出，其餘 FIFO、各執行一次；已落盤 reply／approved review 不因晚到錯誤消失，release 故障保留原錯誤，重開 ledger 確認 commit 後 generation 已前進，後續與 fresh bound saves 使用正確下一代。canonical／replica、完整原 history／human inputs／completed result／review／peer、完整 payload byteCount 與零 reservations 均核對。

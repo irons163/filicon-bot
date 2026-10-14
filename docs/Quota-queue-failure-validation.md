@@ -49,6 +49,7 @@ completed result／approved review 與不同 owner 的 peer chat 均作完整比
 
 同筆巢狀 quota writes、reconcile 重疊保存、quota reservation 保存前後其他 fault points、
 跨程序／repository instance 的 ownership，以及完整 AppModel 帳號切換 UI 矩陣仍待。
-本批先保存 focused 驗證；目前版本的全專案串行回歸接著執行。
+本批先保存 focused 驗證；後續 `0714325` 全專案串行回歸及接續修正結果，
+見 [聊天配額鍵值驗收](Conversation-quota-identity-validation.md)。
 沒有新 native／standalone build，未 push／launch／重啟使用者 App／Xcode 或改真實資料，
 保留 file protection。Release／公證、外部帳號及最低 macOS 14 仍待，整體 partial／48 分類不變。

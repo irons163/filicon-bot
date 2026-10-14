@@ -5814,7 +5814,9 @@ final class AppModel: ObservableObject {
                 guard let data = try? encoder.encode(conversation) else { return nil }
                 return .init(
                     scope: "conversation",
-                    key: conversation.id.uuidString.lowercased(),
+                    // Match the identity used by native conversation saves so
+                    // inventory and later writes charge the same record.
+                    key: conversation.id.uuidString,
                     byteCount: Int64(data.count),
                     generation: 1
                 )
