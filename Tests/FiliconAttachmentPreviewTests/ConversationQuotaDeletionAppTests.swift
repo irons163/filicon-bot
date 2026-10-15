@@ -51,9 +51,11 @@ private final class DeletionRecoveryQuotaFault: @unchecked Sendable {
     private let release = DispatchSemaphore(value: 0)
     private var armed: (StorageQuotaFaultPoint, Action)?
     private var hits = 0
+    private var reconciliations = 0
     private var waiting = false
     private var expired = false
     var count: Int { lock.withLock { hits } }
+    var reconcileCount: Int { lock.withLock { reconciliations } }
     var isWaiting: Bool { lock.withLock { waiting } }
     var timedOut: Bool { lock.withLock { expired } }
     func arm(_ point: StorageQuotaFaultPoint) { lock.withLock { armed = (point, .fail) } }
@@ -61,6 +63,7 @@ private final class DeletionRecoveryQuotaFault: @unchecked Sendable {
     func open() { release.signal() }
     func inject(_ point: StorageQuotaFaultPoint) throws {
         let action: Action? = lock.withLock {
+            if point == .afterReconcilePersist { reconciliations += 1 }
             guard let (expected, action) = armed, expected == point else { return nil }
             armed = nil; hits += 1
             if action == .hold { waiting = true }
@@ -213,6 +216,210 @@ private final class RestartAttachmentFault: @unchecked Sendable {
         try #require(sqlite3_open_v2(databaseURL.path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
         defer { sqlite3_close(database) }
         try #require(sqlite3_exec(database, statement, nil, nil, nil) == SQLITE_OK)
+    }
+
+    @Test(arguments: [false, true], [("quota", false), ("quota", true), ("root", false), ("root", true)])
+    func repairedQuotaLetsTheExistingModelFinishItsOriginalDeletion(bound: Bool, scenario: (String, Bool)) async throws {
+        let f = try await recoveryFixture(bound: bound)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let lifecycle = try AttachmentLifecycle.live(applicationSupportDirectory: f.root)
+        let files = AttachmentStore(rootURL: f.root.appending(path: "attachments", directoryHint: .isDirectory))
+        let bytes = Data("Retained in-place recovery attachment".utf8)
+        var original = f.original, peer = f.peer
+        let staged = try await lifecycle.stage(data: bytes, filename: "inplace.txt", declaredMIMEType: "text/plain")
+        let metadata = try await lifecycle.commit(staged, to: .init(conversationID: original.id, messageID: original.messages[0].id))
+        original.messages[0].attachments = [metadata]
+        if scenario.1 {
+            let shared = try await lifecycle.stage(data: bytes, filename: "peer.txt", declaredMIMEType: "text/plain")
+            peer.messages[0].attachments = [try await lifecycle.commit(shared, to: .init(conversationID: peer.id, messageID: peer.messages[0].id))]
+        }
+        try await f.store.save([original, peer])
+        await f.model.reconcileQuota()
+        let before = try snapshot(f.root), peerCharge = before.records.values.first { $0.key == peer.id.uuidString }
+        let ledgerURL = f.root.appending(path: "quota/storage-quota-v1.json"), authority = try Data(contentsOf: ledgerURL)
+        try Data("retain original deletion recovery authority".utf8).write(to: ledgerURL)
+        let model = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        model.conversations = [original, peer]
+        model.deleteConversation(id: f.original.id)
+        try #require(try await eventually { model.conversationDeletionFailures.count == 1 })
+        try authority.write(to: ledgerURL)
+        if scenario.0 == "quota" { await model.reconcileQuota() }
+        else {
+            await model.reloadRootWorkspace()
+            try #require(try await eventually { model.rootConnection.phase != .loading })
+        }
+        #expect(model.quotaUsage != nil)
+        #expect(model.conversationDeletionFailures.map(\.id) == [f.original.id])
+        #expect(!model.conversations.contains { $0.id == f.original.id })
+        model.retryConversationDeletion(id: f.original.id)
+        try #require(try await eventually { model.conversationDeletionFailures.first?.isRetrying != true })
+        let target = try await f.store.conversation(id: original.id), savedPeer = try await f.store.conversation(id: peer.id)
+        expectNoDifference(target, nil); expectNoDifference(savedPeer, peer)
+        #expect(try await f.store.pendingDeletions().isEmpty)
+        #expect(model.conversationDeletionFailures.isEmpty)
+        let final = try StorageQuotaLedger.live(dataRoot: f.root)
+        #expect(await final.record(scope: "conversation", key: f.original.id.uuidString) == nil)
+        #expect(await final.record(scope: "conversation", key: f.peer.id.uuidString) != nil)
+        let finalPeerCharge = await final.record(scope: "conversation", key: peer.id.uuidString)
+        expectNoDifference(finalPeerCharge, peerCharge)
+        #expect(await final.usage().reservationCount == 0)
+        let inventory = try await files.inventory()
+        if scenario.1 {
+            #expect(try await files.data(for: peer.messages[0].attachments[0]) == bytes)
+            #expect(inventory.active[metadata.id] == Int64(bytes.count))
+        } else {
+            #expect(inventory.active[metadata.id] == nil && inventory.quarantined[metadata.id] == Int64(bytes.count))
+            #expect(try Data(contentsOf: f.root.appending(path: "attachments/quarantine/\(metadata.id.prefix(2))/\(metadata.id)")) == bytes)
+        }
+        if bound {
+            let contexts = try AgentConversationStore(url: f.root.appending(path: "agent-conversations.json"))
+            #expect(await contexts.isProjectionRetired(conversationID: f.original.id))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func inPlaceQuotaRecoveryIsSingleFlightAndFencesLateDeletion(bound: Bool) async throws {
+        let f = try await recoveryFixture(bound: bound), fault = DeletionRecoveryQuotaFault()
+        defer { fault.open(); try? FileManager.default.removeItem(at: f.root) }
+        let ledgerURL = f.root.appending(path: "quota/storage-quota-v1.json"), authority = try Data(contentsOf: ledgerURL)
+        let initial = try snapshot(f.root), charge = initial.records.values.first { $0.key == f.original.id.uuidString }
+        let peerCharge = initial.records.values.first { $0.key == f.peer.id.uuidString }
+        try Data("Retain unavailable single-flight authority".utf8).write(to: ledgerURL)
+        let model = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false,
+            quotaFaultInjector: { try fault.inject($0) })
+        model.conversations = [f.original, f.peer]
+        await model.reconcileQuota()
+        try authority.write(to: ledgerURL)
+        fault.hold(.afterReconcilePersist)
+        let first = Task { await model.reconcileQuota() }
+        try #require(try await eventually { fault.isWaiting })
+        let cancelled = Task { await model.reconcileQuota() }, joined = Task { await model.reconcileQuota() }
+        await model.reloadRootWorkspace()
+        try await Task.sleep(for: .milliseconds(50))
+        cancelled.cancel()
+        #expect(model.quotaUsage == nil && fault.reconcileCount == 1)
+        let denied = await model.createAgent(name: "Reject while candidate awaits", summary: "", instructions: "", providerID: "fixture", modelID: "test")
+        #expect(denied == nil && !FileManager.default.fileExists(atPath: f.root.appending(path: "agents.json").path))
+        let unchanged = try await f.store.conversation(id: f.original.id)
+        expectNoDifference(unchanged, f.original)
+        model.deleteConversation(id: f.original.id)
+        try #require(try await eventually { model.conversationDeletionFailures.count == 1 })
+        let deletionError = try #require(model.errorMessage)
+        #expect(try await f.store.pendingDeletions().map(\.id) == [f.original.id])
+        fault.open()
+        await first.value; await cancelled.value; await joined.value
+        try #require(try await eventually { model.rootConnection.phase == .connected })
+        #expect(!fault.timedOut && fault.reconcileCount == 1 && model.quotaUsage != nil)
+        #expect(model.errorMessage == deletionError && model.startupBanner == nil)
+        #expect(!model.conversations.contains { $0.id == f.original.id })
+        // A later scan must retain this late retirement even if SQL deletion
+        // has already happened and its quota/journal completion is pending.
+        try await f.store.delete(id: f.original.id)
+        await model.reconcileQuota()
+        expectNoDifference(try snapshot(f.root).records.values.first { $0.key == f.original.id.uuidString }, charge)
+        model.retryConversationDeletion(id: f.original.id)
+        try #require(try await eventually { model.conversationDeletionFailures.isEmpty })
+        #expect(try await f.store.pendingDeletions().isEmpty)
+        let final = try snapshot(f.root), savedPeer = try await f.store.conversation(id: f.peer.id)
+        #expect(!final.records.values.contains { $0.key == f.original.id.uuidString } && final.reservations.isEmpty)
+        expectNoDifference(final.records.values.first { $0.key == f.peer.id.uuidString }, peerCharge)
+        expectNoDifference(savedPeer, f.peer)
+        #expect(model.errorMessage == nil)
+        if bound {
+            let contexts = try AgentConversationStore(url: f.root.appending(path: "agent-conversations.json"))
+            #expect(await contexts.isProjectionRetired(conversationID: f.original.id))
+        }
+    }
+
+    @Test(arguments: [StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename, .afterReconcilePersist], ["quota", "root"])
+    func failedInPlaceQuotaRecoveryRemainsClosedAndCanRetry(point: StorageQuotaFaultPoint, entry: String) async throws {
+        let f = try await recoveryFixture(bound: false), fault = DeletionRecoveryQuotaFault()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let ledgerURL = f.root.appending(path: "quota/storage-quota-v1.json"), authority = try Data(contentsOf: ledgerURL)
+        try Data("Retain original failed recovery authority".utf8).write(to: ledgerURL)
+        let model = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false,
+            quotaFaultInjector: { try fault.inject($0) })
+        model.conversations = [f.original, f.peer]
+        await model.reconcileQuota()
+        try authority.write(to: ledgerURL)
+        fault.arm(point)
+        if entry == "quota" { await model.reconcileQuota() }
+        else {
+            await model.reloadRootWorkspace()
+            try #require(try await eventually { model.rootConnection.phase == .unreachable })
+        }
+        #expect(fault.count == 1 && model.quotaUsage == nil && model.startupBanner != nil)
+        if point == .afterTemporaryWriteBeforeRename { #expect(try Data(contentsOf: ledgerURL) == authority) }
+        let denied = await model.createAgent(name: "Reject failed recovery", summary: "", instructions: "", providerID: "fixture", modelID: "test")
+        #expect(denied == nil && !FileManager.default.fileExists(atPath: f.root.appending(path: "agents.json").path))
+        let original = try await f.store.conversation(id: f.original.id), peer = try await f.store.conversation(id: f.peer.id)
+        expectNoDifference(original, f.original); expectNoDifference(peer, f.peer)
+        await model.reconcileQuota()
+        #expect(model.quotaUsage != nil && model.startupBanner == nil && fault.count == 1)
+        let created = await model.createAgent(name: "Recovered after transient failure", summary: "", instructions: "", providerID: "fixture", modelID: "test")
+        #expect(created != nil)
+        #expect(try snapshot(f.root).reservations.isEmpty)
+    }
+
+    @Test(arguments: ["same-error", "different-error", "search-banner", "dismiss-banner"], [false, true])
+    func inPlaceQuotaRecoveryOnlyClearsItsOwnNotices(kind: String, duringRecovery: Bool) async throws {
+        let f = try await recoveryFixture(bound: false), fault = DeletionRecoveryQuotaFault()
+        defer { fault.open(); try? FileManager.default.removeItem(at: f.root) }
+        let ledgerURL = f.root.appending(path: "quota/storage-quota-v1.json"), authority = try Data(contentsOf: ledgerURL)
+        try Data("Retain quota notice ownership".utf8).write(to: ledgerURL)
+        let model = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false,
+            quotaFaultInjector: { try fault.inject($0) })
+        await model.reconcileQuota()
+        let quotaError = try #require(model.errorMessage)
+        var retainedError: String?, retainedBanner: String?
+        func replaceNotice() async throws {
+            switch kind {
+            case "same-error": model.errorMessage = quotaError; retainedError = quotaError
+            case "different-error": model.errorMessage = "Retain unrelated native operation failure"; retainedError = model.errorMessage
+            case "search-banner":
+                await model.rebuildConversationSearchIndex()
+                retainedBanner = try #require(model.startupBanner)
+            default: model.dismissStartupBanner()
+            }
+        }
+        try authority.write(to: ledgerURL)
+        if !duringRecovery { try await replaceNotice() }
+        fault.hold(.afterReconcilePersist)
+        let recovery = Task { await model.reconcileQuota() }
+        try #require(try await eventually { fault.isWaiting })
+        if duringRecovery { try await replaceNotice() }
+        fault.open(); await recovery.value
+        #expect(!fault.timedOut && model.quotaUsage != nil)
+        #expect(model.errorMessage == retainedError && model.startupBanner == retainedBanner)
+    }
+
+    @Test func failedInPlaceInventoryCannotPublishAWriterAndRetainsLimitsAfterRepair() async throws {
+        let f = try await recoveryFixture(bound: false)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let ledgerURL = f.root.appending(path: "quota/storage-quota-v1.json"), authority = try Data(contentsOf: ledgerURL)
+        try Data("Retain inventory failure authority".utf8).write(to: ledgerURL)
+        let model = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        var oversized = f.original
+        oversized.messages[0].text = String(repeating: "X", count: 9 * 1_024 * 1_024)
+        try await f.store.save([oversized, f.peer])
+        try authority.write(to: ledgerURL)
+        await model.reconcileQuota()
+        #expect(model.quotaUsage == nil && model.errorMessage != nil && model.startupBanner != nil)
+        #expect(try Data(contentsOf: ledgerURL) == authority)
+        let denied = await model.createAgent(name: "Reject incomplete inventory", summary: "", instructions: "", providerID: "fixture", modelID: "test")
+        #expect(denied == nil && !FileManager.default.fileExists(atPath: f.root.appending(path: "agents.json").path))
+        try await f.store.save([f.original, f.peer])
+        await model.reconcileQuota()
+        #expect(model.quotaUsage != nil && model.startupBanner == nil)
+        let created = await model.createAgent(name: "Healthy in-place limit", summary: "", instructions: "", providerID: "fixture", modelID: "test")
+        #expect(created != nil)
+        let agentsURL = f.root.appending(path: "agents.json"), agents = try Data(contentsOf: agentsURL), quota = try Data(contentsOf: ledgerURL)
+        let oversizedAgent = await model.createAgent(name: "Keep restored record limit", summary: "", instructions: String(repeating: "X", count: 9 * 1_024 * 1_024), providerID: "fixture", modelID: "test")
+        #expect(oversizedAgent == nil)
+        #expect(try Data(contentsOf: agentsURL) == agents && Data(contentsOf: ledgerURL) == quota)
+        let original = try await f.store.conversation(id: f.original.id), peer = try await f.store.conversation(id: f.peer.id)
+        expectNoDifference(original, f.original); expectNoDifference(peer, f.peer)
+        #expect(try snapshot(f.root).reservations.isEmpty)
     }
 
     @Test(arguments: [false, true], ["invalid-json", "ledger-directory"])

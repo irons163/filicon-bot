@@ -24,6 +24,51 @@ import FiliconDomain
         throw CancellationError()
     }
 
+    @Test(arguments: ["invalid-json", "ledger-directory"], ["quota", "root"])
+    func repairedQuotaRecoversTheExistingModelBeforeWriting(damage: String, entry: String) async throws {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+            .appending(path: ".build/filicon-quota-inplace-tests/\(UUID())", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json")), date = Date(timeIntervalSince1970: 1_000)
+        var original = Conversation(title: "Existing model recovery", messages: [
+            .init(role: .user, text: "Original accepted input", createdAt: date),
+            .init(role: .assistant, text: "Original completed reply", createdAt: date)
+        ], updatedAt: date)
+        DirectMessageAddressing.assignMissing(in: &original)
+        let peer = Conversation(title: "Retained in-place peer", messages: [.init(role: .user, text: "Keep peer history", createdAt: date)], updatedAt: date)
+        try await store.save([original, peer])
+        let seed = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await seed.reconcileQuota()
+        let ledgerURL = root.appending(path: "quota/storage-quota-v1.json"), authority = try Data(contentsOf: ledgerURL)
+        try FileManager.default.removeItem(at: ledgerURL)
+        if damage == "invalid-json" { try Data("retain unavailable in-place authority".utf8).write(to: ledgerURL) }
+        else { try FileManager.default.createDirectory(at: ledgerURL, withIntermediateDirectories: false) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        model.conversations = [original, peer]
+        await model.reconcileQuota()
+        #expect(model.errorMessage != nil)
+        try FileManager.default.removeItem(at: ledgerURL); try authority.write(to: ledgerURL)
+        if entry == "quota" { await model.reconcileQuota() }
+        else {
+            await model.reloadRootWorkspace()
+            try await waitUntil { model.rootConnection.phase != .loading }
+        }
+        #expect(model.quotaUsage != nil)
+        #expect(model.errorMessage == nil && model.startupBanner == nil)
+        let created = await model.createAgent(name: "Recovered in existing model", summary: "", instructions: "", providerID: "fixture", modelID: "test")
+        #expect(created != nil)
+        guard created != nil else { return }
+        model.renameConversation(id: original.id, title: "Saved without reopening")
+        try await waitUntil {
+            let saved = try await store.conversation(id: original.id), quota = try snapshot(root)
+            return saved?.title == "Saved without reopening" && quota.reservations.isEmpty
+                && quota.records.values.contains { $0.scope == "conversation" && $0.key == original.id.uuidString && $0.generation == 2 }
+        }
+        let saved = try #require(try await store.conversation(id: original.id)), retained = try await store.conversation(id: peer.id)
+        expectNoDifference(saved.messages, original.messages); expectNoDifference(retained, peer)
+        #expect(model.errorMessage == nil)
+    }
+
     @Test(arguments: ["rename", "agent"], ["invalid-json", "ledger-directory"])
     func unavailableQuotaCannotCommitNativeWrites(operation: String, damage: String) async throws {
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)

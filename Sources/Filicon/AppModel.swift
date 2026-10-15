@@ -233,13 +233,16 @@ final class AppModel: ObservableObject {
     @Published var errorMessage: String? {
         didSet {
             conversationDeletionErrorID = nil
+            quotaReconciliationErrorID = nil
             guard let message = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !message.isEmpty, message != oldValue else { return }
             Task { [weak self] in await self?.publishNotificationError(message) }
         }
     }
     @Published private(set) var startupSettlement: StartupDataRootSettlement
-    @Published private(set) var startupBanner: String?
+    @Published private(set) var startupBanner: String? {
+        didSet { quotaReconciliationBannerID = nil }
+    }
     @Published private(set) var persistenceRecoveryReport: PersistenceRecoveryReport?
     @Published private(set) var rootConnection = WorkspaceRootConnection()
     @Published private(set) var quotaUsage: StorageQuotaUsage?
@@ -552,8 +555,12 @@ final class AppModel: ObservableObject {
     private let attachmentPreviewMaterializer = AttachmentPreviewMaterializer()
     var remoteAttachmentDownloader: any RemoteAttachmentDownloading = RemoteAttachmentDownloader()
     private let draftStore: ComposerDraftStore
-    private let quotaLedger: StorageQuotaLedger?
-    private let quotaWriter: AppQuotaWriter?
+    private var quotaLedger: StorageQuotaLedger?
+    private var quotaWriter: AppQuotaWriter?
+    private let quotaFaultInjector: StorageQuotaLedger.FaultInjector
+    private var quotaRecoveryTask: Task<Void, Error>?
+    private var quotaReconciliationErrorID: UUID?
+    private var quotaReconciliationBannerID: UUID?
     private let rootResilience = WorkspaceRootResilience()
     private let agentService: AgentService?
     private let agentMessenger: AgentMessenger?
@@ -1374,6 +1381,7 @@ final class AppModel: ObservableObject {
         startupBanner = startupContext.warning
         store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
         draftStore = ComposerDraftStore(url: root.appending(path: "composer-drafts.json"))
+        self.quotaFaultInjector = quotaFaultInjector
         let liveQuota = try? StorageQuotaLedger.live(dataRoot: root, faultInjector: quotaFaultInjector)
         quotaLedger = liveQuota
         quotaWriter = liveQuota.map(AppQuotaWriter.init)
@@ -5909,6 +5917,10 @@ final class AppModel: ObservableObject {
         }
         do {
             try await restorePendingConversationDeletions()
+            if quotaWriter == nil {
+                do { try await reconcileQuotaOrThrow() }
+                catch { reportQuotaReconciliationFailure(error); throw error }
+            }
             let page = try await store.conversationPage()
             guard ticket.rootGeneration == rootResilience.generation,
                   ticket.accountGeneration == rootResilience.accountGeneration else { return }
@@ -5927,13 +5939,52 @@ final class AppModel: ObservableObject {
     }
 
     func reconcileQuota() async {
-        do {
-            guard let quotaWriter else { throw StorageQuotaError.corruptLedger }
+        do { try await reconcileQuotaOrThrow() }
+        catch { reportQuotaReconciliationFailure(error) }
+    }
+
+    private func reconcileQuotaOrThrow() async throws {
+        let errorID = quotaReconciliationErrorID, bannerID = quotaReconciliationBannerID
+        if let quotaWriter {
             quotaUsage = try await quotaWriter.reconcile { [self] in try await quotaInventory() }
-        } catch {
-            startupBanner = Self.quotaMessage(error)
-            errorMessage = startupBanner
+        } else {
+            try await recoverQuotaAuthority()
         }
+        if let errorID, quotaReconciliationErrorID == errorID { errorMessage = nil }
+        if let bannerID, quotaReconciliationBannerID == bannerID { startupBanner = nil }
+    }
+
+    private func recoverQuotaAuthority() async throws {
+        if let quotaRecoveryTask { try await quotaRecoveryTask.value; return }
+        let task = Task { @MainActor [self] in
+            let ledger = try StorageQuotaLedger.live(dataRoot: dataRoot, faultInjector: quotaFaultInjector)
+            let writer = AppQuotaWriter(ledger: ledger)
+            try await restorePendingConversationDeletions()
+            var retired = deletedConversationIDs
+            await writer.restoreRetirements(conversationIDs: retired)
+            let usage = try await writer.reconcile { [self] in try await quotaInventory() }
+            // Deletions can arrive while inventory awaits its stores. Keep the
+            // candidate private until every such identity is fenced as well.
+            while !deletedConversationIDs.isSubset(of: retired) {
+                let additional = deletedConversationIDs.subtracting(retired)
+                await writer.restoreRetirements(conversationIDs: additional)
+                retired.formUnion(additional)
+            }
+            quotaLedger = ledger
+            quotaWriter = writer
+            quotaUsage = usage
+        }
+        quotaRecoveryTask = task
+        defer { quotaRecoveryTask = nil }
+        try await task.value
+    }
+
+    private func reportQuotaReconciliationFailure(_ error: Error) {
+        let id = UUID()
+        startupBanner = Self.quotaMessage(error)
+        errorMessage = startupBanner
+        quotaReconciliationBannerID = id
+        quotaReconciliationErrorID = id
     }
 
     private func quotaInventory() async throws -> [StorageQuotaRecord] {

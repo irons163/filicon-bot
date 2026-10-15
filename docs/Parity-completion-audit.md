@@ -1,5 +1,29 @@
 # 完成驗收入口（2026-09-27）
 
+## 修復配額檔後恢復現有視窗（2026-10-15）
+
+接續 `b590648`，真正 AppModel 重現 quota authority 初始化失敗後，即使原檔
+已修復，明確盤點／重新載入仍無法恢復 writer。現在共用一次 recovery，在
+發布 writer 前恢復原持久刪除防護、完整盤點並補入期間新增的退休 UUID；
+失敗仍拒絕原生寫入。健康 writer 不替換，取消單一呼叫者不取消共享恢復；
+成功只清除此呼叫持有且未被替換的 quota 提示，不清除其他操作的新錯誤。
+
+新增六 methods／27 cases。產品未改的正式 red 八 cases／34 issues，原測試
+不變的 initial green 通過；擴充後 focused 六 methods／兩 suites 全通過。
+涵蓋同模型真正 rename／agent create、bound／unbound 原刪除 Retry、共享／
+獨有附件實體 bytes、同步／取消／late deletion、盤點落盤失敗再重試、canonical
+超過 8 MiB、提示 ownership、peer 完整 history／charge 與零 reservations。
+完整納入 21 個相關 suites，263 methods 全通過，保存 638 份既有 UI PNG
+與 hashes；765 份來源逐份相符。最後完整串行 **2406 Swift Testing methods／
+271 suites，另 135 XCTest** terminal exit 0，兩個外部 live methods 未啟用，
+保存 2361 份 full PNG。原生 Debug／雙架構 Release build／verify 與獨立
+ad-hoc Release package 均通過；三份 bundle 七語各 1822 keys／零缺漏，
+來源／render／bundle hashes 與固定證據共 4194 entries 核對，詳細見
+[現有視窗的配額恢復驗收](Quota-inplace-recovery-validation.md)。
+這批不宣稱跨 store 原子交易、任意外部變更後替換健康 writer、實際 App
+強制終止／斷電、最低 macOS 14 runtime、外部帳號、公證或完整真人 UI／
+VoiceOver；整體 partial／48 分類不變。
+
 ## 配額 authority 不可用時拒絕原生 fallback（2026-10-15）
 
 接續 `3f9ea49`，真正 AppModel 重現 ledger 初始化失敗後，rename／agent create

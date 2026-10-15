@@ -51,8 +51,8 @@ authority 正常時先建立 owner，再破壞 ledger／建立受測模型；原
 涵蓋 writer／canonical identity／刪除 retry 與重啟、avatar、root recovery、paging／
 search、binding 建立、原生管理與 sidebar settings 核准。保存 91 份既有 UI PNG
 及 hashes；本批沒有 UI layout／catalog 變更，不當作完整人工 UI 驗收。
-固定 765 份來源已在 related 後逐份相符，完整無 filter 串行與原生 Debug／
-雙架構 Release／獨立 Release gates 正在驗證。
+固定 765 份來源已在 related 後逐份相符；後續完整與原生 gates 的最終結果
+記錄於下文。
 
 完整 v1 已跑完 2400 methods／271 suites，terminal exit 1；唯一失敗 method
 是舊 local gallery fixture 的十個 quota-unavailable cases，全部停在 sender
@@ -113,8 +113,12 @@ diff check，提交後再次核對。既有 UI PNG 不當作本批新增人工 U
 或跨 store 原子交易。ledger 在模型啟動後遭外部修改、nested operations、跨
 repository／程序 ownership、未保存替代草稿跨重啟、其餘 metadata／message
 cache、最低 macOS 14 runtime、外部帳號、公證及完整真人 UI／VoiceOver 等
-仍待。沒有 in-place authority 重建或自動刪除 retry；修復使用隔離 fixtures 與
+仍待。本批沒有 in-place authority 重建或自動刪除 retry；修復使用隔離 fixtures 與
 新模型，未 launch／終止／重啟實際 App 或 Xcode，也未改真實資料。
 意圖本身入庫失敗仍停止刪除，不保證未入庫請求跨重開。
 quota schema、SQLite schema 19、file protection 與七語 catalog 未改；整體
 partial／48 分類不變。只做本機 commit，未 push。
+
+後續相同模型的明確重試恢復，另見
+[現有視窗的配額恢復驗收](Quota-inplace-recovery-validation.md)；本頁保留本批
+新模型恢復的歷史驗證範圍。
