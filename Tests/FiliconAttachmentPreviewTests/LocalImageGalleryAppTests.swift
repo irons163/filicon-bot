@@ -223,13 +223,8 @@ private struct SavedLocalGallery: Equatable {
         let helper = LocalToolProcessHost(generation: generation, requiresPermissionReceipts: true,
             authenticate: { _ in true }, verifyReceipt: { authenticator.verify($0) })
         let runtime = LocalToolRuntime(workspaceStore: grants, generation: generation, sessionKey: key, helper: helper)
-        if mode == "quota-unavailable" {
-            let quotaRoot = root.appending(path: "quota")
-            try FileManager.default.createDirectory(at: quotaRoot, withIntermediateDirectories: true)
-            try Data("Invalid quota state".utf8).write(to: quotaRoot.appending(path: "storage-quota-v1.json"))
-        }
         let saveFault = LocalGallerySaveFault()
-        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime,
+        var model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime,
             quotaFaultInjector: { try saveFault.inject($0) })
         await model.bootstrap()
         try await model.localToolPermissionPolicy.setChoice(mode == "read-deny" ? .never : .always, for: .readFile)
@@ -267,10 +262,21 @@ private struct SavedLocalGallery: Equatable {
             model.conversations[index].providerID = provider.descriptor.id
             model.conversations[index].modelID = "vision"
         }
+        if mode == "quota-unavailable" {
+            // Establish the real sender/destination while writes are admitted.
+            // The tested model must open the same stores with no quota writer.
+            let conversations = model.conversations, selection = model.selection
+            try Data("Invalid quota state".utf8).write(to: root.appending(path: "quota/storage-quota-v1.json"))
+            model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime,
+                quotaFaultInjector: { try saveFault.inject($0) })
+            await model.bootstrap()
+            model.conversations = conversations
+            model.selection = selection
+        }
         await model.registry.register(provider)
         await model.refreshModels()
         let mailboxRecipientID = recipient?.id
-        let started = Task {
+        let started = Task { [model] in
             if route == "group" || route == "background" {
                 await model.sendGroupMessage(groupID: originID, text: "Publish designs")
             } else if route == "mailbox" {
@@ -284,7 +290,7 @@ private struct SavedLocalGallery: Equatable {
         }
         defer { started.cancel() }
         var delegationID: String?
-        if route == "background" || route == "peer" {
+        if route == "background" || (route == "peer" && mode != "quota-unavailable") {
             let delegation = try await approval(model)
             delegationID = delegation.id
             expectNoDifference(delegation.action.context.metadata["tool"], "SendToAgent")

@@ -1,5 +1,33 @@
 # 完成驗收入口（2026-09-27）
 
+## 配額 authority 不可用時拒絕原生 fallback（2026-10-15）
+
+接續 `3f9ea49`，真正 AppModel 重現 ledger 初始化失敗後，rename／agent create
+仍直接落盤，delete 略過 quota、刪掉 canonical／projection／意圖，reconcile
+無聲返回。現在 nil writer 的保存／quotaWrite 拒絕 operation；delete 只持久
+保存原意圖，保留 canonical／附件／projection 與 Retry。正常 writer 的原
+退休與排隊防護不變，reconcile unavailable 使用原 banner／error 路徑。
+
+新增五 methods／20 cases，正式 red 八 cases／28 issues，原測試不變的 initial
+green 通過；focused 六 methods／三 suites 含舊 avatar fixture，全通過。壞
+JSON／directory、foreign quota symlink、修復後的新模型、真正 8 MiB 上限、
+bound／unbound deletion 與 shared／unique bytes、peer 完整 history／charge
+與零 reservations 核對。舊 avatar fixture 在正常 authority 下先建立 owner，
+原 image 拒絕比對未改；正常 rename 的等待亦涵蓋 quota commit 完成。
+
+最後相關 v2 的 143 methods／21 suites 通過，含整個 local gallery helper。
+完整 v1 唯一失敗為舊 gallery fixture 在 unavailable 後才建立 sender 的十個
+cases；改於正常 quota 建立 sender／destination，再切換受測模型，原圖片／
+正式發佈比對未改，原 80 cases 通過。最後完整串行 **2400 Swift Testing
+methods／271 suites，另 135 XCTest** terminal exit 0，兩個外部 live methods
+未啟用。原生 Debug／雙架構 Release build／verify 與獨立 ad-hoc Release
+package 均通過；三份 bundle 七語各 1822 keys／零缺漏、765 sources／2361
+full PNG／三份 bundle hashes 與固定證據保存，見
+[配額不可用驗收](Quota-unavailable-authority-validation.md)。
+這批僅關閉上述 nil fallback；其他 store operations、啟動後外部變更 ledger、
+nested operations、跨 repository／程序 ownership、最低 macOS 14 runtime、
+外部帳號、公證及完整真人 UI／VoiceOver 等仍待，整體 partial／48 分類不變。
+
 ## 刪除意圖在重新開啟後的恢復（2026-10-15）
 
 接續 `e22ee4d`，真正 AppModel 重現 SQL／quota／附件清理失敗後，重新建立

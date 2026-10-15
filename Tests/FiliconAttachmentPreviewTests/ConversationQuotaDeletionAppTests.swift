@@ -215,6 +215,100 @@ private final class RestartAttachmentFault: @unchecked Sendable {
         try #require(sqlite3_exec(database, statement, nil, nil, nil) == SQLITE_OK)
     }
 
+    @Test(arguments: [false, true], ["invalid-json", "ledger-directory"])
+    func unavailableQuotaKeepsDurableDeletionWithoutDeletingHistory(bound: Bool, damage: String) async throws {
+        let f = try await recoveryFixture(bound: bound)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let ledgerURL = f.root.appending(path: "quota/storage-quota-v1.json")
+        try FileManager.default.removeItem(at: ledgerURL)
+        let poison = Data("retain failed deletion quota authority".utf8)
+        let evidence: URL
+        if damage == "invalid-json" { evidence = ledgerURL }
+        else {
+            try FileManager.default.createDirectory(at: ledgerURL, withIntermediateDirectories: false)
+            evidence = ledgerURL.appending(path: "original-evidence")
+        }
+        try poison.write(to: evidence)
+        let model = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        model.conversations = [f.original, f.peer]
+        model.deleteConversation(id: f.original.id)
+        try #require(try await eventually {
+            if !model.conversationDeletionFailures.isEmpty { return true }
+            return try await f.store.conversation(id: f.original.id) == nil
+        })
+        // Let the admitted attempt finish before inspecting its durable result.
+        for _ in 0..<100 where model.conversationDeletionFailures.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        let target = try await f.store.conversation(id: f.original.id), peer = try await f.store.conversation(id: f.peer.id)
+        expectNoDifference(target, f.original); expectNoDifference(peer, f.peer)
+        let pending = try await f.store.pendingDeletions()
+        expectNoDifference(pending, [.init(id: f.original.id, title: f.original.title, binding: f.original.agentBinding)])
+        #expect(model.conversationDeletionFailures.map(\.id) == [f.original.id])
+        #expect(!model.conversations.contains { $0.id == f.original.id })
+        #expect(try Data(contentsOf: evidence) == poison)
+        if bound {
+            let contexts = try AgentConversationStore(url: f.root.appending(path: "agent-conversations.json"))
+            #expect(!(await contexts.isProjectionRetired(conversationID: f.original.id)))
+        }
+    }
+
+    @Test(arguments: [false, true], [("invalid-json", false), ("invalid-json", true), ("ledger-directory", false), ("ledger-directory", true)])
+    func repairedQuotaResumesDeletionWithoutLosingPeerBytes(bound: Bool, scenario: (String, Bool)) async throws {
+        let f = try await recoveryFixture(bound: bound)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let lifecycle = try AttachmentLifecycle.live(applicationSupportDirectory: f.root)
+        let files = AttachmentStore(rootURL: f.root.appending(path: "attachments", directoryHint: .isDirectory))
+        let bytes = Data("retained quota repair attachment bytes".utf8)
+        var original = f.original, peer = f.peer
+        let upload = try await lifecycle.stage(data: bytes, filename: "quota-target.txt", declaredMIMEType: "text/plain")
+        let metadata = try await lifecycle.commit(upload, to: .init(conversationID: original.id, messageID: original.messages[0].id))
+        original.messages[0].attachments = [metadata]
+        if scenario.1 {
+            let shared = try await lifecycle.stage(data: bytes, filename: "quota-peer.txt", declaredMIMEType: "text/plain")
+            peer.messages[0].attachments = [try await lifecycle.commit(shared, to: .init(conversationID: peer.id, messageID: peer.messages[0].id))]
+        }
+        try await f.store.save([original, peer])
+        await f.model.reconcileQuota()
+        let ledgerURL = f.root.appending(path: "quota/storage-quota-v1.json"), authority = try Data(contentsOf: ledgerURL)
+        let previous = try StorageQuotaLedger.live(dataRoot: f.root), peerCharge = await previous.record(scope: "conversation", key: peer.id.uuidString)
+        try FileManager.default.removeItem(at: ledgerURL)
+        if scenario.0 == "invalid-json" { try Data("invalid deletion repair authority".utf8).write(to: ledgerURL) }
+        else { try FileManager.default.createDirectory(at: ledgerURL, withIntermediateDirectories: false) }
+        let unavailable = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        unavailable.conversations = [original, peer]
+        unavailable.deleteConversation(id: original.id)
+        try #require(try await eventually { unavailable.conversationDeletionFailures.count == 1 })
+        #expect(try await files.data(for: metadata) == bytes)
+        try FileManager.default.removeItem(at: ledgerURL); try authority.write(to: ledgerURL)
+        unavailable.retryConversationDeletion(id: original.id)
+        try #require(try await eventually { unavailable.conversationDeletionFailures.first?.isRetrying == false })
+        let refused = try await f.store.conversation(id: original.id)
+        expectNoDifference(refused, original)
+        #expect(try Data(contentsOf: ledgerURL) == authority)
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.reloadRootWorkspace()
+        try #require(try await eventually { reopened.rootConnection.phase == .connected })
+        #expect(reopened.conversationDeletionFailures.map(\.id) == [original.id])
+        #expect(!reopened.conversations.contains { $0.id == original.id })
+        reopened.retryConversationDeletion(id: original.id)
+        try #require(try await eventually { reopened.conversationDeletionFailures.isEmpty })
+        #expect(try await f.store.conversation(id: original.id) == nil)
+        #expect(try await f.store.pendingDeletions().isEmpty)
+        let storedPeer = try await f.store.conversation(id: peer.id)
+        expectNoDifference(storedPeer, peer)
+        let final = try StorageQuotaLedger.live(dataRoot: f.root), finalPeer = await final.record(scope: "conversation", key: peer.id.uuidString)
+        expectNoDifference(finalPeer, peerCharge)
+        #expect(await final.record(scope: "conversation", key: original.id.uuidString) == nil)
+        #expect(await final.usage().reservationCount == 0)
+        let inventory = try await files.inventory()
+        if scenario.1 {
+            #expect(try await files.data(for: peer.messages[0].attachments[0]) == bytes)
+            #expect(inventory.active[metadata.id] == Int64(bytes.count))
+        } else {
+            #expect(inventory.active[metadata.id] == nil && inventory.quarantined[metadata.id] == Int64(bytes.count))
+            #expect(try Data(contentsOf: f.root.appending(path: "attachments/quarantine/\(metadata.id.prefix(2))/\(metadata.id)")) == bytes)
+        }
+    }
+
     @Test(arguments: [(AttachmentLifecycleFaultPoint.afterRemoveReferenceDatabase, false), (.afterRemoveReferenceDatabase, true), (.afterQuarantineFileMove, false)])
     func reopenedDeletionFinishesIndexedFileTransitionsAndKeepsPeerBytes(scenario: (AttachmentLifecycleFaultPoint, Bool)) async throws {
         let fault = RestartAttachmentFault()

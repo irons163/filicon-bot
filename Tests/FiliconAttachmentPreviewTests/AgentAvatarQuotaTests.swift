@@ -147,12 +147,14 @@ struct AgentAvatarQuotaTests {
     @Test func unavailableQuotaAuthorityCannotInstallImage() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "avatar-quota-corrupt-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
+        let seed = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        let owner = try #require(await seed.createAgent(name: "Owner", summary: "", instructions: "",
+            providerID: "fixture", modelID: "test"))
         let quota = root.appending(path: "quota")
         try FileManager.default.createDirectory(at: quota, withIntermediateDirectories: true)
         try Data("invalid ledger".utf8).write(to: quota.appending(path: "storage-quota-v1.json"))
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
-        let owner = try #require(await model.createAgent(name: "Owner", summary: "", instructions: "",
-            providerID: "fixture", modelID: "test"))
+        model.agents = [owner]
         let scope = UUID()
         model.runningGroups.insert(scope)
         let store = AgentAvatarStore(rootURL: root.appending(path: "agent-avatars"))

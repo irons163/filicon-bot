@@ -24,6 +24,139 @@ import FiliconDomain
         throw CancellationError()
     }
 
+    @Test(arguments: ["rename", "agent"], ["invalid-json", "ledger-directory"])
+    func unavailableQuotaCannotCommitNativeWrites(operation: String, damage: String) async throws {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+            .appending(path: ".build/filicon-quota-unavailable-tests/\(UUID())", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json")), date = Date(timeIntervalSince1970: 1_000)
+        let original = Conversation(title: "Original quota protected history", messages: [
+            .init(role: .user, text: "Accepted original input", createdAt: date),
+            .init(role: .assistant, text: "Completed original reply", createdAt: date)
+        ], updatedAt: date)
+        let peer = Conversation(title: "Retained quota peer", messages: [.init(role: .user, text: "Retain peer input", createdAt: date)], updatedAt: date)
+        try await store.save([original, peer], activityAt: date)
+        let ledgerURL = root.appending(path: "quota/storage-quota-v1.json")
+        try FileManager.default.createDirectory(at: ledgerURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let poison = Data("unavailable quota authority must survive".utf8)
+        let evidence: URL
+        if damage == "invalid-json" { evidence = ledgerURL }
+        else {
+            try FileManager.default.createDirectory(at: ledgerURL, withIntermediateDirectories: false)
+            evidence = ledgerURL.appending(path: "original-evidence")
+        }
+        try poison.write(to: evidence)
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        model.conversations = [original, peer]
+        if operation == "rename" {
+            model.renameConversation(id: original.id, title: "Must not bypass quota")
+            try await waitUntil {
+                if model.errorMessage != nil { return true }
+                return try await store.conversation(id: original.id)?.title == "Must not bypass quota"
+            }
+        } else {
+            let created = await model.createAgent(name: "Must not bypass quota", summary: "", instructions: "", providerID: "fixture", modelID: "test")
+            #expect(created == nil)
+            #expect(!FileManager.default.fileExists(atPath: root.appending(path: "agents.json").path))
+        }
+        let saved = try await store.conversation(id: original.id), savedPeer = try await store.conversation(id: peer.id)
+        expectNoDifference(saved, original); expectNoDifference(savedPeer, peer)
+        #expect(model.errorMessage != nil)
+        #expect(try Data(contentsOf: evidence) == poison)
+        await model.reconcileQuota()
+        #expect(model.startupBanner != nil && model.startupBanner == model.errorMessage)
+        #expect(try Data(contentsOf: evidence) == poison)
+    }
+
+    @Test(arguments: ["rename", "agent"])
+    func unsafeQuotaRootCannotWriteOrChangeForeignEvidence(operation: String) async throws {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+            .appending(path: ".build/filicon-quota-foreign-tests/\(UUID())", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let foreign = root.appending(path: "foreign-authority", directoryHint: .isDirectory)
+        let ledger = try StorageQuotaLedger(rootURL: foreign)
+        _ = try await ledger.reconcile(authoritativeRecords: [.init(scope: "peer", key: "foreign", byteCount: 17, generation: 9)])
+        let ledgerURL = foreign.appending(path: "storage-quota-v1.json"), bytes = try Data(contentsOf: ledgerURL)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json")), date = Date(timeIntervalSince1970: 1_000)
+        let original = Conversation(title: "Retained foreign-root target", messages: [.init(role: .user, text: "Keep original input", createdAt: date)], updatedAt: date)
+        try await store.save([original])
+        try FileManager.default.createSymbolicLink(at: root.appending(path: "quota"), withDestinationURL: foreign)
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        model.conversations = [original]
+        if operation == "rename" {
+            model.renameConversation(id: original.id, title: "Reject foreign quota")
+            try await waitUntil { model.errorMessage != nil }
+        } else {
+            let created = await model.createAgent(name: "Reject foreign quota", summary: "", instructions: "", providerID: "fixture", modelID: "test")
+            #expect(created == nil)
+            #expect(!FileManager.default.fileExists(atPath: root.appending(path: "agents.json").path))
+        }
+        let saved = try await store.conversation(id: original.id)
+        expectNoDifference(saved, original)
+        #expect(try Data(contentsOf: ledgerURL) == bytes)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: root.appending(path: "quota").path) == foreign.path)
+        await model.reconcileQuota()
+        #expect(model.startupBanner != nil && model.errorMessage == model.startupBanner)
+        #expect(try Data(contentsOf: ledgerURL) == bytes)
+    }
+
+    @Test(arguments: ["invalid-json", "ledger-directory"])
+    func recoveredQuotaReopensRealWritesAndKeepsTheirLimits(damage: String) async throws {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+            .appending(path: ".build/filicon-quota-repaired-tests/\(UUID())", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json")), date = Date(timeIntervalSince1970: 1_000)
+        var original = Conversation(title: "Before quota repair", messages: [
+            .init(role: .user, text: "Original accepted input", createdAt: date),
+            .init(role: .assistant, text: "Original completed result", createdAt: date)
+        ], updatedAt: date)
+        DirectMessageAddressing.assignMissing(in: &original)
+        let peer = Conversation(title: "Retained repair peer", messages: [.init(role: .user, text: "Keep peer input", createdAt: date)], updatedAt: date)
+        try await store.save([original, peer])
+        let seed = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await seed.reconcileQuota()
+        let ledgerURL = root.appending(path: "quota/storage-quota-v1.json"), authority = try Data(contentsOf: ledgerURL)
+        try FileManager.default.removeItem(at: ledgerURL)
+        if damage == "invalid-json" { try Data("invalid repaired authority".utf8).write(to: ledgerURL) }
+        else { try FileManager.default.createDirectory(at: ledgerURL, withIntermediateDirectories: false) }
+        let unavailable = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await unavailable.reconcileQuota()
+        #expect(unavailable.errorMessage != nil)
+        try FileManager.default.removeItem(at: ledgerURL); try authority.write(to: ledgerURL)
+        let refused = await unavailable.createAgent(name: "Still unavailable", summary: "", instructions: "", providerID: "fixture", modelID: "test")
+        #expect(refused == nil)
+        #expect(!FileManager.default.fileExists(atPath: root.appending(path: "agents.json").path))
+        #expect(try Data(contentsOf: ledgerURL) == authority)
+        let reopened = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        reopened.conversations = [original, peer]
+        await reopened.reconcileQuota()
+        reopened.renameConversation(id: original.id, title: "Saved after quota repair")
+        try await waitUntil {
+            let saved = try await store.conversation(id: original.id), quota = try snapshot(root)
+            return saved?.title == "Saved after quota repair" && quota.reservations.isEmpty
+                && quota.records.values.contains { $0.scope == "conversation" && $0.key == original.id.uuidString && $0.generation == 2 }
+        }
+        let saved = try #require(try await store.conversation(id: original.id)), retained = try await store.conversation(id: peer.id)
+        expectNoDifference(saved.messages, original.messages); expectNoDifference(retained, peer)
+        let first = try snapshot(root), charge = try #require(first.records.values.first { $0.scope == "conversation" && $0.key == original.id.uuidString })
+        #expect(charge.generation == 2 && first.reservations.isEmpty)
+        let bytes = try Data(contentsOf: ledgerURL)
+        reopened.conversations[0].messages[0].text = String(repeating: "X", count: 9 * 1_024 * 1_024)
+        reopened.renameConversation(id: original.id, title: "Reject oversized repair save")
+        try await waitUntil { reopened.errorMessage != nil }
+        let afterDenied = try await store.conversation(id: original.id)
+        expectNoDifference(afterDenied, saved)
+        #expect(try Data(contentsOf: ledgerURL) == bytes)
+        let created = await reopened.createAgent(name: "Healthy after repair", summary: "", instructions: "", providerID: "fixture", modelID: "test")
+        #expect(created != nil)
+        let agentsURL = root.appending(path: "agents.json"), agentsBytes = try Data(contentsOf: agentsURL), finalQuotaBytes = try Data(contentsOf: ledgerURL)
+        let denied = await reopened.createAgent(name: "Oversized after repair", summary: "", instructions: String(repeating: "X", count: 9 * 1_024 * 1_024), providerID: "fixture", modelID: "test")
+        #expect(denied == nil)
+        #expect(try Data(contentsOf: agentsURL) == agentsBytes)
+        #expect(try Data(contentsOf: ledgerURL) == finalQuotaBytes)
+        #expect(try snapshot(root).reservations.isEmpty)
+    }
+
     @Test(arguments: ["missing-table", "oversized-record"])
     func failedCanonicalInventoryPreservesNativeQuotaAndReportsTheFailure(fault: String) async throws {
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)

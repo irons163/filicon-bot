@@ -2136,7 +2136,10 @@ final class AppModel: ObservableObject {
                 if let quotaWriter {
                     try await quotaWriter.retire(scope: "conversation", key: intent.id.uuidString, operation: deletion)
                 } else {
-                    try await deletion()
+                    // Keep the request retryable across reopen, but do not
+                    // delete storage without its quota authority.
+                    try await store.enqueueDeletion(intent)
+                    throw StorageQuotaError.corruptLedger
                 }
                 guard let attachmentLifecycle else { throw AttachmentStoreError.missing("lifecycle") }
                 try await attachmentLifecycle.removeReferences(conversationID: intent.id)
@@ -5030,7 +5033,7 @@ final class AppModel: ObservableObject {
             _ = try await quotaWriter.perform(scope: "conversation", key: conversation.id.uuidString, data: encoder.encode(conversation), operation: operation)
             if let quotaLedger { quotaUsage = await quotaLedger.usage() }
         } else {
-            try await operation()
+            throw StorageQuotaError.corruptLedger
         }
         deletionReplacementIDs.remove(conversation.id)
         await reloadConversationUnreadState(id: conversation.id)
@@ -5924,8 +5927,8 @@ final class AppModel: ObservableObject {
     }
 
     func reconcileQuota() async {
-        guard let quotaWriter else { return }
         do {
+            guard let quotaWriter else { throw StorageQuotaError.corruptLedger }
             quotaUsage = try await quotaWriter.reconcile { [self] in try await quotaInventory() }
         } catch {
             startupBanner = Self.quotaMessage(error)
@@ -5999,7 +6002,7 @@ final class AppModel: ObservableObject {
     }
 
     private func quotaWrite<T: Sendable>(scope: String, key: String, data: Data, operation: @escaping @Sendable () async throws -> T) async throws -> T {
-        guard let quotaWriter else { return try await operation() }
+        guard let quotaWriter else { throw StorageQuotaError.corruptLedger }
         let result = try await quotaWriter.perform(scope: scope, key: key, data: data, operation: operation)
         if let quotaLedger { quotaUsage = await quotaLedger.usage() }
         return result
