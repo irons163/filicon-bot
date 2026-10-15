@@ -1,5 +1,23 @@
 # 完成驗收入口（2026-09-27）
 
+## 舊工作區重試不能釋放新工作的標記（2026-10-15）
+
+接續 `3b01fe7`，coordinator 在 invalidate／account generation 切換後開始新
+重試，舊工作較晚返回仍無條件清掉目前 retryTask，導致第三次 Retry 同時
+啟動。現在 completion 必須持有目前 task UUID 才能釋放；既有 succeed／fail
+ticket 防護保留。兩 methods／八 cases 涵蓋直接 invalidate／account 切換、
+舊成功／失敗、三世代的返回順序、queued reload、最新成功／失敗與後續正常
+Retry。正式 red 四 cases／四 issues，原測試不變的 initial green 與最後
+focused 全通過；相關回歸 265 methods／21 suites 全通過，保存 638 PNG
+與 hashes；765 份來源逐份相符。最後完整串行 **2408 Swift Testing methods／
+271 suites，另 135 XCTest** terminal exit 0，兩個外部 live methods 未啟用，
+保存 2361 份 full PNG。原生 Debug／雙架構 Release build／verify 與獨立
+ad-hoc Release package 均通過；三份 bundle 七語各 1822 keys／零缺漏，
+來源／render／bundle hashes 與固定證據共 4187 entries 核對，見
+[工作區重試歸屬驗收](Root-retry-ownership-validation.md)。
+這批僅關閉 coordinator 的舊工作清除新 slot 競態，未宣稱所有 workspace
+reload 有完整 snapshot／交易隔離；整體 partial／48 分類不變。
+
 ## 修復配額檔後恢復現有視窗（2026-10-15）
 
 接續 `b590648`，真正 AppModel 重現 quota authority 初始化失敗後，即使原檔

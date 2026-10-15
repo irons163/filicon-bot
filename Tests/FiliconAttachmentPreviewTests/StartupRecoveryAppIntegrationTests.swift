@@ -12,9 +12,115 @@ private actor StartupOperationProbe {
     }
 }
 
+private actor RootRetryGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var entered = false
+    private var released = false
+    func wait() async {
+        entered = true
+        if released { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+    func open() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 @Suite("Startup root, quota, and recovery app integration")
 @MainActor
 struct StartupRecoveryAppIntegrationTests {
+    private func eventually(_ predicate: () async -> Bool) async throws {
+        for _ in 0..<400 {
+            if await predicate() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        throw CancellationError()
+    }
+
+    @Test(arguments: ["invalidate", "account"], [false, true])
+    func cancelledRootRetryCannotReleaseTheReplacementRetry(invalidation: String, oldFails: Bool) async throws {
+        let resilience = WorkspaceRootResilience(), oldGate = RootRetryGate(), replacementGate = RootRetryGate()
+        defer { Task { await oldGate.open(); await replacementGate.open() } }
+        var oldFinished = false, replacementFinished = false, unexpectedCalls = 0, finalCalls = 0
+        resilience.retry { ticket in
+            await oldGate.wait()
+            if oldFails { resilience.fail(CocoaError(.fileReadUnknown), ticket: ticket) }
+            else { _ = resilience.succeed(ticket: ticket) }
+            oldFinished = true
+        }
+        try await eventually { await oldGate.entered }
+        if invalidation == "account" { resilience.updateAccountGeneration(2) }
+        else { resilience.invalidate() }
+        resilience.retry { ticket in
+            await replacementGate.wait()
+            _ = resilience.succeed(ticket: ticket)
+            replacementFinished = true
+        }
+        try await eventually { await replacementGate.entered }
+        let replacementState = resilience.connection
+        await oldGate.open()
+        try await eventually { oldFinished }
+        #expect(resilience.connection == replacementState && resilience.connection.failureCount == 0)
+        resilience.retry { _ in unexpectedCalls += 1 }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(unexpectedCalls == 0, "A cancelled predecessor must not release its successor's retry slot")
+        #expect(!replacementFinished)
+        await replacementGate.open()
+        try await eventually { replacementFinished }
+        #expect(resilience.connection.phase == .connected)
+        resilience.retry { _ in finalCalls += 1 }
+        try await eventually { finalCalls == 1 }
+    }
+
+    @Test(arguments: [[0, 1], [1, 0]], [false, true])
+    func severalCancelledRootRetriesCannotReleaseNewestOperation(order: [Int], newestFails: Bool) async throws {
+        let resilience = WorkspaceRootResilience(), gates = (0..<3).map { _ in RootRetryGate() }
+        defer { Task { for gate in gates { await gate.open() } } }
+        var finished: Set<Int> = [], unexpectedCalls = 0, newestConsumedReload = false
+        for index in 0..<3 {
+            if index > 0 { resilience.updateAccountGeneration(UInt64(index + 1)) }
+            let gate = gates[index]
+            resilience.retry { ticket in
+                await gate.wait()
+                if index == 0 || (index == 2 && newestFails) {
+                    resilience.fail(CocoaError(.fileReadUnknown), ticket: ticket)
+                } else {
+                    let consumed = resilience.succeed(ticket: ticket)
+                    if index == 2 { newestConsumedReload = consumed }
+                    else { #expect(!consumed) }
+                }
+                finished.insert(index)
+            }
+            try await eventually { await gate.entered }
+        }
+        resilience.queueReload()
+        let newestState = resilience.connection
+        for index in order {
+            await gates[index].open()
+            try await eventually { finished.contains(index) }
+            #expect(resilience.connection == newestState && resilience.hasQueuedReload)
+            resilience.retry { _ in unexpectedCalls += 1 }
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(unexpectedCalls == 0)
+        }
+        #expect(!finished.contains(2))
+        await gates[2].open()
+        try await eventually { finished.contains(2) }
+        #expect(resilience.connection.failureCount == (newestFails ? 1 : 0))
+        #expect(resilience.connection.phase == (newestFails ? .unreachable : .connected))
+        #expect(resilience.hasQueuedReload == newestFails && newestConsumedReload == !newestFails)
+        var nextFinished = false
+        resilience.retry { ticket in
+            #expect(resilience.succeed(ticket: ticket) == newestFails)
+            nextFinished = true
+        }
+        try await eventually { nextFinished }
+        #expect(resilience.connection.phase == .connected && resilience.connection.failureCount == 0)
+        #expect(!resilience.hasQueuedReload)
+    }
+
     private func temporaryDirectory(_ name: String = UUID().uuidString) throws -> URL {
         // macOS exposes /var as a symlink; use the package's build directory so
         // these fixtures genuinely satisfy the production no-symlink policy.

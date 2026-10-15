@@ -82,7 +82,7 @@ final class WorkspaceRootResilience {
     private(set) var generation: UInt64 = 1
     private(set) var accountGeneration: UInt64 = 1
     private(set) var hasQueuedReload = false
-    private var retryTask: Task<Void, Never>?
+    private var retryTask: (id: UUID, task: Task<Void, Never>)?
 
     func begin(accountGeneration: UInt64? = nil) -> WorkspaceRootTicket {
         if let accountGeneration, accountGeneration != self.accountGeneration {
@@ -108,7 +108,7 @@ final class WorkspaceRootResilience {
         return queued
     }
 
-    func invalidate() { generation &+= 1; retryTask?.cancel(); retryTask = nil }
+    func invalidate() { generation &+= 1; retryTask?.task.cancel(); retryTask = nil }
     func updateAccountGeneration(_ value: UInt64) {
         guard value != accountGeneration else { return }
         accountGeneration = value
@@ -119,10 +119,12 @@ final class WorkspaceRootResilience {
     func retry(_ operation: @escaping @MainActor @Sendable (WorkspaceRootTicket) async -> Void) {
         guard retryTask == nil else { return }
         let ticket = begin()
-        retryTask = Task { [weak self] in
+        let id = UUID()
+        retryTask = (id, Task { [weak self] in
             await operation(ticket)
+            guard self?.retryTask?.id == id else { return }
             self?.retryTask = nil
-        }
+        })
     }
 
     private func accepts(_ ticket: WorkspaceRootTicket) -> Bool {
