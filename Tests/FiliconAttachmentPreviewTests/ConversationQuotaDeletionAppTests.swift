@@ -170,7 +170,10 @@ private final class RestartAttachmentFault: @unchecked Sendable {
             let rows = try snapshot(f.root)
             return !rows.records.values.contains { $0.key == f.original.id.uuidString } && rows.reservations.isEmpty
         })
-        #expect(try await eventually { f.model.errorMessage == nil }, "A successful retry must clear its own deletion error")
+        // Retry clears the error before its asynchronous work starts. Wait for
+        // terminal publication, which follows the actual quota usage update.
+        try #require(try await eventually { f.model.conversationDeletionFailures.isEmpty })
+        #expect(f.model.errorMessage == nil, "A successful retry must clear its own deletion error")
         let finalLedger = try StorageQuotaLedger.live(dataRoot: f.root)
         let finalUsage = await finalLedger.usage(), finalPeer = await finalLedger.record(scope: "conversation", key: f.peer.id.uuidString)
         expectNoDifference(f.model.quotaUsage, finalUsage); expectNoDifference(finalPeer, peerCharge)
@@ -246,7 +249,8 @@ private final class RestartAttachmentFault: @unchecked Sendable {
         if scenario.0 == "quota" { await model.reconcileQuota() }
         else {
             await model.reloadRootWorkspace()
-            try #require(try await eventually { model.rootConnection.phase != .loading })
+            // The queued reload may still be reconnecting and writing state.
+            try #require(try await eventually { model.rootConnection.phase == .connected })
         }
         #expect(model.quotaUsage != nil)
         #expect(model.conversationDeletionFailures.map(\.id) == [f.original.id])

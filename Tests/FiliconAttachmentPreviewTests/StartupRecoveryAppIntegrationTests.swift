@@ -1,4 +1,6 @@
 import Foundation
+import Combine
+import CSQLite
 import Testing
 @testable import Filicon
 import FiliconAppServices
@@ -28,6 +30,36 @@ private actor RootRetryGate {
     }
 }
 
+private final class RootReloadQuotaBarrier: @unchecked Sendable {
+    private let lock = NSLock()
+    private let release = DispatchSemaphore(value: 0)
+    private var armed = false
+    private var waiting = false
+    private var expired = false
+    private var failing = false
+    private var reconciliations = 0
+    var isWaiting: Bool { lock.withLock { waiting } }
+    var timedOut: Bool { lock.withLock { expired } }
+    var count: Int { lock.withLock { reconciliations } }
+    func arm(failing: Bool = false) { lock.withLock { armed = true; self.failing = failing } }
+    func open() { release.signal() }
+    func inject(_ point: StorageQuotaFaultPoint) throws {
+        let failure: Bool? = lock.withLock {
+            guard point == .afterReconcilePersist else { return nil }
+            reconciliations += 1
+            guard armed else { return nil }
+            armed = false; waiting = true
+            return failing
+        }
+        guard let failure else { return }
+        if release.wait(timeout: .now() + 10) == .timedOut {
+            lock.withLock { expired = true }
+            throw CocoaError(.fileWriteUnknown)
+        }
+        if failure { throw CocoaError(.fileWriteUnknown) }
+    }
+}
+
 @Suite("Startup root, quota, and recovery app integration")
 @MainActor
 struct StartupRecoveryAppIntegrationTests {
@@ -37,6 +69,128 @@ struct StartupRecoveryAppIntegrationTests {
             try await Task.sleep(for: .milliseconds(5))
         }
         throw CancellationError()
+    }
+
+    @Test(arguments: [("reload", false), ("reload", true), ("retry", false)], [("reload", false), ("retry", false), ("reload", true), ("retry", true)])
+    func connectedReloadAndRetryShareOneFlight(entry: (String, Bool), repetition: (String, Bool)) async throws {
+        let firstEntry = entry.0, repeatedEntry = repetition.0, fails = repetition.1
+        let root = try temporaryDirectory(), barrier = RootReloadQuotaBarrier()
+        defer { barrier.open(); try? FileManager.default.removeItem(at: root) }
+        let date = Date(timeIntervalSince1970: 1_000)
+        var original = Conversation(title: "Retained reload target", messages: [
+            .init(role: .user, text: "Original accepted input", createdAt: date),
+            .init(role: .assistant, text: "Original completed reply", createdAt: date)
+        ], updatedAt: date)
+        DirectMessageAddressing.assignMissing(in: &original)
+        let peer = Conversation(title: "Retained reload peer", messages: [.init(role: .user, text: "Keep peer history", createdAt: date)], updatedAt: date)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([original, peer])
+        let seed = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await seed.reconcileQuota()
+        let ledgerURL = root.appending(path: "quota/storage-quota-v1.json"), authority = try Data(contentsOf: ledgerURL)
+        try Data("Retain unavailable reload authority".utf8).write(to: ledgerURL)
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
+            quotaFaultInjector: { try barrier.inject($0) })
+        await model.bootstrap()
+        try #require(model.rootConnection.phase == .connected && model.quotaUsage == nil)
+        try authority.write(to: ledgerURL)
+        var phases: [WorkspaceRootConnectionPhase] = []
+        let observation = model.$rootConnection.map(\.phase).removeDuplicates().sink { phases.append($0) }
+        defer { observation.cancel() }
+        barrier.arm(failing: fails)
+        let first = Task {
+            if firstEntry == "reload" { await model.reloadRootWorkspace() }
+            else { model.retryRootConnection() }
+        }
+        try await eventually { barrier.isWaiting }
+        if entry.1 { first.cancel() }
+        for _ in 0..<3 {
+            if repeatedEntry == "reload" { await model.reloadRootWorkspace() }
+            else { model.retryRootConnection() }
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(model.rootConnection.phase == .reconnecting,
+            "A second entry must join the connected reload instead of starting another root read")
+        #expect(barrier.count == 1 && model.quotaUsage == nil)
+        barrier.open()
+        await first.value
+        if fails {
+            try await eventually { model.rootConnection.failureCount == 1 }
+            #expect(model.rootConnection.phase == .reconnecting && model.quotaUsage == nil)
+            #expect(!phases.contains(.loading) && barrier.count == 1)
+            #expect(try await store.conversation(id: original.id) == original)
+            #expect(try await store.conversation(id: peer.id) == peer)
+            model.retryRootConnection()
+        }
+        try await eventually { model.rootConnection.phase == .connected }
+        #expect(!barrier.timedOut && model.quotaUsage != nil)
+        if !fails { #expect(!phases.contains(.loading)) }
+        #expect(barrier.count == (fails ? 2 : 1))
+        let expectedFlights = repeatedEntry == "reload" ? 2 : 1
+        #expect(phases.filter { $0 == .reconnecting }.count == expectedFlights)
+        #expect(phases.filter { $0 == .connected }.count == expectedFlights + 1)
+        let saved = try await store.conversation(id: original.id), savedPeer = try await store.conversation(id: peer.id)
+        #expect(saved == original && savedPeer == peer)
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        #expect(await ledger.record(scope: "conversation", key: original.id.uuidString) != nil)
+        #expect(await ledger.record(scope: "conversation", key: peer.id.uuidString) != nil)
+        #expect(await ledger.usage().reservationCount == 0)
+    }
+
+    private func sql(_ statement: String, databaseURL: URL) throws {
+        var database: OpaquePointer?
+        try #require(sqlite3_open_v2(databaseURL.path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        try #require(sqlite3_exec(database, statement, nil, nil, nil) == SQLITE_OK)
+    }
+
+    @Test(arguments: [false, true])
+    func repairedDeletionBootstrapDrainsQueuedReloadWithoutWaitingOnItself(bound: Bool) async throws {
+        let root = try temporaryDirectory(), barrier = RootReloadQuotaBarrier()
+        defer { barrier.open(); try? FileManager.default.removeItem(at: root) }
+        let date = Date(timeIntervalSince1970: 1_000)
+        var original = Conversation(title: "Original bootstrap deletion", messages: [.init(role: .user, text: "Keep original pending history", createdAt: date)], updatedAt: date)
+        if bound { original.agentBinding = .init(accountID: "local", agentID: UUID()) }
+        DirectMessageAddressing.assignMissing(in: &original)
+        let peer = Conversation(title: "Original bootstrap peer", messages: [.init(role: .user, text: "Keep complete peer history", createdAt: date)], updatedAt: date)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([original, peer])
+        let seed = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await seed.reconcileQuota()
+        let intent = PendingConversationDeletion(id: original.id, title: original.title, binding: original.agentBinding)
+        try await store.enqueueDeletion(intent)
+        let database = root.appending(path: "conversations.sqlite3")
+        try sql("UPDATE pending_conversation_deletions SET payload_json='invalid preserved intent'", databaseURL: database)
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
+            quotaFaultInjector: { try barrier.inject($0) })
+        await model.bootstrap()
+        #expect(model.rootConnection.phase == .unreachable && barrier.count == 0)
+        #expect(try await store.conversation(id: original.id) == original)
+        let payload = String(decoding: try JSONEncoder().encode(intent), as: UTF8.self).replacingOccurrences(of: "'", with: "''")
+        try sql("UPDATE pending_conversation_deletions SET payload_json='\(payload)'", databaseURL: database)
+        barrier.arm()
+        model.retryRootConnection()
+        try await eventually { barrier.isWaiting }
+        await model.reloadRootWorkspace()
+        barrier.open()
+        try await eventually { model.rootConnection.phase == .connected }
+        #expect(!barrier.timedOut && barrier.count == 1)
+        #expect(!model.conversations.contains { $0.id == original.id })
+        #expect(model.conversationDeletionFailures.map(\.id) == [original.id])
+        #expect(try await store.pendingDeletions() == [intent])
+        #expect(try await store.conversation(id: original.id) == original)
+        #expect(try await store.conversation(id: peer.id) == peer)
+        model.retryConversationDeletion(id: original.id)
+        try await eventually { model.conversationDeletionFailures.isEmpty }
+        #expect(try await store.pendingDeletions().isEmpty)
+        #expect(try await store.conversation(id: original.id) == nil)
+        #expect(try await store.conversation(id: peer.id) == peer)
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        #expect(await ledger.record(scope: "conversation", key: original.id.uuidString) == nil)
+        #expect(await ledger.record(scope: "conversation", key: peer.id.uuidString) != nil)
+        #expect(await ledger.usage().reservationCount == 0)
+        model.retryRootConnection()
+        try await eventually { model.rootConnection.phase == .connected }
     }
 
     @Test(arguments: ["invalidate", "account"], [false, true])

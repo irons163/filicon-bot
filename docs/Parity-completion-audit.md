@@ -1,5 +1,36 @@
 # 完成驗收入口（2026-09-27）
 
+## Reload／Retry 共用工作區執行流程（2026-10-15）
+
+接續 `5b2fdfa`，已連線 Reload 直接 begin／perform，繞過 retry task，等待
+配額恢復時另一個 Reload／Retry 能同時開始讀取。現在兩個入口共用 owned
+task，待重載由同一 task 依序合併處理；既有 UUID／root／account fences 保留。
+已連線且閒置的 Reload 等待完成，載入中／重試中的請求仍立即返回；失敗
+保留 queued reload，刪除日誌修復後的 bootstrap 也交回 owner 處理，避免自等。
+
+正式 red 四 cases／四 issues，原測試不變的 initial green 通過。最後 focused
+兩 methods／14 cases 通過，涵蓋取消等待者、兩入口交錯、落盤後失敗／再試、
+排隊請求保留及 bound／unbound bootstrap 恢復；完整 target／peer／intent／
+charge 與零 reservations 核對。相關回歸 267 methods／21 suites 通過，保存
+638 PNG 與 hashes；765 份來源逐份相符。完整 v1 唯一失敗為舊 routine fixture
+在卡片入庫前就 stop；未改產品的原 44 cases 定向重跑通過。fixture 的 approval
+階段現等待原 waiting card 入庫，原 terminal／history／profile 比對與 card-save
+階段未放寬。Focused v2 六 methods／154 cases 通過；相關 v2 納入整個
+routine suite，305 methods／22 suites 通過，保存 638 PNG 與 hashes，765 份
+來源相符。完整 v2 僅舊配額刪除兩 methods 各一 issue；未改來源的原 12 cases
+定向重跑通過。fixture 現等待刪除完成與 root connected，原 charge／完整
+history／附件／零 reservations 比對保留；產品未再改。最後 focused v3
+八 methods／三 suites／166 cases 通過；最後相關 v3 的 305 methods／22
+suites 通過，保存 638 PNG 與 hashes。最後完整 v3 串行 **2410 Swift Testing
+methods／271 suites，另 135 XCTest** terminal exit 0，零失敗；兩個外部 live
+methods 未啟用，保存 2361 PNG；三階段的 765 份來源完全相同。原生 Debug／
+雙架構 Release build／verify 與獨立 ad-hoc Release package 均通過；三份
+bundle 七語各 1822 keys／零缺漏。17 份固定 manifests 共 10227 筆來源／
+render／bundle／歷程 SHA-256 entries 核對，見
+[工作區共用載入驗收](Root-reload-single-flight-validation.md)。
+本批未宣稱整個初始 bootstrap 與所有 metadata／message window 的 snapshot／
+交易隔離；整體 partial／48 分類不變。
+
 ## 舊工作區重試不能釋放新工作的標記（2026-10-15）
 
 接續 `3b01fe7`，coordinator 在 invalidate／account generation 切換後開始新

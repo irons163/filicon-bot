@@ -1147,6 +1147,20 @@ private struct ActivitySettingsProvider: InteractiveToolProvider {
                 #expect(approval.fence.runID != parentApproval.fence.runID)
                 expectNoDifference(approval.action.context.conversationID, id)
             }
+            if stage == "approval", let approval {
+                // Pending publication precedes its asynchronous native save.
+                // This phase mutates only after that exact card is durable;
+                // the separate card-save phase covers cancellation before it.
+                try await eventually {
+                    guard let saved = try? await store.conversation(id: id) else { return false }
+                    return saved.messages.flatMap(\.transcriptCards).contains {
+                        if case .autoReview(let value) = $0.payload {
+                            return value.reviewID == approval.id && $0.lifecycle == .waiting
+                        }
+                        return false
+                    }
+                }
+            }
             if !fresh, let hold {
                 let current = try #require(approval)
                 try #require(hold.isHolding)

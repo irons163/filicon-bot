@@ -1701,7 +1701,10 @@ final class AppModel: ObservableObject {
         if rootConnection.phase != .unreachable {
             let queued = rootResilience.succeed(ticket: rootTicket)
             rootConnection = rootResilience.connection
-            if queued { await reloadRootWorkspace() }
+            if queued {
+                if rootResilience.isRetrying { rootResilience.queueReload() }
+                else { await reloadRootWorkspace() }
+            }
         }
         channelFailureRecoveryReady = true
         await reconcileChannelFailureFollowUps()
@@ -5842,8 +5845,14 @@ final class AppModel: ObservableObject {
     }
 
     func retryRootConnection() {
-        rootResilience.retry { [weak self] ticket in await self?.performRootRetry(ticket: ticket) }
+        _ = startRootRetry()
+    }
+
+    private func startRootRetry() -> Task<Void, Never> {
+        rootResilience.updateAccountGeneration(sharedRoomIdentity.accountGeneration)
+        let task = rootResilience.retry { [weak self] ticket in await self?.performRootRetries(ticket: ticket) }
         rootConnection = rootResilience.connection
+        return task
     }
 
     func dismissStartupBanner() {
@@ -5851,14 +5860,10 @@ final class AppModel: ObservableObject {
     }
 
     func reloadRootWorkspace() async {
-        guard rootConnection.phase == .connected else {
-            rootResilience.queueReload()
-            retryRootConnection()
-            return
-        }
-        let ticket = rootResilience.begin(accountGeneration: sharedRoomIdentity.accountGeneration)
-        rootConnection = rootResilience.connection
-        await performRootRetry(ticket: ticket)
+        let shouldWait = rootConnection.phase == .connected && !rootResilience.isRetrying
+        if !shouldWait { rootResilience.queueReload() }
+        let task = startRootRetry()
+        if shouldWait { await task.value }
     }
 
     func rebuildConversationSearchIndex() async {
@@ -5909,11 +5914,23 @@ final class AppModel: ObservableObject {
         return String(lines.joined(separator: "\n").prefix(max(0, min(limit, 4_096))))
     }
 
-    private func performRootRetry(ticket: WorkspaceRootTicket) async {
+    private func performRootRetries(ticket initialTicket: WorkspaceRootTicket) async {
+        var ticket = initialTicket
+        while await performRootRetry(ticket: ticket) {
+            guard ticket.rootGeneration == rootResilience.generation,
+                  ticket.accountGeneration == rootResilience.accountGeneration else { return }
+            ticket = rootResilience.begin(accountGeneration: sharedRoomIdentity.accountGeneration)
+            rootConnection = rootResilience.connection
+        }
+    }
+
+    private func performRootRetry(ticket: WorkspaceRootTicket) async -> Bool {
         if deletionRecoveryStoppedBootstrap {
             deletionRecoveryStoppedBootstrap = false
             await bootstrap()
-            return
+            guard rootConnection.phase == .connected else { return false }
+            // Bootstrap leaves queued work for this owned retry to drain.
+            return rootResilience.succeed(ticket: ticket)
         }
         do {
             try await restorePendingConversationDeletions()
@@ -5923,7 +5940,7 @@ final class AppModel: ObservableObject {
             }
             let page = try await store.conversationPage()
             guard ticket.rootGeneration == rootResilience.generation,
-                  ticket.accountGeneration == rootResilience.accountGeneration else { return }
+                  ticket.accountGeneration == rootResilience.accountGeneration else { return false }
             replaceLoadedConversationPage(page.items)
             conversationContinuation = page.continuation
             hasMoreConversations = page.continuation != nil
@@ -5931,10 +5948,11 @@ final class AppModel: ObservableObject {
             await reloadWorkspaceData()
             let queued = rootResilience.succeed(ticket: ticket)
             rootConnection = rootResilience.connection
-            if queued { await reloadRootWorkspace() }
+            return queued
         } catch {
             rootResilience.fail(error, ticket: ticket)
             rootConnection = rootResilience.connection
+            return false
         }
     }
 
