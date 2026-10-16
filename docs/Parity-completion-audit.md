@@ -1,5 +1,30 @@
 # 完成驗收入口（2026-09-27）
 
+## 原生卡片與直接發布保存（2026-10-16）
+
+接續 `7f55f2d`，以 reservation barrier 重現卡片保存整份聊天時，夾帶尚未
+由發布提交的遠端附件，並使失敗被誤認成成功收據。正式 red 一 case／四
+issues，原測試未改的 initial green 通過。現在每個聊天的快照保存先取得
+獨立 FIFO 保存權；遠端／圖庫／檔案／文字發布持有至原提交或回復路徑結束，
+其他保存在取得權利後才擷取快照，既有帳號／binding／取消清理防護保留。
+
+新增九 cases 涵蓋三種附件的保留失敗、晚期提交與成功，以及多張卡片排隊與
+另一聊天卡片保存。Fixture 編譯及第二 live store 的 recovery／replica
+觀察錯誤均保留紀錄；最後改為寫入前開啟的 canonical SQL reader，原期限與
+斷言不變，產品自 initial green 後未改。最後 focused 31 methods／六 suites、
+相關 407 methods／34 suites 全過，保存 694 PNG。最後完整串行
+**2436 Swift Testing methods／271 suites，另 135 XCTest** terminal exit 0、
+零 issues，兩個外部 live methods 未啟用，保存 2361 PNG。原遠端 14 cases
+與新增九 cases 在完整測試中亦通過；各階段 765 份來源相同。
+
+原生 Debug／雙架構 Release build／verify 與全新獨立 ad-hoc Release package
+均通過，三份 bundle 七語各 1822 keys／values 完全對應來源。八份固定
+manifests 共 4271 筆來源／render／bundle／歷程 SHA-256 entries 核對，見
+[原生卡片與直接發布保存驗收](Publication-card-persistence-validation.md)。
+只協調同一 AppModel 的這些保存入口，不宣稱跨 live store／process 交易已
+統一；真人 UI／VoiceOver、macOS 14 實機與外部驗證等仍待，整體 partial／48
+分類不變。
+
 ## 背景 admission 聊天身分（2026-10-16）
 
 接續 `a085a42`，實際重現等待取消清理時，loaded binding 或原生 reasoning

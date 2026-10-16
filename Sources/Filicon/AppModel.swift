@@ -586,6 +586,8 @@ final class AppModel: ObservableObject {
     private var agentMessagingSessions: [UUID: AgentMessagingSession] = [:]
     private var directMessagingScopes: Set<UUID> = []
     private var conversationCancellationTasks: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
+    private var conversationPersistenceOwners: [UUID: UUID] = [:]
+    private var conversationPersistenceWaiters: [UUID: [(id: UUID, continuation: CheckedContinuation<UUID, Never>)]] = [:]
     private var directMessagingBindings: [UUID: DirectConversationAgentBinding] = [:]
     private struct ManualMailboxOrigin: Equatable, Sendable {
         let account: String
@@ -3433,6 +3435,8 @@ final class AppModel: ObservableObject {
 
     private func persistTranscriptCardConversation(_ conversationID: UUID, execution: BackgroundDirectExecution?,
         cardContinuation: DirectChannelCardContinuation?, humanTurn: ChannelInboundHumanTurn? = nil) async throws {
+        let permit = await acquireConversationPersistence(conversationID)
+        defer { releaseConversationPersistence(conversationID, permit: permit) }
         guard !deletedConversationIDs.contains(conversationID),
               let conversation = conversations.first(where: { $0.id == conversationID }) else {
             throw TranscriptCardActionRoutingError.staleCard
@@ -4707,6 +4711,8 @@ final class AppModel: ObservableObject {
         let owner = AttachmentReferenceOwner(conversationID: id, messageID: messageID)
         var uploads: [StagedAttachment] = []
         var localMetadata: [AttachmentMetadata] = []
+        var persistencePermit: UUID?
+        defer { if let persistencePermit { releaseConversationPersistence(id, permit: persistencePermit) } }
         do {
             for prepared in review.localImages {
                 try checkDirectFileScope(id, assistantID: assistantID, account: account, generation: generation)
@@ -4725,9 +4731,11 @@ final class AppModel: ObservableObject {
                       preview.byteCount == metadata.byteCount else { throw AgentImageError.invalid }
                 localMetadata.append(metadata)
             }
+            let permit = await acquireConversationPersistence(id)
+            persistencePermit = permit
             try checkDirectFileScope(id, assistantID: assistantID, account: account, generation: generation)
-            // Import suspends the main actor. Resolve the destination and reply
-            // again rather than retaining an index across those suspension points.
+            // Import and permit acquisition suspend. Resolve the destination
+            // and reply again before staging a publication in the UI snapshot.
             guard let ci = conversations.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
             if let reply = review.replyTo {
                 let targets = conversations[ci].messages.filter { $0.id == reply }
@@ -4738,7 +4746,7 @@ final class AppModel: ObservableObject {
             let message = ChatMessage(id: messageID, role: .assistant, text: review.text, attachments: localMetadata,
                 replyToMessageID: review.replyTo, remoteImages: review.gallery, imageGalleryLayout: review.layout)
             conversations[ci].messages.append(message)
-            try await persistOrThrow(conversationID: id)
+            try await persistOrThrow(conversationID: id, persistencePermit: permit)
         } catch {
             let durable: Conversation?
             do { durable = try await store.conversation(id: id) }
@@ -4845,6 +4853,8 @@ final class AppModel: ObservableObject {
     private func commitDirectRemote(_ review: AgentRemotePublicationTransaction.Review,
         assistantID: UUID, account: String, generation: UInt64) async throws -> RoomMessage {
         let id = review.conversationID
+        let permit = await acquireConversationPersistence(id)
+        defer { releaseConversationPersistence(id, permit: permit) }
         try checkDirectFileScope(id, assistantID: assistantID, account: account, generation: generation)
         guard review.senderID == id, let ci = conversations.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
         if let reply = review.replyTo {
@@ -4855,7 +4865,7 @@ final class AppModel: ObservableObject {
         }
         let message = ChatMessage(role: .assistant, text: "", replyToMessageID: review.replyTo, remoteAttachment: review.reference)
         conversations[ci].messages.append(message)
-        do { try await persistOrThrow(conversationID: id) }
+        do { try await persistOrThrow(conversationID: id, persistencePermit: permit) }
         catch {
             let durable: Conversation?
             do { durable = try await store.conversation(id: id) }
@@ -4938,11 +4948,15 @@ final class AppModel: ObservableObject {
         let messageID = UUID()
         let fileOwner = AttachmentReferenceOwner(conversationID: id, messageID: messageID)
         var metadata: AttachmentMetadata?
+        var persistencePermit: UUID?
+        defer { if let persistencePermit { releaseConversationPersistence(id, permit: persistencePermit) } }
         do {
             try checkDirectFileScope(id, assistantID: assistantID, account: account, generation: generation)
             var file = try await attachmentLifecycle.commit(upload, to: fileOwner)
             file.altText = review.altText
             metadata = file
+            let permit = await acquireConversationPersistence(id)
+            persistencePermit = permit
             try checkDirectFileScope(id, assistantID: assistantID, account: account, generation: generation)
             guard let ci = conversations.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
             if let reply = review.replyTo {
@@ -4955,7 +4969,7 @@ final class AppModel: ObservableObject {
             }
             let message = ChatMessage(id: messageID, role: .assistant, text: "", attachments: [file], replyToMessageID: review.replyTo)
             conversations[ci].messages.append(message)
-            try await persistOrThrow(conversationID: id)
+            try await persistOrThrow(conversationID: id, persistencePermit: permit)
         } catch {
             // Quota accounting may throw after the canonical save. Do not erase a delivered file.
             let durable: Conversation?
@@ -4994,6 +5008,8 @@ final class AppModel: ObservableObject {
                                    replyTo: UUID?, cursorAgent: CursorAgentReference? = nil,
                                    question: AgentQuestion? = nil, images: [AttachmentMetadata] = [],
                                    secret: DirectSecretRequest? = nil) async throws -> RoomMessage {
+        let permit = await acquireConversationPersistence(conversationID)
+        defer { releaseConversationPersistence(conversationID, permit: permit) }
         try Task.checkCancellation()
         if let value = channelInboundHumanTurns[conversationID] {
             try checkChannelInboundHumanTurn(value)
@@ -5056,7 +5072,7 @@ final class AppModel: ObservableObject {
         }
         let owner = AttachmentReferenceOwner(conversationID: conversationID, messageID: messageID)
         do {
-            try await persistOrThrow(conversationID: conversationID)
+            try await persistOrThrow(conversationID: conversationID, persistencePermit: permit)
             if !images.isEmpty {
                 guard let attachmentLifecycle else { throw AgentImageError.unavailable }
                 for image in images { try await attachmentLifecycle.addReference(image, owner: owner) }
@@ -5076,7 +5092,7 @@ final class AppModel: ObservableObject {
             if !images.isEmpty {
                 // Keep reachability until the rolled-back transcript is durable.
                 do {
-                    try await persistOrThrow(conversationID: conversationID)
+                    try await persistOrThrow(conversationID: conversationID, persistencePermit: permit)
                     for image in images { try await attachmentLifecycle?.removeReference(blobID: image.id, owner: owner) }
                 } catch { /* Retain references for startup reconciliation. */ }
             }
@@ -5181,9 +5197,44 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func persistOrThrow(conversationID: UUID?, commit: @escaping ConversationCommitGuard = { try $0() }) async throws {
-        guard let conversationID,
-              !deletedConversationIDs.contains(conversationID),
+    /// Serialize before capturing a UI snapshot, and through publication rollback.
+    /// Quota serialization starts too late: an independent card save could have
+    /// already captured or committed a staged publication by then. Cancelled
+    /// terminal cleanup still waits its turn and retains its original commit guard.
+    private func acquireConversationPersistence(_ conversationID: UUID) async -> UUID {
+        let id = UUID()
+        return await withCheckedContinuation { continuation in
+            if conversationPersistenceOwners[conversationID] == nil {
+                conversationPersistenceOwners[conversationID] = id
+                continuation.resume(returning: id)
+            } else {
+                conversationPersistenceWaiters[conversationID, default: []].append((id, continuation))
+            }
+        }
+    }
+
+    private func releaseConversationPersistence(_ conversationID: UUID, permit: UUID) {
+        guard conversationPersistenceOwners[conversationID] == permit else { return }
+        guard var waiting = conversationPersistenceWaiters[conversationID], !waiting.isEmpty else {
+            conversationPersistenceOwners[conversationID] = nil
+            return
+        }
+        let next = waiting.removeFirst()
+        conversationPersistenceWaiters[conversationID] = waiting.isEmpty ? nil : waiting
+        conversationPersistenceOwners[conversationID] = next.id
+        next.continuation.resume(returning: next.id)
+    }
+
+    private func persistOrThrow(conversationID: UUID?, persistencePermit: UUID? = nil,
+        commit: @escaping ConversationCommitGuard = { try $0() }) async throws {
+        guard let conversationID else { return }
+        let permit: UUID
+        if let persistencePermit {
+            guard conversationPersistenceOwners[conversationID] == persistencePermit else { throw CancellationError() }
+            permit = persistencePermit
+        } else { permit = await acquireConversationPersistence(conversationID) }
+        defer { if persistencePermit == nil { releaseConversationPersistence(conversationID, permit: permit) } }
+        guard !deletedConversationIDs.contains(conversationID),
               let ci = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
         if completeMessageHistories.contains(conversationID) {
             DirectMessageAddressing.assignMissing(in: &conversations[ci])

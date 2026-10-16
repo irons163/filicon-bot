@@ -11,6 +11,44 @@ import FiliconPersistence
 import FiliconProviderKit
 @testable import Filicon
 
+/// Pause a publication after its durable reservation, before the transcript write.
+/// Card saves must not make this uncommitted publication durable in the meantime.
+private final class DirectPublicationReservationHold: @unchecked Sendable {
+    private let lock = NSLock()
+    private let releaseSignal = DispatchSemaphore(value: 0)
+    private var armed = false
+    private var entered = false
+    private var released = false
+    private var remaining: Int
+    private let outcome: String
+    private var failCommit = false
+    init(outcome: String = "reservation", reservationTarget: Int = 1) {
+        self.outcome = outcome; self.remaining = reservationTarget
+    }
+    func arm() { lock.lock(); defer { lock.unlock() }; armed = true }
+    var isHolding: Bool { lock.lock(); defer { lock.unlock() }; return entered && !released }
+    func release() {
+        lock.lock(); defer { lock.unlock() }
+        guard !released else { return }
+        released = true
+        releaseSignal.signal()
+    }
+    func inject(_ point: StorageQuotaFaultPoint) throws {
+        lock.lock()
+        if failCommit, point == .afterCommitPersist {
+            failCommit = false; lock.unlock()
+            throw CocoaError(.fileWriteUnknown)
+        }
+        guard armed, point == .afterReservationPersist else { lock.unlock(); return }
+        remaining -= 1
+        guard remaining == 0 else { lock.unlock(); return }
+        armed = false; entered = true; failCommit = outcome == "late"
+        lock.unlock()
+        #expect(releaseSignal.wait(timeout: .now() + 10) == .success)
+        if outcome == "reservation" { throw CocoaError(.fileWriteUnknown) }
+    }
+}
+
 private final class GroupFileQuotaFault: @unchecked Sendable {
     private let lock = NSLock()
     private let groupsURL: URL
@@ -100,6 +138,131 @@ private struct GroupFileAppProvider: AIProvider {
 
 @Suite("App group file publication", .timeLimit(.minutes(1)))
 @MainActor struct GroupFilePublicationAppTests {
+    @Test(arguments: ["remote", "gallery", "file"], ["reservation", "late", "success"])
+    func cardSaveWaitsForPublicationOutcome(kind: String, outcome: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-publication-card-race-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = root.appending(path: "workspace")
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let bytes = Data("Reviewed direct artifact".utf8)
+        let source = workspace.appending(path: "report.txt")
+        try bytes.write(to: source)
+        let grants = WorkspaceAuthorizationStore(fileURL: root.appending(path: "grants.json"))
+        try await grants.authorize(workspace)
+        let generation = UUID(), key = Data(repeating: 13, count: 32)
+        let authenticator = LocalSessionAuthenticator(sessionKey: key)
+        let helper = LocalToolProcessHost(generation: generation, requiresPermissionReceipts: true,
+            authenticate: { _ in true }, verifyReceipt: { authenticator.verify($0) })
+        let runtime = LocalToolRuntime(workspaceStore: grants, generation: generation, sessionKey: key, helper: helper)
+        let hold = DirectPublicationReservationHold(outcome: outcome, reservationTarget: kind == "file" ? 2 : 1)
+        defer { hold.release() }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime,
+            quotaFaultInjector: { try hold.inject($0) })
+        await model.bootstrap()
+        // Open while quiescent and read canonical SQL only. A second live
+        // ConversationStore also runs recovery and replica reconciliation.
+        let store = try ConversationRepository(databaseURL: root.appending(path: "conversations.sqlite3"))
+        try await model.localToolPermissionPolicy.setChoice(.always, for: .readFile)
+        let reference = try RemoteAttachmentReference(url: "https://example.com/report?sig=a%2Bb", alt: "報表說明")
+        let succeeds = outcome != "reservation"
+        await model.registry.register(GroupFileAppProvider(url: kind == "file" ? source.absoluteString : reference.url,
+            expectedFileSuccess: succeeds, gallery: kind == "gallery"))
+        let id = try #require(model.selection)
+        let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[ci].providerID = "group-file-app"
+        model.conversations[ci].modelID = "test"
+        let cardIDs = [UUID(), UUID()]
+        var prior = ChatMessage(role: .assistant, text: "Earlier notices")
+        prior.transcriptCards = cardIDs.map { cardID in
+            .init(id: cardID, lifecycle: .waiting, payload: .notice(.init(title: "Notice", message: "Dismiss while publishing")),
+                actions: [.init(id: "dismiss", label: "Dismiss", intent: .dismiss(cardID: cardID))])
+        }
+        model.conversations[ci].messages.append(prior)
+        var peer = Conversation(title: "Independent chat", providerID: "group-file-app", modelID: "test")
+        let peerCardID = UUID()
+        var peerMessage = ChatMessage(role: .assistant, text: "Independent notice")
+        peerMessage.transcriptCards = [.init(id: peerCardID, lifecycle: .waiting,
+            payload: .notice(.init(title: "Notice", message: "Independent save")),
+            actions: [.init(id: "dismiss", label: "Dismiss", intent: .dismiss(cardID: peerCardID))])]
+        peer.messages = [peerMessage]
+        model.conversations.append(peer)
+        await model.refreshModels()
+        model.draft = "Publish report"
+        model.send()
+        let approval = try await pending(model)
+        hold.arm()
+        model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !hold.isHolding, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(hold.isHolding)
+        func isPublication(_ message: ChatMessage) -> Bool {
+            kind == "file" ? !message.attachments.isEmpty : kind == "gallery" ? message.remoteImages != nil : message.remoteAttachment == reference
+        }
+        #expect(model.conversations[ci].messages.contains(where: isPublication))
+        for cardID in cardIDs { model.handleTranscriptCardIntent(.dismiss(cardID: cardID)) }
+        while !cardIDs.allSatisfy({ id in model.conversations[ci].messages.flatMap(\.transcriptCards).first(where: { $0.id == id })?.lifecycle == .retired }),
+              ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(cardIDs.allSatisfy { id in model.conversations[ci].messages.flatMap(\.transcriptCards).first(where: { $0.id == id })?.lifecycle == .retired })
+        // The permit is per conversation: this native card save can finish even
+        // while the publication's quota ledger actor is held in another chat.
+        model.selection = peer.id
+        model.handleTranscriptCardIntent(.dismiss(cardID: peerCardID))
+        var peerRetired = false
+        while !peerRetired, ContinuousClock.now < deadline {
+            peerRetired = try await store.conversation(id: peer.id)?.messages.flatMap(\.transcriptCards).first(where: { $0.id == peerCardID })?.lifecycle == .retired
+            if !peerRetired { try await Task.sleep(for: .milliseconds(5)) }
+        }
+        #expect(peerRetired)
+        model.selection = id
+        var leaked = false
+        for _ in 0..<20 {
+            let saved = try #require(try await store.conversation(id: id))
+            if saved.messages.contains(where: isPublication) { leaked = true; break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!leaked)
+        hold.release()
+        while model.running.contains(id), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!model.running.contains(id))
+        // Native card tasks have their own lifetime beyond the provider turn.
+        // Observe their durable completion before inspecting or removing the fixture.
+        var saved = try #require(try await store.conversation(id: id))
+        while !cardIDs.allSatisfy({ id in saved.messages.flatMap(\.transcriptCards).first(where: { $0.id == id })?.lifecycle == .retired }),
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+            saved = try #require(try await store.conversation(id: id))
+        }
+        let publications = saved.messages.filter(isPublication)
+        expectNoDifference(publications.count, succeeds ? 1 : 0)
+        for cardID in cardIDs {
+            #expect(saved.messages.flatMap(\.transcriptCards).first(where: { $0.id == cardID })?.lifecycle == .retired)
+        }
+        if let publication = publications.first {
+            #expect(publication.shortAddress != nil)
+            if kind == "remote" { expectNoDifference(publication.remoteAttachment, reference) }
+            if kind == "gallery" {
+                expectNoDifference(publication.text, "Compare designs")
+                expectNoDifference(publication.remoteImages?.images.map(\.url), [reference.url, reference.url + "2"])
+            }
+            if kind == "file" {
+                let metadata = try #require(publication.attachments.first)
+                expectNoDifference(metadata.altText, "報表說明")
+                let lifecycle = try AttachmentLifecycle.live(applicationSupportDirectory: root)
+                let savedBytes = try await lifecycle.data(for: metadata, owner: .init(conversationID: id, messageID: publication.id))
+                expectNoDifference(savedBytes, bytes)
+            }
+        } else if kind == "file" {
+            let prepared = try PreparedAgentPublicationFile(bytes: bytes, filename: "report.txt")
+            let index = try AttachmentReferenceRepository(databaseURL: root.appending(path: "attachment-index.sqlite"))
+            let referenceCount = try await index.referenceCount(blobID: prepared.digest)
+            expectNoDifference(referenceCount, 0)
+        }
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        let usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
+        expectNoDifference(usage.projectedBytes, usage.committedBytes)
+    }
+
     @Test(arguments: ["approve", "deny", "stop", "destination-stop", "account", "members"], [false, true])
     func galleryPublicationRequiresWholeMessageReview(mode: String, background: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-gallery-host-\(UUID())")
