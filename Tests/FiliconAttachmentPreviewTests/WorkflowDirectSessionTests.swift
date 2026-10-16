@@ -33,6 +33,18 @@ private actor WorkflowDirectGate {
     }
     func release() { open = true; continuation?.resume(); continuation = nil }
 }
+private struct WorkflowCancellationHelper: LocalToolHelperProtocol {
+    let host: LocalToolProcessHost
+    let gate: WorkflowDirectGate
+    var queuedRunID: UUID? = nil
+    var queuedGate: WorkflowDirectGate? = nil
+    func perform(_ request: LocalToolWireRequest) async -> LocalToolWireResponse { await host.perform(request) }
+    func cancel(runID: UUID, generation: UUID) async {
+        await host.cancel(runID: runID, generation: generation)
+        if runID == queuedRunID, let queuedGate { await queuedGate.wait() }
+        else { await gate.wait() }
+    }
+}
 private struct WorkflowDirectProvider: InteractiveToolProvider {
     var supportsTools = true
     var descriptor: ProviderDescriptor {
@@ -107,6 +119,7 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
     let gate: WorkflowDirectGate?
     let delegatedRecipientID: UUID?
     var laterStep = false
+    var backgroundKind = "workflow"
     func models() async throws -> [AIModel] { [.init(id: "fixture")] }
     func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
         AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
@@ -148,7 +161,7 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
                 do {
                     #expect(request.tools.contains { $0.name == "update_state" })
                     if delegatedRecipientID == nil {
-                        #expect(request.messages.contains { $0.role == .system && $0.text.contains("host-bound background workflow wake") })
+                        #expect(request.messages.contains { $0.role == .system && $0.text.contains("host-bound background \(backgroundKind) wake") })
                     } else {
                         #expect(request.messages.contains { $0.text.contains("DELEGATED_WORKFLOW_SETTINGS_TASK") })
                     }
@@ -170,7 +183,8 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
     private func fixture(trigger: AgentWorkflowTrigger = .manual, twoSteps: Bool = false, reference: Bool = false,
                          question: Bool = false, silent: Bool = false, gate: WorkflowDirectGate? = nil,
                          write: Bool = false, peer: Bool = false, addressedHistory: Bool = false,
-                         root: URL? = nil, quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in }) async throws -> (URL, AppModel, AgentWorkflow, UUID, WorkflowDirectProbe) {
+                         root: URL? = nil, quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in },
+                         runtime: LocalToolRuntime? = nil) async throws -> (URL, AppModel, AgentWorkflow, UUID, WorkflowDirectProbe) {
         let root = root ?? FileManager.default.temporaryDirectory.appending(path: "filicon-workflow-direct-\(UUID())")
         let service = try AgentService(storeURL: root.appending(path: "agents.json"))
         let agent = try await service.create(name: "Workflow owner", instructions: "WORKFLOW_PERSONA",
@@ -195,7 +209,10 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         let unrelated = Conversation(title: "Other", messages: [.init(role: .user, text: "WORKFLOW_UNRELATED_SECRET", createdAt: base)])
         try await ConversationStore(fileURL: root.appending(path: "conversations.json")).save([conversation, unrelated])
         let model: AppModel
-        if write {
+        if let runtime {
+            model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime,
+                quotaFaultInjector: quotaFaultInjector)
+        } else if write {
             let generation = UUID(), key = LocalToolRuntime.randomSessionKey(), authenticator = LocalSessionAuthenticator(sessionKey: key)
             let host = LocalToolProcessHost(generation: generation, requiresPermissionReceipts: true,
                 authenticate: { _ in true }, verifyReceipt: { authenticator.verify($0) })
@@ -229,6 +246,149 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         }
         Issue.record("Workflow did not reach the expected boundary", sourceLocation: sourceLocation)
         throw WorkflowDirectSessionError.unavailable
+    }
+
+    @Test(arguments: ["manual", "schedule"])
+    func restartedWorkflowWaitsForPredecessorCancellationCleanup(entry: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: entry)
+    }
+
+    @Test(arguments: ["manual", "schedule"])
+    func restartedRoutineWaitsForPredecessorCancellationCleanup(entry: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: "routine-" + entry)
+    }
+
+    @Test(arguments: ["queued-cleanup", "cancel-workflow", "account"])
+    func waitingWorkflowRechecksQueuedCleanupAndRevocation(action: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: "manual", action: action)
+    }
+
+    private func routineHistory(in root: URL, id: UUID) throws -> [AutomationRun] {
+        struct History: Decodable { let runs: [AutomationRun] }
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+        let snapshot = try decoder.decode(History.self, from: Data(contentsOf: root.appending(path: "automations.json")))
+        return snapshot.runs.filter { $0.automationID == id }
+    }
+
+    private func exerciseRestartAfterCancellation(entry: String, action: String = "resume") async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-workflow-cancellation-\(UUID())")
+        let oldGate = WorkflowDirectGate(), cleanupGate = WorkflowDirectGate(), queuedGate = WorkflowDirectGate()
+        defer {
+            Task { await oldGate.release(); await cleanupGate.release(); await queuedGate.release() }
+            try? FileManager.default.removeItem(at: root)
+        }
+        let generation = UUID(), key = LocalToolRuntime.randomSessionKey()
+        let authenticator = LocalSessionAuthenticator(sessionKey: key)
+        let host = LocalToolProcessHost(generation: generation, requiresPermissionReceipts: true,
+            authenticate: { _ in true }, verifyReceipt: { authenticator.verify($0) })
+        let queuedRunID = UUID()
+        let runtime = LocalToolRuntime(workspaceStore: WorkspaceAuthorizationStore(fileURL: root.appending(path: "bookmarks.json")),
+            generation: generation, sessionKey: key, helper: WorkflowCancellationHelper(host: host, gate: cleanupGate,
+                queuedRunID: queuedRunID, queuedGate: queuedGate))
+        let (_, model, workflow, id, oldProbe) = try await fixture(trigger: entry == "schedule" ? .schedule("@hourly") : .manual,
+            gate: oldGate, addressedHistory: true, root: root, runtime: runtime)
+        var initial = try #require(model.agents.first { $0.id == workflow.agentID })
+        initial.notifyOnAgentUpdates = false
+        #expect(await model.updateAgent(initial))
+        try await approve(model, workflow: workflow, id: id)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let original = try #require(try await store.conversation(id: id))
+        let peers = try await store.load().filter { $0.id != id }
+        let owner = try #require(workflow.agentID)
+        let routine: Automation?
+        if entry.hasPrefix("routine-") {
+            await model.createAutomation(agentID: owner, name: "Restart after old cleanup", prompt: "RESTART_ROUTINE_SETTINGS",
+                trigger: .cron(expression: "@hourly", timeZoneIdentifier: "UTC"))
+            let value = try #require(model.automations.first { $0.name == "Restart after old cleanup" })
+            let edit = try #require(model.beginRoutineDirectSessionEdit(value))
+            try #require(await model.saveRoutineDirectSession(edit, conversationID: id, memoryAccess: .none))
+            routine = value
+        } else { routine = nil }
+        _ = try await runtime.workspaceStore.authorize(root)
+        _ = try await runtime.perform(operation: .listDirectory(root: root.path, relativePath: "."),
+            conversationID: id, agentID: owner, runID: UUID(), toolCallID: "old-workflow-local-read")
+        let old = Task { await model.runWorkflowNow(id: workflow.id) }
+        defer { old.cancel() }
+        try await eventually { await oldGate.started }
+        model.cancel()
+        try await eventually { await cleanupGate.started }
+        await oldGate.release()
+        await old.value
+        try await eventually { await oldProbe.finished == 1 }
+        let retired = try #require(await model.workflowService?.runs(workflowID: workflow.id).first)
+        #expect(retired.status == .cancelled)
+        let retiredRows = try #require(try await store.conversation(id: id)).messages
+        let probe = WorkflowSettingsProbe()
+        await model.registry.register(WorkflowSettingsProvider(enabled: true, probe: probe, gate: nil, delegatedRecipientID: nil,
+            backgroundKind: routine == nil ? "workflow" : "routine"))
+        let due: Date
+        if let routine { due = try #require(routine.nextRunAt) }
+        else { due = entry == "schedule" ? try #require(model.workflowNextRuns["@hourly"]) : base }
+        var finished = false
+        let work = Task {
+            if let routine {
+                if entry == "routine-schedule" { await model.runAutomationScheduleTick(at: due) }
+                else { await model.runAutomationNow(id: routine.id) }
+            } else if entry == "schedule" { await model.runWorkflowScheduleTick(now: due) }
+            else { await model.runWorkflowNow(id: workflow.id) }
+            finished = true
+        }
+        defer { work.cancel() }
+        try await eventually {
+            if let routine { return (try? routineHistory(in: root, id: routine.id).count) == 1 }
+            return await model.workflowService?.runs(workflowID: workflow.id).count == 2
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await probe.requests.isEmpty)
+        #expect(model.pendingAutoReviewApprovals.isEmpty)
+        if action == "queued-cleanup" {
+            _ = try await runtime.perform(operation: .listDirectory(root: root.path, relativePath: "."),
+                conversationID: id, agentID: owner, runID: queuedRunID, toolCallID: "later-queued-local-read")
+            model.cancel()
+        } else if action == "cancel-workflow" { await model.cancelWorkflow(id: workflow.id) }
+        else if action == "account" { await model.cancelAutoReviewApprovals(nextAccountID: "isolated-cancellation-account") }
+        await cleanupGate.release()
+        if action == "queued-cleanup" {
+            try await eventually { await queuedGate.started }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(await probe.requests.isEmpty)
+            #expect(model.pendingAutoReviewApprovals.isEmpty)
+            await queuedGate.release()
+        }
+        try await eventually { finished || model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "update_state" } }
+        if let pending = model.pendingAutoReviewApprovals.first(where: { $0.action.context.metadata["tool"] == "update_state" }) {
+            model.handleTranscriptCardIntent(.approveReview(reviewID: pending.id))
+        }
+        await work.value
+        let runs = try #require(await model.workflowService?.runs(workflowID: workflow.id))
+        let revoked = action == "cancel-workflow" || action == "account"
+        if let routine {
+            let history = try routineHistory(in: root, id: routine.id)
+            let fresh = try #require(history.first)
+            #expect(history.count == 1 && fresh.status == .ok)
+            #expect(fresh.trigger == (entry == "routine-schedule" ? .schedule : .manual))
+            #expect(runs == [retired])
+        } else {
+            let fresh = try #require(runs.first { $0.id != retired.id })
+            #expect(fresh.status == (revoked ? .cancelled : .succeeded))
+            #expect(fresh.origin == (entry == "schedule" ? .trigger("schedule:@hourly") : .manual))
+        }
+        #expect(runs.first { $0.id == retired.id } == retired)
+        #expect(await probe.results == (revoked ? [] : [true]))
+        #expect(await probe.requests.count == (revoked ? 0 : 1))
+        #expect(model.pendingAutoReviewApprovals.isEmpty && !model.isConversationWorking(id))
+        let saved = try #require(try await store.conversation(id: id))
+        for row in retiredRows { expectNoDifference(saved.messages.first { $0.id == row.id }, row) }
+        for row in original.messages { expectNoDifference(saved.messages.first { $0.id == row.id }, row) }
+        for peer in peers {
+            let savedPeer = try await store.conversation(id: peer.id)
+            expectNoDifference(savedPeer, peer)
+        }
+        let profile = try await AgentService(storeURL: root.appending(path: "agents.json")).profile(id: owner)
+        #expect(profile?.notifyOnAgentUpdates == !revoked)
+        #expect(profile?.instructions == initial.instructions)
+        let ledger = try StorageQuotaLedger.live(dataRoot: root), usage = await ledger.usage()
+        #expect(usage.reservationCount == 0)
     }
     @Test(arguments: [false, true])
     func everyStepUsesReviewedHistoryToolsAndIndependentMemory(memory: Bool) async throws {

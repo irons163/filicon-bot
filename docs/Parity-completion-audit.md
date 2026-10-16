@@ -1,5 +1,22 @@
 # 完成驗收入口（2026-09-27）
 
+## 背景工作等待取消清理（2026-10-16）
+
+接續 `b90c95e`，隔離案例重現同聊天舊取消清理尚未完成，新的 workflow 已
+開始推論／核准，之後被舊 coordinator cancel 取消。現在 workflow／routine
+直接執行入口先等待該聊天目前及後續排隊清理完成，再檢查取消、原帳號權限
+與既有執行前防護。正式 red 兩 cases／10 issues；原測試不變的 initial green
+全過。新增三 methods／七 cases 涵蓋兩種背景來源的手動／排程、再次排隊清理、
+明確取消與隔離帳號失效。最後 focused 整個 workflow suite 的 18 methods、
+相關 341 methods／25 suites 全通過，保存 638 PNG 與 hashes。最後完整串行
+**2425 Swift Testing methods／271 suites，另 135 XCTest** terminal exit 0、
+零失敗，兩個外部 live methods 未啟用，保存 2361 PNG；三階段的 765 份來源
+完全相同。原生 Debug／雙架構 Release build／verify 與獨立 ad-hoc Release
+package 均通過；三份 bundle 七語各 1822 keys／零缺漏。9 份固定 manifests
+共 4201 筆來源／render／bundle／歷程 SHA-256 entries 核對，見
+[背景取消清理驗收](Background-cancellation-validation.md)。上一批單次 workflow
+逾時的確切原因仍不宣稱已定位；整體 partial／48 分類不變。
+
 ## 頁外歷史導覽（2026-10-16）
 
 接續 `2de748b`，Back／Forward 先提交選取與歷史卻未補回頁外 metadata，

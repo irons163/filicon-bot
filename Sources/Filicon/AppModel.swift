@@ -4486,6 +4486,14 @@ final class AppModel: ObservableObject {
         return task
     }
 
+    private func waitForConversationCancellation(_ id: UUID) async throws {
+        while let cancellation = conversationCancellationTasks[id] {
+            await cancellation.task.value
+            try Task.checkCancellation()
+        }
+        try Task.checkCancellation()
+    }
+
     private func consume(_ event: InferenceEvent, conversationID: UUID, assistantID: UUID) async {
         guard let ci = conversations.firstIndex(where: { $0.id == conversationID }), let mi = conversations[ci].messages.firstIndex(where: { $0.id == assistantID }) else { return }
         if case .usage(let usage) = event {
@@ -11986,8 +11994,9 @@ final class AppModel: ObservableObject {
               binding.matches(automation: current, accountID: settings.accountScope ?? "local", conversation: projected, profile: profile) else {
             throw AutomationDirectSessionError.reviewRequired
         }
-        try accountLease.check()
         let id = binding.conversationID
+        try await waitForConversationCancellation(id)
+        try accountLease.check()
         guard !isConversationWorking(id), !synchronizingAgentConversations.contains(id),
               !savingRoutineSessionConsent.contains(request.automation.id) else { throw AutomationDirectSessionError.busy }
         // Reserve before hydration. New human work must not race a background
@@ -12053,8 +12062,9 @@ final class AppModel: ObservableObject {
               binding.matches(workflow: current, references: references, accountID: settings.accountScope ?? "local", conversation: projected, profile: profile) else {
             throw WorkflowDirectSessionError.reviewRequired
         }
-        try accountLease.check()
         let id = binding.conversationID
+        try await waitForConversationCancellation(id)
+        try accountLease.check()
         guard !isConversationWorking(id), !synchronizingAgentConversations.contains(id),
               !savingWorkflowSessionConsent.contains(request.workflowID) else { throw WorkflowDirectSessionError.busy }
         let execution = try BackgroundDirectExecution(request: request, binding: binding,
