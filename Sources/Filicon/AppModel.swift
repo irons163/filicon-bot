@@ -567,6 +567,7 @@ final class AppModel: ObservableObject {
     private let agentConversations: AgentConversationStore?
     private var agentMessagingSessions: [UUID: AgentMessagingSession] = [:]
     private var directMessagingScopes: Set<UUID> = []
+    private var conversationCancellationTasks: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
     private var directMessagingBindings: [UUID: DirectConversationAgentBinding] = [:]
     private struct ManualMailboxOrigin: Equatable, Sendable {
         let account: String
@@ -1574,7 +1575,26 @@ final class AppModel: ObservableObject {
         // a retired conversation whose SQL deletion is still being retried.
         let replacements = conversations.filter { deletionReplacementIDs.contains($0.id) && !deletedConversationIDs.contains($0.id) }
         let replacementIDs = Set(replacements.map(\.id))
-        conversations = replacements + items.filter { !deletedConversationIDs.contains($0.id) && !replacementIDs.contains($0.id) }
+        let current = Dictionary(conversations.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        conversations = replacements + items.compactMap { item in
+            guard !deletedConversationIDs.contains(item.id), !replacementIDs.contains(item.id) else { return nil }
+            var metadata = item
+            // Root pages contain no messages. Keep the current window, including
+            // unsaved edits, consistent with its loaded IDs and history cursor.
+            if let loaded = current[item.id] {
+                metadata.messages = loaded.messages
+                metadata.messageAddressReservations.merge(loaded.messageAddressReservations) { saved, _ in saved }
+            }
+            return metadata
+        }
+        // A later metadata page must fetch windows discarded by this refresh;
+        // stale loaded IDs would otherwise skip that read and erase saved rows.
+        let retainedIDs = Set(conversations.map(\.id))
+        loadedMessageIDs = loadedMessageIDs.filter { retainedIDs.contains($0.key) }
+        messageContinuations = messageContinuations.filter { retainedIDs.contains($0.key) }
+        completeMessageHistories.formIntersection(retainedIDs)
+        messageLoadGenerationByID = messageLoadGenerationByID.filter { retainedIDs.contains($0.key) }
+        loadingMessageHistory.formIntersection(retainedIDs)
     }
     var selectedConversationHasOlderMessages: Bool {
         selection.map { messageContinuations[$0] != nil } ?? false
@@ -2638,10 +2658,15 @@ final class AppModel: ObservableObject {
             pendingAttachments = []
             replyingToMessageID = nil
         }
+        let cancellation = conversationCancellationTasks[id]?.task
         running.insert(id)
         return Task {
             var retiredQuestions: [UUID: [TranscriptCard]] = [:]
             do {
+                // A predecessor's conversation-wide cleanup must finish before
+                // this new human turn registers tools or approval waiters.
+                await cancellation?.value
+                try Task.checkCancellation()
                 try await loadAllMessages(for: id)
                 try Task.checkCancellation()
                 if let humanTurn {
@@ -4345,14 +4370,22 @@ final class AppModel: ObservableObject {
         directChannelCardScopes[selection]?.close()
         turnTasks[selection]?.cancel()
         workspaceFolders.cancel(conversationID: selection)
-        return Task {
+        let previous = conversationCancellationTasks[selection]?.task
+        let owner = UUID()
+        let task = Task {
+            await previous?.value
             await cancelAutoReviewApprovals(conversationID: selection, lifecycle: .cancelled)
             await localToolApprovalBroker.cancel(conversationID: selection)
             await localToolPermissionPolicy.revokePendingGrants(conversationID: selection)
             await localToolRuntime.cancel(conversationID: selection)
             await invalidateMCPAuthorization(conversationID: selection)
             await coordinator.cancel(conversationID: selection)
+            if conversationCancellationTasks[selection]?.id == owner {
+                conversationCancellationTasks[selection] = nil
+            }
         }
+        conversationCancellationTasks[selection] = (owner, task)
+        return task
     }
 
     private func consume(_ event: InferenceEvent, conversationID: UUID, assistantID: UUID) async {

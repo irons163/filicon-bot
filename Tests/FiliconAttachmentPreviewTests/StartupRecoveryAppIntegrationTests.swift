@@ -71,6 +71,172 @@ struct StartupRecoveryAppIntegrationTests {
         throw CancellationError()
     }
 
+    @Test(arguments: [20, 240], ["reload", "retry"])
+    func rootMetadataRefreshPreservesLoadedHistoryBeforeNativeRename(count: Int, entry: String) async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = Date(timeIntervalSince1970: 1_000)
+        var original = Conversation(title: "Original root history", messages: (0..<count).map {
+            ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant,
+                        text: "Original accepted message \($0)", createdAt: date.addingTimeInterval(Double($0)))
+        }, updatedAt: date)
+        DirectMessageAddressing.assignMissing(in: &original)
+        let peer = Conversation(title: "Unrelated complete peer", messages: [
+            .init(role: .user, text: "Keep accepted peer input", createdAt: date),
+            .init(role: .assistant, text: "Keep completed peer reply", createdAt: date)
+        ], updatedAt: date.addingTimeInterval(-1))
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([original, peer])
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap()
+        try #require(model.rootConnection.phase == .connected && model.selection == original.id)
+        let window = try #require(model.selectedConversation).messages
+        try #require(window == Array(original.messages.suffix(min(count, 100))))
+        #expect(model.selectedConversationHasOlderMessages == (count > 100))
+
+        if entry == "reload" { await model.reloadRootWorkspace() }
+        else {
+            model.retryRootConnection()
+            try await eventually { model.rootConnection.phase == .connected }
+        }
+        #expect(model.selectedConversation?.messages == window,
+            "A metadata-only root page must retain the loaded transcript window")
+        await model.loadLatestMessages(for: original.id)
+        #expect(model.selectedConversation?.messages == window)
+        #expect(model.selectedConversationHasOlderMessages == (count > 100))
+
+        let title = "Renamed after root refresh"
+        model.renameConversation(id: original.id, title: title)
+        try await eventually {
+            guard let saved = try? await store.conversation(id: original.id), saved.title == title,
+                  let ledger = try? StorageQuotaLedger.live(dataRoot: root) else { return false }
+            let record = await ledger.record(scope: "conversation", key: original.id.uuidString)
+            let usage = await ledger.usage()
+            return record?.generation == 2 && usage.reservationCount == 0
+        }
+        let saved = try #require(try await store.conversation(id: original.id))
+        #expect(saved.messages == original.messages,
+            "Renaming after root refresh must preserve every canonical message, including unseen pages")
+        #expect(saved.messageAddressReservations == original.messageAddressReservations)
+        #expect(try await store.conversation(id: peer.id) == peer)
+        #expect(model.quotaUsage?.reservationCount == 0)
+    }
+
+    @Test(arguments: [20, 240])
+    func rootRefreshEvictsPagingStateForThreadsOutsideTheFirstPage(count: Int) async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = Date(timeIntervalSince1970: 1_000)
+        var original = Conversation(title: "Original older root history", messages: (0..<count).map {
+            ChatMessage(role: .user, text: "Retained older input \($0)", createdAt: date.addingTimeInterval(Double($0)))
+        }, updatedAt: date)
+        DirectMessageAddressing.assignMissing(in: &original)
+        let peers = (0..<55).map {
+            Conversation(title: "Retained newer peer \($0)", messages: [
+                .init(role: .user, text: "Keep complete newer history \($0)", createdAt: date)
+            ], updatedAt: date.addingTimeInterval(Double($0 + 1)))
+        }
+        let newest = try #require(peers.last)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([original] + peers)
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap()
+        try #require(model.rootConnection.phase == .connected && model.hasMoreConversations)
+        await model.loadMoreConversations()
+        model.selectRoute(.conversation(original.id))
+        let window = Array(original.messages.suffix(min(count, 100)))
+        try await eventually {
+            model.selectedConversation?.messages == window && !model.loadingMessageHistory.contains(original.id)
+        }
+        model.selectRoute(.conversation(newest.id))
+        try await eventually {
+            model.selectedConversation?.messages == newest.messages && !model.loadingMessageHistory.contains(newest.id)
+        }
+
+        await model.reloadRootWorkspace()
+        #expect(!model.conversations.contains { $0.id == original.id })
+        await model.loadMoreConversations()
+        try #require(model.conversations.contains { $0.id == original.id })
+        model.selectRoute(.conversation(original.id))
+        await model.loadLatestMessages(for: original.id)
+        // Native route selection may already own another asynchronous page load.
+        try await eventually {
+            model.selectedConversation?.messages == window && !model.loadingMessageHistory.contains(original.id)
+        }
+        #expect(model.selectedConversation?.messages == window,
+            "A thread returning through metadata pagination must reload its discarded message window")
+        #expect(model.selectedConversationHasOlderMessages == (count > 100))
+        if count > 100 {
+            await model.loadOlderMessages()
+            #expect(model.selectedConversation?.messages == Array(original.messages.suffix(200)))
+        }
+        #expect(try await store.conversation(id: original.id) == original)
+        for peer in peers { #expect(try await store.conversation(id: peer.id) == peer) }
+    }
+
+    @Test(arguments: ["reload", "retry"])
+    func rootRefreshKeepsUnsavedWindowChangesAndReservedAddresses(entry: String) async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = Date(timeIntervalSince1970: 1_000)
+        var original = Conversation(title: "Original current history", messages: (0..<240).map {
+            ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant,
+                        text: "Original complete message \($0)", createdAt: date.addingTimeInterval(Double($0)))
+        }, updatedAt: date)
+        DirectMessageAddressing.assignMissing(in: &original)
+        let peer = Conversation(title: "Untouched local peer", messages: [
+            .init(role: .user, text: "Keep accepted peer history", createdAt: date)
+        ], updatedAt: date.addingTimeInterval(-1))
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([original, peer])
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap()
+        try #require(model.selection == original.id && model.selectedConversation?.messages.count == 100)
+        let index = try #require(model.conversations.firstIndex { $0.id == original.id })
+        var current = model.conversations[index]
+        let removed = current.messages.removeFirst()
+        current.messages[0].text = "Unsaved local correction"
+        current.messages.append(.init(role: .assistant, text: "Unsaved streaming reply", createdAt: date.addingTimeInterval(240),
+                                      deliveryStatus: .streaming, reasoningText: "Retain current reasoning"))
+        DirectMessageAddressing.assignMissing(in: &current)
+        model.conversations[index] = current
+        var metadata = original
+        metadata.title = "Fresh canonical metadata"
+        try await store.upsert(metadata, replacingLoadedMessageIDs: [], historyComplete: true, activityAt: date)
+
+        if entry == "reload" { await model.reloadRootWorkspace() }
+        else {
+            model.retryRootConnection()
+            try await eventually { model.rootConnection.phase == .connected }
+        }
+        #expect(model.selectedConversation?.title == metadata.title)
+        #expect(model.selectedConversation?.messages == current.messages)
+        #expect(model.selectedConversation?.messageAddressReservations == current.messageAddressReservations)
+        #expect(try await store.conversation(id: original.id)?.messages == original.messages,
+            "Refreshing metadata must not persist local edits or the private streaming reply")
+
+        let expected = Array(original.messages.prefix(140)) + current.messages
+        try await model.loadAllMessages(for: original.id)
+        #expect(model.selectedConversation?.messages == expected)
+        #expect(!model.selectedConversationHasOlderMessages)
+        let title = "Renamed with current local history"
+        model.renameConversation(id: original.id, title: title)
+        try await eventually {
+            guard let saved = try? await store.conversation(id: original.id), saved.title == title,
+                  let ledger = try? StorageQuotaLedger.live(dataRoot: root) else { return false }
+            let record = await ledger.record(scope: "conversation", key: original.id.uuidString)
+            let usage = await ledger.usage()
+            return record?.generation == 2 && usage.reservationCount == 0
+        }
+        let saved = try #require(try await store.conversation(id: original.id))
+        #expect(saved.messages == expected)
+        #expect(!saved.messages.contains { $0.id == removed.id })
+        #expect(saved.messageAddressReservations == current.messageAddressReservations)
+        #expect(saved.messageAddressReservations[removed.id.uuidString] == original.messageAddressReservations[removed.id.uuidString])
+        #expect(try await store.conversation(id: peer.id) == peer)
+        #expect(model.quotaUsage?.reservationCount == 0)
+    }
+
     @Test(arguments: [("reload", false), ("reload", true), ("retry", false)], [("reload", false), ("retry", false), ("reload", true), ("retry", true)])
     func connectedReloadAndRetryShareOneFlight(entry: (String, Bool), repetition: (String, Bool)) async throws {
         let firstEntry = entry.0, repeatedEntry = repetition.0, fails = repetition.1

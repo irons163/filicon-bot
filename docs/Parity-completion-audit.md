@@ -1,5 +1,32 @@
 # 完成驗收入口（2026-09-27）
 
+## Root metadata 更新不能清空已載入歷史（2026-10-16）
+
+接續 `3c60547`，Reload／Retry 的 metadata page 將 messages 清空，但原 loaded
+IDs／完整歷史標記仍在，下一次原生改名將其當成刪除。隔離 fixture 真正重現
+20 則變零、240 則只剩未載入 140 則，兩入口均成立。現在保留同 ID 的目前
+訊息視窗與短位址保留紀錄，metadata 照常更新；移出本輪頁面的聊天清除失效
+載入狀態，分頁回訪可重新讀取。原退休 UUID 與最後聊天替代草稿防護保留。
+
+正式 red 兩 methods／六 cases／14 issues；四個改名 cases 的原測試不變即
+通過。分頁 fixture 另補等原生 loading 結束，完整訊息與 peers 比對未放寬。
+Focused v1 三 methods／八 cases 通過，涵蓋完整／分頁、回訪與 older page、
+未保存修改／串流草稿／短位址、新 canonical metadata、真正原生改名與完整
+SQL history。Related v1 的 310 methods／23 suites 全通過，保存 638 PNG 與
+hashes，765 份來源相符。完整 v1 揭露舊人工工作取消清理可影響新核准，兩個
+issues 後僅中止自己的測試，保留 1381 PNG／exit 130；未改來源的原 60 cases
+定向重跑亦有 10 issues。現在同聊天的取消清理依序完成，新人工送出先等待
+既有清理，UUID owner 防止舊工作釋放新 slot；原 60 cases 不變全通過。最後
+focused v2 七 methods／兩 suites／136 cases、related v2 的 314 methods／24
+suites 全通過，保存 638 PNG 與 hashes。最後完整 v2 串行 **2413 Swift Testing
+methods／271 suites，另 135 XCTest** terminal exit 0、零失敗，兩個外部 live
+methods 未啟用，保存 2361 PNG；三階段的 765 份來源完全相同。原生 Debug／
+雙架構 Release build／verify 與獨立 ad-hoc Release package 均通過；三份
+bundle 七語各 1822 keys／零缺漏。13 份固定 manifests 共 6254 筆來源／
+render／bundle／歷程 SHA-256 entries 核對，見
+[Root 訊息視窗驗收](Root-transcript-window-validation.md)。本批不宣稱所有
+metadata／message window 已有 snapshot／交易隔離；整體 partial／48 分類不變。
+
 ## Reload／Retry 共用工作區執行流程（2026-10-15）
 
 接續 `5b2fdfa`，已連線 Reload 直接 begin／perform，繞過 retry task，等待
