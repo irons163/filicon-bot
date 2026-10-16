@@ -11986,23 +11986,24 @@ final class AppModel: ObservableObject {
         try accountLease.check()
         guard let binding = saved else { return nil }
         guard let current = await automationService?.list().first(where: { $0.id == request.automation.id }),
-              let profile = await agentService?.profile(id: binding.agentID),
+              let identity = try await agentService?.captureDirectTurnIdentity(agentID: binding.agentID),
               let canonical = try await store.conversation(id: binding.conversationID),
               let projected = conversations.first(where: { $0.id == binding.conversationID }),
               !deletedConversationIDs.contains(binding.conversationID),
-              binding.matches(automation: request.automation, accountID: settings.accountScope ?? "local", conversation: canonical, profile: profile),
-              binding.matches(automation: current, accountID: settings.accountScope ?? "local", conversation: projected, profile: profile) else {
+              binding.matches(automation: request.automation, accountID: settings.accountScope ?? "local", conversation: canonical, profile: identity.profile),
+              binding.matches(automation: current, accountID: settings.accountScope ?? "local", conversation: projected, profile: identity.profile) else {
             throw AutomationDirectSessionError.reviewRequired
         }
+        let executionLease = try accountLease.inheriting(identity.lease)
         let id = binding.conversationID
         try await waitForConversationCancellation(id)
-        try accountLease.check()
+        try executionLease.check()
         guard !isConversationWorking(id), !synchronizingAgentConversations.contains(id),
               !savingRoutineSessionConsent.contains(request.automation.id) else { throw AutomationDirectSessionError.busy }
         // Reserve before hydration. New human work must not race a background
         // seed into the same thread. There is no nested agent-lane acquisition.
         running.insert(id)
-        let execution = try BackgroundDirectExecution(request: request, binding: binding, generation: generation, accountLease: accountLease)
+        let execution = try BackgroundDirectExecution(request: request, binding: binding, generation: generation, accountLease: executionLease)
         backgroundDirectExecutions[id] = execution
         defer {
             execution.scope.invalidate()
@@ -12051,24 +12052,25 @@ final class AppModel: ObservableObject {
               snapshot.agentID == request.agentID, request.stepIndex >= 0, request.stepIndex < snapshot.steps.count,
               snapshot.steps[request.stepIndex] == .prompt(request.prompt), request.executionLease != nil,
               let activeRun = await workflowService.runs(workflowID: request.workflowID).first(where: { $0.id == request.runID && $0.status == .running }),
-              let profile = await agentService?.profile(id: binding.agentID),
+              let identity = try await agentService?.captureDirectTurnIdentity(agentID: binding.agentID),
               let canonical = try await store.conversation(id: binding.conversationID),
               let projected = conversations.first(where: { $0.id == binding.conversationID }),
               !deletedConversationIDs.contains(binding.conversationID) else { throw WorkflowDirectSessionError.reviewRequired }
         let library = await workflowService.workflows()
         guard let current = library.first(where: { $0.id == request.workflowID }) else { throw WorkflowDirectSessionError.reviewRequired }
         let references = try AgentWorkflowReferenceResolver.resolve(in: current, library: library)
-        guard binding.matches(workflow: snapshot, references: request.referencedWorkflows, accountID: settings.accountScope ?? "local", conversation: canonical, profile: profile),
-              binding.matches(workflow: current, references: references, accountID: settings.accountScope ?? "local", conversation: projected, profile: profile) else {
+        guard binding.matches(workflow: snapshot, references: request.referencedWorkflows, accountID: settings.accountScope ?? "local", conversation: canonical, profile: identity.profile),
+              binding.matches(workflow: current, references: references, accountID: settings.accountScope ?? "local", conversation: projected, profile: identity.profile) else {
             throw WorkflowDirectSessionError.reviewRequired
         }
+        let executionLease = try accountLease.inheriting(identity.lease)
         let id = binding.conversationID
         try await waitForConversationCancellation(id)
-        try accountLease.check()
+        try executionLease.check()
         guard !isConversationWorking(id), !synchronizingAgentConversations.contains(id),
               !savingWorkflowSessionConsent.contains(request.workflowID) else { throw WorkflowDirectSessionError.busy }
         let execution = try BackgroundDirectExecution(request: request, binding: binding,
-            generation: generation, accountLease: accountLease)
+            generation: generation, accountLease: executionLease)
         running.insert(id); backgroundDirectExecutions[id] = execution
         defer {
             execution.scope.invalidate()

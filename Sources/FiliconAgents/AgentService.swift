@@ -116,6 +116,13 @@ public actor AgentService {
         try captureGroupMemberTurnIdentity(profile)
     }
 
+    /// Keep the profile snapshot and private persona/model lifetime in the same
+    /// actor turn, before a host waits for storage or predecessor cleanup.
+    public func captureDirectTurnIdentity(agentID: UUID) throws -> (profile: AgentProfile, lease: AgentWorkflowExecutionScope.Lease)? {
+        guard let profile = state.agents.first(where: { $0.id == agentID }), profile.archivedAt == nil else { return nil }
+        return (profile, try captureDirectTurnIdentity(profile))
+    }
+
     private static func memberTurnIdentity(_ profile: AgentProfile) -> DirectAgentExecutionIdentity? {
         var currentPromptIdentity = profile
         currentPromptIdentity.name = "native-group-member"

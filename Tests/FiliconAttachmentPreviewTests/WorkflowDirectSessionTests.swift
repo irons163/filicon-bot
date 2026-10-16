@@ -102,10 +102,12 @@ private struct WorkflowDirectProvider: InteractiveToolProvider {
 }
 
 private actor WorkflowSettingsProbe {
+    var plain: [InferenceRequest] = []
     var requests: [InferenceRequest] = []
     var results: [Bool] = []
     var priorSteps: [InferenceRequest] = []
     var priorStepResults: [Bool] = []
+    func recordPlain(_ request: InferenceRequest) { plain.append(request) }
     func record(_ request: InferenceRequest) { requests.append(request) }
     func recordResult(_ succeeded: Bool) { results.append(succeeded) }
     func recordPriorStep(_ request: InferenceRequest) { priorSteps.append(request) }
@@ -122,7 +124,13 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
     var backgroundKind = "workflow"
     func models() async throws -> [AIModel] { [.init(id: "fixture")] }
     func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
-        AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.recordPlain(request)
+                continuation.finish(throwing: ProviderError.invalidResponse)
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
     func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
         AsyncThrowingStream { continuation in
@@ -278,6 +286,26 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         try await exerciseRestartAfterCancellation(entry: entry, action: "unrelated-definition")
     }
 
+    @Test(arguments: ["manual", "schedule"], ["persona-aba", "model-aba", "archive-aba"])
+    func waitingWorkflowCannotResumeAfterPrivateIdentityWasChangedAndRestored(entry: String, change: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: entry, action: change)
+    }
+
+    @Test(arguments: ["manual", "schedule"], ["persona-aba", "model-aba", "archive-aba"])
+    func waitingRoutineCannotResumeAfterPrivateIdentityWasChangedAndRestored(entry: String, change: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: "routine-" + entry, action: change)
+    }
+
+    @Test(arguments: ["manual", "schedule", "routine-manual", "routine-schedule"])
+    func waitingBackgroundTurnSurvivesPresenceAndUnreadUpdates(entry: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: entry, action: "presence")
+    }
+
+    @Test(arguments: ["manual", "schedule", "routine-manual", "routine-schedule"])
+    func replacingSessionConsentRejectsTheWaitingRunButAllowsAFreshRun(entry: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: entry, action: "session-regrant")
+    }
+
     private func routineHistory(in root: URL, id: UUID) throws -> [AutomationRun] {
         struct History: Decodable { let runs: [AutomationRun] }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
@@ -367,6 +395,48 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
             model.cancel()
         } else if action == "cancel-workflow" { await model.cancelWorkflow(id: workflow.id) }
         else if action == "account" { await model.cancelAutoReviewApprovals(nextAccountID: "isolated-cancellation-account") }
+        else if ["persona-aba", "model-aba", "archive-aba", "presence"].contains(action) {
+            let original = try #require(model.agents.first { $0.id == owner })
+            if action == "archive-aba" {
+                await model.archiveAgent(id: owner)
+                await model.restoreAgent(id: owner)
+            } else {
+                var changed = original
+                if action == "persona-aba" { changed.instructions += "\nTemporary private persona while waiting" }
+                else if action == "model-aba" { changed.modelID = "temporary-workflow-model" }
+                else { changed.status = .offline; changed.unreadCount += 7 }
+                #expect(await model.updateAgent(changed))
+                if action != "presence" { #expect(await model.updateAgent(original)) }
+            }
+            let profiles = try AgentService(storeURL: root.appending(path: "agents.json"))
+            let restored = try #require(await profiles.profile(id: owner))
+            let canonical = try #require(try await store.conversation(id: id))
+            if let routine {
+                let binding = try #require(model.automationDirectBindings.first { $0.automationID == routine.id })
+                #expect(binding.matches(automation: routine, accountID: "local", conversation: canonical, profile: restored))
+            } else {
+                let binding = try #require(model.workflowDirectBindings.first { $0.workflowID == workflow.id })
+                #expect(binding.matches(workflow: workflow, references: [], accountID: "local", conversation: canonical, profile: restored))
+            }
+        }
+        else if action == "session-regrant" {
+            if let routine {
+                let original = try #require(model.automationDirectBindings.first { $0.automationID == routine.id })
+                await model.revokeRoutineDirectSession(original)
+                let edit = try #require(model.beginRoutineDirectSessionEdit(routine))
+                try #require(await model.saveRoutineDirectSession(edit, conversationID: id, memoryAccess: .none))
+                let replacement = try #require(model.automationDirectBindings.first { $0.automationID == routine.id })
+                #expect(replacement.id != original.id && replacement.definitionDigest == original.definitionDigest
+                    && replacement.identityDigest == original.identityDigest)
+            } else {
+                let original = try #require(model.workflowDirectBindings.first { $0.workflowID == workflow.id })
+                await model.revokeWorkflowDirectSession(original)
+                try await approve(model, workflow: workflow, id: id)
+                let replacement = try #require(model.workflowDirectBindings.first { $0.workflowID == workflow.id })
+                #expect(replacement.id != original.id && replacement.definitionDigest == original.definitionDigest
+                    && replacement.identityDigest == original.identityDigest)
+            }
+        }
         else if ["definition-aba", "enabled-aba", "reference-aba", "unrelated-definition"].contains(action) {
             if action == "definition-aba" {
                 var changed = workflow; changed.steps = [.prompt("Changed while old cleanup is held")]
@@ -404,21 +474,29 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         }
         await work.value
         let runs = try #require(await model.workflowService?.runs(workflowID: workflow.id))
-        let revoked = ["cancel-workflow", "account", "definition-aba", "enabled-aba", "reference-aba"].contains(action)
+        let sessionChanged = action == "session-regrant"
+        let revoked = ["cancel-workflow", "account", "definition-aba", "enabled-aba", "reference-aba", "persona-aba", "model-aba", "archive-aba", "session-regrant"].contains(action)
+        let deniedRunID: UUID
         if let routine {
             let history = try routineHistory(in: root, id: routine.id)
             let fresh = try #require(history.first)
-            #expect(history.count == 1 && fresh.status == .ok)
+            deniedRunID = fresh.id
+            #expect(history.count == 1)
+            if sessionChanged { #expect([.error, .cancelled].contains(fresh.status)) }
+            else { #expect(fresh.status == (revoked ? .cancelled : .ok)) }
             #expect(fresh.trigger == (entry == "routine-schedule" ? .schedule : .manual))
             #expect(runs == [retired])
         } else {
             let fresh = try #require(runs.first { $0.id != retired.id })
-            #expect(fresh.status == (revoked ? .cancelled : .succeeded))
+            deniedRunID = fresh.id
+            if sessionChanged { #expect([.failed, .cancelled].contains(fresh.status)) }
+            else { #expect(fresh.status == (revoked ? .cancelled : .succeeded)) }
             #expect(fresh.origin == (entry == "schedule" ? .trigger("schedule:@hourly") : .manual))
         }
         #expect(runs.first { $0.id == retired.id } == retired)
         #expect(await probe.results == (revoked ? [] : [true]))
         #expect(await probe.requests.count == (revoked ? 0 : 1))
+        #expect(await probe.plain.isEmpty)
         #expect(model.pendingAutoReviewApprovals.isEmpty && !model.isConversationWorking(id))
         let saved = try #require(try await store.conversation(id: id))
         for row in retiredRows { expectNoDifference(saved.messages.first { $0.id == row.id }, row) }
@@ -432,6 +510,41 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         #expect(profile?.instructions == initial.instructions)
         let ledger = try StorageQuotaLedger.live(dataRoot: root), usage = await ledger.usage()
         #expect(usage.reservationCount == 0)
+        if sessionChanged {
+            #expect(!saved.messages.contains { $0.id == deniedRunID })
+            let due: Date
+            if let routine { due = try #require(model.automations.first { $0.id == routine.id }?.nextRunAt) }
+            else { due = entry == "schedule" ? try #require(model.workflowNextRuns["@hourly"]) : base }
+            let recovery = Task {
+                if let routine {
+                    if entry == "routine-schedule" { await model.runAutomationScheduleTick(at: due) }
+                    else { await model.runAutomationNow(id: routine.id) }
+                } else if entry == "schedule" { await model.runWorkflowScheduleTick(now: due) }
+                else { await model.runWorkflowNow(id: workflow.id) }
+            }
+            defer { recovery.cancel() }
+            try await eventually { model.pendingAutoReviewApprovals.contains { $0.action.context.metadata["tool"] == "update_state" } }
+            let pending = try #require(model.pendingAutoReviewApprovals.first { $0.action.context.metadata["tool"] == "update_state" })
+            model.handleTranscriptCardIntent(.approveReview(reviewID: pending.id))
+            await recovery.value
+            if let routine {
+                let history = try routineHistory(in: root, id: routine.id)
+                #expect(history.count == 2 && history.contains { $0.id != deniedRunID && $0.status == .ok })
+            } else {
+                let current = try #require(await model.workflowService?.runs(workflowID: workflow.id))
+                #expect(current.count == 3 && current.contains { $0.id != retired.id && $0.id != deniedRunID && $0.status == .succeeded })
+            }
+            let requests = await probe.requests, results = await probe.results, plain = await probe.plain
+            #expect(requests.count == 1 && results == [true] && plain.isEmpty)
+            let restored = try #require(try await store.conversation(id: id))
+            #expect(!restored.messages.contains { $0.id == deniedRunID })
+            for row in saved.messages { expectNoDifference(restored.messages.first { $0.id == row.id }, row) }
+            let updatedProfiles = try AgentService(storeURL: root.appending(path: "agents.json"))
+            let updated = await updatedProfiles.profile(id: owner)
+            #expect(updated?.notifyOnAgentUpdates == true && updated?.instructions == initial.instructions)
+            let usage = await ledger.usage()
+            #expect(usage.reservationCount == 0 && model.pendingAutoReviewApprovals.isEmpty && !model.isConversationWorking(id))
+        }
     }
     @Test(arguments: [false, true])
     func everyStepUsesReviewedHistoryToolsAndIndependentMemory(memory: Bool) async throws {

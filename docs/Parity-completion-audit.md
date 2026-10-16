@@ -1,5 +1,24 @@
 # 完成驗收入口（2026-09-27）
 
+## 背景 admission 私人身分（2026-10-16）
+
+接續 `2e4a844`，實際重現等待舊取消清理時，私人 persona／模型改動再還原
+仍讓舊 workflow 進入推論並修改設定。正式 red 四 cases／16 issues；原測試
+不變的 initial green 全過。現在 AgentService 原子取得 profile 與既有私人
+turn identity lease，workflow／routine 在 metadata／清理等待前取得並合併
+原帳號／run lease，等待後及後續執行沿用。新增四 methods／20 cases，包含
+封存還原、presence／unread 不誤撤銷、session 更換拒絕舊 admission 與新 run
+恢復，並檢查無 text-only 降級與零 reservations。最後 focused 整個 workflow
+suite 的 25 methods、相關 348 methods／25 suites 全通過，保存 638 PNG 與
+hashes。最後完整串行 **2432 Swift Testing methods／271 suites，另 135 XCTest**
+terminal exit 0、零失敗，兩個外部 live methods 未啟用，保存 2361 PNG；
+三階段的 765 份來源完全相同。原生 Debug／雙架構 Release build／verify 與
+全新獨立 ad-hoc Release package 均通過，三份 bundle 七語各 1822 keys／
+零缺漏。9 份固定 manifests 共 4193 筆來源／render／bundle／歷程 SHA-256
+entries 核對，見
+[背景 admission 身分驗收](Background-identity-validation.md)。
+整體 partial／48 分類不變。
+
 ## Workflow 等待期間的撤銷（2026-10-16）
 
 接續 `813fa65`，新增三 methods／八 cases 補驗手動／排程工作等待取消清理時，
