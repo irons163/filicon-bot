@@ -1,5 +1,33 @@
 # 完成驗收入口（2026-09-27）
 
+## 人工輸入晚期保存錯誤（2026-10-17）
+
+接續 `59f1133`，重現一般人工輸入已保存、quota commit 才拋錯時，推論未
+開始、回覆 queued、草稿還原而可能重送。正式 red 一 case／五 issues，
+原測試不改的 initial green 通過。現在以這次實際同步 storage write 成功
+返回的獨立回條辨認提交，再重驗 admission／generation／取消狀態及原兩個
+訊息 IDs，通過後沿用原 CAS／inference 流程，避免重新建立相同輸入。
+刪除 control 另重現一 issue，補上晚期恢復前的原 IDs 存在檢查。
+
+新六 cases 包含文字／附件完成同一回合，以及 Stop、立即取代、帳號切換
+與原生刪除。首輪完整試跑輸出停滯，保留零 reported issues 的中止紀錄、
+830 PNG 與 stack sample，不宣稱確定停滯位置；審閱後將恢復明確限於一般
+人工輸入，優先入站回合維持原嚴格失敗／退休協定。原優先人工保存失敗
+24 cases 未改，最後與六個新 cases 定向全過；focused 35 methods／六
+suites、相關 412 methods／34 suites 全過，保存 694 PNG。
+
+最後同來源完整串行 **2440 Swift Testing methods／271 suites，另 135
+XCTest** terminal exit 0、零 issues，兩個外部 live methods 未啟用，保存
+2361 PNG；原優先人工 24 cases 同輪亦通過。最後各階段 765 份來源相同。
+原生 Debug／雙架構 Release build／verify 與全新獨立 ad-hoc Release package
+全過，三份 bundle 七語各 1822 keys／values 完全對應來源。十份固定
+manifests 共 5807 筆來源／render／bundle／歷程 SHA-256 entries 核對，見
+[人工輸入晚期保存錯誤驗收](Input-commit-receipt-validation.md)。
+
+回條不是 quota journal 修復或跨 repository／process 交易保證；優先入站
+協定與明確 Stop／刪除後既有 queued UI 的完整退休語意未擴大宣稱。真人
+UI／VoiceOver、macOS 14 實機及外部驗證等仍待，整體 partial／48 分類不變。
+
 ## 人工輸入首次保存回復（2026-10-17）
 
 接續 `da9b6cc`，重現一般人工輸入在提交前保存失敗後，user／queued

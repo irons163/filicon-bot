@@ -31,6 +31,26 @@ private struct InitialInputProvider: AIProvider {
     }
 }
 
+private final class InitialInputLateCommitHold: @unchecked Sendable {
+    private let lock = NSLock()
+    private let signal = DispatchSemaphore(value: 0)
+    private var armed = false
+    private var entered = false
+    private var released = false
+    func arm() { lock.withLock { armed = true } }
+    var hasEntered: Bool { lock.withLock { entered } }
+    func release() {
+        lock.withLock { if !released { released = true; signal.signal() } }
+    }
+    func inject(_ point: StorageQuotaFaultPoint) throws {
+        lock.lock()
+        guard armed, point == .afterCommitPersist else { lock.unlock(); return }
+        armed = false; entered = true; lock.unlock()
+        #expect(signal.wait(timeout: .now() + 10) == .success)
+        throw CocoaError(.fileWriteUnknown)
+    }
+}
+
 private final class PublicationSaveFault: @unchecked Sendable {
     private let lock = NSLock()
     private var armed = false
@@ -220,7 +240,8 @@ struct DirectPublicationFailureTests {
         if mode == "failure" || mode == "cancel" { expectNoDifference(model.draft, "Queued original input") }
     }
 
-    @Test @MainActor func lateInitialSaveErrorPreservesCommittedRows() async throws {
+    @Test(arguments: [false, true])
+    @MainActor func lateInitialSaveErrorFinishesCommittedTurn(attachment: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-late-input-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let fault = PublicationSaveFault(.afterCommitPersist), probe = InitialInputProbe()
@@ -233,15 +254,102 @@ struct DirectPublicationFailureTests {
         let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
         model.conversations[ci].providerID = "initial-input"; model.conversations[ci].modelID = "test"
         await model.refreshModels()
+        if attachment {
+            let url = root.appending(path: "late-input.txt")
+            try Data("Late commit input bytes".utf8).write(to: url)
+            model.importAttachments([url])
+            let importDeadline = ContinuousClock.now + .seconds(10)
+            while model.isImportingAttachments, ContinuousClock.now < importDeadline { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(!model.isImportingAttachments)
+            #expect(model.pendingAttachments.count == 1)
+        }
+        let capturedAttachments = model.pendingAttachments
         model.draft = "Already committed input"; fault.arm(); model.send()
         let deadline = ContinuousClock.now + .seconds(10)
         while model.running.contains(id), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         #expect(!model.running.contains(id))
-        expectNoDifference(probe.count, 0)
+        expectNoDifference(probe.inputs, ["Already committed input"])
+        expectNoDifference(model.draft, "")
         let saved = try #require(try await store.conversation(id: id))
         expectNoDifference(saved.messages.map(\.id), model.conversations[ci].messages.map(\.id))
         expectNoDifference(saved.messages.filter { $0.role == .user }.map(\.text), ["Already committed input"])
         #expect(saved.messages.count == 2)
+        let answer = try #require(saved.messages.first { $0.role == .assistant })
+        expectNoDifference(answer.text, "Saved answer")
+        expectNoDifference(answer.deliveryStatus, .succeeded)
+        let input = try #require(saved.messages.first { $0.role == .user })
+        expectNoDifference(input.attachments, capturedAttachments)
+        #expect(model.pendingAttachments.isEmpty)
+        if let metadata = input.attachments.first {
+            let lifecycle = try AttachmentLifecycle.live(applicationSupportDirectory: root)
+            let bytes = try await lifecycle.data(for: metadata, owner: .init(conversationID: id, messageID: input.id))
+            expectNoDifference(bytes, Data("Late commit input bytes".utf8))
+        }
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        let usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
+        expectNoDifference(usage.projectedBytes, usage.committedBytes)
+        model.send()
+        expectNoDifference(probe.count, 1)
+    }
+
+    @Test(arguments: ["cancel", "supersede", "account", "delete"])
+    @MainActor func lateInitialSaveReceiptCannotReviveRevokedInput(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-revoked-late-input-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hold = InitialInputLateCommitHold(), probe = InitialInputProbe()
+        defer { hold.release() }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
+            quotaFaultInjector: { try hold.inject($0) })
+        await model.bootstrap()
+        let store = try ConversationRepository(databaseURL: root.appending(path: "conversations.sqlite3"))
+        await model.registry.register(InitialInputProvider(probe: probe))
+        let id = try #require(model.selection)
+        let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[ci].providerID = "initial-input"; model.conversations[ci].modelID = "test"
+        let cardID = UUID()
+        var prior = ChatMessage(role: .assistant, text: "Existing receipt notice")
+        prior.transcriptCards = [.init(id: cardID, lifecycle: .waiting,
+            payload: .notice(.init(title: "Notice", message: "Native completion barrier")),
+            actions: [.init(id: "dismiss", label: "Dismiss", intent: .dismiss(cardID: cardID))])]
+        model.conversations[ci].messages = [prior]
+        await model.refreshModels()
+        let generation = model.directReferenceGeneration
+        model.draft = "Revoked committed input"; hold.arm(); model.send()
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !hold.hasEntered, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(hold.hasEntered)
+        expectNoDifference(probe.count, 0)
+        let committed = try #require(try await store.conversation(id: id))
+        expectNoDifference(committed.messages.filter { $0.role == .user }.map(\.text), ["Revoked committed input"])
+        var transition: Task<Void, Never>?
+        if mode == "account" {
+            transition = Task { await model.cancelAutoReviewApprovals(nextAccountID: "other") }
+            while model.directReferenceGeneration == generation, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(model.directReferenceGeneration != generation)
+        } else if mode == "delete" {
+            model.deleteMessage(id: try #require(committed.messages.first { $0.role == .user }?.id))
+        } else { model.cancel() }
+        if mode == "supersede" { model.draft = "Fresh replacement input"; model.send() }
+        hold.release()
+        await transition?.value
+        model.handleTranscriptCardIntent(.dismiss(cardID: cardID))
+        var saved = try await store.conversation(id: id)
+        while model.running.contains(id) || saved?.messages.flatMap(\.transcriptCards).first(where: { $0.id == cardID })?.lifecycle != .retired,
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5)); saved = try await store.conversation(id: id)
+        }
+        #expect(!model.running.contains(id))
+        let durable = try #require(saved)
+        #expect(durable.messages.flatMap(\.transcriptCards).first(where: { $0.id == cardID })?.lifecycle == .retired)
+        expectNoDifference(probe.inputs, mode == "supersede" ? ["Fresh replacement input"] : [])
+        let originalIDs = Set(committed.messages.map(\.id))
+        if mode == "delete" {
+            #expect(durable.messages.allSatisfy { $0.role != .user })
+        } else { #expect(originalIDs.isSubset(of: Set(durable.messages.map(\.id)))) }
+        expectNoDifference(durable.messages.filter { $0.role == .user }.map(\.text),
+            mode == "delete" ? [] : mode == "supersede" ? ["Revoked committed input", "Fresh replacement input"] : ["Revoked committed input"])
+        if mode == "supersede" { expectNoDifference(model.draft, "") }
     }
 
     @Test(arguments: [StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename, .afterReservationPersist, .afterCommitPersist], [true, false])

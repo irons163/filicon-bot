@@ -920,6 +920,16 @@ final class AppModel: ObservableObject {
         let model: AIModel?
         let configurationError: String?
     }
+    /// Receipt for this exact storage operation, not a later matching snapshot.
+    private final class DirectInputCommitReceipt: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored = false
+        var didStore: Bool { lock.withLock { stored } }
+        func commit(_ write: () throws -> Void) throws {
+            try write()
+            lock.withLock { stored = true }
+        }
+    }
     @MainActor private final class ChannelInboundHumanTurn {
         let context: ChannelInboundContext
         let input: DirectSendInput
@@ -2844,7 +2854,23 @@ final class AppModel: ObservableObject {
                     conversations[hydratedIndex].title = String(text.prefix(40))
                 }
                 // The transcript must be durable before its CAS reachability records are added.
-                try await persistOrThrow(conversationID: id, persistencePermit: permit)
+                let receipt = DirectInputCommitReceipt()
+                do {
+                    try await persistOrThrow(conversationID: id, persistencePermit: permit,
+                        commit: { try receipt.commit($0) })
+                } catch {
+                    // Quota finalization may fail after our guarded SQL save.
+                    // Resume this input only; a sibling save is not a receipt.
+                    // Priority inbound acknowledgments have their own strict
+                    // failure/retirement protocol; a SQL receipt cannot redrive it.
+                    guard humanTurn == nil, receipt.didStore else { throw error }
+                    try checkInputAdmission()
+                    guard let current = conversations.first(where: { $0.id == id }),
+                          stagedInputIDs.isSubset(of: Set(current.messages.map(\.id))) else {
+                        throw CancellationError()
+                    }
+                    errorMessage = Self.quotaMessage(error)
+                }
                 inputIsDurable = true
                 humanTurn?.inputIsDurable = true
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
