@@ -119,6 +119,11 @@ struct GroupReadContext: Sendable {
 final class AppModel: ObservableObject {
     @Published var conversations: [Conversation] = [] {
         didSet {
+            for admission in backgroundConversationAdmissions.values {
+                // A missing paged row cannot disprove its durable identity.
+                if let current = conversations.first(where: { $0.id == admission.conversationID }),
+                   !admission.matches(current) { admission.scope.invalidate() }
+            }
             for (id, scope) in directReactionScopes {
                 let before = oldValue.first { $0.id == id }, after = conversations.first { $0.id == id }
                 if after == nil || before?.agentBinding != after?.agentBinding
@@ -1102,18 +1107,18 @@ final class AppModel: ObservableObject {
             }
         }
         init(request: AutomationRunRequest, binding: AutomationDirectSessionBinding, generation: UInt64,
-             accountLease: AgentWorkflowExecutionScope.Lease) throws {
+             accountLease: AgentWorkflowExecutionScope.Lease, admissionLease: AgentWorkflowExecutionScope.Lease? = nil) throws {
             source = .routine(request, binding); self.generation = generation; self.accountLease = accountLease
             let scope = AgentWorkflowExecutionScope()
-            self.scope = scope; lease = try scope.capture(inheriting: accountLease)
+            self.scope = scope; lease = try scope.capture(inheriting: admissionLease ?? accountLease)
         }
         init(request: AgentWorkflowPromptRequest, binding: WorkflowDirectSessionBinding, generation: UInt64,
-             accountLease: AgentWorkflowExecutionScope.Lease) throws {
+             accountLease: AgentWorkflowExecutionScope.Lease, admissionLease: AgentWorkflowExecutionScope.Lease? = nil) throws {
             source = .workflow(request, binding); self.generation = generation; self.accountLease = accountLease
             let scope = AgentWorkflowExecutionScope()
             self.scope = scope
             let sourceLease = try scope.capture(inheriting: request.executionLease)
-            lease = try accountLease.inheriting(sourceLease)
+            lease = try (admissionLease ?? accountLease).inheriting(sourceLease)
         }
         init(acknowledgment: ActivityAcknowledgment) throws {
             source = .activityAcknowledgment(acknowledgment); generation = acknowledgment.generation
@@ -1135,6 +1140,20 @@ final class AppModel: ObservableObject {
         }
     }
     private var backgroundDirectExecutions: [UUID: BackgroundDirectExecution] = [:]
+    private struct BackgroundConversationAdmission {
+        let conversationID: UUID
+        let binding: DirectConversationAgentBinding?
+        let providerID: ProviderID
+        let modelID: ModelID
+        let reasoningEffort: ReasoningEffort
+        let hiddenAt: Date?
+        let scope: AgentWorkflowExecutionScope
+        func matches(_ value: Conversation) -> Bool {
+            value.id == conversationID && value.agentBinding == binding && value.providerID == providerID
+                && value.modelID == modelID && value.reasoningEffort == reasoningEffort && value.hiddenAt == hiddenAt
+        }
+    }
+    private var backgroundConversationAdmissions: [UUID: BackgroundConversationAdmission] = [:]
     private struct RoutineGroupExecution {
         let automationID: UUID
         let groupID: UUID
@@ -4492,6 +4511,16 @@ final class AppModel: ObservableObject {
             try Task.checkCancellation()
         }
         try Task.checkCancellation()
+    }
+
+    private func captureBackgroundConversationAdmission(_ conversation: Conversation,
+        inheriting lease: AgentWorkflowExecutionScope.Lease) throws -> (id: UUID, lease: AgentWorkflowExecutionScope.Lease) {
+        let id = UUID(), scope = AgentWorkflowExecutionScope()
+        let captured = try scope.capture(inheriting: lease)
+        backgroundConversationAdmissions[id] = .init(conversationID: conversation.id, binding: conversation.agentBinding,
+            providerID: conversation.providerID, modelID: conversation.modelID, reasoningEffort: conversation.reasoningEffort,
+            hiddenAt: conversation.hiddenAt, scope: scope)
+        return (id, captured)
     }
 
     private func consume(_ event: InferenceEvent, conversationID: UUID, assistantID: UUID) async {
@@ -11995,15 +12024,18 @@ final class AppModel: ObservableObject {
             throw AutomationDirectSessionError.reviewRequired
         }
         let executionLease = try accountLease.inheriting(identity.lease)
+        let admission = try captureBackgroundConversationAdmission(projected, inheriting: executionLease)
+        defer { backgroundConversationAdmissions.removeValue(forKey: admission.id)?.scope.invalidate() }
         let id = binding.conversationID
         try await waitForConversationCancellation(id)
-        try executionLease.check()
+        try admission.lease.check()
         guard !isConversationWorking(id), !synchronizingAgentConversations.contains(id),
               !savingRoutineSessionConsent.contains(request.automation.id) else { throw AutomationDirectSessionError.busy }
         // Reserve before hydration. New human work must not race a background
         // seed into the same thread. There is no nested agent-lane acquisition.
         running.insert(id)
-        let execution = try BackgroundDirectExecution(request: request, binding: binding, generation: generation, accountLease: executionLease)
+        let execution = try BackgroundDirectExecution(request: request, binding: binding, generation: generation,
+            accountLease: executionLease, admissionLease: admission.lease)
         backgroundDirectExecutions[id] = execution
         defer {
             execution.scope.invalidate()
@@ -12056,6 +12088,9 @@ final class AppModel: ObservableObject {
               let canonical = try await store.conversation(id: binding.conversationID),
               let projected = conversations.first(where: { $0.id == binding.conversationID }),
               !deletedConversationIDs.contains(binding.conversationID) else { throw WorkflowDirectSessionError.reviewRequired }
+        let executionLease = try accountLease.inheriting(identity.lease)
+        let admission = try captureBackgroundConversationAdmission(projected, inheriting: executionLease)
+        defer { backgroundConversationAdmissions.removeValue(forKey: admission.id)?.scope.invalidate() }
         let library = await workflowService.workflows()
         guard let current = library.first(where: { $0.id == request.workflowID }) else { throw WorkflowDirectSessionError.reviewRequired }
         let references = try AgentWorkflowReferenceResolver.resolve(in: current, library: library)
@@ -12063,14 +12098,13 @@ final class AppModel: ObservableObject {
               binding.matches(workflow: current, references: references, accountID: settings.accountScope ?? "local", conversation: projected, profile: identity.profile) else {
             throw WorkflowDirectSessionError.reviewRequired
         }
-        let executionLease = try accountLease.inheriting(identity.lease)
         let id = binding.conversationID
         try await waitForConversationCancellation(id)
-        try executionLease.check()
+        try admission.lease.check()
         guard !isConversationWorking(id), !synchronizingAgentConversations.contains(id),
               !savingWorkflowSessionConsent.contains(request.workflowID) else { throw WorkflowDirectSessionError.busy }
         let execution = try BackgroundDirectExecution(request: request, binding: binding,
-            generation: generation, accountLease: executionLease)
+            generation: generation, accountLease: executionLease, admissionLease: admission.lease)
         running.insert(id); backgroundDirectExecutions[id] = execution
         defer {
             execution.scope.invalidate()

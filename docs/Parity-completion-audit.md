@@ -1,5 +1,27 @@
 # 完成驗收入口（2026-09-27）
 
+## 背景 admission 聊天身分（2026-10-16）
+
+接續 `a085a42`，實際重現等待取消清理時，loaded binding 或原生 reasoning
+改動再還原仍讓舊 workflow 推論並修改設定。正式 red 四 cases／16 issues；
+原測試不變的 initial green 全過。現在每次 admission 以獨立 UUID 保留聊天
+身分票證，metadata 發布不相符身分即同步撤銷，還原不能復活；只補入 execution
+lease，原 canonical 精確退休路徑保留。新增三 methods／32 cases，涵蓋兩種
+背景來源的五種身分欄位、改名／metadata 暫缺／其他聊天不誤撤銷，並比對
+原訊息／peers、無 text-only 降級與零 reservations。Focused v1 一 issue 為
+原生非同步保存尚未完成；v2 八 issues 為 fixture 重用 ledger 快照。保留紀錄，
+只補保存完成邊界與重讀快照，原期限／斷言與產品不變；最後 targeted 32 cases、
+focused v3 的 28 methods、相關 351 methods／25 suites 全通過，保存 638 PNG
+與 hashes。完整 v1 只有既有遠端發布一 case／三 issues，原 14 cases 未改
+定向重跑通過；同來源完整 v2 串行 **2435 Swift Testing methods／271 suites，
+另 135 XCTest** terminal exit 0、零失敗，兩個外部 live methods 未啟用，保存
+2361 PNG。各階段的 765 份來源完全相同；首輪遠端發布原因仍未定位。
+原生 Debug／雙架構 Release build／verify 與全新獨立 ad-hoc Release package
+均通過，三份 bundle 七語各 1822 keys／零缺漏。10 份固定 manifests 共
+6577 筆來源／render／bundle／歷程 SHA-256 entries 核對，見
+[背景 admission 聊天身分驗收](Background-chat-identity-validation.md)。
+仍不宣稱所有 durable owner／跨 repository 交易已統一；整體 partial／48 分類不變。
+
 ## 背景 admission 私人身分（2026-10-16）
 
 接續 `2e4a844`，實際重現等待舊取消清理時，私人 persona／模型改動再還原

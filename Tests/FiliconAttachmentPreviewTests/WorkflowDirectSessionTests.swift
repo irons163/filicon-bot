@@ -122,7 +122,8 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
     let delegatedRecipientID: UUID?
     var laterStep = false
     var backgroundKind = "workflow"
-    func models() async throws -> [AIModel] { [.init(id: "fixture")] }
+    var reasoningEfforts: Set<ReasoningEffort> = [.disabled]
+    func models() async throws -> [AIModel] { [.init(id: "fixture", capabilities: .init(reasoningEfforts: reasoningEfforts))] }
     func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -306,6 +307,21 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         try await exerciseRestartAfterCancellation(entry: entry, action: "session-regrant")
     }
 
+    @Test(arguments: ["manual", "schedule"], ["chat-binding-aba", "chat-provider-aba", "chat-model-aba", "chat-reasoning-aba", "chat-hidden-aba"])
+    func waitingWorkflowCannotResumeAfterChatIdentityWasChangedAndRestored(entry: String, change: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: entry, action: change)
+    }
+
+    @Test(arguments: ["manual", "schedule"], ["chat-binding-aba", "chat-provider-aba", "chat-model-aba", "chat-reasoning-aba", "chat-hidden-aba"])
+    func waitingRoutineCannotResumeAfterChatIdentityWasChangedAndRestored(entry: String, change: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: "routine-" + entry, action: change)
+    }
+
+    @Test(arguments: ["manual", "schedule", "routine-manual", "routine-schedule"], ["chat-rename", "chat-paged-away", "other-chat-identity"])
+    func waitingBackgroundTurnSurvivesUnchangedOrUnrelatedChatIdentity(entry: String, change: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: entry, action: change)
+    }
+
     private func routineHistory(in root: URL, id: UUID) throws -> [AutomationRun] {
         struct History: Decodable { let runs: [AutomationRun] }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
@@ -368,7 +384,9 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         let retiredRows = try #require(try await store.conversation(id: id)).messages
         let probe = WorkflowSettingsProbe()
         await model.registry.register(WorkflowSettingsProvider(enabled: true, probe: probe, gate: nil, delegatedRecipientID: nil,
-            backgroundKind: routine == nil ? "workflow" : "routine"))
+            backgroundKind: routine == nil ? "workflow" : "routine",
+            reasoningEfforts: action == "chat-reasoning-aba" ? [.disabled, .high] : [.disabled]))
+        if action == "chat-reasoning-aba" { await model.refreshModels(forceRefresh: true) }
         let due: Date
         if let routine { due = try #require(routine.nextRunAt) }
         else { due = entry == "schedule" ? try #require(model.workflowNextRuns["@hourly"]) : base }
@@ -395,6 +413,77 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
             model.cancel()
         } else if action == "cancel-workflow" { await model.cancelWorkflow(id: workflow.id) }
         else if action == "account" { await model.cancelAutoReviewApprovals(nextAccountID: "isolated-cancellation-account") }
+        else if ["chat-binding-aba", "chat-provider-aba", "chat-model-aba", "chat-reasoning-aba", "chat-hidden-aba"].contains(action) {
+            let index = try #require(model.conversations.firstIndex { $0.id == id })
+            let original = model.conversations[index]
+            if action == "chat-binding-aba" {
+                model.conversations[index].agentBinding = nil
+                #expect(model.conversations[index].agentBinding == nil)
+                model.conversations[index].agentBinding = original.agentBinding
+            } else if action == "chat-provider-aba" {
+                model.conversations[index].providerID = "temporary-chat-provider"
+                #expect(model.conversations[index].providerID != original.providerID)
+                model.conversations[index].providerID = original.providerID
+            } else if action == "chat-model-aba" {
+                model.conversations[index].modelID = "temporary-chat-model"
+                #expect(model.conversations[index].modelID != original.modelID)
+                model.conversations[index].modelID = original.modelID
+            } else if action == "chat-hidden-aba" {
+                model.conversations[index].hiddenAt = base
+                #expect(model.conversations[index].hiddenAt != original.hiddenAt)
+                model.conversations[index].hiddenAt = original.hiddenAt
+            } else {
+                let ledger = try StorageQuotaLedger.live(dataRoot: root)
+                let generation = try #require(await ledger.record(scope: "conversation", key: id.uuidString)).generation
+                model.setReasoningEffort(.high)
+                #expect(model.conversations[index].reasoningEffort == .high)
+                model.setReasoningEffort(original.reasoningEffort)
+                #expect(model.conversations[index].reasoningEffort == original.reasoningEffort)
+                // Both native setters enqueue their own durable save. Do not
+                // tear down this fixture while the restored metadata is saving.
+                try await eventually {
+                    // live() opens a snapshot; each poll must read a fresh one.
+                    guard let latest = try? StorageQuotaLedger.live(dataRoot: root),
+                          let canonical = try? await store.conversation(id: id) else { return false }
+                    let record = await latest.record(scope: "conversation", key: id.uuidString)
+                    let usage = await latest.usage()
+                    return record?.generation == generation + 2 && usage.reservationCount == 0
+                        && canonical.reasoningEffort == original.reasoningEffort
+                }
+            }
+            let profile = try #require(model.agents.first { $0.id == owner })
+            if let routine {
+                let binding = try #require(model.automationDirectBindings.first { $0.automationID == routine.id })
+                #expect(binding.matches(automation: routine, accountID: "local", conversation: model.conversations[index], profile: profile))
+            } else {
+                let binding = try #require(model.workflowDirectBindings.first { $0.workflowID == workflow.id })
+                #expect(binding.matchesIdentity(accountID: "local", conversation: model.conversations[index], profile: profile))
+            }
+        }
+        else if action == "chat-rename" {
+            let title = "User rename while predecessor cleanup is held"
+            model.renameConversation(id: id, title: title)
+            try await eventually {
+                guard (try? await store.conversation(id: id)?.title) == title,
+                      let ledger = try? StorageQuotaLedger.live(dataRoot: root) else { return false }
+                let usage = await ledger.usage()
+                return usage.reservationCount == 0
+            }
+        }
+        else if action == "chat-paged-away" {
+            let index = try #require(model.conversations.firstIndex { $0.id == id })
+            let original = model.conversations[index]
+            model.conversations.remove(at: index)
+            #expect(!model.conversations.contains { $0.id == id })
+            model.conversations.insert(original, at: min(index, model.conversations.count))
+        }
+        else if action == "other-chat-identity" {
+            let index = try #require(model.conversations.firstIndex { $0.id != id })
+            let original = model.conversations[index].reasoningEffort
+            model.conversations[index].reasoningEffort = .high
+            #expect(model.conversations[index].reasoningEffort != original)
+            model.conversations[index].reasoningEffort = original
+        }
         else if ["persona-aba", "model-aba", "archive-aba", "presence"].contains(action) {
             let original = try #require(model.agents.first { $0.id == owner })
             if action == "archive-aba" {
@@ -475,7 +564,7 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         await work.value
         let runs = try #require(await model.workflowService?.runs(workflowID: workflow.id))
         let sessionChanged = action == "session-regrant"
-        let revoked = ["cancel-workflow", "account", "definition-aba", "enabled-aba", "reference-aba", "persona-aba", "model-aba", "archive-aba", "session-regrant"].contains(action)
+        let revoked = ["cancel-workflow", "account", "definition-aba", "enabled-aba", "reference-aba", "persona-aba", "model-aba", "archive-aba", "session-regrant", "chat-binding-aba", "chat-provider-aba", "chat-model-aba", "chat-reasoning-aba", "chat-hidden-aba"].contains(action)
         let deniedRunID: UUID
         if let routine {
             let history = try routineHistory(in: root, id: routine.id)
@@ -542,7 +631,8 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
             let updatedProfiles = try AgentService(storeURL: root.appending(path: "agents.json"))
             let updated = await updatedProfiles.profile(id: owner)
             #expect(updated?.notifyOnAgentUpdates == true && updated?.instructions == initial.instructions)
-            let usage = await ledger.usage()
+            let settledLedger = try StorageQuotaLedger.live(dataRoot: root)
+            let usage = await settledLedger.usage()
             #expect(usage.reservationCount == 0 && model.pendingAutoReviewApprovals.isEmpty && !model.isConversationWorking(id))
         }
     }
