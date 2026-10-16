@@ -213,6 +213,7 @@ final class AppModel: ObservableObject {
     @Published var selection: UUID? {
         didSet {
             if selection != oldValue {
+                invalidateWorkspaceNavigation()
                 draftLoadGeneration += 1
                 cancelVisibleConversationRead(); cancelExternalAttachmentPreview()
             }
@@ -258,10 +259,22 @@ final class AppModel: ObservableObject {
     }
     @Published var route: WorkspaceRoute? = .search {
         didSet {
-            if route != oldValue { cancelVisibleConversationRead(); cancelVisibleGroupRead(); cancelExternalAttachmentPreview() }
+            if route != oldValue {
+                invalidateWorkspaceNavigation()
+                cancelVisibleConversationRead(); cancelVisibleGroupRead(); cancelExternalAttachmentPreview()
+            }
         }
     }
-    @Published private(set) var navigationHistory = WorkspaceNavigationHistory()
+    @Published private(set) var navigationHistory = WorkspaceNavigationHistory() {
+        didSet { if navigationHistory != oldValue { invalidateWorkspaceNavigation() } }
+    }
+    @Published private var pendingWorkspaceNavigationHistory: WorkspaceNavigationHistory?
+    private var workspaceNavigationGeneration: UInt64 = 0
+    private struct WorkspaceNavigationTicket: Sendable {
+        let generation: UInt64
+        let accountGeneration: UInt64
+        let accountID: String
+    }
     @Published var searchQuery = "" {
         didSet { scheduleGlobalSearch() }
     }
@@ -1867,6 +1880,7 @@ final class AppModel: ObservableObject {
 
     func selectRoute(_ value: WorkspaceRoute?) {
         if case .conversation(let id) = value, deletedConversationIDs.contains(id) { return }
+        invalidateWorkspaceNavigation()
         setRoute(value, recordingHistory: true)
         if value == .agents { Task { await markAgentsViewed() } }
         if value == .sharedRooms { Task { await refreshSharedRooms() } }
@@ -1891,19 +1905,19 @@ final class AppModel: ObservableObject {
         selectRoute(.groups)
     }
 
-    var canGoBack: Bool { navigationHistory.canGoBack }
-    var canGoForward: Bool { navigationHistory.canGoForward }
+    var canGoBack: Bool { (pendingWorkspaceNavigationHistory ?? navigationHistory).canGoBack }
+    var canGoForward: Bool { (pendingWorkspaceNavigationHistory ?? navigationHistory).canGoForward }
 
     func goBack() {
-        guard let destination = navigationHistory.goBack() else { return }
-        scheduleNavigationPersistence()
-        selectHistoricalRoute(WorkspaceRoute(destination))
+        var history = pendingWorkspaceNavigationHistory ?? navigationHistory
+        guard let destination = history.goBack() else { return }
+        selectHistoricalRoute(WorkspaceRoute(destination), history: history)
     }
 
     func goForward() {
-        guard let destination = navigationHistory.goForward() else { return }
-        scheduleNavigationPersistence()
-        selectHistoricalRoute(WorkspaceRoute(destination))
+        var history = pendingWorkspaceNavigationHistory ?? navigationHistory
+        guard let destination = history.goForward() else { return }
+        selectHistoricalRoute(WorkspaceRoute(destination), history: history)
     }
 
     private func restoreWorkspaceNavigation() async {
@@ -1929,17 +1943,95 @@ final class AppModel: ObservableObject {
         scheduleNavigationPersistence()
     }
 
-    private func selectHistoricalRoute(_ value: WorkspaceRoute) {
-        if case .conversation(let id) = value, deletedConversationIDs.contains(id) { return }
+    private func invalidateWorkspaceNavigation() {
+        workspaceNavigationGeneration &+= 1
+        pendingWorkspaceNavigationHistory = nil
+    }
+
+    private func workspaceNavigationTicket() -> WorkspaceNavigationTicket {
+        .init(generation: workspaceNavigationGeneration, accountGeneration: autoReviewAccountGeneration,
+              accountID: settings.accountScope ?? "local")
+    }
+
+    private func acceptsWorkspaceNavigation(_ ticket: WorkspaceNavigationTicket) -> Bool {
+        ticket.generation == workspaceNavigationGeneration && ticket.accountGeneration == autoReviewAccountGeneration
+            && ticket.accountID == (settings.accountScope ?? "local") && !agentMessagingAccountTransition
+    }
+
+    private func navigationHistory(_ history: WorkspaceNavigationHistory, removing id: UUID) -> WorkspaceNavigationHistory {
+        var result = history
+        let remainingIDs = Set(history.entries.compactMap { destination -> UUID? in
+            guard case .conversation(let candidate) = destination, candidate != id else { return nil }
+            return candidate
+        })
+        result.reconcile(validConversationIDs: remainingIDs)
+        return result
+    }
+
+    private func selectHistoricalRoute(_ value: WorkspaceRoute, history: WorkspaceNavigationHistory? = nil) {
+        invalidateWorkspaceNavigation()
+        let history = history ?? navigationHistory
+        if case .conversation(let id) = value, deletedConversationIDs.contains(id) {
+            let reconciled = navigationHistory(history, removing: id)
+            applyHistoricalRoute(WorkspaceRoute(reconciled.current), history: reconciled)
+            return
+        }
+        guard case .conversation(let id) = value,
+              !conversations.contains(where: { $0.id == id }) else {
+            applyHistoricalRoute(value, history: history)
+            return
+        }
+        let ticket = workspaceNavigationTicket()
+        pendingWorkspaceNavigationHistory = history
+        Task {
+            defer {
+                if workspaceNavigationGeneration == ticket.generation { pendingWorkspaceNavigationHistory = nil }
+            }
+            guard acceptsWorkspaceNavigation(ticket) else { return }
+            do {
+                let metadata = try await store.conversationMetadata(id: id)
+                guard acceptsWorkspaceNavigation(ticket), !deletedConversationIDs.contains(id) else { return }
+                guard let metadata else {
+                    let reconciled = navigationHistory(history, removing: id)
+                    applyHistoricalRoute(WorkspaceRoute(reconciled.current), history: reconciled)
+                    return
+                }
+                if !conversations.contains(where: { $0.id == id }) {
+                    conversations = (conversations + [metadata]).sorted {
+                        if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+                        return $0.id.uuidString > $1.id.uuidString
+                    }
+                }
+                applyHistoricalRoute(value, history: history)
+            } catch {
+                guard acceptsWorkspaceNavigation(ticket), !deletedConversationIDs.contains(id) else { return }
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func applyHistoricalRoute(_ value: WorkspaceRoute, history: WorkspaceNavigationHistory) {
+        pendingWorkspaceNavigationHistory = nil
+        navigationHistory = history
+        scheduleNavigationPersistence()
         setRoute(value, recordingHistory: false)
-        if case .conversation(let id) = value, id != selection {
-            persistCurrentDraftImmediately()
-            selection = id
+        if case .conversation(let id) = value {
+            let changedSelection = id != selection
+            if changedSelection {
+                persistCurrentDraftImmediately()
+                selection = id
+                isRestoringDraft = true; draft = ""; isRestoringDraft = false
+            }
             let generation = draftLoadGeneration
+            let ticket = workspaceNavigationTicket()
             Task {
-                await loadLatestMessages(for: id)
-                guard selection == id else { return }
-                await restoreDraft(for: id, generation: generation)
+                guard acceptsWorkspaceNavigation(ticket), route == value, selection == id else { return }
+                await loadLatestMessages(for: id, isCurrent: { self.acceptsWorkspaceNavigation(ticket) })
+                guard acceptsWorkspaceNavigation(ticket), route == value, selection == id else { return }
+                if changedSelection {
+                    await restoreDraft(for: id, generation: generation, isCurrent: { self.acceptsWorkspaceNavigation(ticket) })
+                }
+                guard acceptsWorkspaceNavigation(ticket), route == value, selection == id else { return }
                 await refreshModels()
             }
         }
@@ -2229,10 +2321,10 @@ final class AppModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
 
-    func loadLatestMessages(for conversationID: UUID) async {
+    func loadLatestMessages(for conversationID: UUID, isCurrent: @MainActor () -> Bool = { true }) async {
         // A loaded window may contain unsaved streaming/local mutations. Reusing
         // it on navigation avoids replacing those values with an older DB page.
-        guard loadedMessageIDs[conversationID] == nil else { return }
+        guard isCurrent(), loadedMessageIDs[conversationID] == nil else { return }
         let ticket = conversationLoadFence.begin(conversationID: conversationID)
         messageLoadGenerationByID[conversationID] = ticket.generation
         loadingMessageHistory.insert(conversationID)
@@ -2243,7 +2335,7 @@ final class AppModel: ObservableObject {
         }
         do {
             let page = try await store.messagePage(conversationID: conversationID)
-            guard conversationLoadFence.accepts(ticket, selectedConversationID: selection),
+            guard isCurrent(), conversationLoadFence.accepts(ticket, selectedConversationID: selection),
                   let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
             let messages = ConversationPageMerge.latest(page.items)
             conversations[index].messages = messages
@@ -2253,7 +2345,7 @@ final class AppModel: ObservableObject {
             else { completeMessageHistories.remove(conversationID) }
             await reloadConversationUnreadState(id: conversationID)
         } catch {
-            guard conversationLoadFence.accepts(ticket, selectedConversationID: selection) else { return }
+            guard isCurrent(), conversationLoadFence.accepts(ticket, selectedConversationID: selection) else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -5112,20 +5204,20 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func restoreDraft(for conversationID: UUID, generation: Int) async {
-        guard selection == conversationID, draftLoadGeneration == generation else { return }
+    private func restoreDraft(for conversationID: UUID, generation: Int, isCurrent: @MainActor () -> Bool = { true }) async {
+        guard isCurrent(), selection == conversationID, draftLoadGeneration == generation else { return }
         do {
             let value: String
             if let cached = draftCache[conversationID] { value = cached }
             else {
                 value = try await draftStore.draft(for: conversationID)
             }
-            guard selection == conversationID, draftLoadGeneration == generation else { return }
+            guard isCurrent(), selection == conversationID, draftLoadGeneration == generation else { return }
             draftCache[conversationID] = value
             isRestoringDraft = true
             draft = value
             isRestoringDraft = false
-        } catch { errorMessage = error.localizedDescription }
+        } catch { if isCurrent() { errorMessage = error.localizedDescription } }
     }
 
     func importAttachments(_ urls: [URL]) {
@@ -14215,6 +14307,7 @@ final class AppModel: ObservableObject {
     }
 
     func cancelAutoReviewApprovals(nextAccountID: String) async {
+        invalidateWorkspaceNavigation()
         for (id, humanTurn) in channelInboundHumanTurns {
             humanTurn.close()
             if humanTurn.runID != nil { turnTasks[id]?.cancel() }

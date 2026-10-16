@@ -1,5 +1,29 @@
 # 完成驗收入口（2026-09-27）
 
+## 頁外歷史導覽（2026-10-16）
+
+接續 `2de748b`，Back／Forward 先提交選取與歷史卻未補回頁外 metadata，
+導致空白對話。現在精確查找成功才提交位置並載入正常視窗；pending history
+支援快速連按，導覽／歷史／帳號變更使舊 callbacks 失效。缺失只移除該目的地，
+讀取錯誤保留已提交畫面、歷史與 composer；既有視窗重用，不覆蓋未保存修改。
+
+正式 red 一 method／四 cases／四 issues；原測試不變的 initial green 全過。
+Focused v1 八 methods 通過，新增五 methods／16 參數 cases 涵蓋兩方向、
+20／240 則歷史與原生改名、草稿／缺失／錯誤修復、快速操作／帳號／刪除
+失效、快取與 SQL 完整歷史；原三個 methods 保留。Related v1 的 323 methods／
+24 suites 全通過，保存 638 PNG 與 hashes，765 份來源完全相同。完整 v1
+只有既有 workflow 的一 case 等待逾時／兩 issues，原 72 cases 定向重跑全過；
+helper 僅補呼叫位置、原期限與斷言不變，三次 72 cases 全過，未宣稱定位或
+修復原逾時。最後 focused v2 九 methods／兩 suites、related v2 的 338
+methods／25 suites 全過，保存 638 PNG 與 hashes。最後完整 v2 串行
+**2422 Swift Testing methods／271 suites，另 135 XCTest** terminal exit 0、
+零失敗，兩個外部 live methods 未啟用，保存 2361 PNG；三階段的 765 份來源
+完全相同。原生 Debug／雙架構 Release build／verify 與獨立 ad-hoc Release
+package 均通過；三份 bundle 七語各 1822 keys／零缺漏。12 份固定 manifests
+共 7225 筆來源／render／bundle／歷程 SHA-256 entries 核對，見
+[頁外歷史導覽驗收](Historical-navigation-validation.md)。仍不宣稱所有導覽
+入口或全 snapshot／交易隔離完成；整體 partial／48 分類不變。
+
 ## Root 重載保留頁外選取（2026-10-16）
 
 接續 `5df648d`，目前選取若不在第一頁，Reload／Retry 仍會留下指向缺失 UI

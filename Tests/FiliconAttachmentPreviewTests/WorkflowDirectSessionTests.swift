@@ -221,12 +221,13 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         let edit = try #require(model.beginWorkflowDirectSessionEdit(workflow))
         try #require(await model.saveWorkflowDirectSession(edit, conversationID: id, memoryAccess: memory ? .savedFacts : .none))
     }
-    private func eventually(_ condition: () async -> Bool) async throws {
+    private func eventually(sourceLocation: SourceLocation = #_sourceLocation,
+                            _ condition: () async -> Bool) async throws {
         for _ in 0..<800 {
             if await condition() { return }
             try await Task.sleep(for: .milliseconds(5))
         }
-        Issue.record("Workflow did not reach the expected boundary")
+        Issue.record("Workflow did not reach the expected boundary", sourceLocation: sourceLocation)
         throw WorkflowDirectSessionError.unavailable
     }
     @Test(arguments: [false, true])
