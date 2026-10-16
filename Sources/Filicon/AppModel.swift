@@ -588,6 +588,7 @@ final class AppModel: ObservableObject {
     private var conversationCancellationTasks: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
     private var conversationPersistenceOwners: [UUID: UUID] = [:]
     private var conversationPersistenceWaiters: [UUID: [(id: UUID, continuation: CheckedContinuation<UUID, Never>)]] = [:]
+    private var pendingDirectInputs: [UUID: (id: UUID, cancelled: Bool)] = [:]
     private var directMessagingBindings: [UUID: DirectConversationAgentBinding] = [:]
     private struct ManualMailboxOrigin: Equatable, Sendable {
         let account: String
@@ -2778,16 +2779,34 @@ final class AppModel: ObservableObject {
             replyingToMessageID = nil
         }
         let cancellation = conversationCancellationTasks[id]?.task
+        let admissionID = UUID(), admissionGeneration = autoReviewAccountGeneration
+        pendingDirectInputs[id] = (admissionID, false)
         running.insert(id)
         return Task {
             var retiredQuestions: [UUID: [TranscriptCard]] = [:]
+            var persistencePermit: UUID?
+            var stagedInputIDs: Set<UUID> = []
+            var inputIsDurable = false
+            var stagedTitle: (before: String, after: String)?
+            defer {
+                if let persistencePermit { releaseConversationPersistence(id, permit: persistencePermit) }
+                if pendingDirectInputs[id]?.id == admissionID { pendingDirectInputs[id] = nil }
+            }
+            @MainActor func checkInputAdmission() throws {
+                try Task.checkCancellation()
+                guard admissionGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                      pendingDirectInputs[id]?.id == admissionID, pendingDirectInputs[id]?.cancelled == false,
+                      running.contains(id), !deletedConversationIDs.contains(id) else { throw CancellationError() }
+            }
             do {
                 // A predecessor's conversation-wide cleanup must finish before
                 // this new human turn registers tools or approval waiters.
                 await cancellation?.value
-                try Task.checkCancellation()
+                try checkInputAdmission()
                 try await loadAllMessages(for: id)
-                try Task.checkCancellation()
+                let permit = await acquireConversationPersistence(id)
+                persistencePermit = permit
+                try checkInputAdmission()
                 if let humanTurn {
                     try humanTurn.lease.check()
                     guard acceptsChannelInboundHumanTurn(humanTurn) else { throw CancellationError() }
@@ -2816,12 +2835,17 @@ final class AppModel: ObservableObject {
                 conversations[hydratedIndex].messages.append(userMessage)
                 let assistantMessage = ChatMessage(role: .assistant, text: "", deliveryStatus: .queued)
                 conversations[hydratedIndex].messages.append(assistantMessage)
+                stagedInputIDs = [userMessage.id, assistantMessage.id]
                 humanTurn?.userMessageID = userMessage.id
                 humanTurn?.runID = assistantMessage.id
                 loadedMessageIDs[id, default: []].formUnion([userMessage.id, assistantMessage.id])
-                if conversations[hydratedIndex].title == "New conversation" { conversations[hydratedIndex].title = String(text.prefix(40)) }
+                if conversations[hydratedIndex].title == "New conversation" {
+                    stagedTitle = (conversations[hydratedIndex].title, String(text.prefix(40)))
+                    conversations[hydratedIndex].title = String(text.prefix(40))
+                }
                 // The transcript must be durable before its CAS reachability records are added.
-                try await persistOrThrow(conversationID: id)
+                try await persistOrThrow(conversationID: id, persistencePermit: permit)
+                inputIsDurable = true
                 humanTurn?.inputIsDurable = true
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                 if let attachmentLifecycle {
@@ -2848,7 +2872,7 @@ final class AppModel: ObservableObject {
                         guard let currentIndex = conversations.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
                         conversations[currentIndex].messages.removeAll { $0.id == userMessage.id || $0.id == assistantMessage.id }
                         loadedMessageIDs[id]?.subtract([userMessage.id, assistantMessage.id])
-                        try await persistOrThrow(conversationID: id)
+                        try await persistOrThrow(conversationID: id, persistencePermit: permit)
                         for metadata in committed {
                             try? await attachmentLifecycle.removeReference(
                                 blobID: metadata.id,
@@ -2863,11 +2887,16 @@ final class AppModel: ObservableObject {
                         throw commitError
                     }
                 }
-                try Task.checkCancellation()
+                try checkInputAdmission()
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                 guard let current = conversations.first(where: { $0.id == id }) else { throw CancellationError() }
                 let requestMessages = current.messages.filter { $0.id != assistantMessage.id }
                 let inputScope = humanTurn?.scope
+                // Inference and its native cards acquire their own save permits.
+                // Only input staging, CAS completion and rollback share this one.
+                releaseConversationPersistence(id, permit: permit)
+                persistencePermit = nil
+                if pendingDirectInputs[id]?.id == admissionID { pendingDirectInputs[id] = nil }
                 let turn = startTurn(
                     conversationID: id,
                     assistantID: assistantMessage.id,
@@ -2882,21 +2911,48 @@ final class AppModel: ObservableObject {
                 return true
             } catch {
                 if let humanTurn {
-                    await retireInitialHumanSend(humanTurn, retiredQuestions: retiredQuestions)
-                } else if let ci = conversations.firstIndex(where: { $0.id == id }) {
-                    for mi in conversations[ci].messages.indices {
-                        if let cards = retiredQuestions[conversations[ci].messages[mi].id] {
-                            conversations[ci].messages[mi].transcriptCards = cards
+                    await retireInitialHumanSend(humanTurn, retiredQuestions: retiredQuestions,
+                        persistencePermit: persistencePermit)
+                } else if admissionGeneration == autoReviewAccountGeneration,
+                          conversations.contains(where: { $0.id == id }) {
+                    if !inputIsDurable, !stagedInputIDs.isEmpty {
+                        // A quota error can occur after SQL committed. Remove
+                        // only IDs proven absent, while other snapshots still wait.
+                        do {
+                            let canonical = try await store.conversation(id: id)
+                            let durableIDs = Set(canonical?.messages.map(\.id) ?? [])
+                            if durableIDs.isDisjoint(with: stagedInputIDs),
+                               let current = conversations.firstIndex(where: { $0.id == id }) {
+                                conversations[current].messages.removeAll { stagedInputIDs.contains($0.id) }
+                                loadedMessageIDs[id]?.subtract(stagedInputIDs)
+                                if let stagedTitle, conversations[current].title == stagedTitle.after {
+                                    conversations[current].title = stagedTitle.before
+                                }
+                            }
+                        } catch { /* Unreadable storage cannot prove these rows were not committed. */ }
+                    }
+                    if let ci = conversations.firstIndex(where: { $0.id == id }) {
+                        for mi in conversations[ci].messages.indices {
+                            if let cards = retiredQuestions[conversations[ci].messages[mi].id] {
+                                conversations[ci].messages[mi].transcriptCards = cards
+                            }
                         }
                     }
                 }
-                if humanTurn == nil || (channelInboundHumanTurns[id] === humanTurn && turnTasks[id] == nil) { running.remove(id) }
-                if humanTurn == nil, selection == id, draft.isEmpty, pendingAttachments.isEmpty {
+                let ownsInput = pendingDirectInputs[id]?.id == admissionID
+                // Stop already released this input's running reservation. A
+                // cancelled waiter must not clear a later non-input execution.
+                if ownsInput, pendingDirectInputs[id]?.cancelled == false,
+                   humanTurn == nil || (channelInboundHumanTurns[id] === humanTurn && turnTasks[id] == nil) { running.remove(id) }
+                if humanTurn == nil, ownsInput, admissionGeneration == autoReviewAccountGeneration,
+                   selection == id, draft.isEmpty, pendingAttachments.isEmpty {
                     draft = originalDraft
                     pendingAttachments = attachments
                     replyingToMessageID = replyToMessageID
                 }
-                if !(error is CancellationError), humanTurn == nil || humanTurn?.context.generation == autoReviewAccountGeneration {
+                if !(error is CancellationError),
+                   (humanTurn == nil && ownsInput && admissionGeneration == autoReviewAccountGeneration)
+                    || humanTurn?.context.generation == autoReviewAccountGeneration {
                     errorMessage = error.localizedDescription
                 }
                 return false
@@ -2905,7 +2961,7 @@ final class AppModel: ObservableObject {
     }
 
     private func retireInitialHumanSend(_ value: ChannelInboundHumanTurn,
-                                       retiredQuestions: [UUID: [TranscriptCard]]) async {
+                                       retiredQuestions: [UUID: [TranscriptCard]], persistencePermit: UUID? = nil) async {
         let id = value.input.conversation.id
         guard let binding = value.bindingLease, let runID = value.runID, let userID = value.userMessageID else { return }
         if (try? checkChannelInboundHumanTurn(value)) != nil,
@@ -2917,7 +2973,7 @@ final class AppModel: ObservableObject {
                     conversations[ci].messages[mi].transcriptCards = cards
                 }
             }
-            do { try await persistOrThrow(conversationID: id) }
+            do { try await persistOrThrow(conversationID: id, persistencePermit: persistencePermit) }
             catch { errorMessage = error.localizedDescription }
         }
         do {
@@ -4446,6 +4502,10 @@ final class AppModel: ObservableObject {
 
     @discardableResult private func cancelConversationWork(_ selection: UUID,
                                                           preservingHumanTurn humanTurn: ChannelInboundHumanTurn? = nil) -> Task<Void, Never> {
+        if let pending = pendingDirectInputs[selection] {
+            pendingDirectInputs[selection] = (pending.id, true)
+            running.remove(selection)
+        }
         directReactionScopes[selection]?.invalidate()
         if let current = channelInboundHumanTurns[selection], current !== humanTurn { current.close() }
         queuedChannelInboundRedrives[selection]?.close()

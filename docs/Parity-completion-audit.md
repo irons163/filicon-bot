@@ -1,5 +1,32 @@
 # 完成驗收入口（2026-09-27）
 
+## 人工輸入首次保存回復（2026-10-17）
+
+接續 `da9b6cc`，重現一般人工輸入在提交前保存失敗後，user／queued
+assistant 仍留在 UI，後續卡片保存將兩筆夾帶寫入 canonical。正式 red 兩
+cases／四 issues，原測試不改的 initial green 通過。現在初始輸入先取得
+同聊天保存權，持有至首次保存／CAS 或回復路徑結束；只有 canonical 確認
+兩個 IDs 都不存在時才移除暫存訊息，並保留原草稿、附件、reply 與其他歷史。
+等待另有 admission UUID／generation／取消狀態，舊等待者不能清掉後來工作。
+
+新增三 methods／九 cases 涵蓋文字／附件失敗後重試、真實 SQLite writer
+lock 下的卡片排隊、取消、立即取代、正常成功與晚期提交保留。編譯隔離錯誤、
+一次草稿完成觀察失敗、主動停止以補強 running 清理條件等紀錄均保留。
+最後 focused 34 methods／六 suites、相關 410 methods／34 suites 全過，
+保存 694 PNG。完整首份完成試跑有兩個既有案例 issues：OCR 少辨識一字，
+及歷史導覽保存／配額等待逾時；原 32 cases 未改定向重跑通過，未宣稱根因
+已定位。最後同來源完整串行 **2439 Swift Testing methods／271 suites，
+另 135 XCTest** terminal exit 0、零 issues，兩個外部 live methods 未啟用，
+保存 2361 PNG。最後各階段 765 份來源相同。
+
+原生 Debug／雙架構 Release build／verify 與全新獨立 ad-hoc Release package
+全過，三份 bundle 七語各 1822 keys／values 完全對應來源。十二份固定
+manifests 共 8137 筆來源／render／bundle／歷程 SHA-256 entries 核對，見
+[人工輸入首次保存回復驗收](Initial-input-persistence-validation.md)。本批
+只移除確認未提交的初始輸入，不宣稱晚期錯誤的 queued UI、所有 projector
+或跨 repository／process 交易已統一。真人 UI／VoiceOver、macOS 14 實機
+及外部驗證等仍待，整體 partial／48 分類不變。
+
 ## 原生卡片與直接發布保存（2026-10-16）
 
 接續 `7f55f2d`，以 reservation barrier 重現卡片保存整份聊天時，夾帶尚未

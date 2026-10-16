@@ -5,7 +5,31 @@ import FiliconAppServices
 import FiliconDomain
 import FiliconProviderKit
 import FiliconAgents
+import FiliconPersistence
 @testable import Filicon
+
+private final class InitialInputProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requests: [String] = []
+    func record(_ text: String) { lock.withLock { requests.append(text) } }
+    var count: Int { lock.withLock { requests.count } }
+    var inputs: [String] { lock.withLock { requests } }
+}
+
+private struct InitialInputProvider: AIProvider {
+    let probe: InitialInputProbe
+    let descriptor = ProviderDescriptor(id: "initial-input", displayName: "Initial input", requiresAPIKey: false,
+        supportsToolCalling: false)
+    func models() async throws -> [AIModel] { [.init(id: "test", capabilities: .init(inputModalities: [.text, .document]))] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        probe.record(request.messages.last(where: { $0.role == .user })?.text ?? "")
+        return AsyncThrowingStream { continuation in
+            continuation.yield(.textDelta("Saved answer"))
+            continuation.yield(.completed(.stop))
+            continuation.finish()
+        }
+    }
+}
 
 private final class PublicationSaveFault: @unchecked Sendable {
     private let lock = NSLock()
@@ -61,6 +85,165 @@ private struct RetryingPublicationProvider: AIProvider {
 
 @Suite("Direct publication save failures")
 struct DirectPublicationFailureTests {
+    @Test(arguments: [StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename, .afterReservationPersist], [false, true])
+    @MainActor func failedInitialInputCannotBeSavedByALaterCard(point: StorageQuotaFaultPoint, attachment: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-initial-input-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fault = PublicationSaveFault(point), probe = InitialInputProbe()
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
+            quotaFaultInjector: { try fault.inject($0) })
+        await model.bootstrap()
+        let store = try ConversationRepository(databaseURL: root.appending(path: "conversations.sqlite3"))
+        await model.registry.register(InitialInputProvider(probe: probe))
+        let id = try #require(model.selection)
+        let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[ci].providerID = "initial-input"
+        model.conversations[ci].modelID = "test"
+        let cardID = UUID()
+        var prior = ChatMessage(role: .assistant, text: "Existing notice")
+        prior.transcriptCards = [.init(id: cardID, lifecycle: .waiting,
+            payload: .notice(.init(title: "Notice", message: "Dismiss after failed input")),
+            actions: [.init(id: "dismiss", label: "Dismiss", intent: .dismiss(cardID: cardID))])]
+        model.conversations[ci].messages = [prior]
+        await model.refreshModels()
+        let originalTitle = model.conversations[ci].title
+        if attachment {
+            let url = root.appending(path: "input.txt")
+            try Data("Original input bytes".utf8).write(to: url)
+            model.importAttachments([url])
+            let importDeadline = ContinuousClock.now + .seconds(10)
+            while model.isImportingAttachments, ContinuousClock.now < importDeadline { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(!model.isImportingAttachments)
+            #expect(model.pendingAttachments.count == 1)
+        }
+        let pendingAttachments = model.pendingAttachments
+        model.replyingToMessageID = prior.id
+        model.draft = "Input whose save must fail"
+        fault.arm()
+        model.send()
+        let deadline = ContinuousClock.now + .seconds(10)
+        while model.running.contains(id), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!model.running.contains(id))
+        expectNoDifference(probe.count, 0)
+        expectNoDifference(model.draft, "Input whose save must fail")
+        expectNoDifference(model.conversations[ci].messages.map(\.id), [prior.id])
+        expectNoDifference(model.conversations[ci].title, originalTitle)
+        expectNoDifference(model.pendingAttachments, pendingAttachments)
+        expectNoDifference(model.replyingToMessageID, prior.id)
+        model.handleTranscriptCardIntent(.dismiss(cardID: cardID))
+        var saved = try await store.conversation(id: id)
+        while saved?.messages.flatMap(\.transcriptCards).first(where: { $0.id == cardID })?.lifecycle != .retired,
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+            saved = try await store.conversation(id: id)
+        }
+        let durable = try #require(saved)
+        #expect(durable.messages.flatMap(\.transcriptCards).first(where: { $0.id == cardID })?.lifecycle == .retired)
+        expectNoDifference(durable.messages.map(\.id), [prior.id])
+        model.send()
+        let retryDeadline = ContinuousClock.now + .seconds(10)
+        while model.running.contains(id), ContinuousClock.now < retryDeadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!model.running.contains(id))
+        expectNoDifference(probe.inputs, ["Input whose save must fail"])
+        let retried = try #require(try await store.conversation(id: id))
+        expectNoDifference(retried.messages.filter { $0.role == .user }.map(\.text), ["Input whose save must fail"])
+        expectNoDifference(retried.messages.filter { $0.role == .assistant }.map(\.text), ["Existing notice", "Saved answer"])
+        let input = try #require(retried.messages.first { $0.role == .user })
+        expectNoDifference(input.replyToMessageID, prior.id)
+        expectNoDifference(input.attachments, pendingAttachments)
+        if let metadata = input.attachments.first {
+            let lifecycle = try AttachmentLifecycle.live(applicationSupportDirectory: root)
+            let bytes = try await lifecycle.data(for: metadata, owner: .init(conversationID: id, messageID: input.id))
+            expectNoDifference(bytes, Data("Original input bytes".utf8))
+        }
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        let usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
+        expectNoDifference(usage.projectedBytes, usage.committedBytes)
+    }
+
+    @Test(arguments: ["failure", "cancel", "supersede", "success"])
+    @MainActor func queuedInitialInputWaitsForNativeCardSaves(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-queued-input-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fault = PublicationSaveFault(.afterReservationPersist), probe = InitialInputProbe()
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
+            quotaFaultInjector: { try fault.inject($0) })
+        await model.bootstrap()
+        let store = try ConversationRepository(databaseURL: root.appending(path: "conversations.sqlite3"))
+        await model.registry.register(InitialInputProvider(probe: probe))
+        let id = try #require(model.selection)
+        let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[ci].providerID = "initial-input"
+        model.conversations[ci].modelID = "test"
+        let cardIDs = [UUID(), UUID()]
+        var prior = ChatMessage(role: .assistant, text: "Existing notices")
+        prior.transcriptCards = cardIDs.map { cardID in
+            .init(id: cardID, lifecycle: .waiting, payload: .notice(.init(title: "Notice", message: "Native save first")),
+                actions: [.init(id: "dismiss", label: "Dismiss", intent: .dismiss(cardID: cardID))])
+        }
+        model.conversations[ci].messages = [prior]
+        await model.refreshModels()
+        try await model.loadAllMessages(for: id)
+        let hold = try SidebarApprovalWriteHold(databaseURL: root.appending(path: "conversations.sqlite3"))
+        defer { hold.close() }
+        try hold.hold()
+        let deadline = ContinuousClock.now + .seconds(10)
+        for cardID in cardIDs {
+            model.handleTranscriptCardIntent(.dismiss(cardID: cardID))
+            while model.conversations[ci].messages.flatMap(\.transcriptCards).first(where: { $0.id == cardID })?.lifecycle != .retired,
+                  ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(model.conversations[ci].messages.flatMap(\.transcriptCards).first(where: { $0.id == cardID })?.lifecycle == .retired)
+        }
+        if mode == "failure" { fault.arm() }
+        model.draft = "Queued original input"
+        model.send()
+        try await Task.sleep(for: .milliseconds(20))
+        expectNoDifference(model.conversations[ci].messages.map(\.id), [prior.id])
+        expectNoDifference(probe.count, 0)
+        if mode == "cancel" || mode == "supersede" { model.cancel() }
+        if mode == "supersede" { model.draft = "Replacement input"; model.send() }
+        hold.release()
+        var saved = try await store.conversation(id: id)
+        // Stop clears running before the queued input task restores its draft.
+        while model.running.contains(id) || ((mode == "failure" || mode == "cancel") && model.draft != "Queued original input")
+            || !cardIDs.allSatisfy({ cardID in saved?.messages.flatMap(\.transcriptCards).first(where: { $0.id == cardID })?.lifecycle == .retired }),
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5)); saved = try await store.conversation(id: id)
+        }
+        #expect(!model.running.contains(id))
+        let durable = try #require(saved)
+        let inputs = mode == "success" ? ["Queued original input"] : mode == "supersede" ? ["Replacement input"] : []
+        expectNoDifference(probe.inputs, inputs)
+        expectNoDifference(durable.messages.filter { $0.role == .user }.map(\.text), inputs)
+        for cardID in cardIDs { #expect(durable.messages.flatMap(\.transcriptCards).first(where: { $0.id == cardID })?.lifecycle == .retired) }
+        if mode == "failure" || mode == "cancel" { expectNoDifference(model.draft, "Queued original input") }
+    }
+
+    @Test @MainActor func lateInitialSaveErrorPreservesCommittedRows() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-late-input-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fault = PublicationSaveFault(.afterCommitPersist), probe = InitialInputProbe()
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
+            quotaFaultInjector: { try fault.inject($0) })
+        await model.bootstrap()
+        let store = try ConversationRepository(databaseURL: root.appending(path: "conversations.sqlite3"))
+        await model.registry.register(InitialInputProvider(probe: probe))
+        let id = try #require(model.selection)
+        let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[ci].providerID = "initial-input"; model.conversations[ci].modelID = "test"
+        await model.refreshModels()
+        model.draft = "Already committed input"; fault.arm(); model.send()
+        let deadline = ContinuousClock.now + .seconds(10)
+        while model.running.contains(id), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!model.running.contains(id))
+        expectNoDifference(probe.count, 0)
+        let saved = try #require(try await store.conversation(id: id))
+        expectNoDifference(saved.messages.map(\.id), model.conversations[ci].messages.map(\.id))
+        expectNoDifference(saved.messages.filter { $0.role == .user }.map(\.text), ["Already committed input"])
+        #expect(saved.messages.count == 2)
+    }
+
     @Test(arguments: [StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename, .afterReservationPersist, .afterCommitPersist], [true, false])
     @MainActor func failedSaveHasNoSuccessReceiptAndCanRetry(point: StorageQuotaFaultPoint, failSecond: Bool) async throws {
         try await checkRetry(point: point, failSecond: failSecond, cloud: false)
