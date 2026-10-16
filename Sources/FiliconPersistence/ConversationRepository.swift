@@ -188,6 +188,14 @@ public actor ConversationRepository {
         return MessagePage(fence: request.fence, items: rows.reversed().map(\.message), nextCursor: nextCursor, hasMore: hasMore)
     }
 
+    /// Exact metadata lookup without decoding any conversation's message rows.
+    public func conversationMetadata(id: UUID) throws -> Conversation? {
+        let row = try database.prepare("SELECT id, title, provider_id, model_id, updated_at, hidden_at, reasoning_effort, message_addresses_json, agent_binding_json FROM conversations WHERE id = ? LIMIT 1", operation: "load conversation metadata")
+        try row.bind(id.uuidString, at: 1)
+        guard try row.step() == SQLITE_ROW else { return nil }
+        return try Self.decodeConversationMetadata(row)
+    }
+
     public func conversation(id: UUID) throws -> Conversation? {
         try load().first { $0.id == id }
     }

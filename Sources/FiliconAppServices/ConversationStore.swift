@@ -166,6 +166,13 @@ public actor ConversationStore {
         )
     }
 
+    /// Reads only this conversation's metadata, without a transcript scan.
+    public func conversationMetadata(id: UUID) async throws -> Conversation? {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        return try await repository.conversationMetadata(id: id)
+    }
+
     public func conversation(id: UUID) async throws -> Conversation? {
         let repository = try resolveRepository()
         try await importLegacyIfNeeded(into: repository)

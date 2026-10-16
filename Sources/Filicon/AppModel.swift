@@ -2216,7 +2216,13 @@ final class AppModel: ObservableObject {
         do {
             let page = try await store.conversationPage(after: continuation)
             let existingIDs = Set(conversations.map(\.id))
-            conversations.append(contentsOf: page.items.filter { !deletedConversationIDs.contains($0.id) && !existingIDs.contains($0.id) })
+            let incoming = page.items.filter { !deletedConversationIDs.contains($0.id) && !existingIDs.contains($0.id) }
+            // A root refresh may retain a selected thread beyond the first page.
+            // Merge later rows in the same keyset order without replacing its window.
+            conversations = (conversations + incoming).sorted {
+                if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+                return $0.id.uuidString > $1.id.uuidString
+            }
             conversationContinuation = page.continuation
             hasMoreConversations = page.continuation != nil
             await reloadConversationUnreadStates()
@@ -5957,6 +5963,60 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func rootTicketIsCurrent(_ ticket: WorkspaceRootTicket) -> Bool {
+        ticket.rootGeneration == rootResilience.generation && ticket.accountGeneration == rootResilience.accountGeneration
+    }
+
+    private func reloadRootConversations(ticket: WorkspaceRootTicket) async throws -> Bool {
+        let page = try await store.conversationPage()
+        while rootTicketIsCurrent(ticket) {
+            let selectedID = selection
+            var items = page.items
+            if let id = selectedID, !deletionReplacementIDs.contains(id), !deletedConversationIDs.contains(id) {
+                let metadata: Conversation?
+                do { metadata = try await store.conversationMetadata(id: id) }
+                catch {
+                    guard rootTicketIsCurrent(ticket) else { return false }
+                    if selection != selectedID { continue }
+                    throw error
+                }
+                guard rootTicketIsCurrent(ticket) else { return false }
+                if selection != selectedID { continue }
+                if let metadata {
+                    if let index = items.firstIndex(where: { $0.id == id }) { items[index] = metadata }
+                    else { items.append(metadata) }
+                } else { items.removeAll { $0.id == id } }
+            }
+            replaceLoadedConversationPage(items)
+            conversationContinuation = page.continuation
+            hasMoreConversations = page.continuation != nil
+            if let id = selectedID, !conversations.contains(where: { $0.id == id }) {
+                persistCurrentDraftImmediately()
+                selection = visibleConversations.first?.id
+                if route == .conversation(id) {
+                    setRoute(selection.map(WorkspaceRoute.conversation) ?? .search, recordingHistory: true)
+                }
+                // Only this exact lookup proved absence. Other history entries
+                // can still refer to valid threads outside the loaded page.
+                let remainingHistoryIDs = Set(navigationHistory.entries.compactMap { destination -> UUID? in
+                    guard case .conversation(let candidate) = destination, candidate != id else { return nil }
+                    return candidate
+                })
+                navigationHistory.reconcile(validConversationIDs: remainingHistoryIDs)
+                scheduleNavigationPersistence()
+                isRestoringDraft = true; draft = ""; isRestoringDraft = false
+                if let selection {
+                    let generation = draftLoadGeneration
+                    await loadLatestMessages(for: selection)
+                    await restoreDraft(for: selection, generation: generation)
+                }
+                await refreshModels()
+            }
+            return rootTicketIsCurrent(ticket)
+        }
+        return false
+    }
+
     private func performRootRetry(ticket: WorkspaceRootTicket) async -> Bool {
         if deletionRecoveryStoppedBootstrap {
             deletionRecoveryStoppedBootstrap = false
@@ -5971,12 +6031,7 @@ final class AppModel: ObservableObject {
                 do { try await reconcileQuotaOrThrow() }
                 catch { reportQuotaReconciliationFailure(error); throw error }
             }
-            let page = try await store.conversationPage()
-            guard ticket.rootGeneration == rootResilience.generation,
-                  ticket.accountGeneration == rootResilience.accountGeneration else { return false }
-            replaceLoadedConversationPage(page.items)
-            conversationContinuation = page.continuation
-            hasMoreConversations = page.continuation != nil
+            guard try await reloadRootConversations(ticket: ticket) else { return false }
             persistenceRecoveryReport = try await store.recoveryReport()
             await reloadWorkspaceData()
             let queued = rootResilience.succeed(ticket: ticket)

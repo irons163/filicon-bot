@@ -1,5 +1,30 @@
 # 完成驗收入口（2026-09-27）
 
+## Root 重載保留頁外選取（2026-10-16）
+
+接續 `5df648d`，目前選取若不在第一頁，Reload／Retry 仍會留下指向缺失 UI
+物件的 selection／route。現在以精確 metadata 查找補入目前選取，保留原
+訊息視窗、composer 與分頁 cursor；查找期間重驗 selection／root／account。
+明確缺失才切換對象，保存舊 composer、恢復新草稿，只移除該失效導覽 ID；
+查找錯誤則保留舊 UI 並回報失敗。原最後聊天替代草稿防護保留。
+
+正式 red 一 method／四 cases／四 issues。首次修正驗證一個未定位的等待
+逾時保留；只改善測試逾時位置資訊、維持原期限與斷言，原四 cases 重跑通過。
+Focused v1 四 methods／兩 suites／12 cases 通過，涵蓋 50＋1 metadata／
+下一頁去重、20／240 則完整 SQL 歷史、草稿／缺失與失敗恢復、精確 typed
+metadata 錯誤及不解碼其他訊息／不改壞資料。Related v1 的 318 methods／24
+suites 通過，保存 638 PNG 與 hashes。追加排序比對另重現四 cases／四 issues；
+現在下一頁依 repository 的更新時間／ID 順序合併，視窗與 cursor 保留。
+最後 focused v2 四 methods／兩 suites／12 cases、related v2 的 318 methods／
+24 suites 全通過，保存 638 PNG 與 hashes。最後完整串行 **2417 Swift Testing
+methods／271 suites，另 135 XCTest** terminal exit 0、零失敗，兩個外部 live
+methods 未啟用，保存 2361 PNG；三階段的 765 份來源完全相同。原生 Debug／
+雙架構 Release build／verify 與獨立 ad-hoc Release package 均通過；三份
+bundle 七語各 1822 keys／零缺漏。11 份固定 manifests 共 4849 筆來源／
+render／bundle／歷程 SHA-256 entries 核對，見
+[頁外選取驗收](Root-selection-validation.md)。仍不宣稱所有 root／history
+都有 snapshot／交易隔離；整體 partial／48 分類不變。
+
 ## Root metadata 更新不能清空已載入歷史（2026-10-16）
 
 接續 `3c60547`，Reload／Retry 的 metadata page 將 messages 清空，但原 loaded

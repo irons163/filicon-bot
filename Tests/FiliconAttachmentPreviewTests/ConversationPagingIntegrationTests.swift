@@ -2,9 +2,51 @@ import Foundation
 import Testing
 import FiliconDomain
 import FiliconAppServices
+import FiliconPersistence
+import CSQLite
 
 @Suite("ConversationStore paged app integration")
 struct ConversationPagingIntegrationTests {
+    @Test(arguments: ["target-message", "unrelated-message", "target-metadata", "unrelated-metadata"])
+    func exactMetadataLookupDoesNotDecodeMessageHistoryOrUnrelatedRows(corruption: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "FiliconMetadataLookup-\(UUID())", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = Date(timeIntervalSince1970: 1_000)
+        var original = Conversation(title: "Exact hidden metadata", messages: (0..<125).map {
+            ChatMessage(role: .user, text: "Retained exact input \($0)", createdAt: date)
+        }, updatedAt: date, hiddenAt: date.addingTimeInterval(1))
+        original.agentBinding = .init(accountID: "exact-metadata-owner", agentID: UUID())
+        DirectMessageAddressing.assignMissing(in: &original)
+        let peer = Conversation(title: "Unrelated metadata", messages: [.init(role: .user, text: "Keep unrelated input", createdAt: date)], updatedAt: date)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([original, peer])
+        var expected = original
+        expected.messages = []
+        #expect(try await store.conversationMetadata(id: original.id) == expected)
+        var database: OpaquePointer?
+        try #require(sqlite3_open_v2(root.appending(path: "conversations.sqlite3").path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        let metadata = corruption.hasSuffix("metadata"), target = corruption.hasPrefix("target")
+        let table = metadata ? "conversations" : "messages"
+        let field = metadata ? "message_addresses_json" : "attachments_json"
+        let id = metadata ? (target ? original.id : peer.id) : try #require((target ? original.messages : peer.messages).first?.id)
+        let invalid = "invalid retained metadata fixture"
+        try #require(sqlite3_exec(database, "UPDATE \(table) SET \(field)='\(invalid)' WHERE id='\(id.uuidString)'", nil, nil, nil) == SQLITE_OK)
+        let error = PersistenceError.invalidData(table: table, row: id.uuidString, field: field)
+        if corruption == "target-metadata" {
+            await #expect(throws: error) { _ = try await store.conversationMetadata(id: original.id) }
+        } else { #expect(try await store.conversationMetadata(id: original.id) == expected) }
+        #expect(try await store.conversationMetadata(id: UUID()) == nil)
+        await #expect(throws: error) { _ = try await store.conversation(id: original.id) }
+        var statement: OpaquePointer?
+        try #require(sqlite3_prepare_v2(database, "SELECT \(field) FROM \(table) WHERE id='\(id.uuidString)'", -1, &statement, nil) == SQLITE_OK)
+        defer { sqlite3_finalize(statement) }
+        try #require(sqlite3_step(statement) == SQLITE_ROW)
+        let raw = try #require(sqlite3_column_text(statement, 0))
+        #expect(String(cString: raw) == invalid, "Metadata lookup must not repair or replace the retained corrupt bytes")
+    }
+
     @Test func metadataBootstrapAndMessageWindowsStayBounded() async throws {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "FiliconPaging-\(UUID().uuidString)", directoryHint: .isDirectory)
