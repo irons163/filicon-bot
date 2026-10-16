@@ -1,5 +1,22 @@
 # 完成驗收入口（2026-09-27）
 
+## Workflow 等待期間的撤銷（2026-10-16）
+
+接續 `813fa65`，新增三 methods／八 cases 補驗手動／排程工作等待取消清理時，
+配方／啟用狀態或引用改動再還原，原工作仍取消；無關配方改動不撤銷原工作。
+原產品 baseline 與 controls 均通過，確認既有 WorkflowService 會取消受影響
+執行；沒有宣稱找到新產品缺陷。暫時略過核心取消呼叫的負對照，使六個應撤銷
+cases 出現 24 issues，兩個無關 cases 仍通過；之後產品逐位元還原。最後
+focused 21 methods、相關 344 methods／25 suites 全通過，保存 638 PNG 與
+hashes。最後完整串行 **2428 Swift Testing methods／271 suites，另 135 XCTest**
+terminal exit 0、零失敗，兩個外部 live methods 未啟用，保存 2361 PNG；
+三階段的 765 份來源完全相同。產品來源未改，沿用 `813fa65` 的原生 Debug、
+雙架構 Release 與獨立 package；原 bundle hashes、簽章與 metadata 複核
+全通過，三份七語各 1822 keys／零缺漏，沒有宣稱重新建置。10 份固定
+manifests 共 4221 筆 SHA-256 entries 核對，含 19 files 的沿用 provenance，見
+[Workflow 等待撤銷驗收](Workflow-admission-validation.md)。永久變更只有測試
+與文件；整體 partial／48 分類不變。
+
 ## 背景工作等待取消清理（2026-10-16）
 
 接續 `b90c95e`，隔離案例重現同聊天舊取消清理尚未完成，新的 workflow 已

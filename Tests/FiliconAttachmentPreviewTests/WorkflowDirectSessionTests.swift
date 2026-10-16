@@ -263,6 +263,21 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         try await exerciseRestartAfterCancellation(entry: "manual", action: action)
     }
 
+    @Test(arguments: ["manual", "schedule"], ["definition-aba", "enabled-aba"])
+    func waitingWorkflowCannotResumeAfterItsDefinitionWasChangedAndRestored(entry: String, change: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: entry, action: change)
+    }
+
+    @Test(arguments: ["manual", "schedule"])
+    func waitingWorkflowCannotResumeAfterItsReferenceWasChangedAndRestored(entry: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: entry, action: "reference-aba")
+    }
+
+    @Test(arguments: ["manual", "schedule"])
+    func waitingWorkflowSurvivesUnrelatedDefinitionChanges(entry: String) async throws {
+        try await exerciseRestartAfterCancellation(entry: entry, action: "unrelated-definition")
+    }
+
     private func routineHistory(in root: URL, id: UUID) throws -> [AutomationRun] {
         struct History: Decodable { let runs: [AutomationRun] }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
@@ -286,7 +301,7 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
             generation: generation, sessionKey: key, helper: WorkflowCancellationHelper(host: host, gate: cleanupGate,
                 queuedRunID: queuedRunID, queuedGate: queuedGate))
         let (_, model, workflow, id, oldProbe) = try await fixture(trigger: entry == "schedule" ? .schedule("@hourly") : .manual,
-            gate: oldGate, addressedHistory: true, root: root, runtime: runtime)
+            reference: action == "reference-aba", gate: oldGate, addressedHistory: true, root: root, runtime: runtime)
         var initial = try #require(model.agents.first { $0.id == workflow.agentID })
         initial.notifyOnAgentUpdates = false
         #expect(await model.updateAgent(initial))
@@ -295,6 +310,11 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         let original = try #require(try await store.conversation(id: id))
         let peers = try await store.load().filter { $0.id != id }
         let owner = try #require(workflow.agentID)
+        if action == "unrelated-definition" {
+            let independent = AgentWorkflow(id: "independent", agentID: owner, name: "Independent workflow",
+                steps: [.prompt("Independent original task")])
+            #expect(await model.saveWorkflow(independent))
+        }
         let routine: Automation?
         if entry.hasPrefix("routine-") {
             await model.createAutomation(agentID: owner, name: "Restart after old cleanup", prompt: "RESTART_ROUTINE_SETTINGS",
@@ -347,6 +367,29 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
             model.cancel()
         } else if action == "cancel-workflow" { await model.cancelWorkflow(id: workflow.id) }
         else if action == "account" { await model.cancelAutoReviewApprovals(nextAccountID: "isolated-cancellation-account") }
+        else if ["definition-aba", "enabled-aba", "reference-aba", "unrelated-definition"].contains(action) {
+            if action == "definition-aba" {
+                var changed = workflow; changed.steps = [.prompt("Changed while old cleanup is held")]
+                #expect(await model.saveWorkflow(changed, replacingID: workflow.id))
+                #expect(await model.saveWorkflow(workflow, replacingID: workflow.id))
+            } else if action == "enabled-aba" {
+                await model.setWorkflowEnabled(id: workflow.id, enabled: false)
+                await model.setWorkflowEnabled(id: workflow.id, enabled: true)
+            } else {
+                let changedID = action == "reference-aba" ? "referenced" : "independent"
+                let original = try #require(model.workflows.first { $0.id == changedID })
+                var changed = original; changed.steps = [.prompt("Changed while another workflow is waiting")]
+                #expect(await model.saveWorkflow(changed, replacingID: changedID))
+                if action == "reference-aba" { #expect(await model.saveWorkflow(original, replacingID: changedID)) }
+            }
+            let restored = try #require(model.workflows.first { $0.id == workflow.id })
+            let binding = try #require(model.workflowDirectBindings.first { $0.workflowID == workflow.id })
+            let canonical = try #require(try await store.conversation(id: id))
+            let profiles = try AgentService(storeURL: root.appending(path: "agents.json"))
+            let profile = try #require(await profiles.profile(id: owner))
+            let references = try AgentWorkflowReferenceResolver.resolve(in: restored, library: model.workflows)
+            #expect(binding.matches(workflow: restored, references: references, accountID: "local", conversation: canonical, profile: profile))
+        }
         await cleanupGate.release()
         if action == "queued-cleanup" {
             try await eventually { await queuedGate.started }
@@ -361,7 +404,7 @@ private struct WorkflowSettingsProvider: InteractiveToolProvider {
         }
         await work.value
         let runs = try #require(await model.workflowService?.runs(workflowID: workflow.id))
-        let revoked = action == "cancel-workflow" || action == "account"
+        let revoked = ["cancel-workflow", "account", "definition-aba", "enabled-aba", "reference-aba"].contains(action)
         if let routine {
             let history = try routineHistory(in: root, id: routine.id)
             let fresh = try #require(history.first)
