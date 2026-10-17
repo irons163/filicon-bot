@@ -358,6 +358,30 @@ public actor ConversationRepository {
         return result
     }
 
+    /// Retire only the host-created placeholder whose inference never started.
+    /// A missing/rebound owner or a terminal/streaming row is not rewritten.
+    /// SQL updates just the status; no caller snapshot or new message is saved.
+    public func cancelUnstartedInput(conversationID: UUID, assistantID: UUID,
+                                     expectedBinding: DirectConversationAgentBinding?,
+                                     commit: ConversationCommitGuard = { try $0() }) throws -> ChatMessage? {
+        var result: ChatMessage?
+        try commit {
+            try database.transaction("cancel unstarted input") {
+                guard let current = try conversation(id: conversationID), current.agentBinding == expectedBinding,
+                      var message = current.messages.first(where: { $0.id == assistantID && $0.role == .assistant
+                          && $0.deliveryStatus == .queued }) else { return }
+                let statement = try database.prepare("UPDATE messages SET delivery_status = 'cancelled', delivery_error = NULL WHERE conversation_id = ? AND id = ? AND role = 'assistant' AND delivery_status = 'queued'", operation: "cancel unstarted input")
+                try statement.bind(conversationID.uuidString, at: 1)
+                try statement.bind(assistantID.uuidString, at: 2)
+                _ = try statement.step()
+                guard database.changes == 1 else { return }
+                message.deliveryStatus = .cancelled; message.deliveryError = nil
+                result = message
+            }
+        }
+        return result
+    }
+
     /// Native cancellation cleanup, not a publication grant. The host supplies
     /// its admitted run/approval IDs; this can only retire their unfinished rows
     /// in the original durable owner. It never writes a caller's chat snapshot,

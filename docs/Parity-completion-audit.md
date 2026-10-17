@@ -1,5 +1,36 @@
 # 完成驗收入口（2026-09-27）
 
+## 初始人工回合取消退休（2026-10-17）
+
+接續 `2ed6a4b`，重現一般人工輸入已提交、推論尚未開始時，Stop／取代／刪除
+可能留下永久 queued 回覆，並還原已提交草稿。正式 red 四 cases／四 issues，
+原測試不改的 initial green 通過。現在以精確 SQL transaction 核對原聊天、
+binding（含 nil）、assistant ID／role 與 queued 狀態，只更新 cancelled 與
+清除 error；主機原 account lease 防護實際 write，不保存舊 UI snapshot。
+一般輸入只在 canonical 確認完全未提交時回復草稿，已提交附件維持 reachability；
+啟動推論前也重驗原 IDs。優先入站人工回合保留既有協定。
+
+擴充為 32 App cases 與 18 底層 cases，涵蓋綁定／未綁定、文字／附件、正常
+保存／晚期錯誤、Stop／立即取代／account／原生刪除，及 terminal／換 owner／
+刪除／SQL trigger 失敗等 controls。一般成功保存＋delete 另重現八 issues，
+補上正常推論前的原 IDs 檢查。Related v1 只有一 case 在 canonical 已更新但
+獨立 delete Task 的配額尚未結算時看見 reservation 1；原期限／斷言不變，
+fixture 改讀新 ledger 等完成，產品未再改。編譯與試跑歷程完整保留。
+
+最後 focused 43 methods／七 suites、相關 420 methods／35 suites 全過，
+保存 694 PNG。最後同來源完整串行 **2441 Swift Testing methods／271
+suites，另 135 XCTest** terminal exit 0、零 issues，兩個外部 live methods
+未啟用，保存 2361 PNG。最後各階段 765 份來源相同。Stop 後八個組合以原生
+resend 重試，沿用原 IDs、恰好一次推論且無第二份輸入。
+
+原生 Debug／雙架構 Release build／verify 與全新獨立 ad-hoc Release package
+全過，三份 bundle 七語各 1822 keys／values 完全對應來源。九份固定
+manifests 共 4970 筆來源／render／bundle／歷程 SHA-256 entries 核對，見
+[初始人工回合取消退休驗收](Input-retirement-validation.md)。本批不宣稱跨
+account generation、owner 變更或 storage 不可讀時的 queued 退休皆已完成，
+也不擴大為所有 projector 或跨 process 交易。真人 UI／VoiceOver、macOS 14
+實機及外部驗證等仍待，整體 partial／48 分類不變。
+
 ## 人工輸入晚期保存錯誤（2026-10-17）
 
 接續 `59f1133`，重現一般人工輸入已保存、quota commit 才拋錯時，推論未

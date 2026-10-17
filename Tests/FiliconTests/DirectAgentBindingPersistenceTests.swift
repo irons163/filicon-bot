@@ -10,6 +10,52 @@ import Testing
 struct DirectAgentBindingPersistenceTests {
     private let agentID = UUID(uuidString: "10000000-0000-0000-0000-000000000042")!
 
+    @Test(arguments: [false, true], ["queued", "streaming", "completed", "human", "missing", "deleted", "rebound", "rejected", "sql-failure"])
+    func unstartedInputRetirementPreservesCanonicalContent(bound: Bool, change: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "unstarted-input-cancel-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "conversations.sqlite3")
+        let repository = try ConversationRepository(databaseURL: file)
+        let owner = bound ? DirectConversationAgentBinding(accountID: "local", agentID: agentID) : nil
+        let queued = ChatMessage(role: change == "human" ? .user : .assistant, text: "Preserve canonical body",
+            createdAt: Date(timeIntervalSince1970: 1_000), deliveryStatus: change == "streaming" ? .streaming : change == "completed" ? .succeeded : .queued,
+            deliveryError: "Previous diagnostic", transcriptCards: [.init(lifecycle: .approved, payload: .notice(.init(title: "Native decision", message: "Keep it")))])
+        var chat = Conversation(title: "Latest canonical title", messages: [queued, .init(role: .user, text: "Unrelated canonical input")])
+        chat.agentBinding = change == "rebound" ? .init(accountID: "other", agentID: agentID) : owner
+        let peer = Conversation(title: "Independent peer", messages: [.init(role: .assistant, text: "Keep peer")])
+        try await repository.save([chat, peer])
+        if change == "deleted" { try await repository.delete(id: chat.id) }
+        let before = try await repository.load(), readBefore = try await repository.unreadState(conversationID: chat.id)
+        var handle: OpaquePointer?
+        if change == "sql-failure" {
+            try #require(sqlite3_open(file.path, &handle) == SQLITE_OK)
+            try #require(sqlite3_exec(handle, "CREATE TRIGGER reject_unstarted_cancel BEFORE UPDATE OF delivery_status ON messages BEGIN SELECT RAISE(ABORT,'isolated terminal failure'); END", nil, nil, nil) == SQLITE_OK)
+        }
+        defer { if let handle { sqlite3_close(handle) } }
+        let target = change == "missing" ? UUID() : queued.id
+        if change == "sql-failure" || change == "rejected" {
+            await #expect(throws: (any Error).self) {
+                _ = try await repository.cancelUnstartedInput(conversationID: chat.id, assistantID: target,
+                    expectedBinding: owner, commit: { write in
+                        if change == "rejected" { throw CancellationError() }
+                        try write()
+                    })
+            }
+        } else {
+            let result = try await repository.cancelUnstartedInput(conversationID: chat.id, assistantID: target, expectedBinding: owner)
+            #expect((result != nil) == (change == "queued"))
+        }
+        var expected = before
+        if change == "queued", let index = expected.firstIndex(where: { $0.id == chat.id }) {
+            expected[index].messages[0].deliveryStatus = .cancelled
+            expected[index].messages[0].deliveryError = nil
+            #expect(try await repository.cancelUnstartedInput(conversationID: chat.id, assistantID: target, expectedBinding: owner) == nil)
+        }
+        let after = try await repository.load(), readAfter = try await repository.unreadState(conversationID: chat.id)
+        expectNoDifference(after, expected)
+        expectNoDifference(readAfter, readBefore)
+    }
+
     @Test(arguments: ["valid", "published", "wrong-owner", "wrong-run", "human", "completed", "rebound", "deleted", "sql-failure"])
     func nativeCancellationOnlyRetiresItsExactUnfinishedRows(change: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "direct-binding-cancel-\(UUID())")

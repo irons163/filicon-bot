@@ -37,6 +37,8 @@ private final class InitialInputLateCommitHold: @unchecked Sendable {
     private var armed = false
     private var entered = false
     private var released = false
+    private let fails: Bool
+    init(fails: Bool = true) { self.fails = fails }
     func arm() { lock.withLock { armed = true } }
     var hasEntered: Bool { lock.withLock { entered } }
     func release() {
@@ -47,7 +49,7 @@ private final class InitialInputLateCommitHold: @unchecked Sendable {
         guard armed, point == .afterCommitPersist else { lock.unlock(); return }
         armed = false; entered = true; lock.unlock()
         #expect(signal.wait(timeout: .now() + 10) == .success)
-        throw CocoaError(.fileWriteUnknown)
+        if fails { throw CocoaError(.fileWriteUnknown) }
     }
 }
 
@@ -293,11 +295,13 @@ struct DirectPublicationFailureTests {
         expectNoDifference(probe.count, 1)
     }
 
-    @Test(arguments: ["cancel", "supersede", "account", "delete"])
-    @MainActor func lateInitialSaveReceiptCannotReviveRevokedInput(mode: String) async throws {
+    @Test(arguments: ["cancel", "supersede", "account", "delete"],
+        [false, true].flatMap { bound in [false, true].flatMap { attachment in [false, true].map { (bound, attachment, $0) } } })
+    @MainActor func lateInitialSaveReceiptCannotReviveRevokedInput(mode: String, scenario: (Bool, Bool, Bool)) async throws {
+        let (bound, attachment, lateError) = scenario
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-revoked-late-input-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
-        let hold = InitialInputLateCommitHold(), probe = InitialInputProbe()
+        let hold = InitialInputLateCommitHold(fails: lateError), probe = InitialInputProbe()
         defer { hold.release() }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
             quotaFaultInjector: { try hold.inject($0) })
@@ -307,6 +311,11 @@ struct DirectPublicationFailureTests {
         let id = try #require(model.selection)
         let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
         model.conversations[ci].providerID = "initial-input"; model.conversations[ci].modelID = "test"
+        if bound {
+            let agent = try #require(await model.createAgent(name: "Input owner", summary: "", instructions: "Retain input owner",
+                providerID: "initial-input", modelID: "test"))
+            model.conversations[ci].agentBinding = .init(accountID: "local", agentID: agent.id)
+        }
         let cardID = UUID()
         var prior = ChatMessage(role: .assistant, text: "Existing receipt notice")
         prior.transcriptCards = [.init(id: cardID, lifecycle: .waiting,
@@ -314,6 +323,16 @@ struct DirectPublicationFailureTests {
             actions: [.init(id: "dismiss", label: "Dismiss", intent: .dismiss(cardID: cardID))])]
         model.conversations[ci].messages = [prior]
         await model.refreshModels()
+        if attachment {
+            let url = root.appending(path: "cancelled-input.txt")
+            try Data("Keep cancelled input bytes".utf8).write(to: url)
+            model.importAttachments([url])
+            let importDeadline = ContinuousClock.now + .seconds(10)
+            while model.isImportingAttachments, ContinuousClock.now < importDeadline { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(!model.isImportingAttachments)
+            #expect(model.pendingAttachments.count == 1)
+        }
+        let originalAttachments = model.pendingAttachments
         let generation = model.directReferenceGeneration
         model.draft = "Revoked committed input"; hold.arm(); model.send()
         let deadline = ContinuousClock.now + .seconds(10)
@@ -349,7 +368,43 @@ struct DirectPublicationFailureTests {
         } else { #expect(originalIDs.isSubset(of: Set(durable.messages.map(\.id)))) }
         expectNoDifference(durable.messages.filter { $0.role == .user }.map(\.text),
             mode == "delete" ? [] : mode == "supersede" ? ["Revoked committed input", "Fresh replacement input"] : ["Revoked committed input"])
+        if mode != "account" {
+            let originalAnswerID = try #require(committed.messages.last?.id)
+            let originalAnswer = try #require(durable.messages.first { $0.id == originalAnswerID })
+            expectNoDifference(originalAnswer.deliveryStatus, .cancelled)
+            if mode == "cancel" { expectNoDifference(model.draft, "") }
+        }
         if mode == "supersede" { expectNoDifference(model.draft, "") }
+        if mode != "account" {
+            #expect(model.pendingAttachments.isEmpty)
+            if attachment, mode != "delete" {
+                let user = try #require(durable.messages.first { $0.text == "Revoked committed input" })
+                expectNoDifference(user.attachments, originalAttachments)
+                let metadata = try #require(user.attachments.first)
+                let lifecycle = try AttachmentLifecycle.live(applicationSupportDirectory: root)
+                let bytes = try await lifecycle.data(for: metadata, owner: .init(conversationID: id, messageID: user.id))
+                expectNoDifference(bytes, Data("Keep cancelled input bytes".utf8))
+            }
+            // A native card can be durable before the separate delete Task's
+            // quota finalization finishes. Observe a fresh ledger each poll.
+            var usage = await (try StorageQuotaLedger.live(dataRoot: root)).usage()
+            while usage.reservationCount != 0, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+                usage = await (try StorageQuotaLedger.live(dataRoot: root)).usage()
+            }
+            expectNoDifference(usage.reservationCount, 0)
+            expectNoDifference(usage.projectedBytes, usage.committedBytes)
+            if mode == "cancel" {
+                let answerID = try #require(committed.messages.last?.id)
+                model.resend(messageID: answerID)
+                while model.running.contains(id), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+                #expect(!model.running.contains(id))
+                expectNoDifference(probe.inputs, ["Revoked committed input"])
+                let retried = try #require(try await store.conversation(id: id))
+                expectNoDifference(retried.messages.map(\.id), durable.messages.map(\.id))
+                expectNoDifference(retried.messages.first { $0.id == answerID }?.deliveryStatus, .succeeded)
+            }
+        }
     }
 
     @Test(arguments: [StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename, .afterReservationPersist, .afterCommitPersist], [true, false])

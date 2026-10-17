@@ -237,6 +237,18 @@ public actor ConversationStore {
     }
 
     @discardableResult
+    public func cancelUnstartedInput(conversationID: UUID, assistantID: UUID,
+                                     expectedBinding: DirectConversationAgentBinding?,
+                                     commit: ConversationCommitGuard = { try $0() }) async throws -> ChatMessage? {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        let result = try await repository.cancelUnstartedInput(conversationID: conversationID,
+            assistantID: assistantID, expectedBinding: expectedBinding, commit: commit)
+        if let current = try await repository.conversation(id: conversationID) { try await transcriptService.reconcile(current) }
+        return result
+    }
+
+    @discardableResult
     public func retireActivityAcknowledgment(conversationID: UUID, runID: UUID,
                                              expectedBinding: DirectConversationAgentBinding,
                                              reviewIDs: Set<String>, approvedReviewCards: [TranscriptCard] = []) async throws -> Conversation? {

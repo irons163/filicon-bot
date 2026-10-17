@@ -2790,13 +2790,15 @@ final class AppModel: ObservableObject {
         }
         let cancellation = conversationCancellationTasks[id]?.task
         let admissionID = UUID(), admissionGeneration = autoReviewAccountGeneration
+        let inputAccountLease = try? workflowExecutionScope.capture()
         pendingDirectInputs[id] = (admissionID, false)
         running.insert(id)
         return Task {
             var retiredQuestions: [UUID: [TranscriptCard]] = [:]
             var persistencePermit: UUID?
             var stagedInputIDs: Set<UUID> = []
-            var inputIsDurable = false
+            var stagedAssistantID: UUID?
+            var canRestoreOrdinaryDraft = true
             var stagedTitle: (before: String, after: String)?
             defer {
                 if let persistencePermit { releaseConversationPersistence(id, permit: persistencePermit) }
@@ -2846,6 +2848,7 @@ final class AppModel: ObservableObject {
                 let assistantMessage = ChatMessage(role: .assistant, text: "", deliveryStatus: .queued)
                 conversations[hydratedIndex].messages.append(assistantMessage)
                 stagedInputIDs = [userMessage.id, assistantMessage.id]
+                stagedAssistantID = assistantMessage.id
                 humanTurn?.userMessageID = userMessage.id
                 humanTurn?.runID = assistantMessage.id
                 loadedMessageIDs[id, default: []].formUnion([userMessage.id, assistantMessage.id])
@@ -2864,14 +2867,17 @@ final class AppModel: ObservableObject {
                     // Priority inbound acknowledgments have their own strict
                     // failure/retirement protocol; a SQL receipt cannot redrive it.
                     guard humanTurn == nil, receipt.didStore else { throw error }
-                    try checkInputAdmission()
-                    guard let current = conversations.first(where: { $0.id == id }),
+                    // Finish local attachment reachability for an already saved
+                    // input even after Stop; the final admission check still
+                    // prevents inference. Account/owner changes cannot use it.
+                    guard admissionGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                          let current = conversations.first(where: { $0.id == id }),
+                          current.agentBinding == input.conversation.agentBinding,
                           stagedInputIDs.isSubset(of: Set(current.messages.map(\.id))) else {
                         throw CancellationError()
                     }
                     errorMessage = Self.quotaMessage(error)
                 }
-                inputIsDurable = true
                 humanTurn?.inputIsDurable = true
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                 if let attachmentLifecycle {
@@ -2915,7 +2921,8 @@ final class AppModel: ObservableObject {
                 }
                 try checkInputAdmission()
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
-                guard let current = conversations.first(where: { $0.id == id }) else { throw CancellationError() }
+                guard let current = conversations.first(where: { $0.id == id }),
+                      stagedInputIDs.isSubset(of: Set(current.messages.map(\.id))) else { throw CancellationError() }
                 let requestMessages = current.messages.filter { $0.id != assistantMessage.id }
                 let inputScope = humanTurn?.scope
                 // Inference and its native cards acquire their own save permits.
@@ -2941,23 +2948,47 @@ final class AppModel: ObservableObject {
                         persistencePermit: persistencePermit)
                 } else if admissionGeneration == autoReviewAccountGeneration,
                           conversations.contains(where: { $0.id == id }) {
-                    if !inputIsDurable, !stagedInputIDs.isEmpty {
+                    if !stagedInputIDs.isEmpty {
                         // A quota error can occur after SQL committed. Remove
                         // only IDs proven absent, while other snapshots still wait.
+                        canRestoreOrdinaryDraft = false
                         do {
                             let canonical = try await store.conversation(id: id)
+                            guard admissionGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition else {
+                                throw CancellationError()
+                            }
                             let durableIDs = Set(canonical?.messages.map(\.id) ?? [])
                             if durableIDs.isDisjoint(with: stagedInputIDs),
                                let current = conversations.firstIndex(where: { $0.id == id }) {
+                                canRestoreOrdinaryDraft = true
                                 conversations[current].messages.removeAll { stagedInputIDs.contains($0.id) }
                                 loadedMessageIDs[id]?.subtract(stagedInputIDs)
                                 if let stagedTitle, conversations[current].title == stagedTitle.after {
                                     conversations[current].title = stagedTitle.before
                                 }
+                            } else if let stagedAssistantID, let inputAccountLease,
+                                      canonical?.agentBinding == input.conversation.agentBinding,
+                                      conversations.first(where: { $0.id == id })?.agentBinding == input.conversation.agentBinding {
+                                let retired = try await store.cancelUnstartedInput(conversationID: id,
+                                    assistantID: stagedAssistantID, expectedBinding: input.conversation.agentBinding,
+                                    commit: { try inputAccountLease.commit($0) })
+                                if retired != nil, admissionGeneration == autoReviewAccountGeneration,
+                                   let current = conversations.firstIndex(where: { $0.id == id && $0.agentBinding == input.conversation.agentBinding }),
+                                   let row = conversations[current].messages.firstIndex(where: { $0.id == stagedAssistantID && $0.deliveryStatus == .queued }) {
+                                    conversations[current].messages[row].deliveryStatus = .cancelled
+                                    conversations[current].messages[row].deliveryError = nil
+                                }
                             }
-                        } catch { /* Unreadable storage cannot prove these rows were not committed. */ }
+                        } catch {
+                            // Unreadable storage cannot prove these rows were
+                            // not committed. Keep the draft consumed and report
+                            // a failed terminal write in the original account.
+                            if !(error is CancellationError), admissionGeneration == autoReviewAccountGeneration {
+                                errorMessage = error.localizedDescription
+                            }
+                        }
                     }
-                    if let ci = conversations.firstIndex(where: { $0.id == id }) {
+                    if canRestoreOrdinaryDraft, let ci = conversations.firstIndex(where: { $0.id == id }) {
                         for mi in conversations[ci].messages.indices {
                             if let cards = retiredQuestions[conversations[ci].messages[mi].id] {
                                 conversations[ci].messages[mi].transcriptCards = cards
@@ -2970,7 +3001,7 @@ final class AppModel: ObservableObject {
                 // cancelled waiter must not clear a later non-input execution.
                 if ownsInput, pendingDirectInputs[id]?.cancelled == false,
                    humanTurn == nil || (channelInboundHumanTurns[id] === humanTurn && turnTasks[id] == nil) { running.remove(id) }
-                if humanTurn == nil, ownsInput, admissionGeneration == autoReviewAccountGeneration,
+                if humanTurn == nil, canRestoreOrdinaryDraft, ownsInput, admissionGeneration == autoReviewAccountGeneration,
                    selection == id, draft.isEmpty, pendingAttachments.isEmpty {
                     draft = originalDraft
                     pendingAttachments = attachments
