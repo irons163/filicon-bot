@@ -1,5 +1,36 @@
 # 完成驗收入口（2026-09-27）
 
+## 初始人工輸入帳號切換（2026-10-18）
+
+接續 `ff6b450`，重現 account generation 改變後，已提交但尚未開始推論的
+人工回覆留在 queued。正式 red 原 32 cases 中八個 account cases 出現八
+issues；原測試不改的 initial green 通過。現在帳號切換同步取消 pending
+輸入並釋放其 running reservation，初始普通輸入的 SQL commit 持有原帳號
+lease，與既有 context lease 合併後一次鎖定。舊等待者不能撤銷新 admission，
+切換後只依原聊天／binding／assistant ID 作原生精確退休，不回存舊內容或
+還原新帳號的 composer。
+
+原 32 cases 的 account 分支現在也檢查 durable cancelled；新增 12 cases
+涵蓋綁定／未綁定、提交前／提交後，以及同 owner／換 binding／刪除重建。
+新回合恰好一次推論、舊回合不進推論，原內容／新 owner 保留、reservations
+為零。Targeted v1 八個 addressing／Date 精度 fixture issues 與修正紀錄
+保留，產品未再改。最後 targeted 44 cases、focused 44 methods／七 suites、
+相關 421 methods／35 suites 全過，保存 694 PNG。
+
+完整 v1 只有既有刪除／root reload 一 case 的三個 issues；原方法未改的四
+cases 定向重跑通過，未宣稱根因已定位。同來源完整 v2 串行 **2442 Swift
+Testing methods／271 suites，另 135 XCTest** terminal exit 0、零 issues，
+兩個外部 live methods 未啟用，保存 2361 PNG。首次失敗與兩輪完整證據均保留，
+最後各階段 765 份來源相同。
+
+原生 Debug／雙架構 Release build／verify 與全新獨立 ad-hoc Release package
+全過，三份 bundle 七語各 1822 keys／values 完全對應來源。九份固定 manifests
+共 6629 筆來源／render／bundle／歷程 SHA-256 entries 核對，見
+[初始人工輸入帳號切換驗收](Input-account-transition-validation.md)。本批不
+宣稱 account staged attachment ownership／回收、binding ABA 或跨 process
+交易已統一。真人 UI／VoiceOver、macOS 14 實機及外部驗證等仍待，整體
+partial／48 分類不變。
+
 ## 初始人工回合取消退休（2026-10-17）
 
 接續 `2ed6a4b`，重現一般人工輸入已提交、推論尚未開始時，Stop／取代／刪除

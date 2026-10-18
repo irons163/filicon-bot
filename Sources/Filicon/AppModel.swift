@@ -2791,6 +2791,7 @@ final class AppModel: ObservableObject {
         let cancellation = conversationCancellationTasks[id]?.task
         let admissionID = UUID(), admissionGeneration = autoReviewAccountGeneration
         let inputAccountLease = try? workflowExecutionScope.capture()
+        let ordinaryInput = humanTurn == nil
         pendingDirectInputs[id] = (admissionID, false)
         running.insert(id)
         return Task {
@@ -2859,7 +2860,9 @@ final class AppModel: ObservableObject {
                 // The transcript must be durable before its CAS reachability records are added.
                 let receipt = DirectInputCommitReceipt()
                 do {
+                    if ordinaryInput, inputAccountLease == nil { throw CancellationError() }
                     try await persistOrThrow(conversationID: id, persistencePermit: permit,
+                        accountLease: ordinaryInput ? inputAccountLease : nil,
                         commit: { try receipt.commit($0) })
                 } catch {
                     // Quota finalization may fail after our guarded SQL save.
@@ -2995,6 +2998,28 @@ final class AppModel: ObservableObject {
                             }
                         }
                     }
+                } else if !stagedInputIDs.isEmpty {
+                    // Account teardown may retire these exact native IDs after
+                    // its execution lease closes. This never saves old content,
+                    // restores a composer, or acquires a new execution grant.
+                    do {
+                        let canonical = try await store.conversation(id: id)
+                        let savedIDs = Set(canonical?.messages.map(\.id) ?? [])
+                        if savedIDs.isDisjoint(with: stagedInputIDs),
+                           let current = conversations.firstIndex(where: { $0.id == id && $0.agentBinding == input.conversation.agentBinding }) {
+                            conversations[current].messages.removeAll { stagedInputIDs.contains($0.id) }
+                            loadedMessageIDs[id]?.subtract(stagedInputIDs)
+                        } else if let stagedAssistantID {
+                            let retired = try await store.cancelUnstartedInput(conversationID: id,
+                                assistantID: stagedAssistantID, expectedBinding: input.conversation.agentBinding)
+                            if retired != nil,
+                               let current = conversations.firstIndex(where: { $0.id == id && $0.agentBinding == input.conversation.agentBinding }),
+                               let row = conversations[current].messages.firstIndex(where: { $0.id == stagedAssistantID && $0.deliveryStatus == .queued }) {
+                                conversations[current].messages[row].deliveryStatus = .cancelled
+                                conversations[current].messages[row].deliveryError = nil
+                            }
+                        }
+                    } catch { /* Preserve unknown old storage without publishing into the new account. */ }
                 }
                 let ownsInput = pendingDirectInputs[id]?.id == admissionID
                 // Stop already released this input's running reservation. A
@@ -5343,6 +5368,7 @@ final class AppModel: ObservableObject {
     }
 
     private func persistOrThrow(conversationID: UUID?, persistencePermit: UUID? = nil,
+        accountLease: AgentWorkflowExecutionScope.Lease? = nil,
         commit: @escaping ConversationCommitGuard = { try $0() }) async throws {
         guard let conversationID else { return }
         let permit: UUID
@@ -5362,8 +5388,13 @@ final class AppModel: ObservableObject {
         let routine = backgroundDirectExecutions[conversation.id]
         let cardContinuation = directChannelCardScopes[conversation.id]
         let humanTurn = channelInboundHumanTurns[conversation.id]
-        let lease = routine.map { $0.finalizing && $0.boundWake == nil ? $0.accountLease : $0.lease }
+        let contextLease = routine.map { $0.finalizing && $0.boundWake == nil ? $0.accountLease : $0.lease }
             ?? cardContinuation?.lease ?? humanTurn?.lease
+        // Combine tickets before locking; nesting commit guards can re-enter
+        // the same account scope lock when a native continuation owns it too.
+        let lease: AgentWorkflowExecutionScope.Lease?
+        if let accountLease { lease = try contextLease?.inheriting(accountLease) ?? accountLease }
+        else { lease = contextLease }
         let bindingLease = routine?.boundWake?.bindingLease ?? cardContinuation?.bindingLease ?? humanTurn?.bindingLease
         let expectedBinding = routine == nil && cardContinuation == nil && humanTurn == nil ? nil : conversation.agentBinding
         // The repository owns the binding-lease lock around its storage-only
@@ -14560,6 +14591,10 @@ final class AppModel: ObservableObject {
         groupUnreadLoadEpochs.removeAll()
         cancelVisibleGroupRead()
         workflowExecutionScope.suspend()
+        for (id, input) in pendingDirectInputs {
+            pendingDirectInputs[id] = (input.id, true)
+            running.remove(id)
+        }
         cancelVisibleConversationRead()
         for mutation in automationSpendGuardLifetimes.values { mutation.lifetime.cancel() }
         for lifetime in automationSpendGuardContextLifetimes.values { lifetime.cancel() }

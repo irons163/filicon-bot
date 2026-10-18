@@ -38,7 +38,8 @@ private final class InitialInputLateCommitHold: @unchecked Sendable {
     private var entered = false
     private var released = false
     private let fails: Bool
-    init(fails: Bool = true) { self.fails = fails }
+    private let point: StorageQuotaFaultPoint
+    init(fails: Bool = true, point: StorageQuotaFaultPoint = .afterCommitPersist) { self.fails = fails; self.point = point }
     func arm() { lock.withLock { armed = true } }
     var hasEntered: Bool { lock.withLock { entered } }
     func release() {
@@ -46,7 +47,7 @@ private final class InitialInputLateCommitHold: @unchecked Sendable {
     }
     func inject(_ point: StorageQuotaFaultPoint) throws {
         lock.lock()
-        guard armed, point == .afterCommitPersist else { lock.unlock(); return }
+        guard armed, point == self.point else { lock.unlock(); return }
         armed = false; entered = true; lock.unlock()
         #expect(signal.wait(timeout: .now() + 10) == .success)
         if fails { throw CocoaError(.fileWriteUnknown) }
@@ -368,7 +369,7 @@ struct DirectPublicationFailureTests {
         } else { #expect(originalIDs.isSubset(of: Set(durable.messages.map(\.id)))) }
         expectNoDifference(durable.messages.filter { $0.role == .user }.map(\.text),
             mode == "delete" ? [] : mode == "supersede" ? ["Revoked committed input", "Fresh replacement input"] : ["Revoked committed input"])
-        if mode != "account" {
+        do {
             let originalAnswerID = try #require(committed.messages.last?.id)
             let originalAnswer = try #require(durable.messages.first { $0.id == originalAnswerID })
             expectNoDifference(originalAnswer.deliveryStatus, .cancelled)
@@ -405,6 +406,93 @@ struct DirectPublicationFailureTests {
                 expectNoDifference(retried.messages.first { $0.id == answerID }?.deliveryStatus, .succeeded)
             }
         }
+    }
+
+    @Test(arguments: ["same", "rebound", "recreated"],
+        [false, true].flatMap { bound in [StorageQuotaFaultPoint.afterReservationPersist, .afterCommitPersist].map { (bound, $0) } })
+    @MainActor func accountTransitionFencesInitialSaveAndPreservesNewWork(change: String, scenario: (Bool, StorageQuotaFaultPoint)) async throws {
+        let (bound, point) = scenario
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-input-account-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hold = InitialInputLateCommitHold(fails: false, point: point), probe = InitialInputProbe()
+        defer { hold.release() }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
+            quotaFaultInjector: { try hold.inject($0) })
+        await model.bootstrap()
+        let store = try ConversationRepository(databaseURL: root.appending(path: "conversations.sqlite3"))
+        await model.registry.register(InitialInputProvider(probe: probe))
+        let originalAgent = try #require(await model.createAgent(name: "Original input owner", summary: "", instructions: "Original owner",
+            providerID: "initial-input", modelID: "test"))
+        let newAgent = try #require(await model.createAgent(name: "New input owner", summary: "", instructions: "New owner",
+            providerID: "initial-input", modelID: "test"))
+        let id = try #require(model.selection)
+        let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[ci].providerID = "initial-input"; model.conversations[ci].modelID = "test"
+        model.conversations[ci].title = "Original account boundary"
+        model.conversations[ci].agentBinding = bound ? .init(accountID: "local", agentID: originalAgent.id) : nil
+        let cardID = UUID()
+        var prior = ChatMessage(role: .assistant, text: "Original canonical notice")
+        prior.transcriptCards = [.init(id: cardID, lifecycle: .waiting, payload: .notice(.init(title: "Notice", message: "Initialize original owner")),
+            actions: [.init(id: "dismiss", label: "Dismiss", intent: .dismiss(cardID: cardID))])]
+        model.conversations[ci].messages = [prior]
+        DirectMessageAddressing.assignMissing(in: &model.conversations[ci])
+        model.handleTranscriptCardIntent(.dismiss(cardID: cardID))
+        let deadline = ContinuousClock.now + .seconds(10)
+        var before = try await store.conversation(id: id)
+        while before?.messages.first?.transcriptCards.first?.lifecycle != .retired, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5)); before = try await store.conversation(id: id)
+        }
+        let initialized = try #require(before)
+        #expect(initialized.messages.first?.transcriptCards.first?.lifecycle == .retired)
+        await model.refreshModels()
+        model.draft = "Old account pending input"; hold.arm(); model.send()
+        while !hold.hasEntered, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(hold.hasEntered)
+        let oldIDs = Set(model.conversations[ci].messages.map(\.id)).subtracting(initialized.messages.map(\.id))
+        #expect(oldIDs.count == 2)
+        let oldAssistantID = try #require(model.conversations[ci].messages.last?.id)
+        let savedWhileHeld = try #require(try await store.conversation(id: id))
+        #expect(savedWhileHeld.messages.contains(where: { oldIDs.contains($0.id) }) == (point == .afterCommitPersist))
+        await model.cancelAutoReviewApprovals(nextAccountID: "other")
+        #expect(!model.isConversationWorking(id))
+        var current = savedWhileHeld
+        if change == "rebound" {
+            current.agentBinding = .init(accountID: "local", agentID: newAgent.id)
+            current.title = "New canonical owner title"
+            try await store.upsert(current)
+            current = try #require(try await store.conversation(id: id))
+            model.conversations[ci] = current
+        } else if change == "recreated" {
+            try await store.delete(id: id)
+            current = Conversation(id: id, title: "Recreated owner title", providerID: "initial-input", modelID: "test",
+                messages: [.init(role: .assistant, text: "New owner canonical content")])
+            current.agentBinding = .init(accountID: "local", agentID: newAgent.id)
+            DirectMessageAddressing.assignMissing(in: &current)
+            try await store.upsert(current)
+            current = try #require(try await store.conversation(id: id))
+            model.conversations[ci] = current
+        }
+        await model.refreshModels()
+        model.draft = "New account input"; model.send()
+        hold.release()
+        while model.running.contains(id), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!model.running.contains(id))
+        expectNoDifference(probe.inputs, ["New account input"])
+        expectNoDifference(model.draft, "")
+        let final = try #require(try await store.conversation(id: id))
+        expectNoDifference(final.agentBinding, current.agentBinding)
+        expectNoDifference(final.title, current.title)
+        var prefix = current.messages
+        if change == "same", point == .afterCommitPersist,
+           let row = prefix.firstIndex(where: { $0.id == oldAssistantID }) { prefix[row].deliveryStatus = .cancelled }
+        expectNoDifference(Array(final.messages.prefix(prefix.count)), prefix)
+        expectNoDifference(final.messages.dropFirst(prefix.count).map(\.text), ["New account input", "Saved answer"])
+        if change == "recreated" || point == .afterReservationPersist { #expect(oldIDs.isDisjoint(with: final.messages.map(\.id))) }
+        if change == "rebound", point == .afterCommitPersist {
+            expectNoDifference(final.messages.first { $0.id == oldAssistantID }?.deliveryStatus, .queued)
+        }
+        let ledger = try StorageQuotaLedger.live(dataRoot: root), usage = await ledger.usage()
+        expectNoDifference(usage.reservationCount, 0)
     }
 
     @Test(arguments: [StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename, .afterReservationPersist, .afterCommitPersist], [true, false])
