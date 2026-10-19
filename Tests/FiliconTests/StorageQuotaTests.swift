@@ -5,6 +5,23 @@ import FiliconAppServices
 
 private enum InjectedQuotaCrash: Error { case crash }
 
+private final class QuotaRenameHold: @unchecked Sendable {
+    private let lock = NSLock()
+    private let signal = DispatchSemaphore(value: 0)
+    private var armed = false
+    private var entered = false
+    private var released = false
+    func arm() { lock.withLock { armed = true } }
+    var hasEntered: Bool { lock.withLock { entered } }
+    func release() { lock.withLock { if !released { released = true; signal.signal() } } }
+    func inject(_ point: StorageQuotaFaultPoint) {
+        lock.lock()
+        guard armed, point == .afterTemporaryWriteBeforeRename else { lock.unlock(); return }
+        armed = false; entered = true; lock.unlock()
+        #expect(signal.wait(timeout: .now() + 10) == .success)
+    }
+}
+
 private final class OneShotQuotaRemovalFault: @unchecked Sendable {
     private let lock = NSLock()
     private var armed: StorageQuotaFaultPoint?
@@ -23,6 +40,80 @@ private final class OneShotQuotaRemovalFault: @unchecked Sendable {
 
 @Suite("App-wide storage quota")
 struct StorageQuotaTests {
+    @Test(arguments: [1, 8])
+    func openingLiveReadersCannotDeleteAnActiveCommitTemporary(readers: Int) async throws {
+        let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(timeIntervalSince1970: 1_000), hold = QuotaRenameHold()
+        defer { hold.release() }
+        let ledger = try StorageQuotaLedger(rootURL: root, clock: { now }, faultInjector: { hold.inject($0) })
+        let record = StorageQuotaRecord(scope: "conversation", key: "native-input", byteCount: 7, generation: 1)
+        let reservation = try await ledger.reserve(record)
+        hold.arm()
+        let commit = Task { try await ledger.commit(reservation.id) }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !hold.hasEntered, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(hold.hasEntered)
+        let temporary = try #require(try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent.hasPrefix(".storage-quota-") && $0.pathExtension == "tmp" })
+        for _ in 0..<readers {
+            let reader = try StorageQuotaLedger(rootURL: root, clock: { now })
+            let snapshot = await reader.usage()
+            #expect(snapshot.reservationCount == 1)
+            #expect(snapshot.committedBytes == 0)
+            #expect(snapshot.ledgerGeneration == 1)
+        }
+        #expect(FileManager.default.fileExists(atPath: temporary.path))
+        hold.release()
+        switch await commit.result {
+        case .success(let stored): #expect(stored == record)
+        case .failure(let error): Issue.record("A live reader interrupted quota commit: \(error)")
+        }
+        let reopened = try StorageQuotaLedger(rootURL: root, clock: { now })
+        let durable = await reopened.usage(), memory = await ledger.usage()
+        #expect(durable.reservationCount == 0)
+        #expect(durable.committedBytes == 7)
+        #expect(durable == memory)
+        #expect(try await reopened.commit(reservation.id) == record)
+    }
+
+    @Test func abandonedTemporariesAreCleanedOnlyAfterTheirFileLockIsReleased() async throws {
+        let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        _ = try StorageQuotaLedger(rootURL: root)
+        let temporary = root.appending(path: ".storage-quota-abandoned.tmp")
+        do {
+            let holder = open(root.appending(path: "storage-quota-v1.lock").path, O_RDWR | O_CLOEXEC)
+            #expect(holder >= 0)
+            defer { if holder >= 0 { close(holder) } }
+            #expect(flock(holder, LOCK_EX | LOCK_NB) == 0)
+            try Data("Interrupted write".utf8).write(to: temporary)
+            let reader = try StorageQuotaLedger(rootURL: root)
+            #expect(await reader.usage().reservationCount == 0)
+            #expect(FileManager.default.fileExists(atPath: temporary.path))
+        }
+        let reopened = try StorageQuotaLedger(rootURL: root)
+        #expect(!FileManager.default.fileExists(atPath: temporary.path))
+        let reservation = try await reopened.reserve(.init(scope: "after-lock", key: "record", byteCount: 1, generation: 1))
+        _ = try await reopened.commit(reservation.id)
+        #expect(await reopened.usage().reservationCount == 0)
+    }
+
+    @Test(arguments: ["symlink", "hardlink", "directory"])
+    func rejectsUnsafeTemporaryFileLocksWithoutChangingTheirTargets(kind: String) throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let root = sandbox.appending(path: "quota"), target = sandbox.appending(path: "outside.txt")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let bytes = Data("Outside lock target".utf8)
+        try bytes.write(to: target)
+        #expect(chmod(target.path, 0o644) == 0)
+        let lock = root.appending(path: "storage-quota-v1.lock")
+        if kind == "symlink" { try FileManager.default.createSymbolicLink(at: lock, withDestinationURL: target) }
+        else if kind == "hardlink" { try FileManager.default.linkItem(at: target, to: lock) }
+        else { try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: true) }
+        #expect(throws: StorageQuotaError.unsafeRoot) { _ = try StorageQuotaLedger(rootURL: root) }
+        #expect(try Data(contentsOf: target) == bytes)
+        #expect(mode(target) == 0o644)
+    }
+
     @Test func enforcesEightMiBRecordAndTwoHundredFiftySixMiBTotalDefaults() async throws {
         let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
         let ledger = try StorageQuotaLedger(rootURL: root)
@@ -209,6 +300,7 @@ struct StorageQuotaTests {
         _ = try await ledger.commit(reservation.id)
         #expect(mode(root) == 0o700)
         #expect(mode(root.appending(path: "storage-quota-v1.json")) == 0o600)
+        #expect(mode(root.appending(path: "storage-quota-v1.lock")) == 0o600)
 
         let link = sandbox.appending(path: "link")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: root)

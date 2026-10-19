@@ -37,6 +37,23 @@ private actor QueuedQuotaWriteProbe {
 
 private enum InjectedQuotaWriteFailure: Error, Equatable { case operation, persisted }
 
+private final class QuotaWriterRenameHold: @unchecked Sendable {
+    private let lock = NSLock()
+    private let signal = DispatchSemaphore(value: 0)
+    private var armed = false
+    private var entered = false
+    private var released = false
+    func arm() { lock.withLock { armed = true } }
+    var hasEntered: Bool { lock.withLock { entered } }
+    func release() { lock.withLock { if !released { released = true; signal.signal() } } }
+    func inject(_ point: StorageQuotaFaultPoint) {
+        lock.lock()
+        guard armed, point == .afterTemporaryWriteBeforeRename else { lock.unlock(); return }
+        armed = false; entered = true; lock.unlock()
+        #expect(signal.wait(timeout: .now() + 10) == .success)
+    }
+}
+
 private final class SingleQuotaWriteFault: @unchecked Sendable {
     private let lock = NSLock()
     private var armed: StorageQuotaFaultPoint?
@@ -136,6 +153,66 @@ struct AppQuotaWriterTests {
             try await Task.sleep(for: .milliseconds(5))
         }
         throw CancellationError()
+    }
+
+    @Test(arguments: [false, true])
+    func liveReadersPreserveQuotaFinalizationAfterCanonicalMessageDeletion(lateFailure: Bool) async throws {
+        let hold = QuotaWriterRenameHold(), fault = SingleQuotaWriteFault()
+        defer { hold.release() }
+        let f = try await boundFixture(quotaFaultInjector: { point in hold.inject(point); try fault.inject(point) })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let repository = try ConversationRepository(databaseURL: f.root.appending(path: "conversations.sqlite3"))
+        try await f.writer.perform(scope: "conversation", key: f.key, data: JSONEncoder().encode(f.original)) {
+            try await f.store.upsert(f.original, replacingLoadedMessageIDs: Set(f.original.messages.map(\.id)), historyComplete: true)
+        }
+        var deleted = f.original
+        let victim = try #require(deleted.messages.first(where: { $0.role == .user })?.id)
+        _ = deleted.deleteMessage(id: victim)
+        deleted.updatedAt = Date(timeIntervalSince1970: 1_200)
+        let run = try #require(deleted.messages.firstIndex(where: { $0.id == f.runID }))
+        deleted.messages[run].deliveryStatus = .cancelled
+        let expected = deleted, bytes = try JSONEncoder().encode(deleted), probe = QuotaWriteProbe()
+        let saving = Task {
+            try await f.writer.perform(scope: "conversation", key: f.key, data: bytes) {
+                await probe.record("native-delete")
+                try await f.store.upsert(expected, replacingLoadedMessageIDs: Set(f.original.messages.map(\.id)),
+                    historyComplete: true, expectedBinding: f.binding)
+                if lateFailure { fault.arm(.afterCommitPersist) }
+                hold.arm()
+                return victim
+            }
+        }
+        try await waitUntil { hold.hasEntered }
+        let canonicalWhileHeld = try #require(try await repository.conversation(id: f.original.id))
+        expectNoDifference(canonicalWhileHeld, expected)
+        for _ in 0..<8 {
+            let reader = try StorageQuotaLedger.live(dataRoot: f.root)
+            let snapshot = await reader.usage(), record = await reader.record(scope: "conversation", key: f.key)
+            expectNoDifference(snapshot.reservationCount, 1)
+            expectNoDifference(record?.generation, 1)
+        }
+        hold.release()
+        switch await saving.result {
+        case .success(let removed):
+            #expect(!lateFailure)
+            expectNoDifference(removed, victim)
+        case .failure(let error):
+            #expect(lateFailure)
+            expectNoDifference(error as? InjectedQuotaWriteFailure, .persisted)
+        }
+        let reopened = try StorageQuotaLedger.live(dataRoot: f.root)
+        let durable = await reopened.usage(), memory = await f.ledger.usage()
+        expectNoDifference(durable, memory)
+        expectNoDifference(durable.reservationCount, 0)
+        expectNoDifference(durable.committedBytes, Int64(bytes.count))
+        let record = await reopened.record(scope: "conversation", key: f.key)
+        expectNoDifference(record?.generation, 2)
+        let canonical = try #require(try await repository.conversation(id: f.original.id))
+        let peer = try #require(try await repository.conversation(id: f.peer.id))
+        expectNoDifference(canonical, expected)
+        expectNoDifference(peer, f.peer)
+        let operations = await probe.operations
+        expectNoDifference(operations, ["native-delete"])
     }
 
     @Test(arguments: [false, true])

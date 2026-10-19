@@ -1,5 +1,36 @@
 # 完成驗收入口（2026-09-27）
 
+## Quota 讀取器與活躍暫存檔（2026-10-20）
+
+接續 `f2db868`，追查先前 reservation 偶爾未歸零，穩定重現 fresh ledger
+reader 清理到另一個 commit 已 fsync、尚未 rename 的暫存檔。正式 red
+一 method／兩 cases 共十 issues：rename 失敗，durable reservation 仍在，
+記憶體卻已完成；原測試不改的 initial green 通過。現在 persist 與 loader
+清理共用安全的 0600 regular lock file／BSD flock；writer 持有至 rename
+結束，reader 在 writer 活躍時跳過清理、直接讀最後的 canonical snapshot，
+閒置時仍回收 crash 暫存檔。只協調暫存檔生命週期，不把多個 ledger 的
+記憶體 state 當成共同交易。
+
+最後 targeted 五 methods／九 cases 通過，涵蓋一次／八次 reader、lock
+釋放後回收、unsafe symlink／hardlink／directory、權限，以及真正 SQL
+刪除＋quota finalization 的成功／晚期錯誤。首輪控制只有 fixture Date
+精度兩 issues，保留紀錄，只改固定時間、完整內容比對不變；產品自 initial
+green 後未改。Focused 98 methods／七 suites、相關 430 methods／36 suites
+全過，保存 694 PNG。
+
+最後同來源完整串行 **2451 Swift Testing methods／272 suites，另 135
+XCTest** terminal exit 0、零 issues，兩個外部 live methods 未啟用，保存
+2361 PNG。原初始輸入取消／刪除 32 cases、原刪除／root reload 四 cases
+同輪全過；各階段 766 份來源相同。歷史失敗缺少當時 tempfile／rename
+trace，未將所有舊 issue 一概歸因於這次重現。
+
+原生 Debug／雙架構 Release build／verify 與全新獨立 ad-hoc Release package
+全過，三份 bundle 七語各 1822 keys／values 完全對應來源。八份固定 manifests
+共 4260 筆來源／render／bundle／歷程 SHA-256 entries 核對，見
+[Quota live reader 暫存檔驗收](Quota-live-reader-validation.md)。多個 writer
+的邏輯 state、跨版本交易與其他 I/O 失敗恢復仍有邊界；真人 UI／VoiceOver、
+macOS 14 實機及外部驗證等仍待，整體 partial／48 分類不變。
+
 ## 輸入欄附件匯入帳號身分（2026-10-19）
 
 接續 `3d94fc4`，以實際 stage barrier 重現帳號切換後，晚到的檔案匯入寫入

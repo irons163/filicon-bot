@@ -342,6 +342,11 @@ public actor StorageQuotaLedger {
         state.ledgerGeneration += 1
         let data = try JSONEncoder.stable.encode(state)
         try Self.ensureSafeRoot(rootURL)
+        let temporaryLock = try Self.openTemporaryFileLock(rootURL)
+        defer { close(temporaryLock) }
+        while flock(temporaryLock, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw StorageQuotaError.corruptLedger }
+        }
         let temporary = rootURL.appending(path: ".storage-quota-\(UUID().uuidString).tmp")
         guard FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
             throw StorageQuotaError.corruptLedger
@@ -358,10 +363,7 @@ public actor StorageQuotaLedger {
 
     private static func load(rootURL: URL, ledgerURL: URL) throws -> State {
         try ensureSafeRoot(rootURL)
-        for entry in (try? FileManager.default.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: nil)) ?? []
-        where entry.lastPathComponent.hasPrefix(".storage-quota-") && entry.pathExtension == "tmp" {
-            try? FileManager.default.removeItem(at: entry)
-        }
+        try cleanAbandonedTemporaries(rootURL)
         guard FileManager.default.fileExists(atPath: ledgerURL.path) else { return State() }
         var info = stat()
         guard lstat(ledgerURL.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { throw StorageQuotaError.corruptLedger }
@@ -373,6 +375,38 @@ public actor StorageQuotaLedger {
         }
         loaded.completed = loaded.completed.filter { !$0.value.record.recordID.isEmpty }
         return loaded
+    }
+
+    // The lock covers temporary-file lifetime, not the logical state of two
+    // independent ledger writers. A fresh reader must not unlink a live
+    // writer's fsynced temporary while the writer is waiting to rename it.
+    private static func openTemporaryFileLock(_ root: URL) throws -> Int32 {
+        let descriptor = open(root.appending(path: "storage-quota-v1.lock").path,
+            O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw StorageQuotaError.unsafeRoot }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_nlink == 1, fchmod(descriptor, 0o600) == 0 else {
+            close(descriptor)
+            throw StorageQuotaError.unsafeRoot
+        }
+        return descriptor
+    }
+
+    private static func cleanAbandonedTemporaries(_ root: URL) throws {
+        let descriptor = try openTemporaryFileLock(root)
+        defer { close(descriptor) }
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            if errno == EINTR { continue }
+            guard errno == EWOULDBLOCK else { throw StorageQuotaError.corruptLedger }
+            // The canonical file is atomically replaced, so reading its last
+            // durable snapshot need not wait for the active writer to finish.
+            return
+        }
+        for entry in (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        where entry.lastPathComponent.hasPrefix(".storage-quota-") && entry.pathExtension == "tmp" {
+            try? FileManager.default.removeItem(at: entry)
+        }
     }
 
     private static func ensureSafeRoot(_ root: URL) throws {
