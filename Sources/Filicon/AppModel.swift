@@ -1318,6 +1318,7 @@ final class AppModel: ObservableObject {
     private var globalSearchTask: Task<Void, Never>?
     private var attachmentPreviewGeneration = 0
     private var stagedAttachments: [String: StagedAttachment] = [:]
+    private var composerAttachmentImports: Set<UUID> = []
     private var isRestoringDraft = false
     private var draftCache: [UUID: String] = [:]
     private var pendingTurnUsage: [UUID: Usage] = [:]
@@ -3183,35 +3184,33 @@ final class AppModel: ObservableObject {
     }
 
     func acceptVoiceResult() {
-        guard let result = voiceComposer.result else { return }
+        guard !agentMessagingAccountTransition, let result = voiceComposer.result else { return }
         guard selectedModelAudioError == nil else {
             errorMessage = selectedModelAudioError
             return
         }
-        isImportingAttachments = true
+        guard let importID = beginComposerAttachmentImport() else { return }
         Task {
-            defer { isImportingAttachments = false }
+            defer { finishComposerAttachmentImport(importID) }
             do {
                 let staged = try await stageAttachment(
                     fileURL: result.recording.fileURL,
                     declaredMIMEType: "audio/mp4"
                 )
-                let metadata = staged.metadata
-                if !pendingAttachments.contains(where: { $0.id == metadata.id }) {
-                    stagedAttachments[metadata.id] = staged
-                    pendingAttachments.append(metadata)
-                } else { try? await attachmentLifecycle?.abort(staged) }
+                guard await adoptComposerAttachment(staged, importID: importID) else { return }
+                guard acceptsComposerAttachmentImport(importID) else { return }
                 let transcript = result.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !transcript.isEmpty {
                     draft = draft.isEmpty ? transcript : "\(draft)\n\(transcript)"
                 }
-                _ = voiceComposer.takeResult()
+                if voiceComposer.result == result { _ = voiceComposer.takeResult() }
                 try? FileManager.default.removeItem(at: result.recording.fileURL)
-            } catch { errorMessage = error.localizedDescription }
+            } catch { if acceptsComposerAttachmentImport(importID) { errorMessage = error.localizedDescription } }
         }
     }
 
     func pasteAttachments() {
+        guard !agentMessagingAccountTransition else { return }
         guard selectedModelAttachmentError == nil else {
             errorMessage = selectedModelAttachmentError
             return
@@ -3233,9 +3232,9 @@ final class AppModel: ObservableObject {
             errorMessage = l10n("The clipboard does not contain a file or image.")
             return
         }
-        isImportingAttachments = true
+        guard let importID = beginComposerAttachmentImport() else { return }
         Task {
-            defer { isImportingAttachments = false }
+            defer { finishComposerAttachmentImport(importID) }
             let temporary = FileManager.default.temporaryDirectory
                 .appending(path: "FiliconClipboard", directoryHint: .isDirectory)
                 .appending(path: "pasted-\(UUID().uuidString).\(extensionName)")
@@ -3247,12 +3246,8 @@ final class AppModel: ObservableObject {
                 let staged = try await attachmentLifecycle.stage(
                     data: data, filename: temporary.lastPathComponent, declaredMIMEType: mimeType
                 )
-                let metadata = staged.metadata
-                if !pendingAttachments.contains(where: { $0.id == metadata.id }) {
-                    stagedAttachments[metadata.id] = staged
-                    pendingAttachments.append(metadata)
-                } else { try? await attachmentLifecycle.abort(staged) }
-            } catch { errorMessage = error.localizedDescription }
+                _ = await adoptComposerAttachment(staged, importID: importID)
+            } catch { if acceptsComposerAttachmentImport(importID) { errorMessage = error.localizedDescription } }
         }
     }
 
@@ -5456,26 +5451,68 @@ final class AppModel: ObservableObject {
         } catch { if isCurrent() { errorMessage = error.localizedDescription } }
     }
 
-    func importAttachments(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
+    @discardableResult func importAttachments(_ urls: [URL]) -> Task<Void, Never>? {
+        guard !urls.isEmpty, !agentMessagingAccountTransition else { return nil }
         guard selectedModelAttachmentError == nil else {
             errorMessage = selectedModelAttachmentError
-            return
+            return nil
         }
-        isImportingAttachments = true
-        Task {
-            defer { isImportingAttachments = false }
+        guard let importID = beginComposerAttachmentImport() else { return nil }
+        return Task {
+            defer { finishComposerAttachmentImport(importID) }
             for url in urls {
+                guard acceptsComposerAttachmentImport(importID) else { return }
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 do {
                     let staged = try await stageAttachment(fileURL: url)
-                    if !pendingAttachments.contains(where: { $0.id == staged.metadata.id }) {
-                        stagedAttachments[staged.metadata.id] = staged
-                        pendingAttachments.append(staged.metadata)
-                    } else { try? await attachmentLifecycle?.abort(staged) }
-                } catch { errorMessage = error.localizedDescription }
+                    guard await adoptComposerAttachment(staged, importID: importID) else { return }
+                } catch { if acceptsComposerAttachmentImport(importID) { errorMessage = error.localizedDescription } }
             }
+        }
+    }
+
+    private func beginComposerAttachmentImport() -> UUID? {
+        guard !agentMessagingAccountTransition else { return nil }
+        let id = UUID()
+        composerAttachmentImports.insert(id)
+        isImportingAttachments = true
+        return id
+    }
+
+    private func acceptsComposerAttachmentImport(_ id: UUID) -> Bool {
+        !Task.isCancelled && !agentMessagingAccountTransition && composerAttachmentImports.contains(id)
+    }
+
+    private func finishComposerAttachmentImport(_ id: UUID) {
+        guard composerAttachmentImports.remove(id) != nil else { return }
+        isImportingAttachments = !composerAttachmentImports.isEmpty
+    }
+
+    private func adoptComposerAttachment(_ staged: StagedAttachment, importID: UUID) async -> Bool {
+        guard acceptsComposerAttachmentImport(importID) else {
+            try? await attachmentLifecycle?.abort(staged)
+            return false
+        }
+        if pendingAttachments.contains(where: { $0.id == staged.metadata.id }) {
+            try? await attachmentLifecycle?.abort(staged)
+            return acceptsComposerAttachmentImport(importID)
+        }
+        stagedAttachments[staged.metadata.id] = staged
+        pendingAttachments.append(staged.metadata)
+        return true
+    }
+
+    private func cancelComposerAttachmentImports() {
+        composerAttachmentImports.removeAll()
+        isImportingAttachments = false
+        // Send already removed its attachments from the composer. Capture only
+        // composer-owned upload tokens; an old abort must not consume a new
+        // account's token for the same content-addressed blob.
+        let abandoned = pendingAttachments.compactMap { stagedAttachments.removeValue(forKey: $0.id) }
+        pendingAttachments = []
+        if !abandoned.isEmpty {
+            Task { for upload in abandoned { try? await attachmentLifecycle?.abort(upload) } }
         }
     }
 
@@ -14591,6 +14628,7 @@ final class AppModel: ObservableObject {
         groupUnreadLoadEpochs.removeAll()
         cancelVisibleGroupRead()
         workflowExecutionScope.suspend()
+        cancelComposerAttachmentImports()
         for (id, input) in pendingDirectInputs {
             pendingDirectInputs[id] = (input.id, true)
             running.remove(id)

@@ -1,5 +1,35 @@
 # 完成驗收入口（2026-09-27）
 
+## 輸入欄附件匯入帳號身分（2026-10-19）
+
+接續 `3d94fc4`，以實際 stage barrier 重現帳號切換後，晚到的檔案匯入寫入
+新輸入欄、繼續舊批次下一檔，以及晚期錯誤覆蓋新狀態。正式 red 一 method／
+四 cases 共 16 issues；原測試不改的 initial green 通過。現在檔案、語音
+接受與剪貼簿圖片共用獨立匯入 UUID，帳號 teardown 在 await 前撤銷，舊
+adoption／錯誤／完成回呼不能修改新輸入；busy 依仍有效的匯入身分計算。
+輸入欄清理只 abort 當時持有的確切 upload tokens，已交給 Send 的附件不
+列入清空集合，不按 blob ID 消耗新匯入或第三方 upload。
+
+擴充為五 methods／十 cases，涵蓋帳號切回、重疊匯入、明確取消、部分成功／
+重複檔案，以及同內容重匯時新 token、第三方 token、canonical 訊息與共用
+bytes 保留。控制擴充的同步 autoclosure／await 編譯失敗與修復紀錄保留，
+只修測試先取值再比較，產品未再改。最後 focused 57 methods／九 suites、
+相關 426 methods／36 suites 全過，保存 694 PNG。
+
+完整 v1 只有原初始輸入刪除一 case 最後觀察到 reservation 1／預期 0；原
+方法未改的 32 cases 定向重跑通過，未宣稱根因已定位。同來源完整 v2 串行
+**2447 Swift Testing methods／272 suites，另 135 XCTest** terminal exit 0、
+零 issues，兩個外部 live methods 未啟用，保存 2361 PNG，原 32 cases 在
+同輪亦通過。最後各階段 766 份來源相同，首次完整失敗與兩輪證據均保留。
+
+原生 Debug／雙架構 Release build／verify 與全新獨立 ad-hoc Release package
+全過，三份 bundle 七語各 1822 keys／values 完全對應來源。九份固定 manifests
+共 6631 筆來源／render／bundle／歷程 SHA-256 entries 核對，見
+[輸入欄附件匯入帳號驗收](Composer-import-account-validation.md)。真人語音／
+剪貼簿、聊天切換、完整 voice controller、已送出附件的跨帳號 ownership／
+recovery 與跨 process 交易仍有邊界；真人 UI／VoiceOver、macOS 14 實機與
+外部驗證仍待，整體 partial／48 分類不變。
+
 ## 初始人工輸入帳號切換（2026-10-18）
 
 接續 `ff6b450`，重現 account generation 改變後，已提交但尚未開始推論的
