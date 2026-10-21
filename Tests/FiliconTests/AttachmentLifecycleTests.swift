@@ -7,8 +7,88 @@ import FiliconPersistence
 
 private enum InjectedAttachmentFailure: Error { case crash }
 
+private final class QuarantineRestoreHold: @unchecked Sendable {
+    private let lock = NSLock()
+    private let quarantine = DispatchSemaphore(value: 0), restore = DispatchSemaphore(value: 0)
+    private var enteredQuarantine = false, enteredRestore = false
+    private var releasedQuarantine = false, releasedRestore = false
+    var hasQuarantined: Bool { lock.withLock { enteredQuarantine } }
+    var hasRestored: Bool { lock.withLock { enteredRestore } }
+    func releaseQuarantine() { lock.withLock { if !releasedQuarantine { releasedQuarantine = true; quarantine.signal() } } }
+    func releaseRestore() { lock.withLock { if !releasedRestore { releasedRestore = true; restore.signal() } } }
+    func inject(_ point: AttachmentLifecycleFaultPoint) {
+        lock.lock()
+        if point == .afterQuarantineFileMove, !enteredQuarantine {
+            enteredQuarantine = true; lock.unlock()
+            #expect(quarantine.wait(timeout: .now() + 10) == .success)
+        } else if point == .afterRestoreFileMove, !enteredRestore {
+            enteredRestore = true; lock.unlock()
+            #expect(restore.wait(timeout: .now() + 10) == .success)
+        } else { lock.unlock() }
+    }
+}
+
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: ["upload", "reference", "retired"])
+    func lateQuarantineRestoreCannotReviveARetiredReplacementUpload(replacementState: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), hold = QuarantineRestoreHold()
+        defer { hold.releaseQuarantine(); hold.releaseRestore() }
+        let store = AttachmentStore(rootURL: sandbox.appending(path: "attachments"))
+        let references = try AttachmentReferenceRepository(databaseURL: sandbox.appending(path: "index.sqlite"))
+        let lifecycle = AttachmentLifecycle(store: store, references: references, clock: { now }, faultInjector: { hold.inject($0) })
+        let bytes = Data("Replacement upload ownership".utf8)
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        let retireReplacement = replacementState == "retired"
+        let first = try await lifecycle.stage(data: bytes, filename: "first.txt", declaredMIMEType: "text/plain")
+        let cleanup = Task { try await lifecycle.abort(first) }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !hold.hasQuarantined, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(hold.hasQuarantined)
+        let replacement = StagedAttachment(id: UUID(), metadata: first.metadata)
+        try await references.registerUpload(replacement, stagedAt: now)
+        hold.releaseQuarantine()
+        while !hold.hasRestored, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(hold.hasRestored)
+        if retireReplacement { _ = try await references.abortUpload(token: replacement.id, now: now) }
+        else if replacementState == "reference" { _ = try await references.commitUpload(token: replacement.id, owner: owner, now: now) }
+        hold.releaseRestore(); try await cleanup.value
+        #expect(try await references.referenceCount(blobID: first.metadata.id) == (replacementState == "reference" ? 1 : 0))
+        #expect(try await references.uploads().count == (replacementState == "upload" ? 1 : 0))
+        #expect(try await references.blob(id: first.metadata.id)?.state == (retireReplacement ? .quarantined : .active))
+        #expect(try await store.containsActive(id: first.metadata.id) == !retireReplacement)
+        #expect(try await store.containsQuarantined(id: first.metadata.id) == retireReplacement)
+        if !retireReplacement {
+            if replacementState == "upload" { _ = try await lifecycle.commit(replacement, to: owner) }
+            #expect(try await lifecycle.data(for: first.metadata, owner: owner) == bytes)
+        }
+    }
+
+    @Test func quarantineCompletionDoesNotRestoreADeletedIndexRow() async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), hold = QuarantineRestoreHold()
+        defer { hold.releaseQuarantine(); hold.releaseRestore() }
+        let store = AttachmentStore(rootURL: sandbox.appending(path: "attachments"))
+        let references = try AttachmentReferenceRepository(databaseURL: sandbox.appending(path: "index.sqlite"))
+        let lifecycle = AttachmentLifecycle(store: store, references: references, clock: { now }, faultInjector: { hold.inject($0) })
+        let upload = try await lifecycle.stage(data: Data("Retired index bytes".utf8), filename: "retired.txt", declaredMIMEType: "text/plain")
+        let cleanup = Task { try await lifecycle.abort(upload) }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !hold.hasQuarantined, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(hold.hasQuarantined)
+        try await references.deleteBlobRecord(id: upload.metadata.id)
+        hold.releaseQuarantine(); try await cleanup.value
+        #expect(!hold.hasRestored)
+        #expect(try await references.blob(id: upload.metadata.id) == nil)
+        #expect(try await references.uploads().isEmpty)
+        #expect(try await store.containsQuarantined(id: upload.metadata.id))
+        #expect(try await !store.containsActive(id: upload.metadata.id))
+        let report = try await lifecycle.reconcile()
+        #expect(report.quarantinedUnindexedBlobs == 1)
+        #expect(try await references.blob(id: upload.metadata.id)?.state == .quarantined)
+    }
+
     @Test(arguments: ["none", "reference", "upload"])
     func quarantineCompletionCannotOverwriteAReferenceOrUpload(kind: String) async throws {
         let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }

@@ -158,8 +158,14 @@ public actor StorageQuotaLedger {
         guard projected <= configuration.totalBytes else { throw StorageQuotaError.totalExceeded(limit: configuration.totalBytes, projected: projected) }
         let now = clock()
         let reservation = StorageQuotaReservation(id: token, record: record, createdAt: now, expiresAt: now.addingTimeInterval(configuration.reservationLifetime))
+        let previous = state
         state.reservations[token] = reservation
-        try persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
         try injectFault(.afterReservationPersist)
         return reservation
     }
@@ -173,18 +179,30 @@ public actor StorageQuotaLedger {
         guard reservation.record.generation > current else {
             throw StorageQuotaError.staleGeneration(current: current, proposed: reservation.record.generation)
         }
+        let previous = state
         state.records[reservation.record.recordID] = reservation.record
         state.reservations.removeValue(forKey: reservationID)
         state.completed[reservationID] = .init(record: reservation.record, completedAt: clock())
         trimCompleted()
-        try persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
         try injectFault(.afterCommitPersist)
         return reservation.record
     }
 
     public func release(_ reservationID: UUID) throws {
+        let previous = state
         guard state.reservations.removeValue(forKey: reservationID) != nil else { return }
-        try persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
         try injectFault(.afterReleasePersist)
     }
 

@@ -271,14 +271,20 @@ public actor AttachmentLifecycle {
     }
 
     private func finishQuarantine(id: String) async throws {
-        do { try await store.quarantine(id: id) }
-        catch AttachmentStoreError.missing { /* reconciliation will clean the stale index */ }
-        try injectFault(.afterQuarantineFileMove)
-        if try await !references.markQuarantinedIfUnreachable(id: id, at: clock()) {
+        while true {
+            do { try await store.quarantine(id: id) }
+            catch AttachmentStoreError.missing { /* reconciliation will clean the stale index */ }
+            try injectFault(.afterQuarantineFileMove)
+            if try await references.markQuarantinedIfUnreachable(id: id, at: clock()) { return }
+            // A concurrent collector may already have retired the index row.
+            // Leave its unindexed bytes quarantined for reconciliation.
+            guard try await references.blob(id: id) != nil else { return }
             // A new committed reference or upload can arrive during the file
-            // hop. Restore its bytes before reporting cleanup as complete.
+            // hop. Its last owner can also disappear during the restore;
+            // only publish active while SQL still proves reachability.
             try await store.restore(id: id)
-            try await references.markActive(id: id)
+            try injectFault(.afterRestoreFileMove)
+            if try await references.markActiveIfReachable(id: id) { return }
         }
     }
 

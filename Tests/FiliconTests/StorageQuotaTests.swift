@@ -40,6 +40,53 @@ private final class OneShotQuotaRemovalFault: @unchecked Sendable {
 
 @Suite("App-wide storage quota")
 struct StorageQuotaTests {
+    @Test(arguments: ["reserve", "commit", "release"], [false, true])
+    func sameLedgerRetryAfterPersistenceFailureMatchesDurableState(operation: String, persisted: Bool) async throws {
+        let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let fault = OneShotQuotaRemovalFault(), now = Date(timeIntervalSince1970: 1_000)
+        let ledger = try StorageQuotaLedger(rootURL: root, clock: { now }, faultInjector: { try fault.inject($0) })
+        let peer = StorageQuotaRecord(scope: "records", key: "peer", byteCount: 3, generation: 5)
+        let peerToken = UUID(), token = UUID()
+        _ = try await ledger.reserve(peer, token: peerToken); _ = try await ledger.commit(peerToken)
+        let target = StorageQuotaRecord(scope: "records", key: "target", byteCount: 5, generation: 2)
+        if operation != "reserve" { _ = try await ledger.reserve(target, token: token) }
+        let before = await ledger.usage(), file = root.appending(path: "storage-quota-v1.json")
+        let originalBytes = try Data(contentsOf: file)
+        let point: StorageQuotaFaultPoint = !persisted ? .afterTemporaryWriteBeforeRename
+            : operation == "reserve" ? .afterReservationPersist : operation == "commit" ? .afterCommitPersist : .afterReleasePersist
+        fault.arm(point)
+        await #expect(throws: InjectedQuotaCrash.self) {
+            if operation == "reserve" { _ = try await ledger.reserve(target, token: token) }
+            else if operation == "commit" { _ = try await ledger.commit(token) }
+            else { try await ledger.release(token) }
+        }
+        #expect(fault.count == 1)
+        let disk = try StorageQuotaLedger(rootURL: root, clock: { now })
+        let live = await ledger.usage(), durable = await disk.usage()
+        #expect(live == durable)
+        #expect(try await ledger.commit(peerToken) == peer)
+        #expect(await ledger.record(scope: peer.scope, key: peer.key) == peer)
+        #expect(live.ledgerGeneration == before.ledgerGeneration + (persisted ? 1 : 0))
+        if !persisted {
+            #expect(live == before)
+            #expect(try Data(contentsOf: file) == originalBytes)
+        }
+        if operation == "reserve" { #expect(try await ledger.reserve(target, token: token).id == token) }
+        else if operation == "commit" { #expect(try await ledger.commit(token) == target) }
+        else { try await ledger.release(token) }
+        let afterRetry = await ledger.usage()
+        let retryDisk = try StorageQuotaLedger(rootURL: root, clock: { now })
+        #expect(afterRetry == (await retryDisk.usage()))
+        #expect(afterRetry.ledgerGeneration == before.ledgerGeneration + 1)
+        #expect(afterRetry.reservationCount == (operation == "reserve" ? 1 : 0))
+        #expect(afterRetry.committedBytes == (operation == "commit" ? 8 : 3))
+        #expect(await retryDisk.record(scope: target.scope, key: target.key) == (operation == "commit" ? target : nil))
+        if operation == "reserve" { _ = try await ledger.reserve(target, token: token) }
+        else if operation == "commit" { _ = try await ledger.commit(token) }
+        else { try await ledger.release(token) }
+        #expect(await ledger.usage() == afterRetry)
+    }
+
     @Test(arguments: [1, 8])
     func openingLiveReadersCannotDeleteAnActiveCommitTemporary(readers: Int) async throws {
         let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }

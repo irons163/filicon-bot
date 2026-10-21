@@ -3381,7 +3381,10 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         expectNoDifference(usage.projectedBytes, usage.committedBytes)
         expectNoDifference(usage.recordCount, initialUsage.recordCount)
         expectNoDifference(usage.reservationCount, 0)
-        expectNoDifference(usage.ledgerGeneration, initialUsage.ledgerGeneration + 4)
+        // A failed pre-rename reservation leaves no durable transition. Only
+        // the successful rollback save contributes its reserve + commit pair.
+        expectNoDifference(usage.ledgerGeneration, initialUsage.ledgerGeneration
+            + (point == .afterTemporaryWriteBeforeRename ? 2 : 4))
         let failedReopened = try await ConversationStore(fileURL: f.root.appending(path: "conversations.json")).conversation(id: run.conversationID)
         expectNoDifference(failedReopened, failed)
         if invalidateConnection {

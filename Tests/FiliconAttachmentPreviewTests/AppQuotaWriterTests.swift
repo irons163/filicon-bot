@@ -74,6 +74,76 @@ private final class SingleQuotaWriteFault: @unchecked Sendable {
 
 @Suite("App quota write sequencing", .serialized, .timeLimit(.minutes(1)))
 struct AppQuotaWriterTests {
+    @Test(arguments: ["reserve", "commit"], [false, true])
+    func nativePersistenceFailureLeavesSameWriterRetryable(phase: String, persisted: Bool) async throws {
+        let fault = SingleQuotaWriteFault(), probe = QuotaWriteProbe()
+        let f = try await boundFixture(quotaFaultInjector: { try fault.inject($0) })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let repository = try ConversationRepository(databaseURL: f.root.appending(path: "conversations.sqlite3"))
+        for conversation in [f.original, f.peer] {
+            try await f.writer.perform(scope: "conversation", key: conversation.id.uuidString, data: JSONEncoder().encode(conversation)) {
+                try await f.store.upsert(conversation, replacingLoadedMessageIDs: [], historyComplete: true)
+            }
+        }
+        let charged = try #require(await f.ledger.record(scope: "conversation", key: f.key))
+        let peerCharge = try #require(await f.ledger.record(scope: "conversation", key: f.peer.id.uuidString))
+        let before = await f.ledger.usage()
+        let file = f.root.appending(path: "quota/storage-quota-v1.json"), originalBytes = try Data(contentsOf: file)
+        var proposed = f.original
+        proposed.title = "Same writer retry after quota failure"
+        proposed.updatedAt = Date(timeIntervalSince1970: 1_200)
+        let expected = proposed, data = try JSONEncoder().encode(proposed)
+        let point: StorageQuotaFaultPoint = !persisted ? .afterTemporaryWriteBeforeRename
+            : phase == "reserve" ? .afterReservationPersist : .afterCommitPersist
+        if phase == "reserve" { fault.arm(point) }
+        await #expect(throws: InjectedQuotaWriteFailure.persisted) {
+            try await f.writer.perform(scope: "conversation", key: f.key, data: data) {
+                await probe.record("first")
+                try await f.store.upsert(expected, replacingLoadedMessageIDs: Set(f.original.messages.map(\.id)),
+                    historyComplete: true, expectedBinding: f.binding)
+                if phase == "commit" { fault.arm(point) }
+            }
+        }
+        expectNoDifference(fault.count, 1); expectNoDifference(fault.point, point)
+        let disk = try StorageQuotaLedger.live(dataRoot: f.root)
+        let liveUsage = await f.ledger.usage(), diskUsage = await disk.usage()
+        let record = await disk.record(scope: "conversation", key: f.key)
+        let peerRecord = await disk.record(scope: "conversation", key: f.peer.id.uuidString)
+        let committed = phase == "commit" && persisted
+        expectNoDifference(liveUsage, diskUsage)
+        expectNoDifference(diskUsage.reservationCount, 0)
+        expectNoDifference(record?.generation, committed ? 2 : 1)
+        expectNoDifference(record?.byteCount, committed ? Int64(data.count) : charged.byteCount)
+        expectNoDifference(peerRecord, peerCharge)
+        expectNoDifference(diskUsage.ledgerGeneration, before.ledgerGeneration + (!persisted && phase == "reserve" ? 0 : 2))
+        if !persisted && phase == "reserve" { expectNoDifference(try Data(contentsOf: file), originalBytes) }
+        let saved = try #require(try await repository.conversation(id: f.original.id))
+        let peer = try #require(try await repository.conversation(id: f.peer.id))
+        expectNoDifference(saved, phase == "commit" ? expected : f.original)
+        expectNoDifference(peer, f.peer)
+        let firstOperations = await probe.operations
+        expectNoDifference(firstOperations, phase == "commit" ? ["first"] : [])
+        try await f.writer.perform(scope: "conversation", key: f.key, data: data) {
+            await probe.record("retry")
+            try await f.store.upsert(expected, replacingLoadedMessageIDs: Set(f.original.messages.map(\.id)),
+                historyComplete: true, expectedBinding: f.binding)
+        }
+        let final = try StorageQuotaLedger.live(dataRoot: f.root)
+        let finalDisk = await final.usage(), finalMemory = await f.ledger.usage()
+        let finalRecord = await final.record(scope: "conversation", key: f.key)
+        let finalPeer = await final.record(scope: "conversation", key: f.peer.id.uuidString)
+        expectNoDifference(finalMemory, finalDisk)
+        expectNoDifference(finalDisk.reservationCount, 0)
+        expectNoDifference(finalRecord?.generation, committed ? 3 : 2)
+        expectNoDifference(finalRecord?.byteCount, Int64(data.count))
+        expectNoDifference(finalPeer, peerCharge)
+        let finalSaved = try #require(try await repository.conversation(id: f.original.id))
+        let finalSavedPeer = try #require(try await repository.conversation(id: f.peer.id))
+        expectNoDifference(finalSaved, expected); expectNoDifference(finalSavedPeer, f.peer)
+        let operations = await probe.operations
+        expectNoDifference(operations, phase == "commit" ? ["first", "retry"] : ["retry"])
+    }
+
     private struct BoundFixture {
         let root: URL
         let ledger: StorageQuotaLedger

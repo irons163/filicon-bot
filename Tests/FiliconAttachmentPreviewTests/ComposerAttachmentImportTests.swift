@@ -204,7 +204,16 @@ struct ComposerAttachmentImportTests {
             let canonical = try #require(try await repository.conversation(id: id))
             let expectedCanonical = try #require(originalCanonical)
             expectNoDifference(canonical, expectedCanonical)
-        } else { #expect(try await references.blob(id: metadata.id)?.state == .quarantined) }
+        } else {
+            // Removing the upload precedes the asynchronous CAS file move.
+            // Observe its terminal state within the original deadline too.
+            var state = try await references.blob(id: metadata.id)?.state
+            while state != .quarantined, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+                state = try await references.blob(id: metadata.id)?.state
+            }
+            #expect(state == .quarantined)
+        }
     }
 
     @Test @MainActor func currentAccountKeepsPartialSuccessAndDeduplicatesFiles() async throws {

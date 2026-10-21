@@ -1,5 +1,41 @@
 # 完成驗收入口（2026-09-27）
 
+## Quota 失敗回復與附件取消清理（2026-10-22）
+
+接續 `a50b1e3`，穩定重現 reserve／commit／release 在 rename 前失敗後，
+原 actor 留下 phantom reservation／completed receipt，或把 release 重試
+誤判為 no-op。正式 red 六 cases 共 13 issues；原測試不改的 initial green
+通過。現在只在 persist 拋錯時回復完整 State，落盤後 fault 仍保留真正
+durable 結果。原生 writer 的 reserve／commit 四 cases 證明同一 writer
+可明確重試、peer 保留、最終零 reservations。
+
+完整回歸另抓到附件清理競態：舊 abort 恢復新 upload 的 bytes 後，該
+upload 已退休，仍無條件 markActive。先只補既有 restore fault callback，
+定向 red 兩 cases 三 issues；原測試不改的 green 通過。現在 SQL 原子重驗
+reference／upload 可達性，無 owner 就完成 quarantine，index 已退休則
+不恢復舊 row。擴充 reference／upload／retired 與 index-deleted controls，
+有效 bytes 保留，零 owner 不再被舊 callback 留在 active。
+
+原生卡片 generation 舊固定 +4 改為未落盤 +2／落盤後 +4；附件 fixture
+在原期限內等 quarantine。兩次中止的嚴格失敗、其後完整輪次的圖片核准／
+Mermaid 三 issues 及不變原方法重驗均保留，沒有把中止輪次當成通過。
+最後 targeted 六 methods／52 cases、focused 111 methods／九 suites、
+related 435 methods／36 suites 全過，保存 694 PNG。
+
+最後完整 v4 全 runners 跑完：**2455 Swift Testing methods／272 suites，
+另 135 XCTest**，terminal exit **1**，只有一個未修改 OCR 方法把 EXACT
+辨識為 EXAT；直接檢視原 PNG 可見完整文字。原方法 28 cases 不改重跑通過，
+另保存 28 PNG，但完整輪次仍記為未全綠。其餘案例通過，原生卡片、quota、
+附件清理、LocalFormats 160 cases 與 Mermaid appearance 同輪通過，保存
+2361 PNG；兩個外部 live methods 未啟用。最後各階段 766 份來源相同。
+
+Debug／雙架構 Release build／verify、獨立 ad-hoc Release package 與三份
+bundle 七語各 1822 keys／values 全過。十五份固定 manifests 共 11042 筆
+SHA-256 entries 核對，見 [Quota 回復與附件清理驗收](Quota-rollback-validation.md)。
+Quota／SQLite 共同交易、所有 projector／reconciliation、持續 I/O failure
+政策及 OCR 穩定性仍有邊界；真人 UI／VoiceOver、macOS 14 實機、外部帳號
+與公證仍待，整體 partial／48 分類不變。
+
 ## Quota 讀取器與活躍暫存檔（2026-10-20）
 
 接續 `f2db868`，追查先前 reservation 偶爾未歸零，穩定重現 fresh ledger
