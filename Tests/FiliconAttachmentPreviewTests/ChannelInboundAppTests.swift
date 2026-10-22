@@ -1300,12 +1300,19 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
                         // Async image arrival changes the bubble's
                         // fitting size. Require the actual text pixels
                         // too, not the first transient layout frame.
-                        let recognition = VNRecognizeTextRequest(); recognition.recognitionLevel = .accurate
-                        try VNImageRequestHandler(cgImage: try #require(bitmap.cgImage)).perform([recognition])
-                        text = recognition.results?.compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ") ?? ""
-                        searchable = text.filter { $0.isLetter || $0.isNumber }.lowercased()
+                        let image = try #require(bitmap.cgImage)
+                        for correction in [true, false] {
+                            text = try imageReviewRecognizedText(image, correction: correction)
+                            searchable = imageReviewSearchableText(text)
+                            // Each reading must independently satisfy all
+                            // checks. Never combine words from both passes.
+                            if searchable.contains("remotedesign"), searchable.contains(exactText),
+                               language != "en" || searchable.contains(heading),
+                               !channel || searchable.contains("slackcremotetremote") { break }
+                        }
                         if searchable.contains("remotedesign"), searchable.contains(exactText),
-                           language != "en" || searchable.contains(heading) { break }
+                           language != "en" || searchable.contains(heading),
+                           !channel || searchable.contains("slackcremotetremote") { break }
                     }
                     try await Task.sleep(for: .milliseconds(5))
                 }
@@ -1337,6 +1344,48 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         f.model.handleTranscriptCardIntent(.rejectReview(reviewID: pending.id))
         _ = try await settle(f)
         try await assertUnrelatedUntouched(f)
+    }
+
+    @Test(arguments: ["EXACT_CURRENT_IMAGE_PEER_TASK", "EXAT_CURRENT_IMAGE_PEER_TASK",
+        "EXACT_CURRENT_IMAGE_PEER_TASX", "EXACT_CURRENT_IMAGE_PEER", ""], [("zh-Hant", true), ("ja", false)])
+    func imageReviewOCRRequiresTheActualLiteralTask(task: String, appearance: (String, Bool)) async throws {
+        let (language, dark) = appearance
+        try await withUIAsyncRenderTurn(language: language) {
+            let host = NSHostingView(rootView: VStack(alignment: .leading, spacing: 12) {
+                Text(language == "ja" ? "審査結果 3" : "審查結果 3")
+                Text("remote-design")
+                Text(task)
+            }.font(.body).padding(16).frame(width: 320).background(FiliconTheme.canvas)
+                .environment(\.locale, Locale(identifier: language))
+                .environment(\.colorScheme, dark ? .dark : .light))
+            host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 320, height: 200),
+                styleMask: [], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false; window.contentView = host
+            defer { window.contentView = nil; window.close() }
+            host.frame = .init(origin: .zero, size: host.fittingSize); host.layoutSubtreeIfNeeded()
+            let bitmap = try captureImageReview(host), image = try #require(bitmap.cgImage)
+            let readings = try [true, false].map { try imageReviewRecognizedText(image, correction: $0) }
+            let matches = readings.map(imageReviewSearchableText).contains { value in
+                value.contains("remotedesign") && value.contains("exactcurrentimagepeertask")
+            }
+            expectNoDifference(matches, task == "EXACT_CURRENT_IMAGE_PEER_TASK")
+            #expect(!window.isVisible)
+        }
+    }
+
+    private func imageReviewRecognizedText(_ image: CGImage, correction: Bool) throws -> String {
+        let recognition = VNRecognizeTextRequest(); recognition.recognitionLevel = .accurate
+        // Language correction can drop an ASCII letter beside CJK labels;
+        // raw recognition can instead use lookalike non-ASCII letters. Keep
+        // both readings literal, with no custom words or substitutions.
+        recognition.usesLanguageCorrection = correction
+        try VNImageRequestHandler(cgImage: image).perform([recognition])
+        return recognition.results?.compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ") ?? ""
+    }
+
+    private func imageReviewSearchableText(_ text: String) -> String {
+        text.filter { $0.isLetter || $0.isNumber }.lowercased()
     }
 
     private func captureImageReview(_ host: NSView) throws -> NSBitmapImageRep {

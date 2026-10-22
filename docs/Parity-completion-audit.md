@@ -1,5 +1,33 @@
 # 完成驗收入口（2026-09-27）
 
+## 圖片審核 OCR 完整文字驗收（2026-10-22）
+
+接續 `d0b5c8f`，對原先失敗的繁中 dark 原生 PNG 穩定重現 Vision 語言
+校正把 EXACT 辨為 EXAT，連續五次相同。只停用校正又在日文畫面產生
+西里爾 lookalike 字母，指定 en-US 仍失敗；原圖、日誌與探索結果均保留。
+現在保留原 corrected reading，必要時增加 raw reading，每一份必須獨立
+符合 filename、完整 task、英文 heading 與外部 destination 的所有原
+斷言；不跨 reading 拼字、不提供 customWords、不替換 Unicode 或模糊比對。
+
+只改測試辨識，產品 UI／字型／語系與權限未變。新增真正 hidden native
+view 的十 cases：兩種語系／外觀 × 完整／缺字／錯字／缺尾段／無 task，
+八個負對照仍拒絕。72 張不變原圖、152 observations 的每組皆有一份
+reading 獨立通過所有檢查。最後 targeted 五 methods／82 cases、related
+54 methods／八 suites 全過，分別保存 72／422 PNG。
+
+首輪完整試跑因 turn 中斷後沒有結束碼，保留原始截斷日誌與 830 PNG，
+不計為通過。相同來源完整 v2 串行 **2456 Swift Testing methods／272
+suites，另 135 XCTest** terminal exit 0、零 issues，兩個外部 live methods
+未啟用，保存 2361 PNG。所有 82 個圖片審核與負對照 cases 在完整環境
+亦通過，最後各階段 766 份來源相同。
+
+產品來源未改，沿用 `d0b5c8f` 的三份建置，原 bundle hashes、正式 verify、
+簽章／metadata 與七語各 1822 keys／values 複核全過，不宣稱重新建置。
+十三份固定 manifests 共 5064 筆 SHA-256 entries 核對，含 23 files 原
+建置 provenance，見 [圖片審核 OCR 驗收](Image-review-ocr-validation.md)。
+其他 OCR、先前圖片核准／Mermaid 未就緒及真人 UI／VoiceOver、macOS 14
+實機、外部帳號／公證仍有邊界，整體 partial／48 分類不變。
+
 ## Quota 失敗回復與附件取消清理（2026-10-22）
 
 接續 `a50b1e3`，穩定重現 reserve／commit／release 在 rename 前失敗後，
