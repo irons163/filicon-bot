@@ -1,5 +1,36 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件 GC 與持有者登錄交易（2026-10-23）
+
+接續 `6bb4d7e`，重現最後 SQL 重驗後的新 reference 已提交，舊 GC 卻刪掉
+唯一 bytes；data／file／prepared stage 在 ingest 到登錄之間失去 bytes，
+仍回傳 token。正式 red 只增加觀測點，兩 methods／七 cases 共 11 issues，
+三個保留 active 副本的 controls 通過。Sendable 編譯失敗的第一版保留，
+改用不可變 URL 的 descriptor 能力後，原測試不改的 initial green 全過。
+
+GC 重驗、同步刪檔與 SQL 退休現在在同一 BEGIN IMMEDIATE 寫入交易內，
+沒有 actor suspension；Lifecycle 的三種 stage 與 addReference 在寫入交易
+內驗證 bytes 後才登錄。GC 先完成時，晚到的請求以 missing 失敗而不留下
+缺檔 owner／token；有效 active 副本仍可正常登錄與 commit。
+
+擴充同一／不同 repository 連線控制，既有刪檔後 fixture 配合新的入場
+順序，保留 bytes、精確 token、容量與完整 grace 檢查。刪檔後 fault 仍可
+rollback SQL，由正常 reconcile 清理缺檔 index，未宣稱 unlink 可 rollback。
+
+**FiliconTests 1135 Swift Testing methods／122 suites，加 16 XCTest**
+terminal exit 0、零 issues，一個外部 live 方法未啟用。相關 App **83
+methods／七 suites** 全過，保存 84 PNG，Core／App 的 766 份來源相同。
+原解析器漏計 Selected tests 的 XCTest，保留修正歷程並只重解析原日誌；
+其他 App suites 未重跑，未把歷史全套結果算成本批結果。
+
+獨立 DerivedData 的 Debug／雙架構 Release build／verify、全新 ad-hoc
+Release package 與七語各 1822 keys／values 全過。七份固定 manifests 共
+1283 筆 SHA-256 entries 核對，見
+[附件 GC／登錄交易驗收](Attachment-gc-transaction-validation.md)。未驗證 bytes 的
+低層 repository 呼叫、原始檔案改動、不同 index authority 與完整 generation
+仍有邊界；真人 UI／VoiceOver、macOS 14 實機、獨立 process、外部帳號／
+公證仍待，整體 partial／48 分類不變。
+
 ## 附件 GC 刪檔前的快照重驗（2026-10-23）
 
 接續 `88f0067`，重現 GC 已選中舊隔離後，新引用先提交 SQL 但尚待

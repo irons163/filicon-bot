@@ -11,6 +11,8 @@ public enum AttachmentLifecycleFaultPoint: String, Sendable {
     case afterQuarantineFileMove
     case afterRestoreFileMove
     case beforeGarbageCollectionFileDelete
+    case afterGarbageCollectionValidation
+    case afterReferenceFileCheck
     case afterGarbageCollectionFileDelete
     case afterUnindexedBlobRecord
 }
@@ -84,7 +86,7 @@ public actor AttachmentLifecycle {
         let metadata = try await store.ingest(fileURL: fileURL, declaredMIMEType: declaredMIMEType)
         try injectFault(.afterBlobWriteBeforeUploadIndex)
         let upload = StagedAttachment(id: UUID(), metadata: metadata)
-        try await references.registerUpload(upload, stagedAt: clock())
+        try await references.registerUpload(upload, stagedAt: clock(), validateBytes: store.byteValidation(for: metadata))
         try injectFault(.afterUploadIndex)
         return upload
     }
@@ -94,7 +96,7 @@ public actor AttachmentLifecycle {
         let metadata = try await store.ingest(data: data, filename: filename, declaredMIMEType: declaredMIMEType)
         try injectFault(.afterBlobWriteBeforeUploadIndex)
         let upload = StagedAttachment(id: UUID(), metadata: metadata)
-        try await references.registerUpload(upload, stagedAt: clock())
+        try await references.registerUpload(upload, stagedAt: clock(), validateBytes: store.byteValidation(for: metadata))
         try injectFault(.afterUploadIndex)
         return upload
     }
@@ -108,7 +110,7 @@ public actor AttachmentLifecycle {
         let metadata = try await store.ingest(prepared: prepared, createdAt: clock(), verifiedImageMIMEType: verifiedImageMIMEType)
         try injectFault(.afterBlobWriteBeforeUploadIndex)
         let upload = StagedAttachment(id: UUID(), metadata: metadata)
-        try await references.registerUpload(upload, stagedAt: clock())
+        try await references.registerUpload(upload, stagedAt: clock(), validateBytes: store.byteValidation(for: metadata))
         try injectFault(.afterUploadIndex)
         return upload
     }
@@ -142,7 +144,8 @@ public actor AttachmentLifecycle {
         guard hasActive || hasQuarantined else {
             throw AttachmentStoreError.missing(metadata.id)
         }
-        try await references.addReference(metadata: metadata, owner: owner, now: clock())
+        try injectFault(.afterReferenceFileCheck)
+        try await references.addReference(metadata: metadata, owner: owner, now: clock(), validateBytes: store.byteValidation(for: metadata))
         try injectFault(.afterCommitDatabase)
         try await store.restore(id: metadata.id)
         try injectFault(.afterRestoreFileMove)
@@ -272,12 +275,13 @@ public actor AttachmentLifecycle {
             }
             if blob.state == .quarantined, let date = blob.quarantineAt, date <= cutoff {
                 try injectFault(.beforeGarbageCollectionFileDelete)
-                guard try await references.matchesUnreachableQuarantine(id: blob.id, quarantinedAt: date) else { continue }
-                try await store.deleteQuarantined(id: blob.id)
-                try injectFault(.afterGarbageCollectionFileDelete)
-                if try await references.deleteQuarantinedBlobRecord(id: blob.id, quarantinedAt: date) {
-                    deleted += 1
-                }
+                let deleteFile = store.quarantineDeletion(id: blob.id), inject = injectFault
+                let retired = try await references.collectQuarantinedBlob(id: blob.id, quarantinedAt: date, deleteFile: {
+                    try inject(.afterGarbageCollectionValidation)
+                    try deleteFile()
+                    try inject(.afterGarbageCollectionFileDelete)
+                })
+                if retired { deleted += 1 }
             }
         }
         return .init(quarantined: quarantined, restored: restored, deleted: deleted)

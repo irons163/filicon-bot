@@ -45,7 +45,7 @@ public struct AttachmentStoreInventory: Sendable, Equatable {
 /// transcript. Bytes are copied and hashed in one pass into a same-volume
 /// temporary file, then atomically renamed to their SHA-256 identity.
 public actor AttachmentStore {
-    private let rootURL: URL
+    private nonisolated let rootURL: URL
     private let fileManager: FileManager
 
     public init(rootURL: URL, fileManager: FileManager = .default) {
@@ -348,6 +348,67 @@ public actor AttachmentStore {
         try fileManager.removeItem(at: url)
     }
 
+    /// Synchronous capabilities let the SQLite authority hold its write
+    /// transaction across validation and unlink without an actor suspension.
+    nonisolated func quarantineDeletion(id: String) -> @Sendable () throws -> Void {
+        {
+            try self.validateIdentifier(id)
+            guard let root = try self.openCASRoot(id: id) else { return }
+            defer { Darwin.close(root) }
+            guard let quarantine = try self.openCASDirectory(root, name: "quarantine", id: id) else { return }
+            defer { Darwin.close(quarantine) }
+            guard let shard = try self.openCASDirectory(quarantine, name: String(id.prefix(2)), id: id) else { return }
+            defer { Darwin.close(shard) }
+            guard try self.containsCASFile(shard, id: id) else { return }
+            guard unlinkat(shard, id, 0) == 0 || errno == ENOENT else { throw AttachmentStoreError.corrupt(id) }
+        }
+    }
+
+    nonisolated func byteValidation(for metadata: AttachmentMetadata) -> @Sendable () throws -> Void {
+        {
+            try self.validateIdentifier(metadata.id)
+            guard let root = try self.openCASRoot(id: metadata.id) else { throw AttachmentStoreError.missing(metadata.id) }
+            defer { Darwin.close(root) }
+            let name = String(metadata.id.prefix(2))
+            if let shard = try self.openCASDirectory(root, name: name, id: metadata.id) {
+                defer { Darwin.close(shard) }
+                if try self.containsCASFile(shard, id: metadata.id) { return }
+            }
+            if let quarantine = try self.openCASDirectory(root, name: "quarantine", id: metadata.id) {
+                defer { Darwin.close(quarantine) }
+                if let shard = try self.openCASDirectory(quarantine, name: name, id: metadata.id) {
+                    defer { Darwin.close(shard) }
+                    if try self.containsCASFile(shard, id: metadata.id) { return }
+                }
+            }
+            throw AttachmentStoreError.missing(metadata.id)
+        }
+    }
+
+    private nonisolated func openCASRoot(id: String) throws -> Int32? {
+        let descriptor = Darwin.open(rootURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if descriptor >= 0 { return descriptor }
+        if errno == ENOENT { return nil }
+        throw AttachmentStoreError.corrupt(id)
+    }
+
+    private nonisolated func openCASDirectory(_ parent: Int32, name: String, id: String) throws -> Int32? {
+        let descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if descriptor >= 0 { return descriptor }
+        if errno == ENOENT { return nil }
+        throw AttachmentStoreError.corrupt(id)
+    }
+
+    private nonisolated func containsCASFile(_ directory: Int32, id: String) throws -> Bool {
+        var info = stat()
+        if fstatat(directory, id, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return false }
+            throw AttachmentStoreError.corrupt(id)
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else { throw AttachmentStoreError.corrupt(id) }
+        return true
+    }
+
     public func inventory() throws -> AttachmentStoreInventory {
         var active: [String: Int64] = [:]
         var quarantined: [String: Int64] = [:]
@@ -379,11 +440,11 @@ public actor AttachmentStore {
         if fileManager.fileExists(atPath: url.path) { try fileManager.removeItem(at: url) }
     }
 
-    private func blobURL(id: String) -> URL {
+    private nonisolated func blobURL(id: String) -> URL {
         rootURL.appending(path: String(id.prefix(2)), directoryHint: .isDirectory).appending(path: id)
     }
 
-    private func quarantineURL(id: String) -> URL {
+    private nonisolated func quarantineURL(id: String) -> URL {
         rootURL.appending(path: "quarantine", directoryHint: .isDirectory)
             .appending(path: String(id.prefix(2)), directoryHint: .isDirectory)
             .appending(path: id)
@@ -422,7 +483,7 @@ public actor AttachmentStore {
         }
     }
 
-    private func validateIdentifier(_ id: String) throws {
+    private nonisolated func validateIdentifier(_ id: String) throws {
         let valid = id.count == 64 && id.utf8.allSatisfy { byte in
             (48...57).contains(byte) || (97...102).contains(byte)
         }

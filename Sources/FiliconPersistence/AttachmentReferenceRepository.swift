@@ -48,7 +48,15 @@ public actor AttachmentReferenceRepository {
         try database.execute("CREATE INDEX IF NOT EXISTS idx_attachment_blob_state ON attachment_blobs(state,quarantine_at)", operation: "index attachment states")
     }
 
-    public func registerUpload(_ upload: StagedAttachment, stagedAt: Date) throws {
+    public func registerUpload(_ upload: StagedAttachment, stagedAt: Date,
+        validateBytes: @Sendable () throws -> Void = {}) throws {
+        try database.transaction("register attachment upload") {
+            try validateBytes()
+            try insertUpload(upload, stagedAt: stagedAt)
+        }
+    }
+
+    private func insertUpload(_ upload: StagedAttachment, stagedAt: Date) throws {
         let statement = try database.prepare("INSERT INTO attachment_uploads(token,blob_id,filename,mime_type,byte_count,kind,created_at,staged_at) VALUES(?,?,?,?,?,?,?,?)", operation: "register attachment upload")
         try statement.bind(upload.id.uuidString, at: 1)
         try statement.bind(upload.metadata.id, at: 2)
@@ -107,8 +115,10 @@ public actor AttachmentReferenceRepository {
         }
     }
 
-    public func addReference(metadata: AttachmentMetadata, owner: AttachmentReferenceOwner, now: Date) throws {
+    public func addReference(metadata: AttachmentMetadata, owner: AttachmentReferenceOwner, now: Date,
+        validateBytes: @Sendable () throws -> Void = {}) throws {
         try database.transaction("add attachment reference") {
+            try validateBytes()
             if let existing = try blobSync(id: metadata.id), existing.byteCount != metadata.byteCount {
                 throw PersistenceError.corrupt(operation: "attachment digest has conflicting size")
             }
@@ -243,6 +253,17 @@ public actor AttachmentReferenceRepository {
         try statement.bind(id, at: 1); try statement.bind(date.timeIntervalSince1970, at: 2)
         try statement.bind(id, at: 3); try statement.bind(id, at: 4)
         return try statement.step() == SQLITE_ROW
+    }
+
+    /// Keeps the eligibility read, synchronous file operation and retirement
+    /// in one writer transaction, excluding concurrent ownership admission.
+    public func collectQuarantinedBlob(id: String, quarantinedAt date: Date,
+        deleteFile: @Sendable () throws -> Void) throws -> Bool {
+        try database.transaction("collect quarantined attachment") {
+            guard try matchesUnreachableQuarantine(id: id, quarantinedAt: date) else { return false }
+            try deleteFile()
+            return try deleteQuarantinedBlobRecord(id: id, quarantinedAt: date)
+        }
     }
 
     /// Retires only the completed quarantine observed before file deletion;
