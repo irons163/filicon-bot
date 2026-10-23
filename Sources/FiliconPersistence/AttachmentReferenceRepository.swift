@@ -122,9 +122,13 @@ public actor AttachmentReferenceRepository {
         try database.transaction("remove attachment reference") {
             let remove = try database.prepare("DELETE FROM attachment_references WHERE blob_id=? AND conversation_id=? AND message_id=?", operation: "remove attachment reference")
             try remove.bind(blobID, at: 1); try remove.bind(owner.conversationID.uuidString, at: 2); try remove.bind(owner.messageID.uuidString, at: 3); _ = try remove.step()
+            let removedReference = database.changes > 0
             let count = try referenceCountSync(blobID: blobID)
             let uploadCount = try uploadCountSync(blobID: blobID)
             if count == 0 && uploadCount == 0 {
+                // Replaying an already completed removal must not begin a
+                // new grace period. Pending file work remains retryable.
+                if !removedReference, try blobSync(id: blobID)?.state == .quarantined { return false }
                 let mark = try database.prepare("UPDATE attachment_blobs SET state='quarantine_pending',quarantine_at=? WHERE id=?", operation: "mark attachment quarantine pending")
                 try mark.bind(now.timeIntervalSince1970, at: 1); try mark.bind(blobID, at: 2); _ = try mark.step()
             }
@@ -207,7 +211,9 @@ public actor AttachmentReferenceRepository {
     }
 
     public func markQuarantinedIfUnreachable(id: String, at date: Date) throws -> Bool {
-        let statement = try database.prepare("UPDATE attachment_blobs SET state='quarantined',quarantine_at=? WHERE id=? AND NOT EXISTS(SELECT 1 FROM attachment_references WHERE blob_id=?) AND NOT EXISTS(SELECT 1 FROM attachment_uploads WHERE blob_id=?)", operation: "finish unreachable attachment quarantine")
+        // A later file-move callback may finish the same transition again.
+        // Keep its first completed deadline; a new pending transition resets it.
+        let statement = try database.prepare("UPDATE attachment_blobs SET state='quarantined',quarantine_at=CASE WHEN state='quarantined' AND quarantine_at IS NOT NULL THEN quarantine_at ELSE ? END WHERE id=? AND NOT EXISTS(SELECT 1 FROM attachment_references WHERE blob_id=?) AND NOT EXISTS(SELECT 1 FROM attachment_uploads WHERE blob_id=?)", operation: "finish unreachable attachment quarantine")
         try statement.bind(date.timeIntervalSince1970, at: 1)
         try statement.bind(id, at: 2); try statement.bind(id, at: 3); try statement.bind(id, at: 4)
         _ = try statement.step()

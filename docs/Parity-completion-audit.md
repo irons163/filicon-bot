@@ -1,5 +1,30 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件已完成隔離的期限重播（2026-10-23）
+
+接續 `f0ee609`，重現單一引用的重複移除，以及較晚完成的 abort／remove
+callback，把已完成隔離的時間延後 30 秒，原期限到達後無法回收。正式
+red 兩 methods／五 cases 共 12 issues，產品完全等於 parent；訊息／聊天
+批次移除的兩個 controls 通過，原測試不改的 initial green 通過。
+
+現在同一 transaction 中未實際刪除引用、且 row 已 quarantined 時保留
+完成狀態；SQL 隔離發布也保留當下已完成的非 NULL 時間。新的 pending
+transition 仍會重新設定期限。最後四 methods／八 cases 全過，另證明新
+reference／upload 取得新 grace，以及 SQL 已完成但檔案未移動時仍可重試。
+
+本批按影響範圍執行完整 attachment lifecycle／quota 與相關 App 回歸：
+**123 methods／九 suites** terminal exit 0、零 issues，保存 84 PNG；
+766 份來源與定向 green 相同。未重跑跨功能全套測試，也未以歷史完整
+回歸結果替代本批結果。
+
+獨立 DerivedData 的 Debug／雙架構 Release build／verify、全新 ad-hoc
+Release package 與七語各 1822 keys／values 全過。七份固定 manifests 共
+1275 筆 SHA-256 entries 核對，見
+[附件隔離重播驗收](Attachment-quarantine-replay-validation.md)。舊 snapshot 與
+新 pending 交錯、GC 刪檔、stage token 登錄及跨 process 交易仍有邊界；
+真人 UI／VoiceOver、macOS 14 實機、外部帳號／公證仍待，整體 partial／48
+分類不變。
+
 ## 附件引用提交後的晚到還原（2026-10-23）
 
 接續 `246f56c`，重現 commit／addReference 已提交 SQL 引用、檔案尚未
