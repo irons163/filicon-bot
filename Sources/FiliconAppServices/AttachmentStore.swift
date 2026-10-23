@@ -367,18 +367,22 @@ public actor AttachmentStore {
     nonisolated func byteValidation(for metadata: AttachmentMetadata) -> @Sendable () throws -> Void {
         {
             try self.validateIdentifier(metadata.id)
+            guard metadata.byteCount >= 0,
+                  metadata.byteCount <= AttachmentLimits.byteLimit(filename: metadata.filename, mimeType: metadata.mimeType) else {
+                throw AttachmentStoreError.corrupt(metadata.id)
+            }
             guard let root = try self.openCASRoot(id: metadata.id) else { throw AttachmentStoreError.missing(metadata.id) }
             defer { Darwin.close(root) }
             let name = String(metadata.id.prefix(2))
             if let shard = try self.openCASDirectory(root, name: name, id: metadata.id) {
                 defer { Darwin.close(shard) }
-                if try self.containsCASFile(shard, id: metadata.id) { return }
+                if try self.validateCASFile(shard, metadata: metadata) { return }
             }
             if let quarantine = try self.openCASDirectory(root, name: "quarantine", id: metadata.id) {
                 defer { Darwin.close(quarantine) }
                 if let shard = try self.openCASDirectory(quarantine, name: name, id: metadata.id) {
                     defer { Darwin.close(shard) }
-                    if try self.containsCASFile(shard, id: metadata.id) { return }
+                    if try self.validateCASFile(shard, metadata: metadata) { return }
                 }
             }
             throw AttachmentStoreError.missing(metadata.id)
@@ -406,6 +410,34 @@ public actor AttachmentStore {
             throw AttachmentStoreError.corrupt(id)
         }
         guard (info.st_mode & S_IFMT) == S_IFREG else { throw AttachmentStoreError.corrupt(id) }
+        return true
+    }
+
+    /// Admission checks the bytes on the opened inode, rather than trusting
+    /// the digest-shaped filename or reopening a pathname after inspection.
+    private nonisolated func validateCASFile(_ directory: Int32, metadata: AttachmentMetadata) throws -> Bool {
+        let descriptor = openat(directory, metadata.id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if descriptor < 0 {
+            if errno == ENOENT { return false }
+            throw AttachmentStoreError.corrupt(metadata.id)
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size == metadata.byteCount else { throw AttachmentStoreError.corrupt(metadata.id) }
+        var hasher = SHA256(), byteCount: Int64 = 0
+        while true {
+            let chunk: Data
+            do { chunk = try handle.read(upToCount: min(256 * 1_024, Int(metadata.byteCount - byteCount) + 1)) ?? Data() }
+            catch { throw AttachmentStoreError.corrupt(metadata.id) }
+            if chunk.isEmpty { break }
+            byteCount += Int64(chunk.count)
+            guard byteCount <= metadata.byteCount else { throw AttachmentStoreError.corrupt(metadata.id) }
+            hasher.update(data: chunk)
+        }
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        guard byteCount == metadata.byteCount, digest == metadata.id else { throw AttachmentStoreError.corrupt(metadata.id) }
         return true
     }
 

@@ -1,5 +1,27 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件登錄內容完整性（2026-10-23）
+
+接續 `aba4eda`，重現 ingest／reference preflight 後的 regular file 被
+錯誤內容取代，交易仍接納 token／owner；兩 methods／40 cases 的正式
+red 產生 24 issues。只改 AttachmentStore，將存在檢查補為同一 descriptor
+的長度與完整 SHA-256 串流驗證後，原測試不改即轉 green。
+
+三種 stage 與 active／quarantine 引用涵蓋正確 atomic replacement、
+同長度錯誤內容、截短、leaf／shard／root symlink、FIFO、目錄。再補
+空檔、256 KiB 邊界、尾端損壞與非法容量 metadata，共四 methods／48
+cases；拒絕時不留下新 owner、token 或 blob row，外部目標內容不變。
+
+**FiliconTests 1139 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；相關 App **83 methods／七
+suites** 全過，保存 84 PNG。兩次回歸的 766 份來源相同，其他 App suites
+未重跑。Debug／雙架構 Release build／verify、獨立 ad-hoc Release package
+與七語各 1822 keys／values 均通過。七份固定 manifests 共 1277 筆 SHA-256
+entries 核對，詳見[附件登錄完整性驗收](Attachment-admission-integrity-validation.md)。
+交易後的原始檔案修改、低層無 validator 呼叫等仍有邊界；真人 UI／
+VoiceOver、macOS 14 實機、獨立 process、外部帳號／公證仍待，整體
+partial／48 項分類不變。
+
 ## 附件 GC 與持有者登錄交易（2026-10-23）
 
 接續 `6bb4d7e`，重現最後 SQL 重驗後的新 reference 已提交，舊 GC 卻刪掉

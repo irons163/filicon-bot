@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Testing
 import FiliconAppServices
@@ -115,6 +116,152 @@ private final class QuarantineRestoreHold: @unchecked Sendable {
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: ["data", "file", "prepared"],
+        ["identical", "same-size", "truncated", "blob-link", "shard-link", "root-link", "fifo", "directory"])
+    func stagedAdmissionChecksReplacedCASContent(entry: String, replacement: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, references, _) = try fixture(at: sandbox, now: now)
+        let bytes = Data("Only the exact CAS content may receive an upload token".utf8), id = digest(bytes)
+        let source = sandbox.appending(path: "source.txt"); try bytes.write(to: source)
+        let prepared = try PreparedAgentPublicationFile(bytes: bytes, filename: "prepared.txt")
+        let incoming = AttachmentLifecycle(store: store, references: references, clock: { now }, faultInjector: {
+            if $0 == .afterBlobWriteBeforeUploadIndex {
+                try replaceAdmissionCAS(in: sandbox, id: id, quarantined: false, replacement: replacement, bytes: bytes)
+            }
+        })
+        do {
+            let upload: StagedAttachment
+            if entry == "file" { upload = try await incoming.stage(fileURL: source, declaredMIMEType: "text/plain") }
+            else if entry == "prepared" { upload = try await incoming.stage(prepared: prepared) }
+            else { upload = try await incoming.stage(data: bytes, filename: "data.txt", declaredMIMEType: "text/plain") }
+            if replacement == "identical" {
+                #expect(try await references.upload(token: upload.id)?.token == upload.id)
+                let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+                _ = try await incoming.commit(upload, to: owner)
+                #expect(try await incoming.data(for: upload.metadata, owner: owner) == bytes)
+            } else { Issue.record("Staging admitted replacement CAS content: \(entry), \(replacement)") }
+        } catch {
+            #expect(replacement != "identical")
+            #expect(error as? AttachmentStoreError == .corrupt(id))
+        }
+        if replacement != "identical" {
+            #expect(try await references.uploads().isEmpty)
+            #expect(try await references.blob(id: id) == nil)
+        }
+        #expect(try Data(contentsOf: sandbox.appending(path: "replacement-observed")) == bytes)
+        #expect(try Data(contentsOf: admissionOutsideBlob(in: sandbox, id: id, quarantined: false, replacement: replacement)) == bytes)
+    }
+
+    @Test(arguments: [false, true],
+        ["identical", "same-size", "truncated", "blob-link", "shard-link", "root-link", "fifo", "directory"])
+    func referenceAdmissionChecksReplacedCASContent(quarantined: Bool, replacement: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, references, _) = try fixture(at: sandbox, now: now)
+        let bytes = Data("A regular CAS file must also match the reference identity".utf8)
+        let metadata = try await store.ingest(data: bytes, filename: "reference.txt", declaredMIMEType: "text/plain")
+        if quarantined { try await store.quarantine(id: metadata.id) }
+        let incoming = AttachmentLifecycle(store: store, references: references, clock: { now }, faultInjector: {
+            if $0 == .afterReferenceFileCheck {
+                try replaceAdmissionCAS(in: sandbox, id: metadata.id, quarantined: quarantined, replacement: replacement, bytes: bytes)
+            }
+        })
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        do {
+            try await incoming.addReference(metadata, owner: owner)
+            if replacement == "identical" { #expect(try await incoming.data(for: metadata, owner: owner) == bytes) }
+            else { Issue.record("Reference admission accepted replacement CAS content: \(quarantined), \(replacement)") }
+        } catch {
+            #expect(replacement != "identical")
+            #expect(error as? AttachmentStoreError == .corrupt(metadata.id))
+        }
+        #expect(try await references.isReferenced(blobID: metadata.id, owner: owner) == (replacement == "identical"))
+        if replacement != "identical" { #expect(try await references.blob(id: metadata.id) == nil) }
+        #expect(try await references.uploads().isEmpty)
+        #expect(try Data(contentsOf: sandbox.appending(path: "replacement-observed")) == bytes)
+        #expect(try Data(contentsOf: admissionOutsideBlob(in: sandbox, id: metadata.id, quarantined: quarantined, replacement: replacement)) == bytes)
+    }
+
+    @Test(arguments: [0, 256 * 1_024, 256 * 1_024 + 1], [false, true])
+    func referenceAdmissionVerifiesReadBoundaries(byteCount: Int, damageTail: Bool) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let (store, references, lifecycle) = try fixture(at: sandbox, now: .init(timeIntervalSince1970: 10_000))
+        let bytes = Data(repeating: 42, count: byteCount)
+        let metadata = try await store.ingest(data: bytes, filename: "boundary.dat", declaredMIMEType: "application/octet-stream")
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        if damageTail {
+            var replacement = bytes
+            if replacement.isEmpty { replacement.append(0xff) }
+            else { replacement[replacement.count - 1] ^= 0xff }
+            let blob = sandbox.appending(path: "attachments").appending(path: String(metadata.id.prefix(2))).appending(path: metadata.id)
+            try replacement.write(to: blob, options: .atomic)
+            await #expect(throws: AttachmentStoreError.corrupt(metadata.id)) {
+                try await lifecycle.addReference(metadata, owner: owner)
+            }
+            #expect(try await references.blob(id: metadata.id) == nil)
+        } else {
+            try await lifecycle.addReference(metadata, owner: owner)
+            #expect(try await lifecycle.data(for: metadata, owner: owner) == bytes)
+        }
+        #expect(try await references.isReferenced(blobID: metadata.id, owner: owner) == !damageTail)
+    }
+
+    @Test(arguments: [Int64(-1), AttachmentLimits.regularBytes + 1])
+    func referenceAdmissionRejectsInvalidMetadataByteCount(byteCount: Int64) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let (store, references, lifecycle) = try fixture(at: sandbox, now: .init(timeIntervalSince1970: 10_000))
+        // Video admission permits these bytes; relabeling them as a regular
+        // attachment must still obey that attachment's smaller limit.
+        let bytes = Data(repeating: 42, count: Int(max(4, byteCount)))
+        let stored = try await store.ingest(data: bytes, filename: "source.mp4", declaredMIMEType: "video/mp4")
+        let metadata = AttachmentMetadata(id: stored.id, filename: "reference.txt", mimeType: "text/plain",
+            byteCount: byteCount, kind: .document)
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        await #expect(throws: AttachmentStoreError.corrupt(metadata.id)) {
+            try await lifecycle.addReference(metadata, owner: owner)
+        }
+        #expect(try await references.isReferenced(blobID: metadata.id, owner: owner) == false)
+        #expect(try await references.blob(id: metadata.id) == nil)
+        #expect(try await store.data(for: stored) == bytes)
+    }
+
+    private func admissionOutsideBlob(in sandbox: URL, id: String, quarantined: Bool, replacement: String) -> URL {
+        let outside = sandbox.appending(path: "outside")
+        if replacement == "shard-link" { return outside.appending(path: id) }
+        if replacement == "root-link" {
+            return (quarantined ? outside.appending(path: "quarantine") : outside)
+                .appending(path: String(id.prefix(2))).appending(path: id)
+        }
+        return outside.appending(path: "payload")
+    }
+
+    private func replaceAdmissionCAS(in sandbox: URL, id: String, quarantined: Bool, replacement: String, bytes: Data) throws {
+        let manager = FileManager.default, root = sandbox.appending(path: "attachments")
+        let shard = (quarantined ? root.appending(path: "quarantine") : root).appending(path: String(id.prefix(2)))
+        let blob = shard.appending(path: id), outside = sandbox.appending(path: "outside")
+        let outsideBlob = admissionOutsideBlob(in: sandbox, id: id, quarantined: quarantined, replacement: replacement)
+        try manager.createDirectory(at: outsideBlob.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: outsideBlob)
+        switch replacement {
+        case "identical": try bytes.write(to: blob, options: .atomic)
+        case "same-size": try Data(repeating: 0xff, count: bytes.count).write(to: blob, options: .atomic)
+        case "truncated": try Data(bytes.dropLast()).write(to: blob, options: .atomic)
+        case "root-link", "shard-link", "blob-link":
+            let path = replacement == "root-link" ? root : replacement == "shard-link" ? shard : blob
+            try manager.removeItem(at: path)
+            try manager.createSymbolicLink(at: path, withDestinationURL: replacement == "blob-link" ? outsideBlob : outside)
+        case "fifo":
+            try manager.removeItem(at: blob)
+            try #require(mkfifo(blob.path, 0o600) == 0)
+        case "directory":
+            try manager.removeItem(at: blob)
+            try manager.createDirectory(at: blob, withIntermediateDirectories: false)
+        default: Issue.record("Unknown replacement: \(replacement)")
+        }
+        try bytes.write(to: sandbox.appending(path: "replacement-observed"))
+    }
+
     @Test(arguments: [false, true])
     func transactionalGCDoesNotAdmitAReferenceWithDeletedBytes(separateRepository: Bool) async throws {
         let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
