@@ -116,6 +116,56 @@ private final class QuarantineRestoreHold: @unchecked Sendable {
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: ["quarantine", "restore"])
+    func damagedTransferDestinationPreservesRecoveryIntent(operation: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, references, lifecycle) = try fixture(at: sandbox, now: now)
+        let bytes = Data("Recovery must retain the only verified copy".utf8)
+        let upload = try await lifecycle.stage(data: bytes, filename: "recover.txt", declaredMIMEType: "text/plain")
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        let active = sandbox.appending(path: "attachments").appending(path: String(upload.metadata.id.prefix(2))).appending(path: upload.metadata.id)
+        let quarantine = sandbox.appending(path: "attachments/quarantine").appending(path: String(upload.metadata.id.prefix(2))).appending(path: upload.metadata.id)
+        if operation == "restore" {
+            _ = try await lifecycle.commit(upload, to: owner)
+            try await store.quarantine(id: upload.metadata.id)
+            try await references.markQuarantined(id: upload.metadata.id, at: now)
+        }
+        let destination = operation == "quarantine" ? quarantine : active
+        let source = operation == "quarantine" ? active : quarantine
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let damaged = Data(repeating: 0xff, count: bytes.count)
+        try damaged.write(to: destination)
+        await #expect(throws: AttachmentStoreError.corrupt(upload.metadata.id)) {
+            if operation == "quarantine" { try await lifecycle.abort(upload) }
+            else { _ = try await lifecycle.reconcile() }
+        }
+        let reopened = try AttachmentReferenceRepository(databaseURL: sandbox.appending(path: "attachments.sqlite"))
+        let recovered = AttachmentLifecycle(store: store, references: reopened, clock: { now })
+        #expect(try await reopened.blob(id: upload.metadata.id)?.state == (operation == "quarantine" ? .quarantinePending : .quarantined))
+        #expect(try await reopened.blob(id: upload.metadata.id)?.quarantineAt == now)
+        #expect(try await reopened.referenceCount(blobID: upload.metadata.id) == (operation == "quarantine" ? 0 : 1))
+        #expect(try await reopened.upload(token: upload.id) == nil)
+        #expect((try? Data(contentsOf: source)) == bytes)
+        #expect(try Data(contentsOf: destination) == damaged)
+        if (try? Data(contentsOf: source)) == bytes {
+            await #expect(throws: AttachmentStoreError.corrupt(upload.metadata.id)) {
+                if operation == "quarantine" { try await recovered.finishPendingRemovals() }
+                else { _ = try await recovered.reconcile() }
+            }
+            #expect(try Data(contentsOf: source) == bytes)
+            try FileManager.default.removeItem(at: destination)
+            if operation == "quarantine" {
+                try await recovered.finishPendingRemovals()
+                #expect(try await reopened.blob(id: upload.metadata.id)?.state == .quarantined)
+                try await recovered.addReference(upload.metadata, owner: owner)
+            } else { #expect(try await recovered.reconcile().repairedTransitions == 1) }
+            #expect(try await recovered.data(for: upload.metadata, owner: owner) == bytes)
+            #expect(try await reopened.blob(id: upload.metadata.id)?.state == .active)
+            #expect(try await reopened.referenceCount(blobID: upload.metadata.id) == 1)
+        }
+    }
+
     @Test(arguments: [false, true],
         ["identical", "same-size", "truncated", "missing", "blob-link", "shard-link", "root-link", "fifo", "directory"])
     func commitRejectsChangedStagedBytesWithoutConsumingToken(quarantined: Bool, replacement: String) async throws {

@@ -314,30 +314,49 @@ public actor AttachmentStore {
 
     /// Idempotently moves a blob out of the readable CAS namespace.
     public func quarantine(id: String) throws {
-        try validateIdentifier(id)
-        let source = blobURL(id: id)
-        let destination = quarantineURL(id: id)
-        if try isSafeRegularFile(destination) {
-            if fileManager.fileExists(atPath: source.path) { try fileManager.removeItem(at: source) }
-            return
-        }
-        guard try isSafeRegularFile(source) else { throw AttachmentStoreError.missing(id) }
-        try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try fileManager.moveItem(at: source, to: destination)
+        try moveCASFile(id: id, intoQuarantine: true)
     }
 
     /// Idempotently restores a quarantined blob when a reference reappears.
     public func restore(id: String) throws {
+        try moveCASFile(id: id, intoQuarantine: false)
+    }
+
+    /// A verified destination can retire a duplicate. An invalid destination
+    /// must leave the source intact so the pending transition can be repaired.
+    private func moveCASFile(id: String, intoQuarantine: Bool) throws {
         try validateIdentifier(id)
-        let source = quarantineURL(id: id)
-        let destination = blobURL(id: id)
-        if try isSafeRegularFile(destination) {
-            if fileManager.fileExists(atPath: source.path) { try fileManager.removeItem(at: source) }
+        guard let root = try openCASRoot(id: id) else { throw AttachmentStoreError.missing(id) }
+        defer { Darwin.close(root) }
+        func shardDescriptor(quarantined: Bool, create: Bool) throws -> Int32? {
+            if !quarantined { return try openCASDirectory(root, name: String(id.prefix(2)), id: id, create: create) }
+            guard let quarantine = try openCASDirectory(root, name: "quarantine", id: id, create: create) else { return nil }
+            defer { Darwin.close(quarantine) }
+            return try openCASDirectory(quarantine, name: String(id.prefix(2)), id: id, create: create)
+        }
+        let source = try shardDescriptor(quarantined: !intoQuarantine, create: false)
+        defer { if let source { Darwin.close(source) } }
+        var destination = try shardDescriptor(quarantined: intoQuarantine, create: false)
+        defer { if let destination { Darwin.close(destination) } }
+        func discardSource() throws {
+            guard let source, try containsCASFile(source, id: id) else { return }
+            guard unlinkat(source, id, 0) == 0 || errno == ENOENT else { throw AttachmentStoreError.corrupt(id) }
+        }
+        if let destination, try validateCASFile(destination, id: id) {
+            try discardSource()
             return
         }
-        guard try isSafeRegularFile(source) else { throw AttachmentStoreError.missing(id) }
-        try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try fileManager.moveItem(at: source, to: destination)
+        guard let sourceDirectory = source, try validateCASFile(sourceDirectory, id: id) else { throw AttachmentStoreError.missing(id) }
+        if destination == nil { destination = try shardDescriptor(quarantined: intoQuarantine, create: true) }
+        guard let target = destination else { throw AttachmentStoreError.corrupt(id) }
+        if renameatx_np(sourceDirectory, id, target, id, UInt32(RENAME_EXCL)) != 0 {
+            let failure = errno
+            guard failure == EEXIST || failure == ENOENT else { throw AttachmentStoreError.corrupt(id) }
+            // Another transfer or ingest may have installed the destination.
+            // Validate that winner before discarding any surviving source.
+            guard try validateCASFile(target, id: id) else { throw AttachmentStoreError.missing(id) }
+            try discardSource()
+        }
     }
 
     public func deleteQuarantined(id: String) throws {
@@ -396,7 +415,10 @@ public actor AttachmentStore {
         throw AttachmentStoreError.corrupt(id)
     }
 
-    private nonisolated func openCASDirectory(_ parent: Int32, name: String, id: String) throws -> Int32? {
+    private nonisolated func openCASDirectory(_ parent: Int32, name: String, id: String, create: Bool = false) throws -> Int32? {
+        if create {
+            guard mkdirat(parent, name, 0o700) == 0 || errno == EEXIST else { throw AttachmentStoreError.corrupt(id) }
+        }
         let descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if descriptor >= 0 { return descriptor }
         if errno == ENOENT { return nil }
@@ -416,28 +438,34 @@ public actor AttachmentStore {
     /// Admission checks the bytes on the opened inode, rather than trusting
     /// the digest-shaped filename or reopening a pathname after inspection.
     private nonisolated func validateCASFile(_ directory: Int32, metadata: AttachmentMetadata) throws -> Bool {
-        let descriptor = openat(directory, metadata.id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        try validateCASFile(directory, id: metadata.id, expectedByteCount: metadata.byteCount)
+    }
+
+    private nonisolated func validateCASFile(_ directory: Int32, id: String, expectedByteCount: Int64? = nil) throws -> Bool {
+        let descriptor = openat(directory, id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if descriptor < 0 {
             if errno == ENOENT { return false }
-            throw AttachmentStoreError.corrupt(metadata.id)
+            throw AttachmentStoreError.corrupt(id)
         }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
         guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_size == metadata.byteCount else { throw AttachmentStoreError.corrupt(metadata.id) }
+              info.st_size >= 0, info.st_size <= AttachmentLimits.videoBytes else { throw AttachmentStoreError.corrupt(id) }
+        if let expectedByteCount, info.st_size != expectedByteCount { throw AttachmentStoreError.corrupt(id) }
+        let fileByteCount = Int64(info.st_size)
         var hasher = SHA256(), byteCount: Int64 = 0
         while true {
             let chunk: Data
-            do { chunk = try handle.read(upToCount: min(256 * 1_024, Int(metadata.byteCount - byteCount) + 1)) ?? Data() }
-            catch { throw AttachmentStoreError.corrupt(metadata.id) }
+            do { chunk = try handle.read(upToCount: min(256 * 1_024, Int(fileByteCount - byteCount) + 1)) ?? Data() }
+            catch { throw AttachmentStoreError.corrupt(id) }
             if chunk.isEmpty { break }
             byteCount += Int64(chunk.count)
-            guard byteCount <= metadata.byteCount else { throw AttachmentStoreError.corrupt(metadata.id) }
+            guard byteCount <= fileByteCount else { throw AttachmentStoreError.corrupt(id) }
             hasher.update(data: chunk)
         }
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        guard byteCount == metadata.byteCount, digest == metadata.id else { throw AttachmentStoreError.corrupt(metadata.id) }
+        guard byteCount == fileByteCount, digest == id else { throw AttachmentStoreError.corrupt(id) }
         return true
     }
 

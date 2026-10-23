@@ -1,5 +1,26 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件搬移與副本完整性（2026-10-23）
+
+接續 `79e2a58`，重現 quarantine／restore 因只檢查 regular file 而刪除
+唯一有效來源，保留損壞目的地並完成錯誤狀態；root／shard symlink 也可
+導向 CAS 外目標。正式 red 三 methods／46 cases 共 77 issues，只改
+AttachmentStore，原測試不改即轉 green。
+
+搬移改用固定目錄 descriptor、SHA-256 驗證與 exclusive rename；只在
+有效目的地保留下才移除重複來源，錯誤目的地會保留副本及 SQL 待重播
+意圖。覆蓋空檔、多區塊、超大 sparse file、symlink、FIFO／目錄，
+並在重開 SQLite、清除測試壞副本後成功重播、以 owner 精確讀取。
+
+**FiliconTests 1144 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；相關 App **83 methods／七
+suites** 全過，保存 84 PNG，766 份來源與 initial green 相同。其他 App
+suites 未重跑。Debug／雙架構 Release build／verify、獨立 ad-hoc Release
+package 與七語各 1822 keys／values 全過；七份固定 manifests 共 1278 筆
+SHA-256 entries 核對，詳見[附件搬移完整性驗收](Attachment-transfer-integrity-validation.md)。
+跨 Store／獨立 process 同時反向搬移仍待協調；真人 UI／VoiceOver、
+macOS 14 實機、外部帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件提交完整性與 token 保留（2026-10-23）
 
 接續 `150bbbe`，重現 stage 後的 bytes 遺失、損壞或路徑替換，commit
