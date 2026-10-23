@@ -1,5 +1,28 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件提交完整性與 token 保留（2026-10-23）
+
+接續 `150bbbe`，重現 stage 後的 bytes 遺失、損壞或路徑替換，commit
+仍先消耗 token、建立引用，之後才在還原或讀取失敗。正式 red 兩
+methods／24 cases 產生 110 issues；只改 Lifecycle／repository，將
+內容驗證放入讀取 token metadata 的同一寫入交易，原測試不改即轉 green。
+
+Active／quarantine 各九種替換確認拒絕時不留下引用，原 metadata、
+stagedAt、容量與 token 在重開 SQLite 後仍保留；修復 bytes 後原 token
+可成功重試。另六 cases 確認驗證依 persisted metadata，呼叫端另一份
+有效 blob 或非法 ID 都不能改變驗證對象，CAS 外測試目標內容及目錄清單
+維持原值。
+
+**FiliconTests 1141 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；相關 App **83 methods／七
+suites** 全過，保存 84 PNG，766 份來源與 initial green 完全相同。其他
+App suites 未重跑。Debug／雙架構 Release build／verify、獨立 ad-hoc Release
+package 與七語各 1822 keys／values 全過；七份固定 manifests 共 1277 筆
+SHA-256 entries 核對，詳見[附件提交完整性驗收](Attachment-commit-integrity-validation.md)。
+SQL 後故障仍採 DB-first／reconcile；原始檔案操作、低層空 validator 等
+仍有邊界。真人 UI／VoiceOver、macOS 14 實機、獨立 process、外部帳號／
+公證仍待，整體 partial／48 項分類不變。
+
 ## 附件登錄內容完整性（2026-10-23）
 
 接續 `aba4eda`，重現 ingest／reference preflight 後的 regular file 被

@@ -118,7 +118,8 @@ public actor AttachmentLifecycle {
     /// DB-first makes a committed message durable even if restoring a file is
     /// interrupted; startup reconciliation can replay the restore.
     public func commit(_ upload: StagedAttachment, to owner: AttachmentReferenceOwner) async throws -> AttachmentMetadata {
-        let metadata = try await references.commitUpload(token: upload.id, owner: owner, now: clock())
+        let metadata = try await references.commitUpload(token: upload.id, owner: owner, now: clock(),
+            validateBytes: { [store] metadata in try store.byteValidation(for: metadata)() })
         try injectFault(.afterCommitDatabase)
         try await store.restore(id: metadata.id)
         try injectFault(.afterRestoreFileMove)

@@ -116,6 +116,96 @@ private final class QuarantineRestoreHold: @unchecked Sendable {
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: [false, true],
+        ["identical", "same-size", "truncated", "missing", "blob-link", "shard-link", "root-link", "fifo", "directory"])
+    func commitRejectsChangedStagedBytesWithoutConsumingToken(quarantined: Bool, replacement: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, references, lifecycle) = try fixture(at: sandbox, now: now)
+        let bytes = Data("A failed commit must preserve its exact staged token for retry".utf8)
+        let prepared = try PreparedAgentPublicationFile(bytes: bytes, filename: "commit.txt")
+        let upload = try await lifecycle.stage(prepared: prepared)
+        let recorded = try #require(try await references.upload(token: upload.id))
+        let usage = try await references.usage()
+        if quarantined { try await store.quarantine(id: upload.metadata.id) }
+        try replaceAdmissionCAS(in: sandbox, id: upload.metadata.id, quarantined: quarantined, replacement: replacement, bytes: bytes)
+        let outside = sandbox.appending(path: "outside")
+        let outsideNames = try FileManager.default.subpathsOfDirectory(atPath: outside.path).sorted()
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        do {
+            let saved = try await lifecycle.commit(upload, to: owner)
+            if replacement == "identical" {
+                #expect(saved == recorded.metadata)
+                #expect(try await lifecycle.data(for: saved, owner: owner) == bytes)
+            } else { Issue.record("Commit accepted replaced staged bytes: \(quarantined), \(replacement)") }
+        } catch {
+            #expect(replacement != "identical")
+            #expect(error as? AttachmentStoreError == (replacement == "missing" ? .missing(upload.metadata.id) : .corrupt(upload.metadata.id)))
+        }
+        #expect((try? Data(contentsOf: admissionOutsideBlob(in: sandbox, id: upload.metadata.id, quarantined: quarantined, replacement: replacement))) == bytes)
+        #expect(try FileManager.default.subpathsOfDirectory(atPath: outside.path).sorted() == outsideNames)
+        let reopened = try AttachmentReferenceRepository(databaseURL: sandbox.appending(path: "attachments.sqlite"))
+        #expect(try await reopened.isReferenced(blobID: upload.metadata.id, owner: owner) == (replacement == "identical"))
+        if replacement == "identical" { #expect(try await reopened.upload(token: upload.id) == nil) }
+        else {
+            let retained = try await reopened.upload(token: upload.id)
+            #expect(retained?.metadata == recorded.metadata)
+            #expect(retained?.stagedAt == recorded.stagedAt)
+            #expect(try await reopened.blob(id: upload.metadata.id) == nil)
+            #expect(try await reopened.usage() == usage)
+            if retained != nil {
+                let root = sandbox.appending(path: "attachments")
+                try FileManager.default.removeItem(at: root)
+                let shard = root.appending(path: String(upload.metadata.id.prefix(2)))
+                try FileManager.default.createDirectory(at: shard, withIntermediateDirectories: true)
+                try bytes.write(to: shard.appending(path: upload.metadata.id), options: .atomic)
+                let recovered = AttachmentLifecycle(store: AttachmentStore(rootURL: root), references: reopened, clock: { now })
+                #expect(try await recovered.commit(upload, to: owner) == recorded.metadata)
+                #expect(try await recovered.data(for: recorded.metadata, owner: owner) == bytes)
+                #expect(try await reopened.upload(token: upload.id) == nil)
+                #expect(try await reopened.referenceCount(blobID: upload.metadata.id) == 1)
+            }
+        }
+    }
+
+    @Test(arguments: ["valid", "corrupt", "missing"], ["other-valid", "invalid-id"])
+    func commitValidationUsesPersistedUploadMetadata(content: String, callerHint: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, references, lifecycle) = try fixture(at: sandbox, now: now)
+        let bytes = Data("The token's persisted snapshot is the commit authority".utf8)
+        let prepared = try PreparedAgentPublicationFile(bytes: bytes, filename: "reviewed.txt")
+        let upload = try await lifecycle.stage(prepared: prepared)
+        let hint: AttachmentMetadata
+        if callerHint == "other-valid" {
+            hint = try await store.ingest(data: Data("Another valid blob cannot authorize a damaged token".utf8),
+                filename: "other.txt", declaredMIMEType: "text/plain")
+        } else {
+            hint = AttachmentMetadata(id: "not-a-cas-id", filename: "hint.txt", mimeType: "text/plain", byteCount: -1, kind: .document)
+        }
+        let blob = sandbox.appending(path: "attachments").appending(path: String(upload.metadata.id.prefix(2))).appending(path: upload.metadata.id)
+        if content == "missing" { try FileManager.default.removeItem(at: blob) }
+        else if content == "corrupt" { try Data(repeating: 0xff, count: bytes.count).write(to: blob, options: .atomic) }
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        do {
+            let saved = try await lifecycle.commit(StagedAttachment(id: upload.id, metadata: hint), to: owner)
+            if content == "valid" {
+                #expect(saved == upload.metadata)
+                #expect(try await lifecycle.data(for: saved, owner: owner) == bytes)
+            } else { Issue.record("Commit validated caller metadata instead of the persisted token: \(content), \(callerHint)") }
+        } catch {
+            #expect(content != "valid")
+            #expect(error as? AttachmentStoreError == (content == "missing" ? .missing(upload.metadata.id) : .corrupt(upload.metadata.id)))
+        }
+        #expect(try await references.isReferenced(blobID: hint.id, owner: owner) == false)
+        #expect(try await references.isReferenced(blobID: upload.metadata.id, owner: owner) == (content == "valid"))
+        if content == "valid" { #expect(try await references.upload(token: upload.id) == nil) }
+        else {
+            #expect(try await references.upload(token: upload.id)?.metadata == upload.metadata)
+            #expect(try await references.blob(id: upload.metadata.id) == nil)
+        }
+    }
+
     @Test(arguments: ["data", "file", "prepared"],
         ["identical", "same-size", "truncated", "blob-link", "shard-link", "root-link", "fifo", "directory"])
     func stagedAdmissionChecksReplacedCASContent(entry: String, replacement: String) async throws {
@@ -247,6 +337,7 @@ struct AttachmentLifecycleTests {
         case "identical": try bytes.write(to: blob, options: .atomic)
         case "same-size": try Data(repeating: 0xff, count: bytes.count).write(to: blob, options: .atomic)
         case "truncated": try Data(bytes.dropLast()).write(to: blob, options: .atomic)
+        case "missing": try manager.removeItem(at: blob)
         case "root-link", "shard-link", "blob-link":
             let path = replacement == "root-link" ? root : replacement == "shard-link" ? shard : blob
             try manager.removeItem(at: path)

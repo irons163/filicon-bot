@@ -101,12 +101,16 @@ public actor AttachmentReferenceRepository {
         }
     }
 
-    public func commitUpload(token: UUID, owner: AttachmentReferenceOwner, now: Date) throws -> AttachmentMetadata {
+    /// Validate the persisted token snapshot before changing ownership. A
+    /// failure leaves the upload available for repair and a later retry.
+    public func commitUpload(token: UUID, owner: AttachmentReferenceOwner, now: Date,
+        validateBytes: @Sendable (AttachmentMetadata) throws -> Void = { _ in }) throws -> AttachmentMetadata {
         try database.transaction("commit attachment upload") {
             guard let upload = try uploadSync(token: token) else { throw PersistenceError.corrupt(operation: "missing attachment upload") }
             if let existing = try blobSync(id: upload.metadata.id), existing.byteCount != upload.metadata.byteCount {
                 throw PersistenceError.corrupt(operation: "attachment digest has conflicting size")
             }
+            try validateBytes(upload.metadata)
             try upsertBlob(upload.metadata, state: .active, quarantineAt: nil)
             try insertReference(blobID: upload.metadata.id, owner: owner, now: now)
             let remove = try database.prepare("DELETE FROM attachment_uploads WHERE token=?", operation: "finish attachment upload")
