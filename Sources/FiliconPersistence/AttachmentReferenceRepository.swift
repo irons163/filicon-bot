@@ -214,9 +214,14 @@ public actor AttachmentReferenceRepository {
         return database.changes == 1
     }
 
-    public func recordUnindexedBlob(id: String, byteCount: Int64, at date: Date) throws {
-        let s = try database.prepare("INSERT INTO attachment_blobs(id,byte_count,state,quarantine_at) VALUES(?,?,'quarantined',?) ON CONFLICT(id) DO UPDATE SET byte_count=excluded.byte_count,state='quarantined',quarantine_at=excluded.quarantine_at", operation: "record unindexed attachment")
-        try s.bind(id, at: 1); try s.bind(Int(byteCount), at: 2); try s.bind(date.timeIntervalSince1970, at: 3); _ = try s.step()
+    /// Adopts only a still-unindexed orphan. A newer index or staged owner
+    /// must survive a maintenance inventory captured before its creation.
+    @discardableResult
+    public func recordUnindexedBlob(id: String, byteCount: Int64, at date: Date) throws -> Bool {
+        let s = try database.prepare("INSERT INTO attachment_blobs(id,byte_count,state,quarantine_at) SELECT ?,?,'quarantined',? WHERE NOT EXISTS(SELECT 1 FROM attachment_references WHERE blob_id=?) AND NOT EXISTS(SELECT 1 FROM attachment_uploads WHERE blob_id=?) ON CONFLICT(id) DO NOTHING", operation: "record unindexed attachment")
+        try s.bind(id, at: 1); try s.bind(Int(byteCount), at: 2); try s.bind(date.timeIntervalSince1970, at: 3)
+        try s.bind(id, at: 4); try s.bind(id, at: 5); _ = try s.step()
+        return database.changes == 1
     }
 
     public func deleteBlobRecord(id: String) throws {

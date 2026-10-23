@@ -7,6 +7,21 @@ import FiliconPersistence
 
 private enum InjectedAttachmentFailure: Error { case crash }
 
+private final class UnindexedAdoptionHold: @unchecked Sendable {
+    private let lock = NSLock(), gate = DispatchSemaphore(value: 0)
+    private var entered = false, released = false
+    var hasEntered: Bool { lock.withLock { entered } }
+    func release() { lock.withLock { if !released { released = true; gate.signal() } } }
+    func inject(_ point: AttachmentLifecycleFaultPoint) {
+        guard point == .afterUnindexedBlobRecord else { return }
+        let shouldWait = lock.withLock {
+            if entered { return false }
+            entered = true; return true
+        }
+        if shouldWait { #expect(gate.wait(timeout: .now() + 10) == .success) }
+    }
+}
+
 private final class QuarantineRestoreHold: @unchecked Sendable {
     private let lock = NSLock()
     private let quarantine = DispatchSemaphore(value: 0), restore = DispatchSemaphore(value: 0)
@@ -30,6 +45,157 @@ private final class QuarantineRestoreHold: @unchecked Sendable {
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: [false, true])
+    func reconciliationPreservesLiveStagedUploads(indexed: Bool) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, references, normal) = try fixture(at: sandbox, now: now)
+        let bytes = Data("A staged owner must survive maintenance".utf8)
+        var upload = try await normal.stage(data: bytes, filename: "staged.txt", declaredMIMEType: "text/plain")
+        if indexed {
+            try await normal.abort(upload)
+            upload = try await normal.stage(data: bytes, filename: "replacement.txt", declaredMIMEType: "text/plain")
+        }
+        let configuration = AttachmentLifecycleConfiguration(quarantineGracePeriod: 60, stagedUploadLifetime: 600)
+        let maintenance = AttachmentLifecycle(store: store, references: references, configuration: configuration, clock: { now })
+        let report = try await maintenance.reconcile()
+        #expect(report.quarantinedUnindexedBlobs == 0)
+        #expect(try await references.uploads().map(\.token) == [upload.id])
+        #expect(try await references.referenceCount(blobID: upload.metadata.id) == 0)
+        #expect(try await references.blob(id: upload.metadata.id)?.state == (indexed ? .active : nil))
+        #expect(try await store.containsActive(id: upload.metadata.id))
+        #expect(try await !store.containsQuarantined(id: upload.metadata.id))
+        let stagedBytes = try? await store.data(for: upload.metadata)
+        #expect(stagedBytes == bytes)
+        let usage = try await maintenance.usage()
+        #expect(usage.activeBytes == (indexed ? Int64(bytes.count) : 0))
+        #expect(usage.stagedBytes == (indexed ? 0 : Int64(bytes.count)))
+        #expect(usage.quarantinedBytes == 0)
+        let later = AttachmentLifecycle(store: store, references: references, configuration: configuration,
+            clock: { now.addingTimeInterval(61) })
+        #expect(try await later.collectGarbage().deleted == 0)
+        #expect(try await references.upload(token: upload.id)?.token == upload.id)
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        let committed = try? await normal.commit(upload, to: owner)
+        #expect(committed?.id == upload.metadata.id)
+        let committedBytes = try? await normal.data(for: upload.metadata, owner: owner)
+        #expect(committedBytes == bytes)
+        #expect(try await references.referenceCount(blobID: upload.metadata.id) == 1)
+        #expect(try await references.upload(token: upload.id) == nil)
+    }
+
+    @Test(arguments: ["upload", "reference", "none"])
+    func unindexedAdoptionKeepsLaterOwnersReachable(replacement: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), hold = UnindexedAdoptionHold()
+        defer { hold.release() }
+        let (store, references, normal) = try fixture(at: sandbox, now: now)
+        let bytes = Data("New owners can arrive after orphan adoption".utf8)
+        // Recovery fixture: bytes survived a crash before upload registration.
+        let metadata = try await store.ingest(data: bytes, filename: "orphan.txt", declaredMIMEType: "text/plain")
+        let configuration = AttachmentLifecycleConfiguration(quarantineGracePeriod: 60, stagedUploadLifetime: 600)
+        let maintenance = AttachmentLifecycle(store: store, references: references, configuration: configuration,
+            clock: { now }, faultInjector: { hold.inject($0) })
+        let recovering = Task { try await maintenance.reconcile() }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !hold.hasEntered, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(hold.hasEntered)
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        var upload: StagedAttachment?
+        if replacement != "none" {
+            upload = try await normal.stage(data: bytes, filename: "new-owner.txt", declaredMIMEType: "text/plain")
+            if let upload, replacement == "reference" { _ = try await normal.commit(upload, to: owner) }
+        }
+        hold.release()
+        #expect(try await recovering.value.quarantinedUnindexedBlobs == 1)
+        let reachable = replacement != "none"
+        #expect(try await references.referenceCount(blobID: metadata.id) == (replacement == "reference" ? 1 : 0))
+        let uploads = try await references.uploads()
+        #expect(uploads.map(\.token) == (replacement == "upload" ? upload.map { [$0.id] } ?? [] : []))
+        #expect(try await references.blob(id: metadata.id)?.state == (reachable ? .active : .quarantined))
+        #expect(try await store.containsActive(id: metadata.id) == reachable)
+        #expect(try await store.containsQuarantined(id: metadata.id) == !reachable)
+        let stagedBytes = try? await store.data(for: metadata)
+        #expect(stagedBytes == (reachable ? bytes : nil))
+        let later = AttachmentLifecycle(store: store, references: references, configuration: configuration,
+            clock: { now.addingTimeInterval(61) })
+        #expect(try await later.collectGarbage().deleted == (reachable ? 0 : 1))
+        #expect((try await references.blob(id: metadata.id) != nil) == reachable)
+        if let upload, replacement == "upload" {
+            #expect(try await references.upload(token: upload.id)?.token == upload.id)
+            let committed = try? await normal.commit(upload, to: owner)
+            #expect(committed?.id == metadata.id)
+        }
+        if reachable {
+            let committedBytes = try? await normal.data(for: metadata, owner: owner)
+            #expect(committedBytes == bytes)
+            #expect(try await !store.containsQuarantined(id: metadata.id))
+        }
+    }
+
+    @Test(arguments: ["orphan", "upload", "reference", "pending", "quarantined"])
+    func orphanRegistrationPreservesNewerOwnershipAndIndex(kind: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, references, normal) = try fixture(at: sandbox, now: now)
+        let bytes = Data("Keep the newer authoritative index".utf8)
+        let metadata = try await store.ingest(data: bytes, filename: "index.txt", declaredMIMEType: "text/plain")
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        var upload: StagedAttachment?
+        if kind != "orphan" {
+            upload = try await normal.stage(data: bytes, filename: "owner.txt", declaredMIMEType: "text/plain")
+            if let upload, kind != "upload" {
+                _ = try await normal.commit(upload, to: owner)
+                if kind == "pending" { _ = try await references.removeReference(blobID: metadata.id, owner: owner, now: now) }
+                else if kind == "quarantined" { try await normal.removeReference(blobID: metadata.id, owner: owner) }
+            }
+        }
+        let before = try await references.blob(id: metadata.id)
+        let adopted = try await references.recordUnindexedBlob(id: metadata.id,
+            byteCount: kind == "orphan" ? metadata.byteCount : metadata.byteCount + 100,
+            at: now.addingTimeInterval(30))
+        #expect(adopted == (kind == "orphan"))
+        let after = try await references.blob(id: metadata.id)
+        if kind == "orphan" {
+            #expect(after?.id == metadata.id)
+            #expect(after?.byteCount == metadata.byteCount)
+            #expect(after?.state == .quarantined)
+            #expect(after?.quarantineAt == now.addingTimeInterval(30))
+        } else { #expect(after == before) }
+        let replayed = try await references.recordUnindexedBlob(id: metadata.id,
+            byteCount: metadata.byteCount + 200, at: now.addingTimeInterval(40))
+        #expect(!replayed)
+        #expect(try await references.blob(id: metadata.id) == after)
+        #expect(try await references.referenceCount(blobID: metadata.id) == (kind == "reference" ? 1 : 0))
+        let uploads = try await references.uploads()
+        #expect(uploads.map(\.token) == (kind == "upload" ? upload.map { [$0.id] } ?? [] : []))
+        if kind == "reference" { #expect(try await normal.data(for: metadata, owner: owner) == bytes) }
+    }
+
+    @Test func reconciliationPreservesExistingQuarantineDeadline() async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, references, normal) = try fixture(at: sandbox, now: now)
+        let upload = try await normal.stage(data: Data("Keep the original grace deadline".utf8),
+            filename: "deadline.txt", declaredMIMEType: "text/plain")
+        try await normal.abort(upload)
+        // Interrupted transition: bytes are active again but the older
+        // quarantine index and its original deadline remain authoritative.
+        try await store.restore(id: upload.metadata.id)
+        let configuration = AttachmentLifecycleConfiguration(quarantineGracePeriod: 60, stagedUploadLifetime: 600)
+        let maintenance = AttachmentLifecycle(store: store, references: references, configuration: configuration,
+            clock: { now.addingTimeInterval(30) })
+        #expect(try await maintenance.reconcile().repairedTransitions == 1)
+        #expect(try await references.blob(id: upload.metadata.id)?.quarantineAt == now)
+        #expect(try await store.containsQuarantined(id: upload.metadata.id))
+        #expect(try await !store.containsActive(id: upload.metadata.id))
+        let later = AttachmentLifecycle(store: store, references: references, configuration: configuration,
+            clock: { now.addingTimeInterval(61) })
+        #expect(try await later.collectGarbage().deleted == 1)
+        #expect(try await references.blob(id: upload.metadata.id) == nil)
+        #expect(try await !store.containsQuarantined(id: upload.metadata.id))
+    }
+
     @Test(arguments: ["reconcile", "garbage"], [false, true])
     func maintenanceRestoreCannotOverrideLaterReferenceRemoval(entry: String, retire: Bool) async throws {
         try await verifyMaintenanceRestore(entry: entry, change: retire ? "remove" : "keep")

@@ -1,5 +1,35 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件 orphan 盤點與有效上傳（2026-10-23）
+
+接續 `8d196ff`，重現 reconcile 把仍有有效 upload token 的正常 stage
+或同內容重 stage 搬到隔離區，原 bytes 無法讀取。在公開設定 staged
+lifetime 600 秒／grace 60 秒的控制下，第 61 秒 GC 還會刪除 bytes，SQL
+commit 已完成卻無法還原；未將此刪除時序套用到預設 24 小時／七天。
+
+正式 red 兩 methods／五 cases 共 26 issues，產品與 parent 完全相同；
+三個 upload cases 失敗，保留 reference 與真正 orphan 的 controls 通過。
+原測試不改的 initial green 通過。Orphan 採納現在以 SQL 原子排除目前
+reference／upload，既有 row 不覆寫；兩個 reconcile 隔離分支改用既有
+owner guard，一般分支保留原 quarantine deadline。
+
+最後四 methods／十一 cases 全過，另驗證新 index／大小／時間／token
+不被舊盤點改寫、真正 orphan 仍可回收。擴充測試曾因 internal initializer
+編譯失敗，紀錄保留；只改逐欄位比較，產品未再修改。Focused 117 methods／
+九 suites、related 441 methods／36 suites 全過，保存 694 PNG。
+
+首次 full 中斷後沒有結束碼，保留 2364 個完成 methods 的原日誌與 2333
+PNG，不計為通過。同來源完整 v2 串行 **2462 Swift Testing methods／272
+suites，另 135 XCTest** terminal exit 0、零 issues，兩個外部 live methods
+未啟用，保存 2361 PNG。最後各階段 766 份來源相同。
+
+獨立 DerivedData 的原生 Debug／雙架構 Release build／verify、全新 ad-hoc
+Release package 與三份 bundle 七語各 1822 keys／values 全過。九份固定
+manifests 共 6598 筆 SHA-256 entries 核對，見
+[附件 orphan 與有效上傳驗收](Attachment-adoption-validation.md)。寫檔到 token
+登錄之間、GC 刪檔與跨 process 的共同交易仍有邊界；真人 UI／VoiceOver、
+macOS 14 實機、外部帳號／公證仍待，整體 partial／48 分類不變。
+
 ## 附件維護還原的可達性（2026-10-23）
 
 接續 `69dd126`，重現 reconcile／collectGarbage 在還原 bytes 的 await

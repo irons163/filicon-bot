@@ -204,10 +204,9 @@ public actor AttachmentLifecycle {
         let unindexedIDs = Set(inventory.active.keys).union(inventory.quarantined.keys).subtracting(indexedIDs)
         for id in unindexedIDs.sorted() {
             let byteCount = inventory.active[id] ?? inventory.quarantined[id] ?? 0
-            try await references.recordUnindexedBlob(id: id, byteCount: byteCount, at: now)
+            guard try await references.recordUnindexedBlob(id: id, byteCount: byteCount, at: now) else { continue }
             try injectFault(.afterUnindexedBlobRecord)
-            if inventory.active[id] != nil { try await store.quarantine(id: id) }
-            try await references.markQuarantined(id: id, at: now)
+            try await finishQuarantine(id: id)
             report.quarantinedUnindexedBlobs += 1
         }
 
@@ -233,8 +232,7 @@ public actor AttachmentLifecycle {
                     report.repairedTransitions += 1
                 }
             } else if hasActive || blob.state == .quarantinePending {
-                try await store.quarantine(id: blob.id)
-                try await references.markQuarantined(id: blob.id, at: blob.quarantineAt ?? now)
+                try await finishQuarantine(id: blob.id, quarantineAt: blob.quarantineAt ?? now)
                 report.repairedTransitions += 1
             }
         }
@@ -275,12 +273,12 @@ public actor AttachmentLifecycle {
         return .init(quarantined: quarantined, restored: restored, deleted: deleted)
     }
 
-    private func finishQuarantine(id: String) async throws {
+    private func finishQuarantine(id: String, quarantineAt: Date? = nil) async throws {
         while true {
             do { try await store.quarantine(id: id) }
             catch AttachmentStoreError.missing { /* reconciliation will clean the stale index */ }
             try injectFault(.afterQuarantineFileMove)
-            if try await references.markQuarantinedIfUnreachable(id: id, at: clock()) { return }
+            if try await references.markQuarantinedIfUnreachable(id: id, at: quarantineAt ?? clock()) { return }
             // A concurrent collector may already have retired the index row.
             // Leave its unindexed bytes quarantined for reconciliation.
             guard try await references.blob(id: id) != nil else { return }
