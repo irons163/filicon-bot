@@ -237,6 +237,15 @@ public actor AttachmentReferenceRepository {
         try s.bind(id, at: 1); try s.bind(id, at: 2); try s.bind(id, at: 3); _ = try s.step()
     }
 
+    /// Retires only the completed quarantine observed before file deletion;
+    /// a newer transition or current owner keeps its index and storage charge.
+    public func deleteQuarantinedBlobRecord(id: String, quarantinedAt date: Date) throws -> Bool {
+        let statement = try database.prepare("DELETE FROM attachment_blobs WHERE id=? AND state='quarantined' AND quarantine_at=? AND NOT EXISTS(SELECT 1 FROM attachment_references WHERE blob_id=?) AND NOT EXISTS(SELECT 1 FROM attachment_uploads WHERE blob_id=?)", operation: "retire observed quarantined attachment")
+        try statement.bind(id, at: 1); try statement.bind(date.timeIntervalSince1970, at: 2)
+        try statement.bind(id, at: 3); try statement.bind(id, at: 4); _ = try statement.step()
+        return database.changes == 1
+    }
+
     public func usage() throws -> AttachmentStorageUsage {
         let s = try database.prepare("""
         SELECT

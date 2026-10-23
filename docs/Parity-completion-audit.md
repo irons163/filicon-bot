@@ -1,5 +1,31 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件 GC 刪檔後的 index 退休（2026-10-23）
+
+接續 `00d6ea8`，重現 GC 刪除舊隔離檔案後，新同內容上傳已建立新的
+pending／quarantined transition，舊 GC 仍刪除新 row，使 50 bytes 與
+uniqueBlobCount 記帳歸零；有新持有者或另一 collector 已退休時也錯報
+deleted。正式 red 一 method／六 cases 共 19 issues，產品完全等於 parent；
+未發生新工作的正常隔離控制通過。
+
+原測試不改的 green 六 cases 全過。SQL 現在只刪除仍符合原隔離狀態與
+時間、且沒有 reference／upload 的 row；只有真正退休時才增加 deleted。
+新 upload、reference、pending、quarantined 與另一 collector 都有控制，
+驗證 bytes、精確 token、容量、新 grace 與不重複計數。
+
+本批按影響範圍執行完整 attachment lifecycle／quota 與相關 App 回歸：
+**126 methods／九 suites** terminal exit 0、零 issues，保存 84 PNG；
+766 份來源與定向 green 相同。未重跑跨功能全套測試，也未將歷史完整
+回歸算成本批結果。
+
+獨立 DerivedData 的 Debug／雙架構 Release build／verify、全新 ad-hoc
+Release package 與七語各 1822 keys／values 全過。七份固定 manifests 共
+1271 筆 SHA-256 entries 核對，見
+[附件 GC 退休驗收](Attachment-gc-retirement-validation.md)。只處理刪檔後的 SQL
+退休，未建立共同 generation；刪檔前的新持有者交錯、stage token 登錄與
+跨 process 共同交易仍有邊界。真人 UI／VoiceOver、macOS 14 實機、外部
+帳號／公證仍待，整體 partial／48 分類不變。
+
 ## 附件新 pending 期限與舊隔離盤點（2026-10-23）
 
 接續 `a44f58c`，重現 reconcile 在檔案移動後暫停，新引用出現再移除，

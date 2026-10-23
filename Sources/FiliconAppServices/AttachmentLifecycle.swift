@@ -272,8 +272,9 @@ public actor AttachmentLifecycle {
             if blob.state == .quarantined, let date = blob.quarantineAt, date <= cutoff {
                 try await store.deleteQuarantined(id: blob.id)
                 try injectFault(.afterGarbageCollectionFileDelete)
-                try await references.deleteBlobRecord(id: blob.id)
-                deleted += 1
+                if try await references.deleteQuarantinedBlobRecord(id: blob.id, quarantinedAt: date) {
+                    deleted += 1
+                }
             }
         }
         return .init(quarantined: quarantined, restored: restored, deleted: deleted)
