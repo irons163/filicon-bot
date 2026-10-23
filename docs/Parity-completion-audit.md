@@ -1,5 +1,30 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件跨 Store 根目錄協調（2026-10-24）
+
+接續 `07aefca`，以控制點重現兩個 Store 反向搬移各刪一份有效來源，
+造成 active／quarantine bytes 全失。正式 red 只加觀測 API／callback，
+四 methods／10 cases 共 30 issues。改以共同 root directory descriptor
+的 flock 協調，原測試不改即轉 green；產品與測試自 initial green 凍結。
+
+搬移、GC 與直接刪檔用 LOCK_EX，stage／commit／addReference 的內容
+validator 用 LOCK_SH；檔案操作關閉 descriptor 後才返回下一段 SQL，
+維持 SQLite → root 的取鎖順序。反向搬移、三種刪檔與三種登錄均等待
+前一檔案操作，WAL observer 可確認登錄未提前提交。獨立 Python process
+持有同一 flock 的兩 cases 通過；完整雙 process Swift Lifecycle 仍待。
+
+Red v1 的 Foundation waitUntilExit 停滯經程序取樣定位，改為非同步
+terminationHandler，原始中斷證據保留；續接時另發現 Core v1 在 183
+methods 中斷，沒有結束碼或摘要，未計為驗收。完整重跑 **FiliconTests
+1148 Swift Testing methods／122 suites，加 16 XCTest** 全過，零 issues，
+一個外部 live 方法未啟用；相關 App **83 methods／七 suites** 全過，
+保存 84 PNG，766 份來源與 initial green 相同。其他 App suites 未重跑。
+Debug／雙架構 Release build／verify、獨立 ad-hoc Release package 與七語
+各 1822 keys／values 全過；七份固定 manifests 共 1291 筆 SHA-256 entries
+核對，詳見[附件根目錄協調驗收](Attachment-root-coordination-validation.md)。
+Advisory 協定外的檔案操作與所有權政策仍有邊界；真人 UI／VoiceOver、
+macOS 14 實機、外部帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件搬移與副本完整性（2026-10-23）
 
 接續 `79e2a58`，重現 quarantine／restore 因只檢查 regular file 而刪除

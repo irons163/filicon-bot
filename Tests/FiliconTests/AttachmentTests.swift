@@ -4,9 +4,208 @@ import Foundation
 import Testing
 import FiliconDomain
 import FiliconAppServices
+import FiliconPersistence
+
+private final class AttachmentFileProbe: @unchecked Sendable {
+    private let lock = NSLock(), gate = DispatchSemaphore(value: 0)
+    private let holdDuplicate: Bool
+    private var attempted = false, duplicate = false, finished = false, released = false
+    init(holdDuplicate: Bool = false) { self.holdDuplicate = holdDuplicate }
+    var hasAttempted: Bool { lock.withLock { attempted } }
+    var hasValidatedDuplicate: Bool { lock.withLock { duplicate } }
+    var hasFinished: Bool { lock.withLock { finished } }
+    func finish() { lock.withLock { finished = true } }
+    func release() { lock.withLock { if !released { released = true; gate.signal() } } }
+    func inject(_ point: AttachmentStoreFaultPoint) {
+        if point == .beforeFileCoordination { lock.withLock { attempted = true }; return }
+        let shouldWait = lock.withLock {
+            let first = !duplicate; duplicate = true
+            return holdDuplicate && first
+        }
+        if shouldWait { #expect(gate.wait(timeout: .now() + 10) == .success) }
+    }
+}
 
 @Suite("Attachment store")
 struct AttachmentTests {
+    @Test(arguments: ["quarantine", "restore"])
+    func oppositeTransfersWaitForTheSameRoot(firstOperation: String) async throws {
+        let f = try coordinationFixture(); defer { try? FileManager.default.removeItem(at: f.sandbox) }
+        let held = AttachmentFileProbe(holdDuplicate: true), peer = AttachmentFileProbe()
+        defer { held.release() }
+        let first = AttachmentStore(rootURL: f.root, faultInjector: { held.inject($0) })
+        let second = AttachmentStore(rootURL: f.root, faultInjector: { peer.inject($0) })
+        let moving = Task {
+            if firstOperation == "quarantine" { try await first.quarantine(id: f.metadata.id) }
+            else { try await first.restore(id: f.metadata.id) }
+        }
+        try await waitForFileProbe { held.hasValidatedDuplicate }
+        let reversing = Task {
+            defer { peer.finish() }
+            if firstOperation == "quarantine" { try await second.restore(id: f.metadata.id) }
+            else { try await second.quarantine(id: f.metadata.id) }
+        }
+        try await expectFileOperationWaits(peer)
+        held.release()
+        try await moving.value; try await reversing.value
+        let expected = firstOperation == "quarantine" ? f.active : f.quarantine
+        let other = firstOperation == "quarantine" ? f.quarantine : f.active
+        #expect((try? Data(contentsOf: expected)) == f.bytes)
+        #expect(!FileManager.default.fileExists(atPath: other.path))
+        let inventory = try await second.inventory()
+        #expect(inventory.active.count + inventory.quarantined.count == 1)
+        if (try? Data(contentsOf: expected)) == f.bytes {
+            try await second.restore(id: f.metadata.id)
+            #expect(try await second.data(for: f.metadata) == f.bytes)
+        }
+    }
+
+    @Test(arguments: ["garbage", "delete-quarantine", "remove-active"])
+    func deletionWaitsForATransferRootLock(operation: String) async throws {
+        let f = try coordinationFixture(); defer { try? FileManager.default.removeItem(at: f.sandbox) }
+        let held = AttachmentFileProbe(holdDuplicate: true), peer = AttachmentFileProbe()
+        defer { held.release() }
+        let first = AttachmentStore(rootURL: f.root, faultInjector: { held.inject($0) })
+        let second = AttachmentStore(rootURL: f.root, faultInjector: { peer.inject($0) })
+        let now = Date(timeIntervalSince1970: 10_000)
+        let references = try AttachmentReferenceRepository(databaseURL: f.sandbox.appending(path: "index.sqlite"))
+        #expect(try await references.recordUnindexedBlob(id: f.metadata.id, byteCount: f.metadata.byteCount, at: now))
+        let collector = AttachmentLifecycle(store: second, references: references,
+            configuration: .init(quarantineGracePeriod: 60), clock: { now.addingTimeInterval(61) })
+        let moving = Task { try await first.restore(id: f.metadata.id) }
+        try await waitForFileProbe { held.hasValidatedDuplicate }
+        let deleting = Task<AttachmentGarbageCollectionReport?, Error> {
+            defer { peer.finish() }
+            if operation == "garbage" { return try await collector.collectGarbage() }
+            if operation == "delete-quarantine" { try await second.deleteQuarantined(id: f.metadata.id) }
+            else { try await second.remove(id: f.metadata.id) }
+            return nil
+        }
+        try await expectFileOperationWaits(peer)
+        held.release()
+        try await moving.value
+        let report = try await deleting.value
+        if operation == "garbage" {
+            #expect(report?.deleted == 1)
+            #expect(try await references.blob(id: f.metadata.id) == nil)
+        }
+        #expect(!FileManager.default.fileExists(atPath: f.quarantine.path))
+        if operation == "remove-active" { #expect(!FileManager.default.fileExists(atPath: f.active.path)) }
+        else { #expect((try? Data(contentsOf: f.active)) == f.bytes) }
+    }
+
+    @Test(arguments: ["stage", "commit", "reference"])
+    func ownershipAdmissionWaitsForAFileTransfer(entry: String) async throws {
+        let f = try coordinationFixture(); defer { try? FileManager.default.removeItem(at: f.sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        let database = f.sandbox.appending(path: "index.sqlite")
+        let references = try AttachmentReferenceRepository(databaseURL: database)
+        let observer = try AttachmentReferenceRepository(databaseURL: database)
+        let initial = AttachmentLifecycle(store: AttachmentStore(rootURL: f.root), references: references, clock: { now })
+        let original: StagedAttachment?
+        if entry == "commit" {
+            original = try await initial.stage(data: f.bytes, filename: f.metadata.filename, declaredMIMEType: f.metadata.mimeType)
+        } else { original = nil }
+        let held = AttachmentFileProbe(holdDuplicate: true), peer = AttachmentFileProbe()
+        defer { held.release() }
+        let first = AttachmentStore(rootURL: f.root, faultInjector: { held.inject($0) })
+        let incoming = AttachmentLifecycle(store: AttachmentStore(rootURL: f.root, faultInjector: { peer.inject($0) }),
+            references: references, clock: { now })
+        let moving = Task { try await first.quarantine(id: f.metadata.id) }
+        try await waitForFileProbe { held.hasValidatedDuplicate }
+        let admitting = Task<StagedAttachment?, Error> {
+            defer { peer.finish() }
+            if entry == "stage" {
+                return try await incoming.stage(data: f.bytes, filename: f.metadata.filename, declaredMIMEType: f.metadata.mimeType)
+            }
+            if let original { _ = try await incoming.commit(original, to: owner) }
+            else { try await incoming.addReference(f.metadata, owner: owner) }
+            return nil
+        }
+        try await expectFileOperationWaits(peer)
+        #expect(try await observer.referenceCount(blobID: f.metadata.id) == 0)
+        #expect(try await observer.blob(id: f.metadata.id) == nil)
+        #expect(try await observer.uploads().map(\.token) == original.map { [$0.id] } ?? [])
+        held.release()
+        try await moving.value
+        if let staged = try await admitting.value { _ = try await incoming.commit(staged, to: owner) }
+        #expect((try? await incoming.data(for: f.metadata, owner: owner)) == f.bytes)
+        #expect(try await observer.referenceCount(blobID: f.metadata.id) == 1)
+        #expect(try await observer.uploads().isEmpty)
+    }
+
+    @Test(arguments: ["quarantine", "restore"])
+    func transferWaitsForAnIndependentProcessRootLock(operation: String) async throws {
+        let f = try coordinationFixture(); defer { try? FileManager.default.removeItem(at: f.sandbox) }
+        let ready = f.sandbox.appending(path: "lock-ready"), release = f.sandbox.appending(path: "release-lock")
+        let process = Process()
+        let terminated = AttachmentFileProbe()
+        process.terminationHandler = { _ in terminated.finish() }
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = ["-c", """
+        import fcntl, os, sys, time
+        root, ready, release = sys.argv[1:]
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        open(ready, 'x').close()
+        deadline = time.monotonic() + 10
+        while not os.path.exists(release):
+            if time.monotonic() > deadline: sys.exit(2)
+            time.sleep(0.01)
+        os.close(fd)
+        """, f.root.path, ready.path, release.path]
+        process.standardOutput = Pipe(); process.standardError = Pipe()
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        try await waitForFileProbe { FileManager.default.fileExists(atPath: ready.path) }
+        let peer = AttachmentFileProbe()
+        let store = AttachmentStore(rootURL: f.root, faultInjector: { peer.inject($0) })
+        let moving = Task {
+            defer { peer.finish() }
+            if operation == "quarantine" { try await store.quarantine(id: f.metadata.id) }
+            else { try await store.restore(id: f.metadata.id) }
+        }
+        try await expectFileOperationWaits(peer)
+        #expect((try? Data(contentsOf: f.active)) == f.bytes)
+        #expect((try? Data(contentsOf: f.quarantine)) == f.bytes)
+        try Data().write(to: release)
+        try await waitForFileProbe { terminated.hasFinished }
+        #expect(process.terminationStatus == 0)
+        try await moving.value
+        let destination = operation == "quarantine" ? f.quarantine : f.active
+        #expect((try? Data(contentsOf: destination)) == f.bytes)
+        let inventory = try await store.inventory()
+        #expect(inventory.active.count + inventory.quarantined.count == 1)
+    }
+
+    private func waitForFileProbe(_ condition: @Sendable () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(condition())
+    }
+
+    private func expectFileOperationWaits(_ probe: AttachmentFileProbe) async throws {
+        try await waitForFileProbe { probe.hasAttempted }
+        let deadline = ContinuousClock.now + .milliseconds(100)
+        while !probe.hasFinished, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!probe.hasFinished)
+        #expect(!probe.hasValidatedDuplicate)
+    }
+
+    private func coordinationFixture() throws -> (sandbox: URL, root: URL, metadata: AttachmentMetadata, bytes: Data, active: URL, quarantine: URL) {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let root = sandbox.appending(path: "blobs"), bytes = Data("One CAS root must coordinate every destructive operation".utf8)
+        let id = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let metadata = AttachmentMetadata(id: id, filename: "parallel.txt", mimeType: "text/plain", byteCount: Int64(bytes.count), kind: .document)
+        let active = root.appending(path: String(id.prefix(2))).appending(path: id)
+        let quarantine = root.appending(path: "quarantine").appending(path: String(id.prefix(2))).appending(path: id)
+        for url in [active, quarantine] {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: url)
+        }
+        return (sandbox, root, metadata, bytes, active, quarantine)
+    }
+
     @Test(arguments: ["quarantine", "restore"],
         ["duplicate", "destination-corrupt", "destination-truncated", "destination-tail", "source-corrupt",
          "source-only-corrupt", "move", "already-moved", "missing", "empty", "chunked", "oversized"])

@@ -39,18 +39,26 @@ public struct AttachmentStoreInventory: Sendable, Equatable {
     }
 }
 
+public enum AttachmentStoreFaultPoint: String, Sendable {
+    case beforeFileCoordination
+    case afterDuplicateValidation
+}
+
 /// Content-addressed attachment storage rooted in Application Support.
 ///
 /// Callers retain only `AttachmentMetadata`; source paths never enter a
 /// transcript. Bytes are copied and hashed in one pass into a same-volume
 /// temporary file, then atomically renamed to their SHA-256 identity.
 public actor AttachmentStore {
+    public typealias FaultInjector = @Sendable (AttachmentStoreFaultPoint) throws -> Void
     private nonisolated let rootURL: URL
+    private nonisolated let injectFault: FaultInjector
     private let fileManager: FileManager
 
-    public init(rootURL: URL, fileManager: FileManager = .default) {
+    public init(rootURL: URL, fileManager: FileManager = .default, faultInjector: @escaping FaultInjector = { _ in }) {
         self.rootURL = rootURL
         self.fileManager = fileManager
+        self.injectFault = faultInjector
     }
 
     public static func defaultURL() -> URL {
@@ -297,9 +305,7 @@ public actor AttachmentStore {
     }
 
     public func remove(id: String) throws {
-        try validateIdentifier(id)
-        let url = blobURL(id: id)
-        if fileManager.fileExists(atPath: url.path) { try fileManager.removeItem(at: url) }
+        try deletion(id: id, quarantined: false)()
     }
 
     public func containsActive(id: String) throws -> Bool {
@@ -328,6 +334,7 @@ public actor AttachmentStore {
         try validateIdentifier(id)
         guard let root = try openCASRoot(id: id) else { throw AttachmentStoreError.missing(id) }
         defer { Darwin.close(root) }
+        try coordinateCASRoot(root, id: id, operation: LOCK_EX)
         func shardDescriptor(quarantined: Bool, create: Bool) throws -> Int32? {
             if !quarantined { return try openCASDirectory(root, name: String(id.prefix(2)), id: id, create: create) }
             guard let quarantine = try openCASDirectory(root, name: "quarantine", id: id, create: create) else { return nil }
@@ -340,6 +347,7 @@ public actor AttachmentStore {
         defer { if let destination { Darwin.close(destination) } }
         func discardSource() throws {
             guard let source, try containsCASFile(source, id: id) else { return }
+            try injectFault(.afterDuplicateValidation)
             guard unlinkat(source, id, 0) == 0 || errno == ENOENT else { throw AttachmentStoreError.corrupt(id) }
         }
         if let destination, try validateCASFile(destination, id: id) {
@@ -360,23 +368,28 @@ public actor AttachmentStore {
     }
 
     public func deleteQuarantined(id: String) throws {
-        try validateIdentifier(id)
-        let url = quarantineURL(id: id)
-        guard fileManager.fileExists(atPath: url.path) else { return }
-        guard try isSafeRegularFile(url) else { throw AttachmentStoreError.corrupt(id) }
-        try fileManager.removeItem(at: url)
+        try quarantineDeletion(id: id)()
     }
 
     /// Synchronous capabilities let the SQLite authority hold its write
     /// transaction across validation and unlink without an actor suspension.
     nonisolated func quarantineDeletion(id: String) -> @Sendable () throws -> Void {
+        deletion(id: id, quarantined: true)
+    }
+
+    private nonisolated func deletion(id: String, quarantined: Bool) -> @Sendable () throws -> Void {
         {
             try self.validateIdentifier(id)
             guard let root = try self.openCASRoot(id: id) else { return }
             defer { Darwin.close(root) }
-            guard let quarantine = try self.openCASDirectory(root, name: "quarantine", id: id) else { return }
-            defer { Darwin.close(quarantine) }
-            guard let shard = try self.openCASDirectory(quarantine, name: String(id.prefix(2)), id: id) else { return }
+            try self.coordinateCASRoot(root, id: id, operation: LOCK_EX)
+            let parent: Int32
+            if quarantined {
+                guard let quarantine = try self.openCASDirectory(root, name: "quarantine", id: id) else { return }
+                parent = quarantine
+            } else { parent = root }
+            defer { if quarantined { Darwin.close(parent) } }
+            guard let shard = try self.openCASDirectory(parent, name: String(id.prefix(2)), id: id) else { return }
             defer { Darwin.close(shard) }
             guard try self.containsCASFile(shard, id: id) else { return }
             guard unlinkat(shard, id, 0) == 0 || errno == ENOENT else { throw AttachmentStoreError.corrupt(id) }
@@ -392,6 +405,7 @@ public actor AttachmentStore {
             }
             guard let root = try self.openCASRoot(id: metadata.id) else { throw AttachmentStoreError.missing(metadata.id) }
             defer { Darwin.close(root) }
+            try self.coordinateCASRoot(root, id: metadata.id, operation: LOCK_SH)
             let name = String(metadata.id.prefix(2))
             if let shard = try self.openCASDirectory(root, name: name, id: metadata.id) {
                 defer { Darwin.close(shard) }
@@ -405,6 +419,15 @@ public actor AttachmentStore {
                 }
             }
             throw AttachmentStoreError.missing(metadata.id)
+        }
+    }
+
+    private nonisolated func coordinateCASRoot(_ root: Int32, id: String, operation: Int32) throws {
+        try injectFault(.beforeFileCoordination)
+        // Callers close the locked descriptor before returning to Lifecycle's
+        // next SQL operation; no actor suspension occurs while it is held.
+        while flock(root, operation) != 0 {
+            guard errno == EINTR else { throw AttachmentStoreError.corrupt(id) }
         }
     }
 
