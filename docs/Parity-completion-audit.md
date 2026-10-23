@@ -1,5 +1,29 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件引用提交後的晚到還原（2026-10-23）
+
+接續 `246f56c`，重現 commit／addReference 已提交 SQL 引用、檔案尚未
+還原時，另一個正常 lifecycle 移除最後引用。舊還原把 bytes 放回 active，
+index 保持 quarantined，grace 後回收留下 active 孤兒；新 upload 接手時
+也可能保留舊 index 狀態並錯報刪除。
+
+正式 red 兩 methods／八 cases 共 18 issues，產品完全等於 parent；保留
+引用的 controls 通過。原測試不改的 green 通過，兩個入口現在都於 restore
+後使用既有 SQL guard 重驗 reference／upload，不可達則完成 quarantine。
+原 bytes、確切新 token、退休 index 與後續 grace 回收均有控制。
+
+本批按影響範圍執行完整 attachment lifecycle／quota 與相關 App 回歸：
+**119 methods／九 suites** terminal exit 0、零 issues，保存 84 PNG；
+766 份來源與定向 green 相同。未重跑跨功能全套測試，也未將 parent 的
+2462 methods／135 XCTest 計為本批結果。
+
+獨立 DerivedData 的 Debug／雙架構 Release build／verify、全新 ad-hoc
+Release package 與七語各 1822 keys／values 全過。七份固定 manifests 共
+1270 筆 SHA-256 entries 核對，見
+[附件引用提交後還原驗收](Attachment-reference-restore-validation.md)。GC 判定到
+刪檔、stage 寫檔到 token 登錄及跨 process 交易仍有邊界；真人 UI／
+VoiceOver、macOS 14 實機、外部帳號／公證仍待，整體 partial／48 分類不變。
+
 ## 附件 orphan 盤點與有效上傳（2026-10-23）
 
 接續 `8d196ff`，重現 reconcile 把仍有有效 upload token 的正常 stage

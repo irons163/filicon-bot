@@ -7,6 +7,21 @@ import FiliconPersistence
 
 private enum InjectedAttachmentFailure: Error { case crash }
 
+private final class ReferenceCommitHold: @unchecked Sendable {
+    private let lock = NSLock(), gate = DispatchSemaphore(value: 0)
+    private var entered = false, released = false
+    var hasEntered: Bool { lock.withLock { entered } }
+    func release() { lock.withLock { if !released { released = true; gate.signal() } } }
+    func inject(_ point: AttachmentLifecycleFaultPoint) {
+        guard point == .afterCommitDatabase else { return }
+        let shouldWait = lock.withLock {
+            if entered { return false }
+            entered = true; return true
+        }
+        if shouldWait { #expect(gate.wait(timeout: .now() + 10) == .success) }
+    }
+}
+
 private final class UnindexedAdoptionHold: @unchecked Sendable {
     private let lock = NSLock(), gate = DispatchSemaphore(value: 0)
     private var entered = false, released = false
@@ -45,6 +60,78 @@ private final class QuarantineRestoreHold: @unchecked Sendable {
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: ["commit", "addReference"], [false, true])
+    func referenceRestoreCannotOverrideLaterRemoval(entry: String, retire: Bool) async throws {
+        try await verifyReferenceRestore(entry: entry, change: retire ? "remove" : "keep")
+    }
+
+    @Test(arguments: ["commit", "addReference"], ["upload", "deleted"])
+    func referenceRestorePreservesReplacementUploadsAndRetiredIndex(entry: String, replacement: String) async throws {
+        try await verifyReferenceRestore(entry: entry, change: replacement)
+    }
+
+    private func verifyReferenceRestore(entry: String, change: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), hold = ReferenceCommitHold()
+        defer { hold.release() }
+        let (store, references, normal) = try fixture(at: sandbox, now: now)
+        let bytes = Data("A late reference restore must respect removal".utf8)
+        let upload = try await normal.stage(data: bytes, filename: "reference.txt", declaredMIMEType: "text/plain")
+        let metadata = upload.metadata
+        if entry == "addReference" {
+            let priorOwner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+            _ = try await normal.commit(upload, to: priorOwner)
+            try await normal.removeReference(blobID: metadata.id, owner: priorOwner)
+        }
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        let delayed = AttachmentLifecycle(store: store, references: references, clock: { now },
+            faultInjector: { hold.inject($0) })
+        let restoring = Task {
+            if entry == "commit" { _ = try await delayed.commit(upload, to: owner) }
+            else { try await delayed.addReference(metadata, owner: owner) }
+        }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !hold.hasEntered, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(hold.hasEntered)
+        #expect(try await references.isReferenced(blobID: metadata.id, owner: owner))
+        #expect(try await references.upload(token: upload.id) == nil)
+        var replacement: StagedAttachment?
+        if change != "keep" { try await normal.removeReference(blobID: metadata.id, owner: owner) }
+        if change == "upload" {
+            replacement = try await normal.stage(data: bytes, filename: "replacement.txt", declaredMIMEType: "text/plain")
+        } else if change == "deleted" { try await references.deleteBlobRecord(id: metadata.id) }
+        hold.release(); try await restoring.value
+        let reachable = change == "keep" || change == "upload"
+        #expect(try await references.referenceCount(blobID: metadata.id) == (change == "keep" ? 1 : 0))
+        let uploads = try await references.uploads()
+        #expect(uploads.map(\.token) == replacement.map { [$0.id] } ?? [])
+        #expect(try await references.blob(id: metadata.id)?.state == (change == "deleted" ? nil : reachable ? .active : .quarantined))
+        #expect(try await store.containsActive(id: metadata.id) == reachable)
+        #expect(try await store.containsQuarantined(id: metadata.id) == !reachable)
+        if change == "keep" { #expect(try await normal.data(for: metadata, owner: owner) == bytes) }
+        else if change == "upload" { #expect(try await store.data(for: metadata) == bytes) }
+        let later = AttachmentLifecycle(store: store, references: references, configuration: .init(quarantineGracePeriod: 60),
+            clock: { now.addingTimeInterval(61) })
+        #expect(try await later.collectGarbage().deleted == (change == "remove" ? 1 : 0))
+        #expect((try await references.blob(id: metadata.id) != nil) == reachable)
+        #expect(try await store.containsActive(id: metadata.id) == reachable)
+        #expect(try await store.containsQuarantined(id: metadata.id) == (change == "deleted"))
+        if let replacement {
+            #expect(try await references.upload(token: replacement.id)?.token == replacement.id)
+            let newOwner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+            _ = try await normal.commit(replacement, to: newOwner)
+            #expect(try await normal.data(for: metadata, owner: newOwner) == bytes)
+        } else if change == "deleted" {
+            #expect(try await later.reconcile().quarantinedUnindexedBlobs == 1)
+            let final = AttachmentLifecycle(store: store, references: references, configuration: .init(quarantineGracePeriod: 60),
+                clock: { now.addingTimeInterval(122) })
+            #expect(try await final.collectGarbage().deleted == 1)
+            #expect(try await references.blob(id: metadata.id) == nil)
+            #expect(try await !store.containsActive(id: metadata.id))
+            #expect(try await !store.containsQuarantined(id: metadata.id))
+        }
+    }
+
     @Test(arguments: [false, true])
     func reconciliationPreservesLiveStagedUploads(indexed: Bool) async throws {
         let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }

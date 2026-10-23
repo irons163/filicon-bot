@@ -119,6 +119,9 @@ public actor AttachmentLifecycle {
         try injectFault(.afterCommitDatabase)
         try await store.restore(id: metadata.id)
         try injectFault(.afterRestoreFileMove)
+        if try await !references.markActiveIfReachable(id: metadata.id) {
+            try await finishQuarantine(id: metadata.id)
+        }
         return metadata
     }
 
@@ -142,6 +145,9 @@ public actor AttachmentLifecycle {
         try injectFault(.afterCommitDatabase)
         try await store.restore(id: metadata.id)
         try injectFault(.afterRestoreFileMove)
+        if try await !references.markActiveIfReachable(id: metadata.id) {
+            try await finishQuarantine(id: metadata.id)
+        }
     }
 
     public func removeReference(blobID: String, owner: AttachmentReferenceOwner) async throws {
