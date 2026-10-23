@@ -213,9 +213,11 @@ public actor AttachmentReferenceRepository {
     public func markQuarantinedIfUnreachable(id: String, at date: Date) throws -> Bool {
         // A later file-move callback may finish the same transition again.
         // Keep its first completed deadline; a new pending transition resets it.
-        let statement = try database.prepare("UPDATE attachment_blobs SET state='quarantined',quarantine_at=CASE WHEN state='quarantined' AND quarantine_at IS NOT NULL THEN quarantine_at ELSE ? END WHERE id=? AND NOT EXISTS(SELECT 1 FROM attachment_references WHERE blob_id=?) AND NOT EXISTS(SELECT 1 FROM attachment_uploads WHERE blob_id=?)", operation: "finish unreachable attachment quarantine")
+        // An older inventory timestamp cannot precede the current pending marker.
+        let statement = try database.prepare("UPDATE attachment_blobs SET state='quarantined',quarantine_at=CASE WHEN state='quarantined' AND quarantine_at IS NOT NULL THEN quarantine_at ELSE MAX(COALESCE(quarantine_at,?),?) END WHERE id=? AND NOT EXISTS(SELECT 1 FROM attachment_references WHERE blob_id=?) AND NOT EXISTS(SELECT 1 FROM attachment_uploads WHERE blob_id=?)", operation: "finish unreachable attachment quarantine")
         try statement.bind(date.timeIntervalSince1970, at: 1)
-        try statement.bind(id, at: 2); try statement.bind(id, at: 3); try statement.bind(id, at: 4)
+        try statement.bind(date.timeIntervalSince1970, at: 2)
+        try statement.bind(id, at: 3); try statement.bind(id, at: 4); try statement.bind(id, at: 5)
         _ = try statement.step()
         return database.changes == 1
     }

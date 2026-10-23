@@ -1,5 +1,29 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件新 pending 期限與舊隔離盤點（2026-10-23）
+
+接續 `a44f58c`，重現 reconcile 在檔案移動後暫停，新引用出現再移除，
+建立第 30 秒的 pending 標記。舊盤點回呼雖在第 40 秒恢復，仍把 SQL 時間
+改回原值，第 61 秒提前回收。正式 red 兩 methods／五 cases 共五 issues，
+產品完全等於 parent；只有新的 pending case 失敗，其餘四個 controls 通過。
+
+原測試不改的 green 全過。SQL 隔離發布現在以目前資料列標記與呼叫端
+提供時間的較大值保護未完成 transition，已完成隔離的期限仍保留。控制
+另證明首個 abort／remove 完成回呼可採用較晚時間，沒有固定所有 pending。
+
+本批按影響範圍執行完整 attachment lifecycle／quota 與相關 App 回歸：
+**125 methods／九 suites** terminal exit 0、零 issues，保存 84 PNG；
+766 份來源與定向 green 相同。未重跑跨功能全套測試，也未將歷史完整
+回歸算成本批結果。
+
+獨立 DerivedData 的 Debug／雙架構 Release build／verify、全新 ad-hoc
+Release package 與七語各 1822 keys／values 全過。七份固定 manifests 共
+1271 筆 SHA-256 entries 核對，見
+[附件新 pending 期限驗收](Attachment-pending-deadline-validation.md)。檔案與 SQL
+仍分開操作；後續 transition、GC 刪檔、stage token 登錄與跨 process
+共同交易仍有邊界。真人 UI／VoiceOver、macOS 14 實機、外部帳號／公證
+仍待，整體 partial／48 分類不變。
+
 ## 附件已完成隔離的期限重播（2026-10-23）
 
 接續 `f0ee609`，重現單一引用的重複移除，以及較晚完成的 abort／remove

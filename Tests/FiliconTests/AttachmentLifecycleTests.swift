@@ -68,6 +68,108 @@ private final class QuarantineRestoreHold: @unchecked Sendable {
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: ["unchanged", "pending", "completed"])
+    func oldReconciliationCannotBackdateANewerRemoval(transition: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let clock = AttachmentReplayClock(now.addingTimeInterval(10))
+        let oldHold = QuarantineRestoreHold(), newHold = QuarantineRestoreHold()
+        defer {
+            oldHold.releaseQuarantine(); oldHold.releaseRestore()
+            newHold.releaseQuarantine(); newHold.releaseRestore()
+        }
+        let (store, references, initial) = try fixture(at: sandbox, now: now)
+        let bytes = Data("An old inventory cannot shorten a new removal grace period".utf8)
+        let upload = try await initial.stage(data: bytes, filename: "pending-deadline.txt", declaredMIMEType: "text/plain")
+        try await initial.abort(upload)
+        // Recovery fixture: an interrupted restore left active bytes with
+        // the completed quarantine index from the earlier transition.
+        try await store.restore(id: upload.metadata.id)
+        let maintenance = AttachmentLifecycle(store: store, references: references, clock: { clock.now() },
+            faultInjector: { oldHold.inject($0) })
+        let reconciling = Task { try await maintenance.reconcile() }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !oldHold.hasQuarantined, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(oldHold.hasQuarantined)
+        let renewedAt = now.addingTimeInterval(30)
+        var retiring: Task<Void, Error>?
+        if transition != "unchanged" {
+            let renewed = AttachmentLifecycle(store: store, references: references, clock: { renewedAt })
+            let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+            try await renewed.addReference(upload.metadata, owner: owner)
+            #expect(try await renewed.data(for: upload.metadata, owner: owner) == bytes)
+            if transition == "pending" {
+                let delayedRemoval = AttachmentLifecycle(store: store, references: references, clock: { renewedAt },
+                    faultInjector: { newHold.inject($0) })
+                retiring = Task { try await delayedRemoval.removeReference(blobID: upload.metadata.id, owner: owner) }
+                while !newHold.hasQuarantined, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+                try #require(newHold.hasQuarantined)
+                #expect(try await references.blob(id: upload.metadata.id)?.state == .quarantinePending)
+            } else { try await renewed.removeReference(blobID: upload.metadata.id, owner: owner) }
+            #expect(try await references.blob(id: upload.metadata.id)?.quarantineAt == renewedAt)
+        }
+        clock.advance(30)
+        oldHold.releaseQuarantine(); _ = try await reconciling.value
+        let expectedAt = transition == "unchanged" ? now : renewedAt
+        #expect(try await references.blob(id: upload.metadata.id)?.state == .quarantined)
+        #expect(try await references.blob(id: upload.metadata.id)?.quarantineAt == expectedAt)
+        #expect(try await references.referenceCount(blobID: upload.metadata.id) == 0)
+        #expect(try await references.uploads().isEmpty)
+        #expect(try await store.containsQuarantined(id: upload.metadata.id))
+        #expect(try await !store.containsActive(id: upload.metadata.id))
+        let early = AttachmentLifecycle(store: store, references: references, configuration: .init(quarantineGracePeriod: 60),
+            clock: { now.addingTimeInterval(61) })
+        #expect(try await early.collectGarbage().deleted == (transition == "unchanged" ? 1 : 0))
+        if transition != "unchanged" {
+            #expect(try await references.blob(id: upload.metadata.id)?.quarantineAt == renewedAt)
+            #expect(try await store.containsQuarantined(id: upload.metadata.id))
+        }
+        newHold.releaseQuarantine()
+        if let retiring { try await retiring.value }
+        let later = AttachmentLifecycle(store: store, references: references, configuration: .init(quarantineGracePeriod: 60),
+            clock: { now.addingTimeInterval(91) })
+        #expect(try await later.collectGarbage().deleted == (transition == "unchanged" ? 0 : 1))
+        #expect(try await references.blob(id: upload.metadata.id) == nil)
+        #expect(try await !store.containsQuarantined(id: upload.metadata.id))
+        #expect(try await !store.containsActive(id: upload.metadata.id))
+    }
+
+    @Test(arguments: ["abort", "remove"])
+    func unfinishedQuarantineStillUsesItsFileCompletionTime(entry: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), clock = AttachmentReplayClock(now)
+        let hold = QuarantineRestoreHold()
+        defer { hold.releaseQuarantine(); hold.releaseRestore() }
+        let (store, references, initial) = try fixture(at: sandbox, now: now)
+        let upload = try await initial.stage(data: Data("An unfinished quarantine can complete later".utf8),
+            filename: "completion-time.txt", declaredMIMEType: "text/plain")
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        if entry == "remove" { _ = try await initial.commit(upload, to: owner) }
+        let delayed = AttachmentLifecycle(store: store, references: references, clock: { clock.now() },
+            faultInjector: { hold.inject($0) })
+        let cleaning = Task {
+            if entry == "abort" { try await delayed.abort(upload) }
+            else { try await delayed.removeReference(blobID: upload.metadata.id, owner: owner) }
+        }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !hold.hasQuarantined, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(hold.hasQuarantined)
+        #expect(try await references.blob(id: upload.metadata.id)?.state == .quarantinePending)
+        #expect(try await references.blob(id: upload.metadata.id)?.quarantineAt == now)
+        clock.advance(30)
+        hold.releaseQuarantine(); try await cleaning.value
+        #expect(try await references.blob(id: upload.metadata.id)?.quarantineAt == now.addingTimeInterval(30))
+        let early = AttachmentLifecycle(store: store, references: references, configuration: .init(quarantineGracePeriod: 60),
+            clock: { now.addingTimeInterval(61) })
+        #expect(try await early.collectGarbage().deleted == 0)
+        let later = AttachmentLifecycle(store: store, references: references, configuration: .init(quarantineGracePeriod: 60),
+            clock: { now.addingTimeInterval(91) })
+        #expect(try await later.collectGarbage().deleted == 1)
+        #expect(try await references.blob(id: upload.metadata.id) == nil)
+        #expect(try await !store.containsQuarantined(id: upload.metadata.id))
+        #expect(try await !store.containsActive(id: upload.metadata.id))
+    }
+
     @Test(arguments: ["single", "message", "conversation"])
     func repeatedReferenceRemovalKeepsCompletedQuarantineDeadline(entry: String) async throws {
         let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
