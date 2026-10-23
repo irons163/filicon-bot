@@ -30,6 +30,83 @@ private final class QuarantineRestoreHold: @unchecked Sendable {
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: ["reconcile", "garbage"], [false, true])
+    func maintenanceRestoreCannotOverrideLaterReferenceRemoval(entry: String, retire: Bool) async throws {
+        try await verifyMaintenanceRestore(entry: entry, change: retire ? "remove" : "keep")
+    }
+
+    @Test(arguments: ["reconcile", "garbage"], ["upload", "deleted"])
+    func maintenanceRestorePreservesReplacementUploadsAndRetiredIndex(entry: String, replacement: String) async throws {
+        try await verifyMaintenanceRestore(entry: entry, change: replacement)
+    }
+
+    private func verifyMaintenanceRestore(entry: String, change: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), hold = QuarantineRestoreHold()
+        defer { hold.releaseQuarantine(); hold.releaseRestore() }
+        hold.releaseQuarantine()
+        let (store, references, normal) = try fixture(at: sandbox, now: now)
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        let bytes = Data("Maintenance must respect the current reference".utf8)
+        let upload = try await normal.stage(data: bytes, filename: "maintenance.txt", declaredMIMEType: "text/plain")
+        let metadata = try await normal.commit(upload, to: owner)
+        // Controlled recovery fixture: canonical ownership is retained while
+        // the file/index still describe an older quarantine transition.
+        try await store.quarantine(id: metadata.id)
+        try await references.markQuarantined(id: metadata.id, at: now)
+        let maintenance = AttachmentLifecycle(store: store, references: references, clock: { now },
+            faultInjector: { hold.inject($0) })
+        let recovering = Task {
+            if entry == "reconcile" { _ = try await maintenance.reconcile() }
+            else { _ = try await maintenance.collectGarbage() }
+        }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !hold.hasRestored, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(hold.hasRestored)
+        #expect(try await store.containsActive(id: metadata.id))
+        var replacement: StagedAttachment?
+        if change != "keep" { try await normal.removeReference(blobID: metadata.id, owner: owner) }
+        if change == "upload" {
+            replacement = try await normal.stage(data: bytes, filename: "replacement.txt", declaredMIMEType: "text/plain")
+        } else if change == "deleted" { try await references.deleteBlobRecord(id: metadata.id) }
+        hold.releaseRestore(); try await recovering.value
+        let reachable = change == "keep" || change == "upload"
+        #expect(try await references.referenceCount(blobID: metadata.id) == (change == "keep" ? 1 : 0))
+        let uploads = try await references.uploads()
+        #expect(uploads.map(\.token) == replacement.map { [$0.id] } ?? [])
+        let state = try await references.blob(id: metadata.id)?.state
+        #expect(state == (change == "deleted" ? nil : reachable ? .active : .quarantined))
+        #expect(try await store.containsActive(id: metadata.id) == reachable)
+        // Staging identical content can leave the older quarantine copy;
+        // committing that upload performs the normal duplicate-file restore.
+        #expect(try await store.containsQuarantined(id: metadata.id) == (!reachable || replacement != nil))
+        if change == "keep" { #expect(try await normal.data(for: metadata, owner: owner) == bytes) }
+        else if reachable { #expect(try await store.data(for: metadata) == bytes) }
+        let later = AttachmentLifecycle(store: store, references: references, configuration: .init(quarantineGracePeriod: 60),
+            clock: { now.addingTimeInterval(61) })
+        let collected = try await later.collectGarbage()
+        #expect(collected.deleted == (change == "remove" ? 1 : 0))
+        #expect((try await references.blob(id: metadata.id) != nil) == reachable)
+        #expect(try await store.containsActive(id: metadata.id) == reachable)
+        #expect(try await store.containsQuarantined(id: metadata.id) == (change == "deleted" || replacement != nil))
+        if let replacement {
+            #expect(try await references.upload(token: replacement.id)?.token == replacement.id)
+            let newOwner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+            _ = try await normal.commit(replacement, to: newOwner)
+            #expect(try await normal.data(for: metadata, owner: newOwner) == bytes)
+            #expect(try await !store.containsQuarantined(id: metadata.id))
+        } else if change == "deleted" {
+            let adopted = try await later.reconcile()
+            #expect(adopted.quarantinedUnindexedBlobs == 1)
+            let final = AttachmentLifecycle(store: store, references: references, configuration: .init(quarantineGracePeriod: 60),
+                clock: { now.addingTimeInterval(122) })
+            #expect(try await final.collectGarbage().deleted == 1)
+            #expect(try await references.blob(id: metadata.id) == nil)
+            #expect(try await !store.containsActive(id: metadata.id))
+            #expect(try await !store.containsQuarantined(id: metadata.id))
+        }
+    }
+
     @Test(arguments: ["upload", "reference", "retired"])
     func lateQuarantineRestoreCannotReviveARetiredReplacementUpload(replacementState: String) async throws {
         let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }

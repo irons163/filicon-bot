@@ -1,5 +1,32 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件維護還原的可達性（2026-10-23）
+
+接續 `69dd126`，重現 reconcile／collectGarbage 在還原 bytes 的 await
+期間，最後 reference 被正常移除，舊工作仍無條件 markActive，造成 active
+index／quarantined bytes 並跳過 grace 回收。正式 red 四 cases 共八 issues，
+保留 reference 的 controls 通過；只在 reconcile 增加既有 restore fault
+callback 作觀測。原測試不改的 initial green 通過，兩個維護入口現在都以
+既有 SQL guard 原子重驗 reference／upload，不可達則完成 quarantine。
+
+最後兩 methods／八 cases 涵蓋保留／移除 reference、新 upload 接手與
+index 已退休，檢查精確 token、bytes、兩個 namespace 與 grace 刪除。最初
+replacement upload fixture 過早要求隔離副本消失，四 issues 與修正歷程
+保留；只改暫態期待值，並新增正常 commit 後副本必須消失的斷言。
+
+Focused 113 methods／九 suites、related 437 methods／36 suites 全過，
+保存 694 PNG。首輪 related／full 中斷，沒有結束碼，原始日誌與 84／830
+PNG 保留，不計為通過。相同凍結來源完整 v2 串行 **2458 Swift Testing
+methods／272 suites，另 135 XCTest** terminal exit 0、零 issues，兩個
+外部 live methods 未啟用，保存 2361 PNG。最後各階段 766 份來源相同。
+
+原生 Debug／雙架構 Release build／verify、全新獨立 ad-hoc Release package
+與三份 bundle 七語各 1822 keys／values 全過。十份固定 manifests 共 5185
+筆 SHA-256 entries 核對，見 [附件維護還原驗收](Attachment-maintenance-validation.md)。
+只處理 restore 後發布 active；unindexed adoption、其他 quarantine／刪檔
+競態及共同交易仍有邊界。真人 UI／VoiceOver、macOS 14 實機、外部帳號與
+公證仍待，整體 partial／48 分類不變。
+
 ## 圖片審核 OCR 完整文字驗收（2026-10-22）
 
 接續 `d0b5c8f`，對原先失敗的繁中 dark 原生 PNG 穩定重現 Vision 語言

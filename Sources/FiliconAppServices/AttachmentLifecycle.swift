@@ -226,7 +226,10 @@ public actor AttachmentLifecycle {
             if reachable || blob.state == .active {
                 if hasQuarantine || !hasActive {
                     try await store.restore(id: blob.id)
-                    try await references.markActive(id: blob.id)
+                    try injectFault(.afterRestoreFileMove)
+                    if try await !references.markActiveIfReachable(id: blob.id) {
+                        try await finishQuarantine(id: blob.id)
+                    }
                     report.repairedTransitions += 1
                 }
             } else if hasActive || blob.state == .quarantinePending {
@@ -250,7 +253,9 @@ public actor AttachmentLifecycle {
                 if blob.state != .active {
                     try await store.restore(id: blob.id)
                     try injectFault(.afterRestoreFileMove)
-                    try await references.markActive(id: blob.id)
+                    if try await !references.markActiveIfReachable(id: blob.id) {
+                        try await finishQuarantine(id: blob.id)
+                    }
                     restored += 1
                 }
                 continue
