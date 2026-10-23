@@ -237,6 +237,14 @@ public actor AttachmentReferenceRepository {
         try s.bind(id, at: 1); try s.bind(id, at: 2); try s.bind(id, at: 3); _ = try s.step()
     }
 
+    /// Revalidates a collected snapshot immediately before crossing to the file store.
+    public func matchesUnreachableQuarantine(id: String, quarantinedAt date: Date) throws -> Bool {
+        let statement = try database.prepare("SELECT 1 FROM attachment_blobs WHERE id=? AND state='quarantined' AND quarantine_at=? AND NOT EXISTS(SELECT 1 FROM attachment_references WHERE blob_id=?) AND NOT EXISTS(SELECT 1 FROM attachment_uploads WHERE blob_id=?)", operation: "revalidate quarantined attachment before file deletion")
+        try statement.bind(id, at: 1); try statement.bind(date.timeIntervalSince1970, at: 2)
+        try statement.bind(id, at: 3); try statement.bind(id, at: 4)
+        return try statement.step() == SQLITE_ROW
+    }
+
     /// Retires only the completed quarantine observed before file deletion;
     /// a newer transition or current owner keeps its index and storage charge.
     public func deleteQuarantinedBlobRecord(id: String, quarantinedAt date: Date) throws -> Bool {

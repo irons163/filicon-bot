@@ -10,6 +10,7 @@ public enum AttachmentLifecycleFaultPoint: String, Sendable {
     case afterRemoveReferenceDatabase
     case afterQuarantineFileMove
     case afterRestoreFileMove
+    case beforeGarbageCollectionFileDelete
     case afterGarbageCollectionFileDelete
     case afterUnindexedBlobRecord
 }
@@ -270,6 +271,8 @@ public actor AttachmentLifecycle {
                 continue
             }
             if blob.state == .quarantined, let date = blob.quarantineAt, date <= cutoff {
+                try injectFault(.beforeGarbageCollectionFileDelete)
+                guard try await references.matchesUnreachableQuarantine(id: blob.id, quarantinedAt: date) else { continue }
                 try await store.deleteQuarantined(id: blob.id)
                 try injectFault(.afterGarbageCollectionFileDelete)
                 if try await references.deleteQuarantinedBlobRecord(id: blob.id, quarantinedAt: date) {

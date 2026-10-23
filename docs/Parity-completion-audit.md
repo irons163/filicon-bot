@@ -1,5 +1,30 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件 GC 刪檔前的快照重驗（2026-10-23）
+
+接續 `88f0067`，重現 GC 已選中舊隔離後，新引用先提交 SQL 但尚待
+restore，舊 GC 仍刪掉唯一 quarantine bytes，導致新還原 missing；新隔離
+尚未到期與 index 已退休時的 bytes 也被刪除。正式 red 只增加刪檔前觀測
+callback，一 method／六 cases 共 13 issues，正常未變更的回收控制通過。
+
+原測試不改的 green 六 cases 全過。現在進入檔案 store 前，以單一 SQL
+查詢重驗原隔離狀態、時間及當下沒有 reference／upload，改變則跳過。
+Upload、reference、pending、quarantined 與退休 index 均有控制，新引用
+可正常還原，後續 grace 保留與回收亦驗證。
+
+本批按影響範圍執行完整 attachment lifecycle／quota 與相關 App 回歸：
+**127 methods／九 suites** terminal exit 0、零 issues，保存 84 PNG；
+766 份來源與定向 green 相同。未重跑跨功能全套測試，也未將歷史完整
+回歸算成本批結果。
+
+獨立 DerivedData 的 Debug／雙架構 Release build／verify、全新 ad-hoc
+Release package 與七語各 1822 keys／values 全過。七份固定 manifests 共
+1271 筆 SHA-256 entries 核對，見
+[附件 GC 刪檔前驗收](Attachment-gc-predelete-validation.md)。SQL SELECT 與刪檔
+之間仍有 await；檢查後的新持有者、相同時間值的不同 transition、stage
+token 登錄與跨 process 共同交易仍有邊界。真人 UI／VoiceOver、macOS 14
+實機、外部帳號／公證仍待，整體 partial／48 分類不變。
+
 ## 附件 GC 刪檔後的 index 退休（2026-10-23）
 
 接續 `00d6ea8`，重現 GC 刪除舊隔離檔案後，新同內容上傳已建立新的
