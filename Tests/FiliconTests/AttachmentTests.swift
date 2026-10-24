@@ -20,6 +20,7 @@ private final class AttachmentFileProbe: @unchecked Sendable {
     func release() { lock.withLock { if !released { released = true; gate.signal() } } }
     func inject(_ point: AttachmentStoreFaultPoint) {
         if point == .beforeFileCoordination { lock.withLock { attempted = true }; return }
+        guard point == .afterDuplicateValidation else { return }
         let shouldWait = lock.withLock {
             let first = !duplicate; duplicate = true
             return holdDuplicate && first
@@ -211,6 +212,78 @@ private final class AttachmentLifecycleChild: @unchecked Sendable {
 
 @Suite("Attachment store")
 struct AttachmentTests {
+    @Test(arguments: [AttachmentStoreFaultPoint.beforeTemporaryFileOpen, .beforeTemporaryFileUnlink], [false, true])
+    func temporaryCleanupPinsItsOriginalRoot(point: AttachmentStoreFaultPoint, replaceWithLink: Bool) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "temporary-root-race-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let root = sandbox.appending(path: "blobs"), retained = sandbox.appending(path: "retained"), outside = sandbox.appending(path: "outside")
+        for path in [root, outside] { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true) }
+        let name = ".ingest-data-stale", temporary = root.appending(path: name), outsideFile = outside.appending(path: name)
+        let original = Data("Only this original CAS temporary leaf may be removed".utf8), protected = Data("A substituted root must never redirect deletion here".utf8)
+        try original.write(to: temporary); try protected.write(to: outsideFile)
+        let store = AttachmentStore(rootURL: root, faultInjector: {
+            guard $0 == point else { return }
+            try FileManager.default.moveItem(at: root, to: retained)
+            if replaceWithLink { try FileManager.default.createSymbolicLink(at: root, withDestinationURL: outside) }
+        })
+        let candidates = try await store.inventory().temporaryFiles
+        try #require(candidates.count == 1)
+        do {
+            try await store.removeTemporaryFile(candidates[0])
+            #expect(point == .beforeTemporaryFileUnlink || !replaceWithLink)
+        } catch {
+            #expect(point == .beforeTemporaryFileOpen && replaceWithLink)
+            #expect(error as? AttachmentStoreError == .corrupt("unsafe-temporary-path"))
+        }
+        #expect((try? Data(contentsOf: outsideFile)) == protected)
+        let originalLeaf = retained.appending(path: name)
+        #expect(FileManager.default.fileExists(atPath: originalLeaf.path) == (point == .beforeTemporaryFileOpen))
+        if point == .beforeTemporaryFileOpen { #expect((try? Data(contentsOf: originalLeaf)) == original) }
+        if replaceWithLink { try FileManager.default.removeItem(at: root) }
+        try FileManager.default.moveItem(at: retained, to: root)
+        try await AttachmentStore(rootURL: root).removeTemporaryFile(temporary)
+        #expect(!FileManager.default.fileExists(atPath: temporary.path))
+    }
+
+    @Test(arguments: [".ingest-copy", ".ingest-data-copy", ".ingest-publication-copy"],
+        ["file", "link", "dangling-link", "directory", "nested", "sibling", "missing", "root-missing", "access-denied"])
+    func temporaryCleanupOnlyRemovesDirectLeaves(name: String, replacement: String) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "temporary-leaf-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let root = sandbox.appending(path: "blobs"), outside = sandbox.appending(path: "outside")
+        for path in [root, outside] { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true) }
+        let protected = outside.appending(path: "protected"), bytes = Data("Outside and nested entries must survive cleanup".utf8)
+        try bytes.write(to: protected)
+        let target = replacement == "nested" ? root.appending(path: "nested").appending(path: name)
+            : replacement == "sibling" ? sandbox.appending(path: "blobs-other").appending(path: name) : root.appending(path: name)
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if replacement == "directory" {
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+            try bytes.write(to: target.appending(path: "keep"))
+        } else if replacement == "link" || replacement == "dangling-link" {
+            try FileManager.default.createSymbolicLink(at: target,
+                withDestinationURL: replacement == "link" ? protected : outside.appending(path: "missing"))
+        } else if replacement != "missing" { try bytes.write(to: target) }
+        if replacement == "root-missing" { try FileManager.default.removeItem(at: root) }
+        defer { chmod(root.path, 0o700) }
+        if replacement == "access-denied" { try #require(chmod(root.path, 0o500) == 0) }
+        let rejects = ["directory", "nested", "sibling", "access-denied"].contains(replacement)
+        do {
+            try await AttachmentStore(rootURL: root).removeTemporaryFile(target)
+            #expect(!rejects)
+        } catch {
+            #expect(rejects)
+            if replacement == "access-denied" { #expect((error as? POSIXError)?.code == .EACCES) }
+            else { #expect(error as? AttachmentStoreError == .corrupt("unsafe-temporary-path")) }
+        }
+        if replacement == "access-denied" { try #require(chmod(root.path, 0o700) == 0) }
+        #expect((try? Data(contentsOf: protected)) == bytes)
+        var info = stat()
+        #expect((lstat(target.path, &info) == 0) == rejects)
+        if replacement == "directory" { #expect((try? Data(contentsOf: target.appending(path: "keep"))) == bytes) }
+        else if rejects { #expect((try? Data(contentsOf: target)) == bytes) }
+    }
+
     @Test(arguments: [false, true], ["parent", "root", "shard", "blob"])
     func presenceChecksPreserveAccessErrors(quarantined: Bool, boundary: String) async throws {
         let sandbox = FileManager.default.temporaryDirectory.appending(path: "attachment-presence-access-\(UUID())")
@@ -394,7 +467,7 @@ struct AttachmentTests {
         }
     }
 
-    @Test(arguments: ["garbage", "delete-quarantine", "remove-active"])
+    @Test(arguments: ["garbage", "delete-quarantine", "remove-active", "temporary"])
     func deletionWaitsForATransferRootLock(operation: String) async throws {
         let f = try coordinationFixture(); defer { try? FileManager.default.removeItem(at: f.sandbox) }
         let held = AttachmentFileProbe(holdDuplicate: true), peer = AttachmentFileProbe()
@@ -406,12 +479,15 @@ struct AttachmentTests {
         #expect(try await references.recordUnindexedBlob(id: f.metadata.id, byteCount: f.metadata.byteCount, at: now))
         let collector = AttachmentLifecycle(store: second, references: references,
             configuration: .init(quarantineGracePeriod: 60), clock: { now.addingTimeInterval(61) })
+        let temporary = f.root.appending(path: ".ingest-cleanup")
+        try f.bytes.write(to: temporary)
         let moving = Task { try await first.restore(id: f.metadata.id) }
         try await waitForFileProbe { held.hasValidatedDuplicate }
         let deleting = Task<AttachmentGarbageCollectionReport?, Error> {
             defer { peer.finish() }
             if operation == "garbage" { return try await collector.collectGarbage() }
             if operation == "delete-quarantine" { try await second.deleteQuarantined(id: f.metadata.id) }
+            else if operation == "temporary" { try await second.removeTemporaryFile(temporary) }
             else { try await second.remove(id: f.metadata.id) }
             return nil
         }
@@ -426,6 +502,7 @@ struct AttachmentTests {
         #expect(!FileManager.default.fileExists(atPath: f.quarantine.path))
         if operation == "remove-active" { #expect(!FileManager.default.fileExists(atPath: f.active.path)) }
         else { #expect((try? Data(contentsOf: f.active)) == f.bytes) }
+        #expect(FileManager.default.fileExists(atPath: temporary.path) == (operation != "temporary"))
     }
 
     @Test(arguments: ["stage", "commit", "reference"])
@@ -519,7 +596,8 @@ struct AttachmentTests {
     }
 
     private func expectFileOperationWaits(_ probe: AttachmentFileProbe) async throws {
-        try await waitForFileProbe { probe.hasAttempted }
+        try await waitForFileProbe { probe.hasAttempted || probe.hasFinished }
+        #expect(probe.hasAttempted)
         let deadline = ContinuousClock.now + .milliseconds(100)
         while !probe.hasFinished, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         #expect(!probe.hasFinished)

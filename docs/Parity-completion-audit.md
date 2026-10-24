@@ -1,5 +1,31 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件暫存清理與根目錄替換（2026-10-24）
+
+接續 `4bc3795`，重現 inventory 暫存 URL 的根目錄被替換後，清理
+會刪到 CAS 外同名檔案；字串前綴也允許巢狀檔案及遞迴刪除目錄。
+正式 red 四 methods／38 cases 回報 36 issues，產品只增加觀測點。
+Store 改用固定 root descriptor、LOCK_EX 與單層 unlinkat，只接受
+根目錄直接子項，拒絕目錄；symlink 只移除連結本身。Lifecycle
+依實際 unlink 成功增加計數，已消失的項目不再被誤計。
+
+原測試不改即轉 green，38 cases 全過。首次完整核心在系統鎖定時
+回報 278 issues，原件保留；data worker 明確記錄 consoleLocked=true、
+open errno=1，56 bytes 檔案仍在。解鎖後以相同 766 份來源完整重跑，
+**FiliconTests 1164 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；相關 App **83 methods／
+七 suites** 全過，84 PNG。七個跨程序情境／14 個 worker 再次通過，
+正式正常回報均為 consoleLocked=false；其餘 App suites 未重跑。
+
+Debug／雙架構 Release build／正式 verify、獨立 ad-hoc Release
+package 與七語各 1822 keys／values 全過。八份固定 manifests 共
+1560 筆 SHA-256 entries 核對，詳見
+[附件暫存清理驗收](Attachment-temporary-cleanup-validation.md)。
+沒有修改檔案保護或啟動真實 App。跨 Store ingest 暫存寫入者的持有
+登記仍有邊界；更早一次 data stage 的 corrupt 未捕捉當時 errno，
+原因仍未確認。真人 UI／VoiceOver、macOS 14 實機、外部帳號／公證
+仍待，整體 partial／48 項分類不變。
+
 ## 附件缺檔退休與復原競爭（2026-10-24）
 
 接續 `5c83ed4`，重現 reconcile 的空 inventory 已過時，卻清除後來

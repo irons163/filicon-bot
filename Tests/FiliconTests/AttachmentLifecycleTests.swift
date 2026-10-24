@@ -116,6 +116,52 @@ private final class QuarantineRestoreHold: @unchecked Sendable {
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: ["present", "missing", "root-link"])
+    func temporaryReconciliationPreservesOutsideFilesAndCountsUnlinks(replacement: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), root = sandbox.appending(path: "attachments")
+        let (initialStore, references, initial) = try fixture(at: sandbox, now: now)
+        let upload = try await initial.stage(prepared: PreparedAgentPublicationFile(bytes: Data("Keep the indexed attachment".utf8), filename: "keep.txt"))
+        try await initial.abort(upload)
+        let before = try await references.blob(id: upload.metadata.id), usage = try await references.usage()
+        let name = ".ingest-publication-stale", temporary = root.appending(path: name)
+        let outside = sandbox.appending(path: "outside"), retained = sandbox.appending(path: "retained")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let protected = outside.appending(path: name), bytes = Data("Never delete through a substituted root".utf8)
+        try bytes.write(to: temporary); try bytes.write(to: protected)
+        let store = AttachmentStore(rootURL: root, faultInjector: {
+            guard $0 == .beforeTemporaryFileOpen else { return }
+            if replacement == "missing" { try FileManager.default.removeItem(at: temporary) }
+            else if replacement == "root-link" {
+                try FileManager.default.moveItem(at: root, to: retained)
+                try FileManager.default.createSymbolicLink(at: root, withDestinationURL: outside)
+            }
+        })
+        let maintenance = AttachmentLifecycle(store: store, references: references, clock: { now })
+        do {
+            let report = try await maintenance.reconcile()
+            #expect(replacement != "root-link")
+            #expect(report.removedTemporaryFiles == (replacement == "present" ? 1 : 0))
+        } catch {
+            #expect(replacement == "root-link")
+            #expect(error as? AttachmentStoreError == .corrupt("unsafe-temporary-path"))
+        }
+        #expect((try? Data(contentsOf: protected)) == bytes)
+        let reopened = try AttachmentReferenceRepository(databaseURL: sandbox.appending(path: "attachments.sqlite"))
+        #expect(try await reopened.blob(id: upload.metadata.id) == before)
+        #expect(try await reopened.usage() == usage)
+        if replacement == "root-link" {
+            #expect((try? Data(contentsOf: retained.appending(path: name))) == bytes)
+            try FileManager.default.removeItem(at: root)
+            try FileManager.default.moveItem(at: retained, to: root)
+        }
+        let recovered = AttachmentLifecycle(store: initialStore, references: reopened, clock: { now })
+        #expect(try await recovered.reconcile().removedTemporaryFiles == (replacement == "root-link" ? 1 : 0))
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        try await recovered.addReference(upload.metadata, owner: owner)
+        #expect(try await recovered.data(for: upload.metadata, owner: owner) == Data("Keep the indexed attachment".utf8))
+    }
+
     @Test(arguments: ["data", "file", "prepared"])
     func missingRetirementCoordinatesConcurrentAdmission(entry: String) async throws {
         let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }

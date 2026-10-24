@@ -42,6 +42,8 @@ public struct AttachmentStoreInventory: Sendable, Equatable {
 public enum AttachmentStoreFaultPoint: String, Sendable {
     case beforeFileCoordination
     case afterDuplicateValidation
+    case beforeTemporaryFileOpen
+    case beforeTemporaryFileUnlink
 }
 
 /// Content-addressed attachment storage rooted in Application Support.
@@ -546,13 +548,32 @@ public actor AttachmentStore {
         return .init(active: active, quarantined: quarantined, temporaryFiles: temporary)
     }
 
-    public func removeTemporaryFile(_ url: URL) throws {
-        let standardizedRoot = rootURL.standardizedFileURL.path + "/"
-        guard url.standardizedFileURL.path.hasPrefix(standardizedRoot),
-              (url.lastPathComponent.hasPrefix(".ingest-") || url.lastPathComponent.hasPrefix(".ingest-data-")) else {
+    @discardableResult
+    public func removeTemporaryFile(_ url: URL) throws -> Bool {
+        let name = url.lastPathComponent
+        guard url.isFileURL,
+              url.standardizedFileURL.deletingLastPathComponent().path == rootURL.standardizedFileURL.path,
+              name.hasPrefix(".ingest-") else {
             throw AttachmentStoreError.corrupt("unsafe-temporary-path")
         }
-        if fileManager.fileExists(atPath: url.path) { try fileManager.removeItem(at: url) }
+        try injectFault(.beforeTemporaryFileOpen)
+        guard let root = try openCASRoot(id: "unsafe-temporary-path") else { return false }
+        defer { Darwin.close(root) }
+        try coordinateCASRoot(root, id: "unsafe-temporary-path", operation: LOCK_EX)
+        var info = stat()
+        if fstatat(root, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return false }
+            throw casFileSystemError(errno, id: "unsafe-temporary-path")
+        }
+        // Temporary files are direct leaves. Never recurse into a directory,
+        // or reopen the root pathname after pinning its descriptor.
+        guard (info.st_mode & S_IFMT) != S_IFDIR else {
+            throw AttachmentStoreError.corrupt("unsafe-temporary-path")
+        }
+        try injectFault(.beforeTemporaryFileUnlink)
+        if unlinkat(root, name, 0) == 0 { return true }
+        if errno == ENOENT { return false }
+        throw casFileSystemError(errno, id: "unsafe-temporary-path")
     }
 
     private nonisolated func blobURL(id: String) -> URL {

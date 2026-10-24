@@ -199,8 +199,7 @@ public actor AttachmentLifecycle {
         var inventory = try await store.inventory()
 
         for temporary in inventory.temporaryFiles {
-            try await store.removeTemporaryFile(temporary)
-            report.removedTemporaryFiles += 1
+            if try await store.removeTemporaryFile(temporary) { report.removedTemporaryFiles += 1 }
         }
 
         for upload in try await references.uploads()
