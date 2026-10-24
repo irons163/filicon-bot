@@ -348,7 +348,7 @@ public actor AttachmentStore {
         func discardSource() throws {
             guard let source, try containsCASFile(source, id: id) else { return }
             try injectFault(.afterDuplicateValidation)
-            guard unlinkat(source, id, 0) == 0 || errno == ENOENT else { throw AttachmentStoreError.corrupt(id) }
+            guard unlinkat(source, id, 0) == 0 || errno == ENOENT else { throw casFileSystemError(errno, id: id) }
         }
         if let destination, try validateCASFile(destination, id: id) {
             try discardSource()
@@ -359,7 +359,7 @@ public actor AttachmentStore {
         guard let target = destination else { throw AttachmentStoreError.corrupt(id) }
         if renameatx_np(sourceDirectory, id, target, id, UInt32(RENAME_EXCL)) != 0 {
             let failure = errno
-            guard failure == EEXIST || failure == ENOENT else { throw AttachmentStoreError.corrupt(id) }
+            guard failure == EEXIST || failure == ENOENT else { throw casFileSystemError(failure, id: id) }
             // Another transfer or ingest may have installed the destination.
             // Validate that winner before discarding any surviving source.
             guard try validateCASFile(target, id: id) else { throw AttachmentStoreError.missing(id) }
@@ -392,7 +392,7 @@ public actor AttachmentStore {
             guard let shard = try self.openCASDirectory(parent, name: String(id.prefix(2)), id: id) else { return }
             defer { Darwin.close(shard) }
             guard try self.containsCASFile(shard, id: id) else { return }
-            guard unlinkat(shard, id, 0) == 0 || errno == ENOENT else { throw AttachmentStoreError.corrupt(id) }
+            guard unlinkat(shard, id, 0) == 0 || errno == ENOENT else { throw self.casFileSystemError(errno, id: id) }
         }
     }
 
@@ -427,7 +427,7 @@ public actor AttachmentStore {
         // Callers close the locked descriptor before returning to Lifecycle's
         // next SQL operation; no actor suspension occurs while it is held.
         while flock(root, operation) != 0 {
-            guard errno == EINTR else { throw AttachmentStoreError.corrupt(id) }
+            guard errno == EINTR else { throw casFileSystemError(errno, id: id) }
         }
     }
 
@@ -435,27 +435,36 @@ public actor AttachmentStore {
         let descriptor = Darwin.open(rootURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if descriptor >= 0 { return descriptor }
         if errno == ENOENT { return nil }
-        throw AttachmentStoreError.corrupt(id)
+        throw casFileSystemError(errno, id: id)
     }
 
     private nonisolated func openCASDirectory(_ parent: Int32, name: String, id: String, create: Bool = false) throws -> Int32? {
         if create {
-            guard mkdirat(parent, name, 0o700) == 0 || errno == EEXIST else { throw AttachmentStoreError.corrupt(id) }
+            guard mkdirat(parent, name, 0o700) == 0 || errno == EEXIST else { throw casFileSystemError(errno, id: id) }
         }
         let descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if descriptor >= 0 { return descriptor }
         if errno == ENOENT { return nil }
-        throw AttachmentStoreError.corrupt(id)
+        throw casFileSystemError(errno, id: id)
     }
 
     private nonisolated func containsCASFile(_ directory: Int32, id: String) throws -> Bool {
         var info = stat()
         if fstatat(directory, id, &info, AT_SYMLINK_NOFOLLOW) != 0 {
             if errno == ENOENT { return false }
-            throw AttachmentStoreError.corrupt(id)
+            throw casFileSystemError(errno, id: id)
         }
         guard (info.st_mode & S_IFMT) == S_IFREG else { throw AttachmentStoreError.corrupt(id) }
         return true
+    }
+
+    private nonisolated func casFileSystemError(_ code: Int32, id: String) -> any Error {
+        // A substituted symlink or non-directory still violates the CAS
+        // layout. Access, protection, I/O and resource failures do not prove
+        // damaged bytes; retain their system code so callers can diagnose
+        // the failure and retry after the filesystem becomes available.
+        if code == ELOOP || code == ENOTDIR { return AttachmentStoreError.corrupt(id) }
+        return POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
     }
 
     /// Admission checks the bytes on the opened inode, rather than trusting
@@ -468,20 +477,19 @@ public actor AttachmentStore {
         let descriptor = openat(directory, id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if descriptor < 0 {
             if errno == ENOENT { return false }
-            throw AttachmentStoreError.corrupt(id)
+            throw casFileSystemError(errno, id: id)
         }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
-        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+        guard fstat(descriptor, &info) == 0 else { throw casFileSystemError(errno, id: id) }
+        guard (info.st_mode & S_IFMT) == S_IFREG,
               info.st_size >= 0, info.st_size <= AttachmentLimits.videoBytes else { throw AttachmentStoreError.corrupt(id) }
         if let expectedByteCount, info.st_size != expectedByteCount { throw AttachmentStoreError.corrupt(id) }
         let fileByteCount = Int64(info.st_size)
         var hasher = SHA256(), byteCount: Int64 = 0
         while true {
-            let chunk: Data
-            do { chunk = try handle.read(upToCount: min(256 * 1_024, Int(fileByteCount - byteCount) + 1)) ?? Data() }
-            catch { throw AttachmentStoreError.corrupt(id) }
+            let chunk = try handle.read(upToCount: min(256 * 1_024, Int(fileByteCount - byteCount) + 1)) ?? Data()
             if chunk.isEmpty { break }
             byteCount += Int64(chunk.count)
             guard byteCount <= fileByteCount else { throw AttachmentStoreError.corrupt(id) }

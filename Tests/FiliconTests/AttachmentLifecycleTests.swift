@@ -116,6 +116,164 @@ private final class QuarantineRestoreHold: @unchecked Sendable {
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: [false, true], ["root", "shard", "blob"])
+    func inaccessibleCommitPreservesStagedToken(quarantined: Bool, boundary: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, references, lifecycle) = try fixture(at: sandbox, now: now)
+        let bytes = Data("An access failure must retain the staged snapshot".utf8)
+        let upload = try await lifecycle.stage(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "retry.txt"))
+        if quarantined { try await store.quarantine(id: upload.metadata.id) }
+        let retained = try await references.upload(token: upload.id), usage = try await references.usage()
+        let target = accessBoundary(in: sandbox, id: upload.metadata.id, quarantined: quarantined, boundary: boundary)
+        defer { chmod(target.path, boundary == "blob" ? 0o600 : 0o700) }
+        try #require(chmod(target.path, 0) == 0)
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        do {
+            _ = try await lifecycle.commit(upload, to: owner)
+            Issue.record("Commit accepted inaccessible CAS bytes")
+        } catch { #expect((error as? POSIXError)?.code == .EACCES) }
+        let reopened = try AttachmentReferenceRepository(databaseURL: sandbox.appending(path: "attachments.sqlite"))
+        #expect(try await reopened.upload(token: upload.id)?.metadata == retained?.metadata)
+        #expect(try await reopened.upload(token: upload.id)?.stagedAt == retained?.stagedAt)
+        #expect(try await reopened.referenceCount(blobID: upload.metadata.id) == 0)
+        #expect(try await reopened.blob(id: upload.metadata.id) == nil)
+        #expect(try await reopened.usage() == usage)
+        try #require(chmod(target.path, boundary == "blob" ? 0o600 : 0o700) == 0)
+        let recovered = AttachmentLifecycle(store: store, references: reopened, clock: { now })
+        #expect(try await recovered.commit(upload, to: owner) == upload.metadata)
+        #expect(try await recovered.data(for: upload.metadata, owner: owner) == bytes)
+        #expect(try await reopened.upload(token: upload.id) == nil)
+        #expect(try await reopened.referenceCount(blobID: upload.metadata.id) == 1)
+    }
+
+    @Test(arguments: ["data", "file", "prepared"], ["root", "shard", "blob"])
+    func inaccessibleStageDoesNotRegisterUpload(entry: String, boundary: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, references, lifecycle) = try fixture(at: sandbox, now: now)
+        let bytes = Data("Admission must report the actual filesystem failure".utf8), id = digest(bytes)
+        let source = sandbox.appending(path: "source.txt"); try bytes.write(to: source)
+        let target = accessBoundary(in: sandbox, id: id, quarantined: false, boundary: boundary)
+        defer { chmod(target.path, boundary == "blob" ? 0o600 : 0o700) }
+        let incoming = AttachmentLifecycle(store: store, references: references, clock: { now }, faultInjector: {
+            if $0 == .afterBlobWriteBeforeUploadIndex { try #require(chmod(target.path, 0) == 0) }
+        })
+        do {
+            if entry == "data" { _ = try await incoming.stage(data: bytes, filename: "retry.txt", declaredMIMEType: "text/plain") }
+            else if entry == "file" { _ = try await incoming.stage(fileURL: source, declaredMIMEType: "text/plain") }
+            else { _ = try await incoming.stage(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "retry.txt")) }
+            Issue.record("Stage registered inaccessible CAS bytes")
+        } catch { #expect((error as? POSIXError)?.code == .EACCES) }
+        #expect(try await references.uploads().isEmpty)
+        #expect(try await references.blob(id: id) == nil)
+        #expect(try await references.referenceCount(blobID: id) == 0)
+        try #require(chmod(target.path, boundary == "blob" ? 0o600 : 0o700) == 0)
+        let retry = try await lifecycle.stage(data: bytes, filename: "retry.txt", declaredMIMEType: "text/plain")
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        _ = try await lifecycle.commit(retry, to: owner)
+        #expect(try await lifecycle.data(for: retry.metadata, owner: owner) == bytes)
+        #expect(try await references.referenceCount(blobID: id) == 1)
+    }
+
+    @Test(arguments: [false, true], ["root", "shard", "blob"])
+    func inaccessibleReferenceDoesNotCreateOwner(quarantined: Bool, boundary: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, references, lifecycle) = try fixture(at: sandbox, now: now)
+        let bytes = Data("An inaccessible reference is retryable without an owner".utf8)
+        let metadata = try await store.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "retry.txt"), createdAt: now)
+        if quarantined { try await store.quarantine(id: metadata.id) }
+        let target = accessBoundary(in: sandbox, id: metadata.id, quarantined: quarantined, boundary: boundary)
+        defer { chmod(target.path, boundary == "blob" ? 0o600 : 0o700) }
+        let incoming = AttachmentLifecycle(store: store, references: references, clock: { now }, faultInjector: {
+            if $0 == .afterReferenceFileCheck { try #require(chmod(target.path, 0) == 0) }
+        })
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        do {
+            try await incoming.addReference(metadata, owner: owner)
+            Issue.record("Reference admitted inaccessible CAS bytes")
+        } catch { #expect((error as? POSIXError)?.code == .EACCES) }
+        #expect(try await references.referenceCount(blobID: metadata.id) == 0)
+        #expect(try await references.blob(id: metadata.id) == nil)
+        #expect(try await references.uploads().isEmpty)
+        try #require(chmod(target.path, boundary == "blob" ? 0o600 : 0o700) == 0)
+        try await lifecycle.addReference(metadata, owner: owner)
+        #expect(try await lifecycle.data(for: metadata, owner: owner) == bytes)
+        #expect(try await references.referenceCount(blobID: metadata.id) == 1)
+    }
+
+    @Test(arguments: ["quarantine", "restore"], [false, true])
+    func inaccessibleTransferPreservesRecoveryBytes(operation: String, blockDestination: Bool) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let (store, _, _) = try fixture(at: sandbox, now: .init(timeIntervalSince1970: 10_000))
+        let bytes = Data("Do not delete a duplicate when its peer cannot be checked".utf8)
+        let metadata = try await store.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "retry.txt"), createdAt: .now)
+        let active = accessBoundary(in: sandbox, id: metadata.id, quarantined: false, boundary: "blob")
+        let quarantine = accessBoundary(in: sandbox, id: metadata.id, quarantined: true, boundary: "blob")
+        try FileManager.default.createDirectory(at: quarantine.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: quarantine)
+        // With no destination, the source itself must be read before moving.
+        let destination = operation == "quarantine" ? quarantine : active
+        let source = operation == "quarantine" ? active : quarantine
+        if !blockDestination { try FileManager.default.removeItem(at: destination) }
+        let target = blockDestination ? destination : source
+        defer { chmod(target.path, 0o600) }
+        try #require(chmod(target.path, 0) == 0)
+        do {
+            if operation == "quarantine" { try await store.quarantine(id: metadata.id) }
+            else { try await store.restore(id: metadata.id) }
+            Issue.record("Transfer accepted inaccessible CAS bytes")
+        } catch { #expect((error as? POSIXError)?.code == .EACCES) }
+        try #require(chmod(target.path, 0o600) == 0)
+        #expect(try Data(contentsOf: source) == bytes)
+        #expect(FileManager.default.fileExists(atPath: destination.path) == blockDestination)
+        if blockDestination { #expect(try Data(contentsOf: destination) == bytes) }
+        if operation == "quarantine" { try await store.quarantine(id: metadata.id) }
+        else { try await store.restore(id: metadata.id) }
+        #expect(try Data(contentsOf: destination) == bytes)
+        #expect(!FileManager.default.fileExists(atPath: source.path))
+    }
+
+    @Test func inaccessibleGarbageCollectionRetainsIndexForRetry() async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let (store, references, lifecycle) = try fixture(at: sandbox, now: now, grace: 60)
+        let bytes = Data("A denied unlink must not retire the quarantine index".utf8)
+        let upload = try await lifecycle.stage(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "retry.txt"))
+        try await lifecycle.abort(upload)
+        let target = accessBoundary(in: sandbox, id: upload.metadata.id, quarantined: true, boundary: "shard")
+        defer { chmod(target.path, 0o700) }
+        let garbage = AttachmentLifecycle(store: store, references: references, configuration: .init(quarantineGracePeriod: 60),
+            clock: { now.addingTimeInterval(61) }, faultInjector: {
+                if $0 == .afterGarbageCollectionValidation { try #require(chmod(target.path, 0o500) == 0) }
+            })
+        let before = try await references.blob(id: upload.metadata.id), usage = try await references.usage()
+        do {
+            _ = try await garbage.collectGarbage()
+            Issue.record("Garbage collection ignored denied unlink")
+        } catch { #expect((error as? POSIXError)?.code == .EACCES) }
+        let reopened = try AttachmentReferenceRepository(databaseURL: sandbox.appending(path: "attachments.sqlite"))
+        #expect(try await reopened.blob(id: upload.metadata.id)?.state == before?.state)
+        #expect(try await reopened.blob(id: upload.metadata.id)?.quarantineAt == before?.quarantineAt)
+        #expect(try await reopened.usage() == usage)
+        let blob = target.appending(path: upload.metadata.id)
+        #expect(try Data(contentsOf: blob) == bytes)
+        try #require(chmod(target.path, 0o700) == 0)
+        let recovered = AttachmentLifecycle(store: store, references: reopened, configuration: .init(quarantineGracePeriod: 60), clock: { now.addingTimeInterval(61) })
+        #expect(try await recovered.collectGarbage().deleted == 1)
+        #expect(try await reopened.blob(id: upload.metadata.id) == nil)
+        #expect(!FileManager.default.fileExists(atPath: blob.path))
+    }
+
+    private func accessBoundary(in sandbox: URL, id: String, quarantined: Bool, boundary: String) -> URL {
+        let root = sandbox.appending(path: "attachments")
+        if boundary == "root" { return root }
+        let parent = quarantined ? root.appending(path: "quarantine") : root
+        let shard = parent.appending(path: String(id.prefix(2)))
+        return boundary == "shard" ? shard : shard.appending(path: id)
+    }
+
     @Test(arguments: ["quarantine", "restore"])
     func damagedTransferDestinationPreservesRecoveryIntent(operation: String) async throws {
         let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }

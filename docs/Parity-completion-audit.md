@@ -1,5 +1,31 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件檔案系統錯誤分類（2026-10-24）
+
+接續 `aaef5a7`，以暫存 CAS 的權限控制獨立重現存取失敗被誤報為
+corrupt。五 methods／26 cases 的正式 red 共 26 issues；只改 Store
+共同 descriptor 路徑，保留 POSIX code 及原 FileHandle 讀取錯誤，
+原測試不改即轉 green。Symlink／非目錄、非 regular file、長度與
+SHA-256 不符仍維持原有拒絕，檔案保護與 root／SQLite 協調未改。
+
+重開 repository 後核對原 token、metadata、stagedAt、容量及 owner，
+確認 stage／commit／引用失敗不留下新所有權；恢復權限後可正常重試。
+搬移保留恢復所需副本，GC 的 unlink 被拒時 SQL rollback 保留 index
+與 deadline。狀態保留本來已正確，本批修正的是錯誤分類。
+
+**FiliconTests 1155 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；相關 App **83 methods／
+七 suites** 全過，84 PNG，766 份來源自 initial green 凍結。七個
+跨程序情境／14 個 worker 再次通過；其他 App suites 未重跑。
+
+Debug／雙架構 Release build／verify、獨立 ad-hoc Release package
+及七語各 1822 keys／values 全過。首輪 Release 續接時已中斷，沒有
+成功摘要或結束碼，原件保留；改用新 DerivedData 的正式 Release
+成功。八份固定 manifests 共 1421 筆 SHA-256 entries 核對，詳見
+[附件檔案系統錯誤分類驗收](Attachment-access-error-validation.md)。
+先前首次 data 入口失敗原因仍未確認；真人 UI／VoiceOver、macOS 14
+實機、外部帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件雙 Swift 程序 Lifecycle（2026-10-24）
 
 接續 `94bb7f6`，本批只增加測試與文件，472 份產品／建置輸入不變。
