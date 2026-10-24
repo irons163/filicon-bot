@@ -1,5 +1,31 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件缺檔退休與復原競爭（2026-10-24）
+
+接續 `5c83ed4`，重現 reconcile 的空 inventory 已過時，卻清除後來
+恢復的無 owner 索引、新 quarantine 期限及容量；原本已有 owner／
+upload 的 SQL 保護仍有效，但報告會把未刪除 row 算成已清除。
+只加觀測點的正式 red 兩 methods／25 cases 回報 71 issues，修正
+Store／Lifecycle／repository 後，原測試不改轉 green。
+
+缺檔退休改在同一 BEGIN IMMEDIATE 交易內核對完整觀測索引、目前
+持有者及 active／quarantine 的實際存在狀態。Descriptor 及 root 鎖
+檢查的權限／結構錯誤直接回傳，檔案恢復或新索引出現就保留原 row；
+只依實際 SQL 退休增加 removedMissingRecords。三種 stage 可先完成
+ingest，登錄則等退休交易結束，新的 quarantine 期限與容量保留。
+
+**FiliconTests 1161 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；相關 App **83 methods／
+七 suites** 全過，84 PNG。766 份來源自 initial green 凍結，七個
+雙程序情境／14 個 worker 再次通過；其他 App suites 未重跑。
+
+Debug／雙架構 Release build／正式 verify、獨立 ad-hoc Release
+package，以及七語各 1822 keys／values 全過。八份固定 manifests
+共 1421 筆 SHA-256 entries 核對，詳見
+[附件缺檔退休驗收](Attachment-missing-retirement-validation.md)。先前
+首次 data stage 失敗原因仍未確認；真人 UI／VoiceOver、macOS 14
+實機、外部帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件讀取與無法存取的庫存（2026-10-24）
 
 接續 `a5a121b`，重現 CAS 父目錄不可存取時 inventory 回空，reconcile

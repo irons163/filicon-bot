@@ -251,6 +251,21 @@ public actor AttachmentReferenceRepository {
         try s.bind(id, at: 1); try s.bind(id, at: 2); try s.bind(id, at: 3); _ = try s.step()
     }
 
+    /// Recheck the observed index and both file namespaces before retiring a
+    /// missing blob. Ownership admission waits for this writer transaction,
+    /// so a later upload/abort cannot lose its new quarantine deadline.
+    public func retireMissingBlob(_ observed: AttachmentIndexBlob,
+        isMissing: @Sendable () throws -> Bool) throws -> Bool {
+        try database.transaction("retire missing attachment") {
+            guard try blobSync(id: observed.id) == observed,
+                  try referenceCountSync(blobID: observed.id) == 0,
+                  try uploadCountSync(blobID: observed.id) == 0 else { return false }
+            guard try isMissing() else { return false }
+            try deleteBlobRecord(id: observed.id)
+            return database.changes == 1
+        }
+    }
+
     /// Revalidates a collected snapshot immediately before crossing to the file store.
     public func matchesUnreachableQuarantine(id: String, quarantinedAt date: Date) throws -> Bool {
         let statement = try database.prepare("SELECT 1 FROM attachment_blobs WHERE id=? AND state='quarantined' AND quarantine_at=? AND NOT EXISTS(SELECT 1 FROM attachment_references WHERE blob_id=?) AND NOT EXISTS(SELECT 1 FROM attachment_uploads WHERE blob_id=?)", operation: "revalidate quarantined attachment before file deletion")

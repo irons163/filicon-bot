@@ -15,6 +15,8 @@ public enum AttachmentLifecycleFaultPoint: String, Sendable {
     case afterReferenceFileCheck
     case afterGarbageCollectionFileDelete
     case afterUnindexedBlobRecord
+    case beforeMissingBlobRetirement
+    case afterMissingBlobValidation
 }
 
 public struct AttachmentLifecycleConfiguration: Sendable {
@@ -227,8 +229,13 @@ public actor AttachmentLifecycle {
             let hasQuarantine = inventory.quarantined[blob.id] != nil
             if !hasActive && !hasQuarantine {
                 if try await references.referenceCount(blobID: blob.id) == 0 {
-                    try await references.deleteBlobRecord(id: blob.id)
-                    report.removedMissingRecords += 1
+                    try injectFault(.beforeMissingBlobRetirement)
+                    let isMissing = store.absenceCheck(id: blob.id), inject = injectFault
+                    if try await references.retireMissingBlob(blob, isMissing: {
+                        guard try isMissing() else { return false }
+                        try inject(.afterMissingBlobValidation)
+                        return true
+                    }) { report.removedMissingRecords += 1 }
                 }
                 continue
             }

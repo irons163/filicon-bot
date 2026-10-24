@@ -116,6 +116,151 @@ private final class QuarantineRestoreHold: @unchecked Sendable {
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: ["data", "file", "prepared"])
+    func missingRetirementCoordinatesConcurrentAdmission(entry: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), hold = AttachmentFaultHold(.afterMissingBlobValidation)
+        let written = AttachmentFaultHold(.afterBlobWriteBeforeUploadIndex), admitted = AttachmentFaultHold(.afterUploadIndex)
+        defer { hold.release(); written.release(); admitted.release() }
+        written.release(); admitted.release()
+        let root = sandbox.appending(path: "attachments"), database = sandbox.appending(path: "attachments.sqlite")
+        let store = AttachmentStore(rootURL: root), references = try AttachmentReferenceRepository(databaseURL: database)
+        let initial = AttachmentLifecycle(store: store, references: references, clock: { now })
+        let bytes = Data("A later stage must wait for missing-index retirement to commit".utf8)
+        let prepared = try PreparedAgentPublicationFile(bytes: bytes, filename: "recover.txt")
+        let upload = try await initial.stage(prepared: prepared)
+        try await initial.abort(upload)
+        let original = try await references.blob(id: upload.metadata.id)
+        let quarantine = root.appending(path: "quarantine").appending(path: String(upload.metadata.id.prefix(2))).appending(path: upload.metadata.id)
+        try FileManager.default.removeItem(at: quarantine)
+        let peerReferences = try AttachmentReferenceRepository(databaseURL: database)
+        let observer = try AttachmentReferenceRepository(databaseURL: database)
+        let peerTime = now.addingTimeInterval(30)
+        let peer = AttachmentLifecycle(store: store, references: peerReferences, clock: { peerTime }, faultInjector: {
+            written.inject($0); admitted.inject($0)
+        })
+        let source = sandbox.appending(path: "recover.txt"); try bytes.write(to: source)
+        let maintenance = AttachmentLifecycle(store: store, references: references, clock: { now }, faultInjector: { hold.inject($0) })
+        let cleanup = Task { try await maintenance.reconcile() }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !hold.hasEntered, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(hold.hasEntered)
+        let incoming = Task {
+            let staged: StagedAttachment
+            if entry == "data" { staged = try await peer.stage(data: bytes, filename: "recover.txt", declaredMIMEType: "text/plain") }
+            else if entry == "file" { staged = try await peer.stage(fileURL: source, declaredMIMEType: "text/plain") }
+            else { staged = try await peer.stage(prepared: prepared) }
+            try await peer.abort(staged)
+        }
+        while !written.hasEntered, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(written.hasEntered)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!admitted.hasEntered)
+        #expect(try await observer.blob(id: upload.metadata.id) == original)
+        #expect(try await observer.uploads().isEmpty)
+        hold.release()
+        #expect(try await cleanup.value.removedMissingRecords == 1)
+        try await incoming.value
+        #expect(admitted.hasEntered)
+        #expect(try await observer.blob(id: upload.metadata.id)?.state == .quarantined)
+        #expect(try await observer.blob(id: upload.metadata.id)?.quarantineAt == peerTime)
+        #expect(try await observer.usage().quarantinedBytes == bytes.count)
+        #expect(try Data(contentsOf: quarantine) == bytes)
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        try await peer.addReference(upload.metadata, owner: owner)
+        #expect(try await peer.data(for: upload.metadata, owner: owner) == bytes)
+    }
+
+    @Test(arguments: [false, true],
+        ["missing", "active", "quarantine", "renewed-quarantine", "upload", "reference", "retired", "access-denied", "root-link", "blob-link", "directory"])
+    func missingInventoryCannotRetireRecoveredAttachment(separateRepository: Bool, replacement: String) async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), hold = AttachmentFaultHold(.beforeMissingBlobRetirement)
+        defer { hold.release() }
+        let parent = sandbox.appending(path: "parent"), root = parent.appending(path: "attachments")
+        let store = AttachmentStore(rootURL: root), database = sandbox.appending(path: "attachments.sqlite")
+        let references = try AttachmentReferenceRepository(databaseURL: database)
+        let initial = AttachmentLifecycle(store: store, references: references,
+            configuration: .init(quarantineGracePeriod: 60, stagedUploadLifetime: 600), clock: { now })
+        let bytes = Data("A stale empty inventory must not erase recovered bytes or their deadline".utf8)
+        let prepared = try PreparedAgentPublicationFile(bytes: bytes, filename: "recover.txt")
+        let upload = try await initial.stage(prepared: prepared)
+        try await initial.abort(upload)
+        let original = try #require(try await references.blob(id: upload.metadata.id))
+        let active = root.appending(path: String(upload.metadata.id.prefix(2))).appending(path: upload.metadata.id)
+        let quarantine = root.appending(path: "quarantine").appending(path: String(upload.metadata.id.prefix(2))).appending(path: upload.metadata.id)
+        try FileManager.default.removeItem(at: quarantine)
+        let maintenanceReferences = separateRepository ? try AttachmentReferenceRepository(databaseURL: database) : references
+        let maintenance = AttachmentLifecycle(store: store, references: maintenanceReferences,
+            configuration: .init(quarantineGracePeriod: 60, stagedUploadLifetime: 600), clock: { now }, faultInjector: { hold.inject($0) })
+        let task = Task { try await maintenance.reconcile() }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !hold.hasEntered, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(hold.hasEntered)
+        let replacementTime = now.addingTimeInterval(30)
+        let normal = AttachmentLifecycle(store: store, references: references,
+            configuration: .init(quarantineGracePeriod: 60, stagedUploadLifetime: 600), clock: { replacementTime })
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        var staged: StagedAttachment?
+        let outside = sandbox.appending(path: "outside"), retained = sandbox.appending(path: "retained")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let outsideBlob = outside.appending(path: upload.metadata.id)
+        try bytes.write(to: outsideBlob)
+        defer { chmod(parent.path, 0o700) }
+        if replacement == "active" { _ = try await store.ingest(prepared: prepared, createdAt: replacementTime) }
+        else if replacement == "quarantine" { try bytes.write(to: quarantine) }
+        else if ["renewed-quarantine", "upload", "reference"].contains(replacement) {
+            let incoming = try await normal.stage(prepared: prepared)
+            if replacement == "renewed-quarantine" { try await normal.abort(incoming) }
+            else if replacement == "reference" { _ = try await normal.commit(incoming, to: owner) }
+            else { staged = incoming }
+        } else if replacement == "retired" { try await references.deleteBlobRecord(id: upload.metadata.id) }
+        else if replacement == "access-denied" { try #require(chmod(parent.path, 0) == 0) }
+        else if replacement == "root-link" {
+            try FileManager.default.moveItem(at: root, to: retained)
+            try FileManager.default.createSymbolicLink(at: root, withDestinationURL: retained)
+        } else if replacement == "blob-link" { try FileManager.default.createSymbolicLink(at: quarantine, withDestinationURL: outsideBlob) }
+        else if replacement == "directory" { try FileManager.default.createDirectory(at: quarantine, withIntermediateDirectories: false) }
+        let before = try await references.blob(id: upload.metadata.id), usage = try await references.usage()
+        hold.release()
+        let rejects = ["access-denied", "root-link", "blob-link", "directory"].contains(replacement)
+        do {
+            let report = try await task.value
+            #expect(!rejects)
+            #expect(report.removedMissingRecords == (replacement == "missing" ? 1 : 0))
+        } catch {
+            #expect(rejects)
+            if replacement == "access-denied" { #expect((error as? POSIXError)?.code == .EACCES) }
+            else { #expect(error as? AttachmentStoreError == .corrupt(upload.metadata.id)) }
+        }
+        let reopened = try AttachmentReferenceRepository(databaseURL: database)
+        if replacement == "missing" || replacement == "retired" {
+            #expect(try await reopened.blob(id: upload.metadata.id) == nil)
+        } else {
+            #expect(try await reopened.blob(id: upload.metadata.id) == before)
+            #expect(try await reopened.usage() == usage)
+        }
+        #expect(try Data(contentsOf: outsideBlob) == bytes)
+        if replacement == "access-denied" { try #require(chmod(parent.path, 0o700) == 0) }
+        else if replacement == "root-link" {
+            try FileManager.default.removeItem(at: root)
+            try FileManager.default.moveItem(at: retained, to: root)
+        } else if replacement == "blob-link" || replacement == "directory" { try FileManager.default.removeItem(at: quarantine) }
+        if rejects { try bytes.write(to: quarantine) }
+        let recovered = AttachmentLifecycle(store: store, references: reopened,
+            configuration: .init(quarantineGracePeriod: 60, stagedUploadLifetime: 600), clock: { replacementTime })
+        if replacement == "upload", let staged { _ = try await recovered.commit(staged, to: owner) }
+        else if replacement != "missing" && replacement != "retired" && replacement != "reference" {
+            try await recovered.addReference(upload.metadata, owner: owner)
+        }
+        if replacement != "missing" && replacement != "retired" {
+            #expect(try await recovered.data(for: upload.metadata, owner: owner) == bytes)
+            #expect(try await reopened.referenceCount(blobID: upload.metadata.id) == 1)
+        }
+        if replacement == "renewed-quarantine" { #expect(before?.quarantineAt == replacementTime) }
+        else if replacement != "reference" && replacement != "retired" { #expect(before?.quarantineAt == original.quarantineAt) }
+    }
+
     @Test func reconciliationDoesNotRetireAnInaccessibleQuarantinedBlob() async throws {
         let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
         let now = Date(timeIntervalSince1970: 10_000)

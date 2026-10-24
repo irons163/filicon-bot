@@ -372,6 +372,31 @@ public actor AttachmentStore {
         deletion(id: id, quarantined: true)
     }
 
+    /// A stale inventory cannot prove absence when retiring an index row.
+    /// This capability checks both namespaces under the same root lock while
+    /// the repository holds its writer transaction; access failures propagate.
+    nonisolated func absenceCheck(id: String) -> @Sendable () throws -> Bool {
+        {
+            try self.validateIdentifier(id)
+            guard let root = try self.openCASRoot(id: id) else { return true }
+            defer { Darwin.close(root) }
+            try self.coordinateCASRoot(root, id: id, operation: LOCK_SH)
+            let name = String(id.prefix(2))
+            if let shard = try self.openCASDirectory(root, name: name, id: id) {
+                defer { Darwin.close(shard) }
+                if try self.containsCASFile(shard, id: id) { return false }
+            }
+            if let quarantine = try self.openCASDirectory(root, name: "quarantine", id: id) {
+                defer { Darwin.close(quarantine) }
+                if let shard = try self.openCASDirectory(quarantine, name: name, id: id) {
+                    defer { Darwin.close(shard) }
+                    if try self.containsCASFile(shard, id: id) { return false }
+                }
+            }
+            return true
+        }
+    }
+
     private nonisolated func deletion(id: String, quarantined: Bool) -> @Sendable () throws -> Void {
         {
             try self.validateIdentifier(id)
