@@ -44,6 +44,8 @@ public enum AttachmentStoreFaultPoint: String, Sendable {
     case afterDuplicateValidation
     case beforeTemporaryFileOpen
     case beforeTemporaryFileUnlink
+    case afterTemporaryFileCreation
+    case beforeTemporaryInstall
 }
 
 /// Content-addressed attachment storage rooted in Application Support.
@@ -85,6 +87,12 @@ public actor AttachmentStore {
 
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try validateRootDirectory()
+        // Maintenance takes LOCK_EX. Keep this shared lock until the ingest
+        // has installed its bytes and cleaned its temporary file, then close
+        // it before Lifecycle starts the upload-index writer transaction.
+        guard let root = try openCASRoot(id: "unsafe-root-directory") else { throw AttachmentStoreError.corrupt("unsafe-root-directory") }
+        defer { Darwin.close(root) }
+        try coordinateCASRoot(root, id: "unsafe-root-directory", operation: LOCK_SH)
         let temporaryURL = rootURL.appending(path: ".ingest-\(UUID().uuidString)")
         guard fileManager.createFile(atPath: temporaryURL.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown)
@@ -98,6 +106,7 @@ public actor AttachmentStore {
             try? input.close()
             try? output.close()
         }
+        try injectFault(.afterTemporaryFileCreation)
 
         var hasher = SHA256()
         var byteCount: Int64 = 0
@@ -112,6 +121,7 @@ public actor AttachmentStore {
             try output.write(contentsOf: chunk)
         }
         try output.synchronize()
+        try injectFault(.beforeTemporaryInstall)
 
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         let directory = rootURL.appending(path: String(digest.prefix(2)), directoryHint: .isDirectory)
@@ -154,6 +164,9 @@ public actor AttachmentStore {
         }
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try validateRootDirectory()
+        guard let root = try openCASRoot(id: "unsafe-root-directory") else { throw AttachmentStoreError.corrupt("unsafe-root-directory") }
+        defer { Darwin.close(root) }
+        try coordinateCASRoot(root, id: "unsafe-root-directory", operation: LOCK_SH)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let directory = rootURL.appending(path: String(digest.prefix(2)), directoryHint: .isDirectory)
         let destination = directory.appending(path: digest)
@@ -164,6 +177,7 @@ public actor AttachmentStore {
             let temporary = rootURL.appending(path: ".ingest-data-\(UUID().uuidString)")
             defer { try? fileManager.removeItem(at: temporary) }
             try data.write(to: temporary, options: [.atomic, .completeFileProtectionUnlessOpen])
+            try injectFault(.beforeTemporaryInstall)
             do { try fileManager.moveItem(at: temporary, to: destination) }
             catch where fileManager.fileExists(atPath: destination.path) { /* another ingest won the CAS race */ }
         }
@@ -232,6 +246,7 @@ public actor AttachmentStore {
         let root = open(rootURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard root >= 0 else { throw AttachmentStoreError.corrupt("unsafe-root-directory") }
         defer { Darwin.close(root) }
+        try coordinateCASRoot(root, id: prepared.digest, operation: LOCK_SH)
         let shard = String(prepared.digest.prefix(2))
         guard mkdirat(root, shard, 0o700) == 0 || errno == EEXIST else {
             throw AttachmentStoreError.corrupt("cannot-create-shard")
@@ -261,9 +276,11 @@ public actor AttachmentStore {
             guard descriptor >= 0 else { throw AttachmentStoreError.corrupt("cannot-create-temporary") }
             let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             defer { try? handle.close(); unlinkat(root, name, 0) }
+            try injectFault(.afterTemporaryFileCreation)
             try handle.write(contentsOf: prepared.bytes)
             try handle.synchronize()
             try Task.checkCancellation()
+            try injectFault(.beforeTemporaryInstall)
             // linkat is exclusive, unlike rename which could replace a winner.
             if linkat(root, name, directory, prepared.digest, 0) != 0 {
                 guard errno == EEXIST else { throw AttachmentStoreError.corrupt("cannot-install-blob") }

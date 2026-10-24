@@ -8,6 +8,28 @@ import FiliconDomain
 import FiliconAppServices
 import FiliconPersistence
 
+private enum AttachmentIngestFailure: Error { case interrupted }
+
+private final class AttachmentIngestHold: @unchecked Sendable {
+    private let lock = NSLock(), gate = DispatchSemaphore(value: 0)
+    private let point: AttachmentStoreFaultPoint
+    private let fail: Bool
+    private var entered = false, released = false
+    init(point: AttachmentStoreFaultPoint, fail: Bool) { self.point = point; self.fail = fail }
+    var hasEntered: Bool { lock.withLock { entered } }
+    func release() { lock.withLock { if !released { released = true; gate.signal() } } }
+    func inject(_ point: AttachmentStoreFaultPoint) throws {
+        guard point == self.point else { return }
+        let first = lock.withLock {
+            if entered { return false }
+            entered = true; return true
+        }
+        guard first else { return }
+        #expect(gate.wait(timeout: .now() + 10) == .success)
+        if fail { throw AttachmentIngestFailure.interrupted }
+    }
+}
+
 private final class AttachmentFileProbe: @unchecked Sendable {
     private let lock = NSLock(), gate = DispatchSemaphore(value: 0)
     private let holdDuplicate: Bool
@@ -212,6 +234,72 @@ private final class AttachmentLifecycleChild: @unchecked Sendable {
 
 @Suite("Attachment store")
 struct AttachmentTests {
+    @Test(arguments: ["data", "file", "prepared"], [false, true])
+    func temporaryCleanupWaitsForIngestInstallation(entry: String, fail: Bool) async throws {
+        try await verifyTemporaryIngestOwnership(entry: entry, fail: fail, point: .beforeTemporaryInstall)
+    }
+
+    @Test(arguments: ["file", "prepared"], [false, true])
+    func temporaryCleanupWaitsForAnOpenIngestWriter(entry: String, fail: Bool) async throws {
+        try await verifyTemporaryIngestOwnership(entry: entry, fail: fail, point: .afterTemporaryFileCreation)
+    }
+
+    private func verifyTemporaryIngestOwnership(entry: String, fail: Bool, point: AttachmentStoreFaultPoint) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "ingest-cleanup-overlap-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let root = sandbox.appending(path: "blobs"), hold = AttachmentIngestHold(point: point, fail: fail)
+        defer { hold.release() }
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        let bytes = Data(repeating: 42, count: 256 * 1_024 + 1), source = sandbox.appending(path: "source.txt")
+        try bytes.write(to: source)
+        let store = AttachmentStore(rootURL: root, faultInjector: { try hold.inject($0) })
+        let references = try AttachmentReferenceRepository(databaseURL: sandbox.appending(path: "index.sqlite"))
+        let lifecycle = AttachmentLifecycle(store: store, references: references)
+        let peer = AttachmentFileProbe(), cleaner = AttachmentStore(rootURL: root, faultInjector: { peer.inject($0) })
+        let writing = Task {
+            if entry == "data" { return try await lifecycle.stage(data: bytes, filename: "data.txt", declaredMIMEType: "text/plain") }
+            if entry == "file" { return try await lifecycle.stage(fileURL: source, declaredMIMEType: "text/plain") }
+            return try await lifecycle.stage(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "prepared.txt"))
+        }
+        try await waitForFileProbe { hold.hasEntered }
+        let temporaryFiles = try await cleaner.inventory().temporaryFiles
+        try #require(temporaryFiles.count == 1)
+        let temporary = try #require(temporaryFiles.first)
+        let cleanup = Task {
+            defer { peer.finish() }
+            return try await cleaner.removeTemporaryFile(temporary)
+        }
+        try await expectFileOperationWaits(peer)
+        #expect(FileManager.default.fileExists(atPath: temporary.path))
+        #expect(try await references.uploads().isEmpty)
+        hold.release()
+        var upload: StagedAttachment?
+        do {
+            upload = try await writing.value
+            #expect(!fail)
+        } catch {
+            #expect(fail)
+            #expect(error is AttachmentIngestFailure)
+        }
+        #expect(try await cleanup.value == false)
+        #expect(try await cleaner.inventory().temporaryFiles.isEmpty)
+        let reopened = try AttachmentReferenceRepository(databaseURL: sandbox.appending(path: "index.sqlite"))
+        if fail {
+            #expect(try await reopened.uploads().isEmpty)
+            #expect(try await reopened.usage() == .init(activeBytes: 0, quarantinedBytes: 0, stagedBytes: 0, uniqueBlobCount: 0))
+            upload = try await lifecycle.stage(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "retry.txt"))
+        }
+        if let upload {
+            let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+            #expect(try await reopened.uploads().map(\.token) == [upload.id])
+            _ = try await lifecycle.commit(upload, to: owner)
+            #expect(try await lifecycle.data(for: upload.metadata, owner: owner) == bytes)
+            #expect(try await reopened.uploads().isEmpty)
+            #expect(try await reopened.referenceCount(blobID: upload.metadata.id) == 1)
+            #expect(try await reopened.usage() == .init(activeBytes: Int64(bytes.count), quarantinedBytes: 0, stagedBytes: 0, uniqueBlobCount: 1))
+        }
+    }
+
     @Test(arguments: [AttachmentStoreFaultPoint.beforeTemporaryFileOpen, .beforeTemporaryFileUnlink], [false, true])
     func temporaryCleanupPinsItsOriginalRoot(point: AttachmentStoreFaultPoint, replaceWithLink: Bool) async throws {
         let sandbox = FileManager.default.temporaryDirectory.appending(path: "temporary-root-race-\(UUID())")
@@ -545,9 +633,10 @@ struct AttachmentTests {
         #expect(try await observer.uploads().isEmpty)
     }
 
-    @Test(arguments: ["quarantine", "restore"])
+    @Test(arguments: ["quarantine", "restore", "ingest-data", "ingest-file", "ingest-prepared"])
     func transferWaitsForAnIndependentProcessRootLock(operation: String) async throws {
         let f = try coordinationFixture(); defer { try? FileManager.default.removeItem(at: f.sandbox) }
+        let source = f.sandbox.appending(path: "source.txt"); try f.bytes.write(to: source)
         let ready = f.sandbox.appending(path: "lock-ready"), release = f.sandbox.appending(path: "release-lock")
         let process = Process()
         let terminated = AttachmentFileProbe()
@@ -574,7 +663,10 @@ struct AttachmentTests {
         let moving = Task {
             defer { peer.finish() }
             if operation == "quarantine" { try await store.quarantine(id: f.metadata.id) }
-            else { try await store.restore(id: f.metadata.id) }
+            else if operation == "restore" { try await store.restore(id: f.metadata.id) }
+            else if operation == "ingest-file" { _ = try await store.ingest(fileURL: source, declaredMIMEType: "text/plain") }
+            else if operation == "ingest-data" { _ = try await store.ingest(data: f.bytes, filename: "data.txt", declaredMIMEType: "text/plain") }
+            else { _ = try await store.ingest(prepared: PreparedAgentPublicationFile(bytes: f.bytes, filename: "prepared.txt"), createdAt: .now) }
         }
         try await expectFileOperationWaits(peer)
         #expect((try? Data(contentsOf: f.active)) == f.bytes)
@@ -586,7 +678,7 @@ struct AttachmentTests {
         let destination = operation == "quarantine" ? f.quarantine : f.active
         #expect((try? Data(contentsOf: destination)) == f.bytes)
         let inventory = try await store.inventory()
-        #expect(inventory.active.count + inventory.quarantined.count == 1)
+        #expect(inventory.active.count + inventory.quarantined.count == (operation.hasPrefix("ingest-") ? 2 : 1))
     }
 
     private func waitForFileProbe(_ condition: @Sendable () -> Bool) async throws {

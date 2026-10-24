@@ -1,5 +1,34 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件 ingest 暫存存續協調（2026-10-24）
+
+接續 `909a27c`，重現另一 Store 的清理會刪掉仍在 ingest 寫入或
+等待安裝的暫存檔，正常 stage 因路徑消失失敗。三種 ingest 也會
+略過獨立程序的 root 鎖。正式 red 三 methods／15 cases 回報
+46 issues，產品只有觀測點變更；只改 Store 加入共享 root 鎖後，
+原測試完全不改轉 green。
+
+三種入口在暫存建立前取得 LOCK_SH，安裝及自身清理結束後才釋放，
+maintenance 的 LOCK_EX 須等待。File／prepared 開啟 handle 尚未
+寫入與三種入口安裝前，均覆蓋成功／注入失敗；失敗無 token／容量
+殘留，可正常重試並提交一個 owner。三種 ingest 另確認會等待真正
+獨立 Python process 的 root LOCK_EX，既有兩搬移 controls 也保留。
+Data 保護選項不變，root descriptor 在進入 upload-index SQL 前關閉。
+
+**FiliconTests 1166 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；相關 App **83 methods／
+七 suites** 全過，84 PNG。766 份來源自 initial green 凍結，七個
+既有雙 Swift 程序情境／14 個 worker 再次通過；其餘 App suites 未重跑。
+
+Debug／雙架構 Release build／正式 verify、獨立 ad-hoc Release
+package 與七語各 1822 keys／values 全過。八份固定 manifests 共
+1412 筆 SHA-256 entries 核對，詳見
+[附件 ingest 協調驗收](Attachment-ingest-coordination-validation.md)。
+協定外檔案操作、不同 authority、吞吐量／公平性與完整 transition
+generation 仍有邊界。更早一次 data stage 的 corrupt 原因仍未確認；
+真人 UI／VoiceOver、macOS 14 實機、外部帳號／公證仍待，整體 partial／
+48 項分類不變。
+
 ## 附件暫存清理與根目錄替換（2026-10-24）
 
 接續 `4bc3795`，重現 inventory 暫存 URL 的根目錄被替換後，清理
