@@ -1,5 +1,28 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件雙 Swift 程序 Lifecycle（2026-10-24）
+
+接續 `94bb7f6`，本批只增加測試與文件，472 份產品／建置輸入不變。
+兩個獨立原生 XCTest worker 各自執行實際 Lifecycle／Store／repository，
+共用 CAS 與 SQLite；七個情境涵蓋引用反向交錯、終止持鎖者後恢復、
+GC 與三種 stage＋commit，核對 owner、token、內容、容量與完整 grace。
+
+根鎖停用控制回報 18 issues，不同 index 控制回報 32 issues；產品碼
+已精確還原。最終核心情境啟動 14 個 worker，12 個正常回報、兩個預期
+終止，並驗證同一 CAS／index。初版零項 worker 選擇器已修正；首次
+data 入口的 corrupt 原因未確認，原件與診斷保留，未以重試或降級保護
+選項掩蓋。其後原碼 GC 重跑、加診斷完整情境及正式回歸均通過。
+
+**FiliconTests 1150 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；相關 App **83 methods／
+七 suites** 全過，84 PNG，766 份來源相同，其他 App suites 未重跑。
+沿用 `94bb7f6` 的三份原生 bundle，正式重新 verify／架構／簽章／資源
+及七語各 1822 keys／values 均通過，未重新建置產品。八份固定 manifests
+共 1914 筆 SHA-256 entries 核對，見
+[附件雙程序驗收](Attachment-process-lifecycle-validation.md)。
+雙 GUI App、macOS 14 實機、首次 data 失敗診斷、真人 UI／VoiceOver、
+外部帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件跨 Store 根目錄協調（2026-10-24）
 
 接續 `07aefca`，以控制點重現兩個 Store 反向搬移各刪一份有效來源，

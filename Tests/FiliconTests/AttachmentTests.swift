@@ -2,6 +2,8 @@ import CryptoKit
 import Darwin
 import Foundation
 import Testing
+import XCTest
+import IOKit
 import FiliconDomain
 import FiliconAppServices
 import FiliconPersistence
@@ -26,8 +28,311 @@ private final class AttachmentFileProbe: @unchecked Sendable {
     }
 }
 
+private struct AttachmentProcessRequest: Codable, Sendable {
+    var root: URL
+    var database: URL
+    var directory: URL
+    var operation: String
+    var pause: String?
+    var metadata: AttachmentMetadata
+    var owner: AttachmentReferenceOwner
+    var bytes: Data
+    var now: Date
+}
+
+private struct AttachmentProcessResponse: Codable {
+    var pid: Int32
+    var database: String
+    var operation: String
+    var metadata: AttachmentMetadata
+    var deleted: Int?
+    var error: String?
+    var consoleLocked: Bool?
+}
+
+private enum AttachmentProcessFailure: Error { case timedOut, unsupportedOperation }
+
+private func attachmentProcessSignal(_ directory: URL, _ name: String) throws {
+    try Data().write(to: directory.appending(path: name), options: .atomic)
+}
+
+private func attachmentProcessConsoleLocked() -> Bool? {
+    let root = IORegistryGetRootEntry(kIOMainPortDefault)
+    guard root != 0 else { return nil }
+    defer { IOObjectRelease(root) }
+    return IORegistryEntryCreateCFProperty(root, "IOConsoleLocked" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool
+}
+
+private func attachmentProcessFailureProbe(_ request: AttachmentProcessRequest) {
+    let active = request.root.appending(path: String(request.metadata.id.prefix(2))).appending(path: request.metadata.id)
+    var values = ["consoleLocked": attachmentProcessConsoleLocked().map(String.init) ?? "unavailable"]
+    var info = stat()
+    if lstat(active.path, &info) == 0 { values["mode"] = String(info.st_mode); values["size"] = String(info.st_size) }
+    let descriptor = Darwin.open(active.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    if descriptor < 0 { values["open_errno"] = String(errno) }
+    else {
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        do {
+            let bytes = try handle.read(upToCount: Int(request.metadata.byteCount) + 1) ?? Data()
+            values["read_count"] = String(bytes.count)
+            values["sha256"] = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        } catch { values["read_error"] = String(describing: error) }
+    }
+    try? JSONEncoder().encode(values).write(to: request.directory.appending(path: "failure-probe.json"), options: .atomic)
+}
+
+private func attachmentProcessWait(_ directory: URL, _ name: String) async throws {
+    let deadline = ContinuousClock.now + .seconds(15)
+    while !FileManager.default.fileExists(atPath: directory.appending(path: name).path) {
+        guard ContinuousClock.now < deadline else { throw AttachmentProcessFailure.timedOut }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+// Registered only in the explicitly configured native XCTest child process.
+final class AttachmentLifecycleProcessWorker: XCTestCase {
+    override class var defaultTestSuite: XCTestSuite {
+        guard ProcessInfo.processInfo.environment["FILICON_ATTACHMENT_PROCESS_REQUEST"] != nil else {
+            return XCTestSuite(name: "Attachment lifecycle child worker (inactive)")
+        }
+        return super.defaultTestSuite
+    }
+
+    func testRunLifecycle() async throws {
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["FILICON_ATTACHMENT_PROCESS_REQUEST"])
+        let request = try JSONDecoder().decode(AttachmentProcessRequest.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        func signal(_ name: String) throws { try attachmentProcessSignal(request.directory, name) }
+        let hold: @Sendable (String) throws -> Void = { marker in
+            try attachmentProcessSignal(request.directory, marker)
+            let deadline = ContinuousClock.now + .seconds(15)
+            while !FileManager.default.fileExists(atPath: request.directory.appending(path: "release").path) {
+                guard ContinuousClock.now < deadline else { throw AttachmentProcessFailure.timedOut }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+        }
+        let store = AttachmentStore(rootURL: request.root, faultInjector: { point in
+            if point == .beforeFileCoordination { try attachmentProcessSignal(request.directory, "attempted-file") }
+            if request.pause == "duplicate", point == .afterDuplicateValidation { try hold("held-root") }
+        })
+        let repository = try AttachmentReferenceRepository(databaseURL: request.database)
+        let lifecycle = AttachmentLifecycle(store: store, references: repository,
+            configuration: .init(quarantineGracePeriod: 60, stagedUploadLifetime: 600), clock: { request.now },
+            faultInjector: { point in
+                if point == .afterBlobWriteBeforeUploadIndex { try attachmentProcessSignal(request.directory, "blob-written") }
+                if point == .afterCommitDatabase { try attachmentProcessSignal(request.directory, "sql-committed") }
+                if request.pause == "garbage", point == .afterGarbageCollectionValidation { try hold("held-sql") }
+            })
+        try signal("ready")
+        try await attachmentProcessWait(request.directory, "start")
+        var response = AttachmentProcessResponse(pid: ProcessInfo.processInfo.processIdentifier, database: request.database.path,
+            operation: request.operation, metadata: request.metadata, consoleLocked: attachmentProcessConsoleLocked())
+        do {
+            switch request.operation {
+            case "remove": try await lifecycle.removeReference(blobID: request.metadata.id, owner: request.owner)
+            case "add": try await lifecycle.addReference(request.metadata, owner: request.owner)
+            case "garbage": response.deleted = try await lifecycle.collectGarbage().deleted
+            case "stage-data", "stage-file", "stage-prepared":
+                let upload: StagedAttachment
+                if request.operation == "stage-file" {
+                    upload = try await lifecycle.stage(fileURL: request.root.deletingLastPathComponent().appending(path: "source.txt"), declaredMIMEType: "text/plain")
+                } else if request.operation == "stage-prepared" {
+                    upload = try await lifecycle.stage(prepared: PreparedAgentPublicationFile(bytes: request.bytes, filename: "peer.txt"))
+                } else {
+                    upload = try await lifecycle.stage(data: request.bytes, filename: request.metadata.filename, declaredMIMEType: request.metadata.mimeType)
+                }
+                response.metadata = try await lifecycle.commit(upload, to: request.owner)
+                let savedBytes = try await lifecycle.data(for: response.metadata, owner: request.owner)
+                XCTAssertEqual(savedBytes, request.bytes)
+            default: throw AttachmentProcessFailure.unsupportedOperation
+            }
+            try JSONEncoder().encode(response).write(to: request.directory.appending(path: "response.json"), options: .atomic)
+        } catch {
+            attachmentProcessFailureProbe(request)
+            response.error = String(describing: error)
+            try? JSONEncoder().encode(response).write(to: request.directory.appending(path: "response.json"), options: .atomic)
+            throw error
+        }
+    }
+}
+
+private final class AttachmentLifecycleChild: @unchecked Sendable {
+    let process = Process()
+    let request: AttachmentProcessRequest
+    let log: URL
+    private let lock = NSLock()
+    private var exited = false
+    var hasExited: Bool { lock.withLock { exited } }
+
+    init(_ request: AttachmentProcessRequest) throws {
+        self.request = request
+        log = request.directory.appending(path: "process.log")
+        try FileManager.default.createDirectory(at: request.directory, withIntermediateDirectories: true)
+        let input = request.directory.appending(path: "request.json")
+        try JSONEncoder().encode(request).write(to: input, options: .atomic)
+        try Data().write(to: log)
+        let output = try FileHandle(forWritingTo: log)
+        defer { try? output.close() }
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        process.arguments = ["xctest", "-XCTest", NSStringFromClass(AttachmentLifecycleProcessWorker.self),
+            Bundle(for: AttachmentLifecycleProcessWorker.self).bundleURL.path]
+        try JSONEncoder().encode(process.arguments).write(to: request.directory.appending(path: "launch.json"), options: .atomic)
+        var environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "FILICON_ATTACHMENT_PROCESS_REQUEST": input.path]
+        for key in ["HOME", "USER", "TMPDIR", "DEVELOPER_DIR", "SDKROOT", "DYLD_FRAMEWORK_PATH", "DYLD_LIBRARY_PATH"] {
+            if let value = ProcessInfo.processInfo.environment[key] { environment[key] = value }
+        }
+        process.environment = environment
+        process.currentDirectoryURL = request.root.deletingLastPathComponent()
+        process.standardOutput = output; process.standardError = output
+        process.terminationHandler = { [weak self] _ in self?.lock.withLock { self?.exited = true } }
+        try process.run()
+    }
+
+    func signal(_ name: String) throws { try attachmentProcessSignal(request.directory, name) }
+    func stop() { if process.isRunning { process.terminate() } }
+    func finish(success: Bool = true) async throws -> AttachmentProcessResponse? {
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !hasExited {
+            guard ContinuousClock.now < deadline else { stop(); throw AttachmentProcessFailure.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        if success {
+            #expect(process.terminationStatus == 0, Comment(rawValue: (try? String(contentsOf: log, encoding: .utf8)) ?? "Child exited without a log"))
+            let response = try JSONDecoder().decode(AttachmentProcessResponse.self, from: Data(contentsOf: request.directory.appending(path: "response.json")))
+            #expect(response.pid == process.processIdentifier)
+            #expect(response.database == request.database.path)
+            #expect(response.error == nil)
+            return response
+        }
+        #expect(process.terminationStatus != 0)
+        return nil
+    }
+}
+
 @Suite("Attachment store")
 struct AttachmentTests {
+    @Test(arguments: ["remove-add", "add-remove"], [false, true])
+    func twoSwiftProcessesReplayLifecycleTransitions(direction: String, terminateHolder: Bool) async throws {
+        let f = try coordinationFixture(); defer { try? FileManager.default.removeItem(at: f.sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), database = f.sandbox.appending(path: "index.sqlite")
+        let references = try AttachmentReferenceRepository(databaseURL: database)
+        let lifecycle = AttachmentLifecycle(store: AttachmentStore(rootURL: f.root), references: references,
+            configuration: .init(quarantineGracePeriod: 60, stagedUploadLifetime: 600), clock: { now })
+        let original = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        let replacement = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        if direction == "remove-add" {
+            try await lifecycle.addReference(f.metadata, owner: original)
+            try FileManager.default.copyItem(at: f.active, to: f.quarantine)
+        } else { #expect(try await references.recordUnindexedBlob(id: f.metadata.id, byteCount: f.metadata.byteCount, at: now)) }
+        let output = try processEvidenceDirectory(f.sandbox, name: direction + (terminateHolder ? "-terminated" : "-released"))
+        let a = AttachmentProcessRequest(root: f.root, database: database, directory: output.appending(path: "holder"),
+            operation: direction == "remove-add" ? "remove" : "add", pause: "duplicate", metadata: f.metadata,
+            owner: original, bytes: f.bytes, now: now)
+        var b = AttachmentProcessRequest(root: f.root, database: database, directory: output.appending(path: "peer"),
+            operation: direction == "remove-add" ? "add" : "remove", metadata: f.metadata,
+            owner: direction == "remove-add" ? replacement : original, bytes: f.bytes, now: now.addingTimeInterval(1))
+        if ProcessInfo.processInfo.environment["FILICON_PROCESS_ISOLATE_INDEX"] == "1" {
+            b.database = f.sandbox.appending(path: "isolated.sqlite")
+        }
+        let holder = try AttachmentLifecycleChild(a); defer { holder.stop() }
+        let peer = try AttachmentLifecycleChild(b); defer { peer.stop() }
+        #expect(holder.process.processIdentifier != peer.process.processIdentifier)
+        #expect(holder.process.processIdentifier != ProcessInfo.processInfo.processIdentifier)
+        #expect(peer.process.processIdentifier != ProcessInfo.processInfo.processIdentifier)
+        try await attachmentProcessWait(a.directory, "ready"); try await attachmentProcessWait(b.directory, "ready")
+        try holder.signal("start")
+        try await attachmentProcessWait(a.directory, "held-root")
+        try peer.signal("start")
+        try await attachmentProcessWait(b.directory, "attempted-file")
+        try await expectLifecycleChildWaits(peer)
+        #expect(try await references.referenceCount(blobID: f.metadata.id) == 0)
+        #expect(try await references.blob(id: f.metadata.id)?.state == .quarantinePending)
+        if terminateHolder { holder.stop(); _ = try await holder.finish(success: false) }
+        else { try holder.signal("release"); _ = try await holder.finish() }
+        _ = try await peer.finish()
+        #expect(b.database == database)
+        #expect(try await references.uploads().isEmpty)
+        if direction == "remove-add" {
+            #expect(try await references.isReferenced(blobID: f.metadata.id, owner: replacement))
+            #expect(try await references.referenceCount(blobID: f.metadata.id) == 1)
+            #expect(try await references.blob(id: f.metadata.id)?.state == .active)
+            #expect((try? await lifecycle.data(for: f.metadata, owner: replacement)) == f.bytes)
+            #expect(!FileManager.default.fileExists(atPath: f.quarantine.path))
+            #expect(try await references.usage() == .init(activeBytes: f.metadata.byteCount, quarantinedBytes: 0, stagedBytes: 0, uniqueBlobCount: 1))
+        } else {
+            let removedAt = now.addingTimeInterval(1)
+            #expect(try await references.referenceCount(blobID: f.metadata.id) == 0)
+            #expect(try await references.blob(id: f.metadata.id)?.state == .quarantined)
+            #expect(try await references.blob(id: f.metadata.id)?.quarantineAt == removedAt)
+            #expect((try? Data(contentsOf: f.quarantine)) == f.bytes)
+            #expect(!FileManager.default.fileExists(atPath: f.active.path))
+            #expect(try await references.usage() == .init(activeBytes: 0, quarantinedBytes: f.metadata.byteCount, stagedBytes: 0, uniqueBlobCount: 1))
+            let early = AttachmentLifecycle(store: AttachmentStore(rootURL: f.root), references: references,
+                configuration: .init(quarantineGracePeriod: 60), clock: { removedAt.addingTimeInterval(59) })
+            let late = AttachmentLifecycle(store: AttachmentStore(rootURL: f.root), references: references,
+                configuration: .init(quarantineGracePeriod: 60), clock: { removedAt.addingTimeInterval(61) })
+            #expect(try await early.collectGarbage().deleted == 0)
+            #expect(try await late.collectGarbage().deleted == 1)
+            #expect(try await references.blob(id: f.metadata.id) == nil)
+            #expect(!FileManager.default.fileExists(atPath: f.quarantine.path))
+        }
+        try JSONEncoder().encode(try await references.usage()).write(to: output.appending(path: "final-usage.json"), options: .atomic)
+    }
+
+    @Test(arguments: ["stage-data", "stage-file", "stage-prepared"])
+    func twoSwiftProcessesCoordinateGarbageCollectionAndAdmission(entry: String) async throws {
+        let f = try coordinationFixture(); defer { try? FileManager.default.removeItem(at: f.sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), database = f.sandbox.appending(path: "index.sqlite")
+        let references = try AttachmentReferenceRepository(databaseURL: database)
+        let lifecycle = AttachmentLifecycle(store: AttachmentStore(rootURL: f.root), references: references, clock: { now })
+        let upload = try await lifecycle.stage(data: f.bytes, filename: f.metadata.filename, declaredMIMEType: f.metadata.mimeType)
+        try await lifecycle.abort(upload)
+        try f.bytes.write(to: f.sandbox.appending(path: "source.txt"))
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        let output = try processEvidenceDirectory(f.sandbox, name: "garbage-" + entry)
+        let a = AttachmentProcessRequest(root: f.root, database: database, directory: output.appending(path: "holder"), operation: "garbage",
+            pause: "garbage", metadata: f.metadata, owner: owner, bytes: f.bytes, now: now.addingTimeInterval(61))
+        let b = AttachmentProcessRequest(root: f.root, database: database, directory: output.appending(path: "peer"), operation: entry,
+            metadata: f.metadata, owner: owner, bytes: f.bytes, now: now.addingTimeInterval(62))
+        let holder = try AttachmentLifecycleChild(a); defer { holder.stop() }
+        let peer = try AttachmentLifecycleChild(b); defer { peer.stop() }
+        #expect(holder.process.processIdentifier != peer.process.processIdentifier)
+        try await attachmentProcessWait(a.directory, "ready"); try await attachmentProcessWait(b.directory, "ready")
+        try holder.signal("start"); try await attachmentProcessWait(a.directory, "held-sql")
+        try peer.signal("start"); try await attachmentProcessWait(b.directory, "blob-written")
+        try await expectLifecycleChildWaits(peer)
+        #expect(try await references.uploads().isEmpty)
+        #expect(try await references.referenceCount(blobID: f.metadata.id) == 0)
+        #expect(try await references.blob(id: f.metadata.id)?.state == .quarantined)
+        try holder.signal("release")
+        #expect(try await holder.finish()?.deleted == 1)
+        let admitted = try #require(try await peer.finish())
+        #expect(admitted.metadata.id == f.metadata.id)
+        #expect(try await references.uploads().isEmpty)
+        #expect(try await references.referenceCount(blobID: f.metadata.id) == 1)
+        #expect(try await references.blob(id: f.metadata.id)?.state == .active)
+        #expect(try await lifecycle.data(for: admitted.metadata, owner: owner) == f.bytes)
+        #expect(!FileManager.default.fileExists(atPath: f.quarantine.path))
+        #expect(try await references.usage() == .init(activeBytes: f.metadata.byteCount, quarantinedBytes: 0, stagedBytes: 0, uniqueBlobCount: 1))
+        try JSONEncoder().encode(try await references.usage()).write(to: output.appending(path: "final-usage.json"), options: .atomic)
+    }
+
+    private func expectLifecycleChildWaits(_ child: AttachmentLifecycleChild) async throws {
+        let deadline = ContinuousClock.now + .milliseconds(100)
+        while !child.hasExited, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!child.hasExited)
+        #expect(!FileManager.default.fileExists(atPath: child.request.directory.appending(path: "response.json").path))
+    }
+
+    private func processEvidenceDirectory(_ sandbox: URL, name: String) throws -> URL {
+        let base = ProcessInfo.processInfo.environment["FILICON_LIFECYCLE_PROCESS_OUTPUT"].map { URL(fileURLWithPath: $0) }
+            ?? sandbox.appending(path: "process-evidence")
+        let output = base.appending(path: name)
+        try #require(!FileManager.default.fileExists(atPath: output.path))
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        return output
+    }
+
     @Test(arguments: ["quarantine", "restore"])
     func oppositeTransfersWaitForTheSameRoot(firstOperation: String) async throws {
         let f = try coordinationFixture(); defer { try? FileManager.default.removeItem(at: f.sandbox) }
