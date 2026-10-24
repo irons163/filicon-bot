@@ -234,6 +234,86 @@ private final class AttachmentLifecycleChild: @unchecked Sendable {
 
 @Suite("Attachment store")
 struct AttachmentTests {
+    @Test(arguments: ["data", "file", "prepared"],
+        ["valid", "same-size", "truncated", "blob-link", "dangling-link", "shard-link", "directory", "fifo", "access-denied"])
+    func ingestValidatesExistingCASBeforeReusingIt(entry: String, replacement: String) async throws {
+        try await verifyIngestDestination(entry: entry, replacement: replacement, racing: false)
+    }
+
+    @Test(arguments: ["data", "file", "prepared"],
+        ["none", "valid", "same-size", "truncated", "blob-link", "dangling-link", "directory", "fifo", "access-denied"])
+    func ingestValidatesConcurrentInstallationWinner(entry: String, replacement: String) async throws {
+        try await verifyIngestDestination(entry: entry, replacement: replacement, racing: true)
+    }
+
+    private func verifyIngestDestination(entry: String, replacement: String, racing: Bool) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "ingest-destination-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let root = sandbox.appending(path: "blobs"), outside = sandbox.appending(path: "outside")
+        let bytes = Data(repeating: 42, count: 256 * 1_024 + 1)
+        let id = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let shard = root.appending(path: String(id.prefix(2))), destination = shard.appending(path: id)
+        try FileManager.default.createDirectory(at: shard, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let protected = outside.appending(path: id); try bytes.write(to: protected)
+        let source = sandbox.appending(path: "source.txt"); try bytes.write(to: source)
+        let winnerRecord = sandbox.appending(path: "winner-identity.txt")
+        @Sendable func installWinner() throws {
+            if replacement == "none" { return }
+            if replacement == "shard-link" {
+                try FileManager.default.removeItem(at: shard)
+                try FileManager.default.createSymbolicLink(at: shard, withDestinationURL: outside)
+            } else if replacement == "blob-link" || replacement == "dangling-link" {
+                try FileManager.default.createSymbolicLink(at: destination,
+                    withDestinationURL: replacement == "blob-link" ? protected : outside.appending(path: "missing"))
+            } else if replacement == "directory" {
+                try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+                try bytes.write(to: destination.appending(path: "keep"))
+            } else if replacement == "fifo" { try #require(mkfifo(destination.path, 0o600) == 0) }
+            else {
+                let contents = replacement == "same-size" ? Data(repeating: 43, count: bytes.count)
+                    : replacement == "truncated" ? bytes.dropLast() : bytes
+                try Data(contents).write(to: destination)
+                if replacement == "access-denied" { try #require(chmod(destination.path, 0) == 0) }
+            }
+            var info = stat()
+            try #require(lstat(destination.path, &info) == 0)
+            try "\(info.st_mode):\(info.st_ino):\(info.st_size)".write(to: winnerRecord, atomically: true, encoding: .utf8)
+        }
+        if !racing { try installWinner() }
+        defer { if replacement == "access-denied" { chmod(destination.path, 0o600) } }
+        let store = AttachmentStore(rootURL: root, faultInjector: {
+            if racing, $0 == .beforeCASInstallation { try installWinner() }
+        })
+        let accepts = replacement == "valid" || replacement == "none"
+        do {
+            let metadata: AttachmentMetadata
+            if entry == "data" { metadata = try await store.ingest(data: bytes, filename: "data.txt", declaredMIMEType: "text/plain") }
+            else if entry == "file" { metadata = try await store.ingest(fileURL: source, declaredMIMEType: "text/plain") }
+            else { metadata = try await store.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "prepared.txt"), createdAt: .now) }
+            #expect(accepts)
+            if accepts {
+                #expect(metadata.id == id && metadata.byteCount == bytes.count)
+                #expect(try await store.data(for: metadata) == bytes)
+            }
+        } catch {
+            #expect(!accepts)
+            if replacement == "access-denied" { #expect((error as? POSIXError)?.code == .EACCES) }
+            else { #expect(error is AttachmentStoreError) }
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).allSatisfy { !$0.hasPrefix(".ingest-") })
+        if let winnerIdentity = try? String(contentsOf: winnerRecord, encoding: .utf8) {
+            #expect(transferFileIdentity(destination) == winnerIdentity)
+        }
+        #expect((try? Data(contentsOf: protected)) == bytes)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path) == [id])
+        if replacement == "access-denied" { try #require(chmod(destination.path, 0o600) == 0) }
+        if accepts || replacement == "access-denied" { #expect((try? Data(contentsOf: destination)) == bytes) }
+        else if replacement == "same-size" { #expect((try? Data(contentsOf: destination)) == Data(repeating: 43, count: bytes.count)) }
+        else if replacement == "truncated" { #expect((try? Data(contentsOf: destination)) == bytes.dropLast()) }
+        else if replacement == "directory" { #expect((try? Data(contentsOf: destination.appending(path: "keep"))) == bytes) }
+    }
+
     @Test(arguments: ["data", "file", "prepared"], [false, true])
     func temporaryCleanupWaitsForIngestInstallation(entry: String, fail: Bool) async throws {
         try await verifyTemporaryIngestOwnership(entry: entry, fail: fail, point: .beforeTemporaryInstall)

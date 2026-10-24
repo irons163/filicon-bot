@@ -1,5 +1,34 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件 CAS 副本驗證與獨占安裝（2026-10-24）
+
+接續 `0ffb223`，重現 data／file ingest 接受同長度損壞與截短的既有
+副本，data 在安裝競爭時也只憑目的地存在就回報成功；有效競爭副本
+則可能讓 file 入口回覆 FileManager 衝突。正式 red 兩 methods／54
+cases 共 28 issues，產品只增加安裝觀測點，prepared 作既有控制。
+
+三種入口改共用固定 shard descriptor 的 regular file／長度／完整
+SHA-256 驗證，linkat 獨占安裝；EEXIST 必須重驗勝出者。有效副本的
+inode／mode／大小保留，無效副本拒絕而不覆寫，其他系統錯誤保留
+code。暫存以 root 相對 unlinkat 清理；Data 保護與共享 root 鎖保持。
+原 54 cases 完全不改即轉 green，產品及測試自 initial green 凍結。
+
+**FiliconTests 1168 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；原相關 App **83 methods／
+七 suites** 全過，84 PNG，766 份來源相同。七個既有雙 Swift 程序
+情境／14 個 worker 再次通過。
+
+追加 foreground channel publication **六 methods／一 suite** 全過，
+56 PNG；本批相關 App 合計 **89 methods／八 suites、140 PNG**，
+其餘 App suites 未重跑。三份原生 build／封裝／正式 verify、簽章
+及七語各 1822 keys／values 全過；九份固定 manifests 共 1477 筆
+SHA-256 entries 核對，詳見
+[附件 CAS 安裝驗收](Attachment-cas-installation-validation.md)。
+協定外寫入、不同 authority、原始路徑替換與完整 transition
+generation 仍有邊界；拒絕損壞副本不代表自動修復。更早一次 data
+stage 的 corrupt 原因仍未確認；真人 UI／VoiceOver、macOS 14 實機、
+外部帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件 ingest 暫存存續協調（2026-10-24）
 
 接續 `909a27c`，重現另一 Store 的清理會刪掉仍在 ingest 寫入或

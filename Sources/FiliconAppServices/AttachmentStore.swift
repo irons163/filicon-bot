@@ -46,6 +46,7 @@ public enum AttachmentStoreFaultPoint: String, Sendable {
     case beforeTemporaryFileUnlink
     case afterTemporaryFileCreation
     case beforeTemporaryInstall
+    case beforeCASInstallation
 }
 
 /// Content-addressed attachment storage rooted in Application Support.
@@ -93,12 +94,12 @@ public actor AttachmentStore {
         guard let root = try openCASRoot(id: "unsafe-root-directory") else { throw AttachmentStoreError.corrupt("unsafe-root-directory") }
         defer { Darwin.close(root) }
         try coordinateCASRoot(root, id: "unsafe-root-directory", operation: LOCK_SH)
-        let temporaryURL = rootURL.appending(path: ".ingest-\(UUID().uuidString)")
+        let temporaryName = ".ingest-\(UUID().uuidString)"
+        let temporaryURL = rootURL.appending(path: temporaryName)
         guard fileManager.createFile(atPath: temporaryURL.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
-        var shouldRemoveTemporary = true
-        defer { if shouldRemoveTemporary { try? fileManager.removeItem(at: temporaryURL) } }
+        defer { unlinkat(root, temporaryName, 0) }
 
         let input = try FileHandle(forReadingFrom: fileURL)
         let output = try FileHandle(forWritingTo: temporaryURL)
@@ -124,16 +125,12 @@ public actor AttachmentStore {
         try injectFault(.beforeTemporaryInstall)
 
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        let directory = rootURL.appending(path: String(digest.prefix(2)), directoryHint: .isDirectory)
-        let destination = directory.appending(path: digest)
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-        if fileManager.fileExists(atPath: destination.path) {
-            guard try isSafeRegularFile(destination) else { throw AttachmentStoreError.corrupt(digest) }
-            try fileManager.removeItem(at: temporaryURL)
-            shouldRemoveTemporary = false
-        } else {
-            try fileManager.moveItem(at: temporaryURL, to: destination)
-            shouldRemoveTemporary = false
+        guard let directory = try openCASDirectory(root, name: String(digest.prefix(2)), id: digest, create: true) else {
+            throw AttachmentStoreError.corrupt(digest)
+        }
+        defer { Darwin.close(directory) }
+        if try !validateCASFile(directory, id: digest, expectedByteCount: byteCount) {
+            try installCASFile(root: root, directory: directory, temporaryName: temporaryName, id: digest, byteCount: byteCount)
         }
 
         let mimeType = cleanMIME
@@ -168,18 +165,18 @@ public actor AttachmentStore {
         defer { Darwin.close(root) }
         try coordinateCASRoot(root, id: "unsafe-root-directory", operation: LOCK_SH)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let directory = rootURL.appending(path: String(digest.prefix(2)), directoryHint: .isDirectory)
-        let destination = directory.appending(path: digest)
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-        if fileManager.fileExists(atPath: destination.path) {
-            guard try isSafeRegularFile(destination) else { throw AttachmentStoreError.corrupt(digest) }
-        } else {
-            let temporary = rootURL.appending(path: ".ingest-data-\(UUID().uuidString)")
-            defer { try? fileManager.removeItem(at: temporary) }
+        guard let directory = try openCASDirectory(root, name: String(digest.prefix(2)), id: digest, create: true) else {
+            throw AttachmentStoreError.corrupt(digest)
+        }
+        defer { Darwin.close(directory) }
+        if try !validateCASFile(directory, id: digest, expectedByteCount: Int64(data.count)) {
+            let temporaryName = ".ingest-data-\(UUID().uuidString)"
+            let temporary = rootURL.appending(path: temporaryName)
+            defer { unlinkat(root, temporaryName, 0) }
             try data.write(to: temporary, options: [.atomic, .completeFileProtectionUnlessOpen])
             try injectFault(.beforeTemporaryInstall)
-            do { try fileManager.moveItem(at: temporary, to: destination) }
-            catch where fileManager.fileExists(atPath: destination.path) { /* another ingest won the CAS race */ }
+            try installCASFile(root: root, directory: directory, temporaryName: temporaryName,
+                id: digest, byteCount: Int64(data.count))
         }
         return AttachmentMetadata(
             id: digest,
@@ -247,30 +244,11 @@ public actor AttachmentStore {
         guard root >= 0 else { throw AttachmentStoreError.corrupt("unsafe-root-directory") }
         defer { Darwin.close(root) }
         try coordinateCASRoot(root, id: prepared.digest, operation: LOCK_SH)
-        let shard = String(prepared.digest.prefix(2))
-        guard mkdirat(root, shard, 0o700) == 0 || errno == EEXIST else {
-            throw AttachmentStoreError.corrupt("cannot-create-shard")
+        guard let directory = try openCASDirectory(root, name: String(prepared.digest.prefix(2)), id: prepared.digest, create: true) else {
+            throw AttachmentStoreError.corrupt(prepared.digest)
         }
-        let directory = openat(root, shard, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard directory >= 0 else { throw AttachmentStoreError.corrupt("unsafe-prefix-directory") }
         defer { Darwin.close(directory) }
-
-        func verifyExisting() throws {
-            let descriptor = openat(directory, prepared.digest, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-            guard descriptor >= 0 else { throw AttachmentStoreError.corrupt(prepared.digest) }
-            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            defer { try? handle.close() }
-            var info = stat()
-            guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-                  info.st_size == prepared.bytes.count else { throw AttachmentStoreError.corrupt(prepared.digest) }
-            let bytes = try handle.read(upToCount: prepared.bytes.count + 1) ?? Data()
-            guard bytes == prepared.bytes else { throw AttachmentStoreError.corrupt(prepared.digest) }
-        }
-        var info = stat()
-        if fstatat(directory, prepared.digest, &info, AT_SYMLINK_NOFOLLOW) == 0 {
-            try verifyExisting()
-        } else {
-            guard errno == ENOENT else { throw AttachmentStoreError.corrupt(prepared.digest) }
+        if try !validateCASFile(directory, id: prepared.digest, expectedByteCount: Int64(prepared.bytes.count)) {
             let name = ".ingest-publication-\(UUID().uuidString)"
             let descriptor = openat(root, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard descriptor >= 0 else { throw AttachmentStoreError.corrupt("cannot-create-temporary") }
@@ -281,14 +259,24 @@ public actor AttachmentStore {
             try handle.synchronize()
             try Task.checkCancellation()
             try injectFault(.beforeTemporaryInstall)
-            // linkat is exclusive, unlike rename which could replace a winner.
-            if linkat(root, name, directory, prepared.digest, 0) != 0 {
-                guard errno == EEXIST else { throw AttachmentStoreError.corrupt("cannot-install-blob") }
-                try verifyExisting()
-            }
-            guard fsync(directory) == 0, fsync(root) == 0 else { throw AttachmentStoreError.corrupt("cannot-sync-shard") }
+            try installCASFile(root: root, directory: directory, temporaryName: name,
+                id: prepared.digest, byteCount: Int64(prepared.bytes.count))
         }
         return metadata
+    }
+
+    /// Exclusive installation never overwrites another publisher's winner.
+    /// A collision is reusable only after full validation on the pinned shard.
+    private nonisolated func installCASFile(root: Int32, directory: Int32, temporaryName: String, id: String, byteCount: Int64) throws {
+        try injectFault(.beforeCASInstallation)
+        if linkat(root, temporaryName, directory, id, 0) != 0 {
+            let failure = errno
+            guard failure == EEXIST else { throw casFileSystemError(failure, id: id) }
+            guard try validateCASFile(directory, id: id, expectedByteCount: byteCount) else {
+                throw AttachmentStoreError.missing(id)
+            }
+        }
+        guard fsync(directory) == 0, fsync(root) == 0 else { throw casFileSystemError(errno, id: id) }
     }
 
     /// Pure projection used both before human review and during CAS install.
