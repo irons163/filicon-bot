@@ -116,6 +116,39 @@ private final class QuarantineRestoreHold: @unchecked Sendable {
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test func reconciliationDoesNotRetireAnInaccessibleQuarantinedBlob() async throws {
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let parent = sandbox.appending(path: "parent"), root = parent.appending(path: "attachments")
+        let store = AttachmentStore(rootURL: root)
+        let references = try AttachmentReferenceRepository(databaseURL: sandbox.appending(path: "attachments.sqlite"))
+        let lifecycle = AttachmentLifecycle(store: store, references: references,
+            configuration: .init(quarantineGracePeriod: 60), clock: { now })
+        let bytes = Data("An inaccessible CAS must not be reconciled as an empty store".utf8)
+        let upload = try await lifecycle.stage(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "retry.txt"))
+        try await lifecycle.abort(upload)
+        let before = try #require(try await references.blob(id: upload.metadata.id)), usage = try await references.usage()
+        defer { chmod(parent.path, 0o700) }
+        try #require(chmod(parent.path, 0) == 0)
+        do {
+            _ = try await lifecycle.reconcile()
+            Issue.record("Reconciliation accepted an inaccessible CAS as empty")
+        } catch { #expect((error as? POSIXError)?.code == .EACCES) }
+        let reopened = try AttachmentReferenceRepository(databaseURL: sandbox.appending(path: "attachments.sqlite"))
+        #expect(try await reopened.blob(id: upload.metadata.id)?.state == before.state)
+        #expect(try await reopened.blob(id: upload.metadata.id)?.quarantineAt == before.quarantineAt)
+        #expect(try await reopened.usage() == usage)
+        try #require(chmod(parent.path, 0o700) == 0)
+        let recovered = AttachmentLifecycle(store: store, references: reopened,
+            configuration: .init(quarantineGracePeriod: 60), clock: { now })
+        #expect(try await recovered.reconcile().removedMissingRecords == 0)
+        #expect(try await reopened.blob(id: upload.metadata.id)?.quarantineAt == before.quarantineAt)
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        try await recovered.addReference(upload.metadata, owner: owner)
+        #expect(try await recovered.data(for: upload.metadata, owner: owner) == bytes)
+        #expect(try await reopened.referenceCount(blobID: upload.metadata.id) == 1)
+    }
+
     @Test(arguments: [false, true], ["root", "shard", "blob"])
     func inaccessibleCommitPreservesStagedToken(quarantined: Bool, boundary: String) async throws {
         let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }

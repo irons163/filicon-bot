@@ -175,45 +175,40 @@ public actor AttachmentStore {
     }
 
     public func data(for metadata: AttachmentMetadata) throws -> Data {
-        try validateIdentifier(metadata.id)
-        let url = blobURL(id: metadata.id)
-        let values: URLResourceValues
-        do { values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) }
-        catch { throw AttachmentStoreError.missing(metadata.id) }
-        guard values.isRegularFile == true, values.isSymbolicLink != true else { throw AttachmentStoreError.corrupt(metadata.id) }
-        let limit = AttachmentLimits.byteLimit(filename: metadata.filename, mimeType: metadata.mimeType)
-        guard metadata.byteCount >= 0, metadata.byteCount <= limit,
-              values.fileSize.map(Int64.init) == metadata.byteCount else { throw AttachmentStoreError.corrupt(metadata.id) }
-        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard digest == metadata.id, Int64(data.count) == metadata.byteCount else {
-            throw AttachmentStoreError.corrupt(metadata.id)
-        }
-        return data
+        try readCASData(for: metadata,
+            maximumByteCount: AttachmentLimits.byteLimit(filename: metadata.filename, mimeType: metadata.mimeType))
     }
 
     /// Reads a captured channel payload by identity, never by its source URL.
     /// Pin the root/shard/blob descriptors so replacing a path with a symlink
     /// between validation and read cannot redirect this operation.
     public func channelPublicationData(for metadata: AttachmentMetadata) throws -> Data {
+        try readCASData(for: metadata, maximumByteCount: min(25 * 1_024 * 1_024,
+            AttachmentLimits.byteLimit(filename: metadata.filename, mimeType: metadata.mimeType)))
+    }
+
+    private func readCASData(for metadata: AttachmentMetadata, maximumByteCount: Int64) throws -> Data {
         try validateIdentifier(metadata.id)
         guard Self.isSafeFilename(metadata.filename), metadata.byteCount >= 0,
-              metadata.byteCount <= min(25 * 1_024 * 1_024,
-                AttachmentLimits.byteLimit(filename: metadata.filename, mimeType: metadata.mimeType)) else {
+              metadata.byteCount <= maximumByteCount else {
             throw AttachmentStoreError.corrupt(metadata.id)
         }
-        let root = open(rootURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard root >= 0 else { throw AttachmentStoreError.missing(metadata.id) }
+        guard let root = try openCASRoot(id: metadata.id) else { throw AttachmentStoreError.missing(metadata.id) }
         defer { close(root) }
-        let directory = openat(root, String(metadata.id.prefix(2)), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard directory >= 0 else { throw AttachmentStoreError.corrupt(metadata.id) }
+        guard let directory = try openCASDirectory(root, name: String(metadata.id.prefix(2)), id: metadata.id) else {
+            throw AttachmentStoreError.missing(metadata.id)
+        }
         defer { close(directory) }
         let descriptor = openat(directory, metadata.id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard descriptor >= 0 else { throw AttachmentStoreError.missing(metadata.id) }
+        guard descriptor >= 0 else {
+            if errno == ENOENT { throw AttachmentStoreError.missing(metadata.id) }
+            throw casFileSystemError(errno, id: metadata.id)
+        }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
-        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+        guard fstat(descriptor, &info) == 0 else { throw casFileSystemError(errno, id: metadata.id) }
+        guard (info.st_mode & S_IFMT) == S_IFREG,
               info.st_size == metadata.byteCount else { throw AttachmentStoreError.corrupt(metadata.id) }
         let data = try handle.read(upToCount: Int(metadata.byteCount) + 1) ?? Data()
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -504,10 +499,14 @@ public actor AttachmentStore {
         var active: [String: Int64] = [:]
         var quarantined: [String: Int64] = [:]
         var temporary: [URL] = []
-        guard fileManager.fileExists(atPath: rootURL.path) else {
-            return .init(active: active, quarantined: quarantined, temporaryFiles: temporary)
+        var rootInfo = stat()
+        if lstat(rootURL.path, &rootInfo) != 0 {
+            if errno == ENOENT { return .init(active: active, quarantined: quarantined, temporaryFiles: temporary) }
+            throw casFileSystemError(errno, id: "unsafe-root-directory")
         }
-        try validateRootDirectory()
+        guard (rootInfo.st_mode & S_IFMT) == S_IFDIR else {
+            throw AttachmentStoreError.corrupt("unsafe-root-directory")
+        }
         let rootEntries = try fileManager.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
         for entry in rootEntries {
             if entry.lastPathComponent.hasPrefix(".ingest-") || entry.lastPathComponent.hasPrefix(".ingest-data-") {
@@ -542,10 +541,13 @@ public actor AttachmentStore {
     }
 
     private func isSafeRegularFile(_ url: URL) throws -> Bool {
-        guard fileManager.fileExists(atPath: url.path) else { return false }
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard values.isSymbolicLink != true else { throw AttachmentStoreError.corrupt(url.lastPathComponent) }
-        return values.isRegularFile == true
+        var info = stat()
+        if lstat(url.path, &info) != 0 {
+            if errno == ENOENT { return false }
+            throw casFileSystemError(errno, id: url.lastPathComponent)
+        }
+        guard (info.st_mode & S_IFMT) != S_IFLNK else { throw AttachmentStoreError.corrupt(url.lastPathComponent) }
+        return (info.st_mode & S_IFMT) == S_IFREG
     }
 
     private func scanCASDirectory(_ directory: URL, into result: inout [String: Int64]) throws {

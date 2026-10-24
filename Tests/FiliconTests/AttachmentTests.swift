@@ -211,6 +211,35 @@ private final class AttachmentLifecycleChild: @unchecked Sendable {
 
 @Suite("Attachment store")
 struct AttachmentTests {
+    @Test(arguments: [false, true], ["parent", "root", "shard", "blob"])
+    func presenceChecksPreserveAccessErrors(quarantined: Bool, boundary: String) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "attachment-presence-access-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let parent = sandbox.appending(path: "parent"), root = parent.appending(path: "blobs")
+        let store = AttachmentStore(rootURL: root), bytes = Data("Presence requires a successful metadata lookup".utf8)
+        let metadata = try await store.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "report.txt"), createdAt: .now)
+        if quarantined { try await store.quarantine(id: metadata.id) }
+        let location = quarantined ? root.appending(path: "quarantine") : root
+        let shard = location.appending(path: String(metadata.id.prefix(2))), blob = shard.appending(path: metadata.id)
+        let target = boundary == "parent" ? parent : boundary == "root" ? root : boundary == "shard" ? shard : blob
+        let before = try await store.inventory()
+        defer { chmod(target.path, boundary == "blob" ? 0o600 : 0o700) }
+        try #require(chmod(target.path, 0) == 0)
+        do {
+            let exists = quarantined ? try await store.containsQuarantined(id: metadata.id) : try await store.containsActive(id: metadata.id)
+            #expect(boundary == "blob") // stat does not require permission to read the leaf's bytes.
+            #expect(exists)
+        } catch {
+            #expect(boundary != "blob")
+            #expect((error as? POSIXError)?.code == .EACCES)
+        }
+        try #require(chmod(target.path, boundary == "blob" ? 0o600 : 0o700) == 0)
+        #expect(try await store.inventory() == before)
+        if quarantined { try await store.restore(id: metadata.id) }
+        #expect(try await store.containsActive(id: metadata.id))
+        #expect(try await store.data(for: metadata) == bytes)
+    }
+
     @Test(arguments: ["remove-add", "add-remove"], [false, true])
     func twoSwiftProcessesReplayLifecycleTransitions(direction: String, terminateHolder: Bool) async throws {
         let f = try coordinationFixture(); defer { try? FileManager.default.removeItem(at: f.sandbox) }

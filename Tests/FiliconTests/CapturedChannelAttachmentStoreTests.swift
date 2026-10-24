@@ -8,6 +8,43 @@ import FiliconDomain
 
 @Suite("Captured channel attachment reads", .timeLimit(.minutes(1)))
 struct CapturedChannelAttachmentStoreTests {
+    @Test(arguments: ["attachment", "channel"], ["parent", "root", "shard", "blob"])
+    func readersPreserveAccessErrorsAndRecover(reader: String, boundary: String) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "attachment-read-access-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let parent = sandbox.appending(path: "parent"), root = parent.appending(path: "blobs")
+        let store = AttachmentStore(rootURL: root), bytes = Data("Access errors must not mean missing content".utf8)
+        let metadata = try await store.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "report.txt"), createdAt: .now)
+        let shard = root.appending(path: String(metadata.id.prefix(2))), blob = shard.appending(path: metadata.id)
+        let target = boundary == "parent" ? parent : boundary == "root" ? root : boundary == "shard" ? shard : blob
+        let before = try await store.inventory()
+        defer { chmod(target.path, boundary == "blob" ? 0o600 : 0o700) }
+        try #require(chmod(target.path, 0) == 0)
+        do {
+            if reader == "attachment" { _ = try await store.data(for: metadata) }
+            else { _ = try await store.channelPublicationData(for: metadata) }
+            Issue.record("Reader accepted inaccessible attachment")
+        } catch { #expect((error as? POSIXError)?.code == .EACCES) }
+        try #require(chmod(target.path, boundary == "blob" ? 0o600 : 0o700) == 0)
+        let result = reader == "attachment" ? try await store.data(for: metadata) : try await store.channelPublicationData(for: metadata)
+        #expect(result == bytes)
+        #expect(try await store.inventory() == before)
+    }
+
+    @Test(arguments: ["attachment", "channel"], ["root", "shard", "blob"])
+    func readersReportMissingOnlyForAbsentPaths(reader: String, boundary: String) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "attachment-read-missing-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let root = sandbox.appending(path: "blobs"), store = AttachmentStore(rootURL: root)
+        let metadata = try await store.ingest(prepared: PreparedAgentPublicationFile(bytes: Data("Absent attachment".utf8), filename: "report.txt"), createdAt: .now)
+        let shard = root.appending(path: String(metadata.id.prefix(2))), blob = shard.appending(path: metadata.id)
+        try FileManager.default.removeItem(at: boundary == "root" ? root : boundary == "shard" ? shard : blob)
+        await #expect(throws: AttachmentStoreError.missing(metadata.id)) {
+            if reader == "attachment" { _ = try await store.data(for: metadata) }
+            else { _ = try await store.channelPublicationData(for: metadata) }
+        }
+    }
+
     @Test(arguments: [Data(), Data("Exact captured report".utf8)])
     func readsOnlyCapturedIdentityWithoutReopeningTheSource(bytes: Data) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "captured-channel-cas-\(UUID())")
@@ -24,8 +61,9 @@ struct CapturedChannelAttachmentStoreTests {
         expectNoDifference(try Data(contentsOf: source), Data("Not approved, never read".utf8))
     }
 
-    @Test(arguments: ["invalid-id", "uppercase-id", "unsafe-name", "negative-size", "oversize", "wrong-size", "wrong-hash", "root-link", "shard-link", "blob-link", "fifo", "directory", "missing"])
-    func rejectsMalformedMetadataAndUnsafeCapturedPaths(mode: String) async throws {
+    @Test(arguments: ["attachment", "channel"],
+        ["invalid-id", "uppercase-id", "unsafe-name", "negative-size", "oversize", "wrong-size", "wrong-hash", "root-link", "shard-link", "blob-link", "fifo", "directory", "missing"])
+    func rejectsMalformedMetadataAndUnsafeCapturedPaths(reader: String, mode: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "captured-channel-invalid-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let bytes = Data("Immutable captured bytes".utf8)
@@ -55,7 +93,10 @@ struct CapturedChannelAttachmentStoreTests {
             if mode == "directory" { try FileManager.default.createDirectory(at: blob, withIntermediateDirectories: false) }
         }
         if mode == "wrong-hash" { try Data(repeating: 120, count: bytes.count).write(to: blob) }
-        await #expect(throws: AttachmentStoreError.self) { _ = try await store.channelPublicationData(for: metadata) }
+        await #expect(throws: AttachmentStoreError.self) {
+            if reader == "attachment" { _ = try await store.data(for: metadata) }
+            else { _ = try await store.channelPublicationData(for: metadata) }
+        }
         expectNoDifference(try Data(contentsOf: outside), bytes)
     }
 }

@@ -1,5 +1,32 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件讀取與無法存取的庫存（2026-10-24）
+
+接續 `a5a121b`，重現 CAS 父目錄不可存取時 inventory 回空，reconcile
+因而退休仍有檔案的 quarantine index；原 state、deadline 與容量在
+重開 SQLite 後消失。直接讀取／存在檢查也會將權限拒絕當成缺檔，
+一般讀取會接受 root／shard symlink。正式 red 五 methods／49 cases
+共 28 issues，修正只改 Store，原測試不改即轉 green。
+
+Inventory／存在檢查現在只將 ENOENT 視為不存在；其他失敗保留錯誤。
+兩個讀取入口共用固定 descriptor，檢查 safe metadata、regular file、
+長度與 SHA-256，各自容量限制不變。權限恢復後可正常 reconcile、
+新增 owner 並精確讀取；權限拒絕不再導致 index 被當成缺檔清除。
+
+**FiliconTests 1159 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；原相關 App **83 methods／
+七 suites** 全過，84 PNG。766 份來源自 initial green 凍結，七個
+雙程序情境／14 個 worker 再次通過。
+
+追加頻道發布、原生檢視器及明確缺檔 **40 methods／三 suites** 全過，
+71 PNG；本批相關 App 合計 **123 methods／10 suites、155 PNG**，
+其他 App suites 未重跑。三份原生建置／封裝、正式 verify／簽章／
+資源及七語各 1822 keys／values 全過。九份固定 manifests 共
+1493 筆 SHA-256 entries 核對，詳見
+[附件讀取與庫存驗收](Attachment-read-access-validation.md)。先前首次
+data stage 失敗原因仍未確認；真人 UI／VoiceOver、macOS 14 實機、
+外部帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件檔案系統錯誤分類（2026-10-24）
 
 接續 `aaef5a7`，以暫存 CAS 的權限控制獨立重現存取失敗被誤報為
