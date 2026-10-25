@@ -148,6 +148,7 @@ actor AppQuotaWriter {
     private var waitingWrites: [String: [WaitingWrite]] = [:]
     private var retiredRecords: Set<String> = []
     private var restoredRetirements: Set<String> = []
+    private var pendingReleases: [String: UUID] = [:]
 
     init(ledger: StorageQuotaLedger) { self.ledger = ledger }
 
@@ -186,6 +187,7 @@ actor AppQuotaWriter {
         guard !retiredRecords.contains(identity) else { throw CancellationError() }
         if !allowsCancelledCleanup { try Task.checkCancellation() }
         // Inventory may legitimately reset an untouched record's generation.
+        try await releasePendingReservation(identity)
         // Read the authority after acquiring this record's write permit.
         let current = await ledger.record(scope: scope, key: key)?.generation ?? 0
         let generation = current + 1
@@ -198,9 +200,10 @@ actor AppQuotaWriter {
             let value = try await operation()
             _ = try await ledger.commit(reservation.id)
             return value
-        } catch {
-            try? await ledger.release(token)
-            throw error
+        } catch let operationError {
+            do { try await ledger.release(token) }
+            catch { pendingReleases[identity] = token }
+            throw operationError
         }
     }
 
@@ -215,11 +218,20 @@ actor AppQuotaWriter {
         defer { noteWrite(identity); releaseWrite(identity) }
         if !allowsCancelledCleanup { try Task.checkCancellation() }
         // Keep the charge if storage deletion fails. A retry is idempotent.
+        try await releasePendingReservation(identity)
         try await operation()
         // Once storage deletion succeeds, even a later quota error must not
         // let a captured startup inventory seed this retired identity again.
         restoredRetirements.remove(identity)
         try await ledger.remove(scope: scope, key: key)
+    }
+
+    private func releasePendingReservation(_ identity: String) async throws {
+        guard let token = pendingReleases[identity] else { return }
+        // The same-record permit remains held while recovering only our token.
+        // A post-persist error is safe to retry because release is idempotent.
+        try await ledger.release(token)
+        pendingReleases.removeValue(forKey: identity)
     }
 
     private func noteWrite(_ identity: String) {

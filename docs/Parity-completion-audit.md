@@ -1,5 +1,29 @@
 # 完成驗收入口（2026-09-27）
 
+## 容量預留釋放失敗後的重試（2026-10-25）
+
+接續 `c14c9b1`，重現 release 在持久化前失敗後 token 遺失，讓
+同 writer 的重試撞 reservationConflict，retire 也可能留下預留。
+正式 red 兩 methods／21 cases 共 34 issues；保留失敗 token 並
+在同筆 permit 內先清理後，原測試不改即通過，其他 pending token
+仍可提交。恢復記錄限同一 writer 記憶體，沒有跨程序清理。
+
+解鎖後使用同一組凍結來源重跑，**FiliconTests 1183 Swift Testing
+methods／122 suites，加 16 XCTest** 全過，零 issues，一個外部
+live 方法未啟用。相關 App **85 methods／七 suites** 全過，84 PNG；
+追加 channel **六 methods／一 suite** 全過，56 PNG。本批相關 App
+合計 **91 methods／八 suites、140 PNG**，七個雙 Swift 程序情境／
+14 個 worker 再次通過，其餘 App suites 未重跑。
+
+三份新原生產物的建置、簽章與七語資源驗證均通過，十份固定
+manifests 共 1619 筆 SHA-256 entries 核對。首次鎖定回歸的 361
+issues／122 個程序 artifacts 仍保留，不計為通過；當時系統確認
+IOConsoleLocked=Yes，data stage worker 為 locked／EPERM。解鎖
+重跑的 12 個正常 worker 均 consoleLocked=false，兩個 holder 預期
+終止，來源自 initial green 未變，整體仍 partial。
+
+詳見[預留釋放恢復驗收](Quota-release-recovery-validation.md)。
+
 ## 附件來源變更後的索引與容量（2026-10-25）
 
 接續 `3668378`，以兩個整合 methods／32 cases 補驗來源變更被
