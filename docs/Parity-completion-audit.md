@@ -1,5 +1,35 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件 inventory descriptor 掃描（2026-10-25）
+
+接續 `1241dfa`，重現 inventory 在 URL metadata 檢查與 pathname
+列目錄之間，目錄重新命名／替換導致盤點錯誤；預取的 leaf metadata
+也可能過時，且掃描原本沒有等待另一 Store 的 root 獨占鎖。正式
+red 三 methods／25 cases 回報 26 issues，產品只增加觀測點；只改
+Store 後，原測試完全不改即轉 green。
+
+Root／quarantine／shard 現在以 O_NOFOLLOW descriptor 固定，掃描
+全程持 root LOCK_SH，目錄列舉使用獨立 description 的 fdopendir／
+readdir，leaf 則用 fstatat(AT_SYMLINK_NOFOLLOW) 讀目前狀態。真正
+ENOENT 略過，link／存取錯誤拒絕，其他非 regular file 保留略過語意。
+目錄替換不會改掃到外部 witness；修復後正常盤點、還原及精確讀取。
+
+**FiliconTests 1172 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；原相關 App **83 methods／
+七 suites** 全過，84 PNG。766 份來源自 initial green 凍結，七個
+既有雙 Swift 程序情境／14 個 worker 再次通過。
+
+追加 foreground channel publication **六 methods／一 suite** 全過，
+56 PNG；本批相關 App 合計 **89 methods／八 suites、140 PNG**，
+其餘 App suites 未重跑。三份原生 build／封裝／正式 verify、簽章
+與七語各 1822 keys／values 全過；九份固定 manifests 共 1477 筆
+SHA-256 entries 核對，詳見
+[附件 inventory 驗收](Attachment-inventory-descriptors-validation.md)。
+共享 ingest writer 仍可並行，沒有宣稱檔案／SQLite 全域原子快照；
+協定外寫入、不同 authority、完整 transition generation 仍有邊界。
+更早一次 data stage corrupt 原因仍未確認；真人 UI／VoiceOver、
+macOS 14 實機、外部帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件暫存建立與 descriptor 寫入（2026-10-25）
 
 接續 `c6f206c`，重現 data／file 在暫存建立前 root 被移走或改成

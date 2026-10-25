@@ -234,6 +234,107 @@ private final class AttachmentLifecycleChild: @unchecked Sendable {
 
 @Suite("Attachment store")
 struct AttachmentTests {
+    @Test(arguments: ["active-root", "quarantine-root", "quarantine", "active-shard", "quarantine-shard"], [false, true])
+    func inventoryStaysInPinnedDirectories(boundary: String, replaceWithLink: Bool) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "inventory-pinned-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let root = sandbox.appending(path: "blobs"), outside = sandbox.appending(path: "outside"), retained = sandbox.appending(path: "retained")
+        let bytes = Data("Original inventory bytes".utf8), quarantined = boundary.hasPrefix("quarantine")
+        let initial = AttachmentStore(rootURL: root)
+        let metadata = try await initial.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "keep.txt"), createdAt: .now)
+        let prefix = String(metadata.id.prefix(2)), activeShard = root.appending(path: prefix)
+        if quarantined {
+            try await initial.quarantine(id: metadata.id)
+            try FileManager.default.removeItem(at: activeShard)
+        }
+        let parent = quarantined ? root.appending(path: "quarantine") : root
+        let shard = parent.appending(path: prefix), name = ".ingest-keep"
+        try bytes.write(to: root.appending(path: name))
+        let fakeID = prefix + String(repeating: "f", count: 62)
+        let outsideLeaf: URL
+        let target: URL
+        let point: AttachmentStoreFaultPoint
+        if boundary.hasSuffix("root") {
+            target = root; point = .beforeInventoryRootListing
+            outsideLeaf = (quarantined ? outside.appending(path: "quarantine") : outside).appending(path: prefix).appending(path: fakeID)
+        } else if boundary == "quarantine" {
+            target = parent; point = .beforeInventoryQuarantineListing
+            outsideLeaf = outside.appending(path: prefix).appending(path: fakeID)
+        } else {
+            target = shard; point = .beforeInventoryShardListing
+            outsideLeaf = outside.appending(path: fakeID)
+        }
+        try FileManager.default.createDirectory(at: outsideLeaf.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let protected = Data("External bytes must not be inventoried".utf8)
+        try protected.write(to: outsideLeaf)
+        try protected.write(to: outside.appending(path: ".ingest-outside"))
+        let outsideNames = try FileManager.default.subpathsOfDirectory(atPath: outside.path).sorted()
+        let marker = sandbox.appending(path: "swapped")
+        let store = AttachmentStore(rootURL: root, faultInjector: {
+            guard $0 == point, !FileManager.default.fileExists(atPath: marker.path) else { return }
+            try Data().write(to: marker)
+            try FileManager.default.moveItem(at: target, to: retained)
+            if replaceWithLink { try FileManager.default.createSymbolicLink(at: target, withDestinationURL: outside) }
+        })
+        do {
+            let inventory = try await store.inventory()
+            #expect(inventory.active == (quarantined ? [:] : [metadata.id: Int64(bytes.count)]))
+            #expect(inventory.quarantined == (quarantined ? [metadata.id: Int64(bytes.count)] : [:]))
+            #expect(inventory.temporaryFiles.map(\.lastPathComponent) == [name])
+        } catch { Issue.record("Inventory reopened a replaced directory pathname: \(error)") }
+        #expect(try FileManager.default.subpathsOfDirectory(atPath: outside.path).sorted() == outsideNames)
+        #expect(try Data(contentsOf: outsideLeaf) == protected)
+        if replaceWithLink { try FileManager.default.removeItem(at: target) }
+        try FileManager.default.moveItem(at: retained, to: target)
+        let reopened = AttachmentStore(rootURL: root)
+        #expect(try await reopened.inventory().active == (quarantined ? [:] : [metadata.id: Int64(bytes.count)]))
+        #expect(try await reopened.inventory().quarantined == (quarantined ? [metadata.id: Int64(bytes.count)] : [:]))
+        if quarantined { try await reopened.restore(id: metadata.id) }
+        #expect(try await reopened.data(for: metadata) == bytes)
+        #expect(try await reopened.removeTemporaryFile(root.appending(path: name)))
+    }
+
+    @Test(arguments: [false, true], ["missing", "link", "directory", "fifo", "access-denied"])
+    func inventoryStatsCurrentLeavesWithoutFollowingLinks(quarantined: Bool, replacement: String) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "inventory-leaf-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let root = sandbox.appending(path: "blobs"), bytes = Data("Inventory must inspect the current direct leaf".utf8)
+        let initial = AttachmentStore(rootURL: root)
+        let metadata = try await initial.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "keep.txt"), createdAt: .now)
+        if quarantined { try await initial.quarantine(id: metadata.id) }
+        let parent = quarantined ? root.appending(path: "quarantine") : root
+        let shard = parent.appending(path: String(metadata.id.prefix(2))), leaf = shard.appending(path: metadata.id)
+        let outside = sandbox.appending(path: "protected"); try bytes.write(to: outside)
+        let marker = sandbox.appending(path: "changed")
+        defer { chmod(shard.path, 0o700) }
+        let store = AttachmentStore(rootURL: root, faultInjector: {
+            guard $0 == .beforeInventoryEntryStat, !FileManager.default.fileExists(atPath: marker.path) else { return }
+            try Data().write(to: marker)
+            if replacement == "access-denied" { try #require(chmod(shard.path, 0) == 0); return }
+            try FileManager.default.removeItem(at: leaf)
+            if replacement == "link" { try FileManager.default.createSymbolicLink(at: leaf, withDestinationURL: outside) }
+            else if replacement == "directory" { try FileManager.default.createDirectory(at: leaf, withIntermediateDirectories: false) }
+            else if replacement == "fifo" { try #require(mkfifo(leaf.path, 0o600) == 0) }
+        })
+        let rejects = replacement == "link" || replacement == "access-denied"
+        do {
+            let inventory = try await store.inventory()
+            #expect(!rejects)
+            #expect(inventory.active.isEmpty && inventory.quarantined.isEmpty)
+        } catch {
+            #expect(rejects)
+            if replacement == "link" { #expect(error as? AttachmentStoreError == .corrupt(metadata.id)) }
+            else { #expect((error as? POSIXError)?.code == .EACCES) }
+        }
+        if replacement == "access-denied" { try #require(chmod(shard.path, 0o700) == 0) }
+        #expect(try Data(contentsOf: outside) == bytes)
+        if replacement != "missing" { try FileManager.default.removeItem(at: leaf) }
+        try bytes.write(to: leaf)
+        let recovered = AttachmentStore(rootURL: root)
+        #expect(try await recovered.inventory().active == (quarantined ? [:] : [metadata.id: Int64(bytes.count)]))
+        #expect(try await recovered.inventory().quarantined == (quarantined ? [metadata.id: Int64(bytes.count)] : [:]))
+    }
+
     @Test(arguments: ["data", "file", "prepared"],
         ["creation-moved", "creation-link", "install-moved", "install-link"])
     func ingestTemporaryWritesStayInPinnedRoot(entry: String, transition: String) async throws {
@@ -694,7 +795,7 @@ struct AttachmentTests {
         }
     }
 
-    @Test(arguments: ["garbage", "delete-quarantine", "remove-active", "temporary"])
+    @Test(arguments: ["garbage", "delete-quarantine", "remove-active", "temporary", "inventory"])
     func deletionWaitsForATransferRootLock(operation: String) async throws {
         let f = try coordinationFixture(); defer { try? FileManager.default.removeItem(at: f.sandbox) }
         let held = AttachmentFileProbe(holdDuplicate: true), peer = AttachmentFileProbe()
@@ -715,6 +816,7 @@ struct AttachmentTests {
             if operation == "garbage" { return try await collector.collectGarbage() }
             if operation == "delete-quarantine" { try await second.deleteQuarantined(id: f.metadata.id) }
             else if operation == "temporary" { try await second.removeTemporaryFile(temporary) }
+            else if operation == "inventory" { _ = try await second.inventory() }
             else { try await second.remove(id: f.metadata.id) }
             return nil
         }

@@ -48,6 +48,10 @@ public enum AttachmentStoreFaultPoint: String, Sendable {
     case beforeTemporaryInstall
     case beforeCASInstallation
     case beforeTemporaryCreation
+    case beforeInventoryRootListing
+    case beforeInventoryQuarantineListing
+    case beforeInventoryShardListing
+    case beforeInventoryEntryStat
 }
 
 /// Content-addressed attachment storage rooted in Application Support.
@@ -545,23 +549,24 @@ public actor AttachmentStore {
         var active: [String: Int64] = [:]
         var quarantined: [String: Int64] = [:]
         var temporary: [URL] = []
-        var rootInfo = stat()
-        if lstat(rootURL.path, &rootInfo) != 0 {
-            if errno == ENOENT { return .init(active: active, quarantined: quarantined, temporaryFiles: temporary) }
-            throw casFileSystemError(errno, id: "unsafe-root-directory")
+        guard let root = try openCASRoot(id: "unsafe-root-directory") else {
+            return .init(active: active, quarantined: quarantined, temporaryFiles: temporary)
         }
-        guard (rootInfo.st_mode & S_IFMT) == S_IFDIR else {
-            throw AttachmentStoreError.corrupt("unsafe-root-directory")
-        }
-        let rootEntries = try fileManager.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        for entry in rootEntries {
-            if entry.lastPathComponent.hasPrefix(".ingest-") || entry.lastPathComponent.hasPrefix(".ingest-data-") {
-                temporary.append(entry); continue
+        defer { Darwin.close(root) }
+        try coordinateCASRoot(root, id: "unsafe-root-directory", operation: LOCK_SH)
+        try injectFault(.beforeInventoryRootListing)
+        for name in try directoryNames(root, id: "unsafe-root-directory") {
+            if name.hasPrefix(".ingest-") {
+                temporary.append(rootURL.appending(path: name)); continue
             }
-            if entry.lastPathComponent == "quarantine" {
-                try scanCASDirectory(entry, into: &quarantined)
-            } else if entry.lastPathComponent.count == 2 {
-                try scanPrefixDirectory(entry, into: &active)
+            if name == "quarantine" {
+                guard let directory = try openCASDirectory(root, name: name, id: "unsafe-quarantine-directory") else { continue }
+                defer { Darwin.close(directory) }
+                try scanCASDirectory(directory, into: &quarantined)
+            } else if name.count == 2 {
+                guard let directory = try openCASDirectory(root, name: name, id: "unsafe-prefix-directory") else { continue }
+                defer { Darwin.close(directory) }
+                try scanPrefixDirectory(directory, prefix: name, into: &active)
             }
         }
         return .init(active: active, quarantined: quarantined, temporaryFiles: temporary)
@@ -615,30 +620,58 @@ public actor AttachmentStore {
         return (info.st_mode & S_IFMT) == S_IFREG
     }
 
-    private func scanCASDirectory(_ directory: URL, into result: inout [String: Int64]) throws {
-        let directoryValues = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        guard directoryValues.isDirectory == true, directoryValues.isSymbolicLink != true else {
-            throw AttachmentStoreError.corrupt("unsafe-quarantine-directory")
+    private func scanCASDirectory(_ directory: Int32, into result: inout [String: Int64]) throws {
+        try injectFault(.beforeInventoryQuarantineListing)
+        for prefix in try directoryNames(directory, id: "unsafe-quarantine-directory") where prefix.count == 2 {
+            guard let shard = try openCASDirectory(directory, name: prefix, id: "unsafe-prefix-directory") else { continue }
+            defer { Darwin.close(shard) }
+            try scanPrefixDirectory(shard, prefix: prefix, into: &result)
         }
-        let prefixes = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        for prefix in prefixes where prefix.lastPathComponent.count == 2 { try scanPrefixDirectory(prefix, into: &result) }
     }
 
-    private func scanPrefixDirectory(_ directory: URL, into result: inout [String: Int64]) throws {
-        let directoryValues = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        guard directoryValues.isDirectory == true, directoryValues.isSymbolicLink != true else {
-            throw AttachmentStoreError.corrupt("unsafe-prefix-directory")
-        }
-        let entries = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        for entry in entries {
-            let id = entry.lastPathComponent
-            guard id.count == 64, id.hasPrefix(directory.lastPathComponent),
+    private func scanPrefixDirectory(_ directory: Int32, prefix: String, into result: inout [String: Int64]) throws {
+        try injectFault(.beforeInventoryShardListing)
+        for id in try directoryNames(directory, id: "unsafe-prefix-directory") {
+            guard id.count == 64, id.hasPrefix(prefix),
                   id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { continue }
-            let values = try entry.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-            guard values.isSymbolicLink != true else { throw AttachmentStoreError.corrupt(id) }
-            guard values.isRegularFile == true, let size = values.fileSize else { continue }
-            result[id] = Int64(size)
+            try injectFault(.beforeInventoryEntryStat)
+            var info = stat()
+            if fstatat(directory, id, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { continue }
+                throw casFileSystemError(errno, id: id)
+            }
+            guard (info.st_mode & S_IFMT) != S_IFLNK else { throw AttachmentStoreError.corrupt(id) }
+            guard (info.st_mode & S_IFMT) == S_IFREG else { continue }
+            guard info.st_size >= 0 else { throw AttachmentStoreError.corrupt(id) }
+            result[id] = Int64(info.st_size)
         }
+    }
+
+    /// Enumerate an independently opened description of the pinned directory,
+    /// without reopening its pathname or sharing a directory stream offset.
+    private func directoryNames(_ descriptor: Int32, id: String) throws -> [String] {
+        let iterator = openat(descriptor, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard iterator >= 0 else { throw casFileSystemError(errno, id: id) }
+        guard let directory = fdopendir(iterator) else {
+            let failure = errno
+            Darwin.close(iterator)
+            throw casFileSystemError(failure, id: id)
+        }
+        defer { closedir(directory) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(directory) else {
+                guard errno == 0 else { throw casFileSystemError(errno, id: id) }
+                break
+            }
+            let capacity = MemoryLayout.size(ofValue: entry.pointee.d_name)
+            guard let name = withUnsafePointer(to: &entry.pointee.d_name, {
+                $0.withMemoryRebound(to: CChar.self, capacity: capacity) { String(validatingCString: $0) }
+            }) else { throw AttachmentStoreError.corrupt(id) }
+            if name != "." && name != ".." { names.append(name) }
+        }
+        return names.sorted()
     }
 
     private nonisolated func validateIdentifier(_ id: String) throws {
