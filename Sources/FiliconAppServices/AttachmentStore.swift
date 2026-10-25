@@ -10,6 +10,7 @@ public enum AttachmentStoreError: LocalizedError, Equatable, Sendable {
     case tooLarge(filename: String, limitBytes: Int64)
     case missing(String)
     case corrupt(String)
+    case sourceChanged(filename: String)
 
     public var errorDescription: String? {
         switch self {
@@ -23,6 +24,8 @@ public enum AttachmentStoreError: LocalizedError, Equatable, Sendable {
             "Attachment \(id) is missing."
         case .corrupt(let id):
             "Attachment \(id) failed its integrity check."
+        case .sourceChanged(let filename):
+            "\(filename) changed while being attached. Try attaching it again."
         }
     }
 }
@@ -58,6 +61,7 @@ public enum AttachmentStoreFaultPoint: String, Sendable {
     case afterSourceFileOpen
     case beforeSourceParentOpen
     case afterSourceParentOpen
+    case afterSourceChunkCopy
 }
 
 /// Content-addressed attachment storage rooted in Application Support.
@@ -148,10 +152,22 @@ public actor AttachmentStore {
             }
             hasher.update(data: chunk)
             try output.write(contentsOf: chunk)
+            try injectFault(.afterSourceChunkCopy)
         }
         try output.synchronize()
         try injectFault(.beforeTemporaryInstall)
 
+        var finalSourceInfo = stat()
+        guard fstat(source, &finalSourceInfo) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        // Detect ordinary writes and truncation while copying, including when
+        // the copied digest would otherwise reuse a valid existing CAS entry.
+        // Names, link count and ctime may change without changing opened bytes.
+        guard byteCount == sourceInfo.st_size,
+              finalSourceInfo.st_size == sourceInfo.st_size,
+              finalSourceInfo.st_mtimespec.tv_sec == sourceInfo.st_mtimespec.tv_sec,
+              finalSourceInfo.st_mtimespec.tv_nsec == sourceInfo.st_mtimespec.tv_nsec else {
+            throw AttachmentStoreError.sourceChanged(filename: filename)
+        }
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         guard let directory = try openCASDirectory(root, name: String(digest.prefix(2)), id: digest, create: true) else {
             throw AttachmentStoreError.corrupt(digest)

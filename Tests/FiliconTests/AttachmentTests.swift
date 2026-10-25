@@ -234,6 +234,92 @@ private final class AttachmentLifecycleChild: @unchecked Sendable {
 
 @Suite("Attachment store")
 struct AttachmentTests {
+    @Test(arguments: [AttachmentStoreFaultPoint.afterSourceChunkCopy, .beforeTemporaryInstall],
+        ["none", "rewrite", "truncate", "append", "restore-size", "rename", "unlink", "chmod", "hardlink"]
+            .flatMap { mutation in [false, true].map { (mutation, $0) } })
+    func fileIngestRejectsSourceChangesDuringCopy(point: AttachmentStoreFaultPoint, scenario: (String, Bool)) async throws {
+        try await verifySourceStability(point: point, mutation: scenario.0, cached: scenario.1, byteCount: 3 * 256 * 1_024 + 19)
+    }
+
+    @Test(arguments: [0, 13, 256 * 1_024 + 1], ["none", "rewrite", "truncate", "append"])
+    func fileIngestRechecksSourceBeforeReading(byteCount: Int, mutation: String) async throws {
+        try await verifySourceStability(point: .afterTemporaryFileCreation, mutation: mutation, cached: false, byteCount: byteCount)
+    }
+
+    private func verifySourceStability(point: AttachmentStoreFaultPoint, mutation: String, cached: Bool, byteCount: Int) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "ingest-source-stability-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        let root = sandbox.appending(path: "blobs"), source = sandbox.appending(path: "source.txt")
+        let retained = sandbox.appending(path: "retained"), linked = sandbox.appending(path: "linked")
+        let marker = sandbox.appending(path: "mutated"), outside = sandbox.appending(path: "keep")
+        let original = Data(repeating: 42, count: byteCount), changed = Data(repeating: 43, count: byteCount)
+        let appended = Data(repeating: 43, count: 17), id = SHA256.hash(data: original).map { String(format: "%02x", $0) }.joined()
+        try original.write(to: source); try original.write(to: outside)
+        let initial = AttachmentStore(rootURL: root)
+        let existing = cached ? try await initial.ingest(prepared: PreparedAgentPublicationFile(bytes: original, filename: "cached.txt"), createdAt: .now) : nil
+        let store = AttachmentStore(rootURL: root, faultInjector: { event in
+            guard event == point, !FileManager.default.fileExists(atPath: marker.path) else { return }
+            try Data().write(to: marker)
+            if ["rewrite", "truncate", "append", "restore-size"].contains(mutation) {
+                let writer = try FileHandle(forWritingTo: source); defer { try? writer.close() }
+                if mutation == "truncate" { try writer.truncate(atOffset: UInt64(original.count / 2)) }
+                else if mutation == "append" { try writer.seekToEnd(); try writer.write(contentsOf: appended) }
+                else {
+                    if mutation == "restore-size" { try writer.truncate(atOffset: 0) }
+                    try writer.write(contentsOf: changed)
+                }
+                try writer.synchronize()
+                // A definite, distinct timestamp avoids depending on the host
+                // filesystem's timestamp resolution in a fast injected write.
+                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: source.path)
+            } else if mutation == "rename" {
+                try FileManager.default.moveItem(at: source, to: retained)
+                try changed.write(to: source)
+            } else if mutation == "unlink" { try FileManager.default.removeItem(at: source) }
+            else if mutation == "chmod" { try #require(chmod(source.path, 0) == 0) }
+            else if mutation == "hardlink" { try #require(link(source.path, linked.path) == 0) }
+        })
+        let changesContent = ["rewrite", "truncate", "append", "restore-size"].contains(mutation)
+        do {
+            let metadata = try await store.ingest(fileURL: source)
+            #expect(!changesContent)
+            if !changesContent {
+                #expect(metadata.id == id && metadata.byteCount == Int64(original.count))
+                #expect(try await store.data(for: metadata) == original)
+            }
+        } catch {
+            #expect(changesContent)
+            #expect(error as? AttachmentStoreError == .sourceChanged(filename: "source.txt"))
+            #expect(error.localizedDescription.contains("source.txt"))
+        }
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+        let inventory = try await store.inventory()
+        #expect(inventory.active == (cached || !changesContent ? [id: Int64(original.count)] : [:]))
+        #expect(inventory.temporaryFiles.isEmpty)
+        if let existing { #expect(try await store.data(for: existing) == original) }
+        #expect(try Data(contentsOf: outside) == original)
+        if mutation == "chmod" { try #require(chmod(source.path, 0o600) == 0) }
+        if mutation == "unlink" { #expect(transferFileIdentity(source) == nil) }
+        else {
+            let expected: Data
+            if mutation == "truncate" { expected = Data(original.prefix(original.count / 2)) }
+            else if mutation == "append" { expected = original + appended }
+            else if ["rewrite", "restore-size", "rename"].contains(mutation) { expected = changed }
+            else { expected = original }
+            #expect(try Data(contentsOf: source) == expected)
+        }
+        if mutation == "rename" { #expect(try Data(contentsOf: retained) == original) }
+        if mutation == "hardlink" { #expect(try Data(contentsOf: linked) == original) }
+        // Repair only this sandbox, after all failure and witness assertions.
+        for otherID in inventory.active.keys where otherID != id { try await initial.remove(id: otherID) }
+        try original.write(to: source, options: .atomic)
+        let retry = try await initial.ingest(fileURL: source)
+        #expect(try await initial.data(for: retry) == original)
+        #expect(try await initial.inventory().active == [id: Int64(original.count)])
+        #expect(try await initial.inventory().temporaryFiles.isEmpty)
+    }
+
     @Test(arguments: [AttachmentStoreFaultPoint.afterSourceParentOpen, .beforeSourceFileOpen, .afterSourceFileOpen],
         ["parent", "ancestor"].flatMap { scope in ["none", "link", "directory", "missing"].map { (scope, $0) } })
     func fileIngestPinsResolvedParentBeforeLeafOpen(point: AttachmentStoreFaultPoint, scenario: (String, String)) async throws {

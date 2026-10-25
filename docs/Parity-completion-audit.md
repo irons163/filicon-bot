@@ -1,5 +1,34 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件來源複製期間變更（2026-10-25）
+
+接續 `ec6d60a`，重現同 inode 改寫、截短或增長在 file ingest
+串流中仍被接受，可能留下混合內容的 CAS。正式 red 七 methods／
+102 cases 共 46 issues，產品只有 chunk 觀測點與尚未使用的錯誤
+宣告／訊息；只改 Store，正式 red 測試不改即轉 green。
+
+安裝或重用 CAS 前再次 fstat 開啟中的來源，要求已讀長度與初始
+大小相同，最後大小與 mtime 秒／奈秒均未變，否則回可重試的
+sourceChanged，清理自己的暫存並保留既有副本。Name、mode、nlink
+與 ctime 不作內容依據，rename／unlink／chmod／hardlink 仍可匯入。
+
+**FiliconTests 1182 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用。766 份來源自 initial
+green 凍結，七個既有雙 Swift 程序情境／14 個 worker 再次通過。
+原相關 App **83 methods／七 suites** 全過，84 PNG。
+
+追加 foreground channel publication **六 methods／一 suite** 全過，
+56 PNG；本批相關 App 合計 **89 methods／八 suites、140 PNG**，
+其餘 App suites 未重跑。三份原生 build／封裝／正式 verify、簽章
+與七語各 1822 keys／values 全過；九份固定 manifests 共 1477 筆
+SHA-256 entries 核對，包含 red log 中的混合內容 digest。
+
+詳見[附件來源穩定性驗收](Attachment-source-stability-validation.md)。
+這是長度與 mtime 的前後檢查，保留相同大小／mtime 的改寫及最後
+檢查後的寫入仍有邊界，沒有不可變快照保證。更早一次 data stage
+corrupt 原因仍未確認；真人 UI／VoiceOver、macOS 14 實機、外部
+帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件來源父目錄固定（2026-10-25）
 
 接續 `df29d5d`，重現 leaf 開啟前父目錄或祖先被移走、改成目錄
