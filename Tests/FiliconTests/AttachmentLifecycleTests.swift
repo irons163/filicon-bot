@@ -116,6 +116,59 @@ private final class QuarantineRestoreHold: @unchecked Sendable {
 
 @Suite("Attachment lifecycle and reference index")
 struct AttachmentLifecycleTests {
+    @Test(arguments: [AttachmentStoreFaultPoint.afterSourceChunkCopy, .beforeTemporaryInstall],
+        ["empty", "unindexed", "staged", "owned", "quarantined"].flatMap { state in ["rewrite", "truncate"].map { (state, $0) } })
+    func changedSourceStagePreservesExistingAuthority(point: AttachmentStoreFaultPoint, scenario: (String, String)) async throws {
+        let (state, mutation) = scenario
+        let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }
+        let now = Date(timeIntervalSince1970: 10_000), root = sandbox.appending(path: "attachments")
+        let database = sandbox.appending(path: "attachments.sqlite"), source = sandbox.appending(path: "source.txt")
+        let marker = sandbox.appending(path: "mutated"), bytes = Data(repeating: 42, count: 256 * 1_024 + 1)
+        try bytes.write(to: source)
+        let store = AttachmentStore(rootURL: root), references = try AttachmentReferenceRepository(databaseURL: database)
+        let normal = AttachmentLifecycle(store: store, references: references, clock: { now })
+        let prepared = try PreparedAgentPublicationFile(bytes: bytes, filename: "existing.txt"), id = digest(bytes)
+        let existingMetadata = try AttachmentStore.publicationMetadata(for: prepared, createdAt: now)
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        if state == "unindexed" { _ = try await store.ingest(prepared: prepared, createdAt: now) }
+        else if state != "empty" {
+            let upload = try await normal.stage(prepared: prepared)
+            if state == "owned" { _ = try await normal.commit(upload, to: owner) }
+            else if state == "quarantined" { try await normal.abort(upload) }
+        }
+        let beforeBlobs = try await references.blobs(), beforeUploads = try await references.uploads()
+        let beforeUsage = try await references.usage(), beforeInventory = try await store.inventory()
+        let changing = AttachmentStore(rootURL: root, faultInjector: { event in
+            guard event == point, !FileManager.default.fileExists(atPath: marker.path) else { return }
+            try Data().write(to: marker)
+            let writer = try FileHandle(forWritingTo: source); defer { try? writer.close() }
+            if mutation == "truncate" { try writer.truncate(atOffset: UInt64(bytes.count / 2)) }
+            else { try writer.write(contentsOf: Data(repeating: 43, count: bytes.count)) }
+            try writer.synchronize()
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: source.path)
+        })
+        let incoming = AttachmentLifecycle(store: changing, references: references, clock: { now })
+        var unexpected: StagedAttachment?
+        do { unexpected = try await incoming.stage(fileURL: source); Issue.record("Changed source registered an upload") }
+        catch { #expect(error as? AttachmentStoreError == .sourceChanged(filename: "source.txt")) }
+        let reopened = try AttachmentReferenceRepository(databaseURL: database)
+        #expect(try await reopened.blobs() == beforeBlobs)
+        #expect(try await reopened.uploads() == beforeUploads)
+        #expect(try await reopened.usage() == beforeUsage)
+        #expect(try await reopened.referenceCount(blobID: id) == (state == "owned" ? 1 : 0))
+        #expect(try await store.inventory() == beforeInventory)
+        if state == "owned" { #expect(try await normal.data(for: existingMetadata, owner: owner) == bytes) }
+        if let unexpected { try await normal.abort(unexpected) }
+        try bytes.write(to: source, options: .atomic)
+        let recovered = AttachmentLifecycle(store: store, references: reopened, clock: { now })
+        let retry = try await recovered.stage(fileURL: source), newOwner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        _ = try await recovered.commit(retry, to: newOwner)
+        #expect(try await recovered.data(for: retry.metadata, owner: newOwner) == bytes)
+        #expect(try await reopened.uploads() == beforeUploads)
+        #expect(try await reopened.referenceCount(blobID: id) == (state == "owned" ? 2 : 1))
+        #expect(try await store.inventory().temporaryFiles.isEmpty)
+    }
+
     @Test(arguments: ["present", "missing", "root-link"])
     func temporaryReconciliationPreservesOutsideFilesAndCountsUnlinks(replacement: String) async throws {
         let sandbox = try makeSandbox(); defer { try? FileManager.default.removeItem(at: sandbox) }

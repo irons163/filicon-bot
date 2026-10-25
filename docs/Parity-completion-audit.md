@@ -1,5 +1,31 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件來源變更後的索引與容量（2026-10-25）
+
+接續 `3668378`，以兩個整合 methods／32 cases 補驗來源變更被
+拒絕後的 SQLite、CAS 及 quota 狀態。刻意只移除前批來源檢查的
+負向控制回報 158 issues；產品還原後原測試不改即通過。本批只
+修改兩個 Tests 檔案與文件，現有產品處理不需修正。
+
+Lifecycle 失敗不新增 upload／owner，空、未索引、staged、owned、
+quarantined 狀態保留。AppQuotaWriter 包裝 Lifecycle 的通用合約
+測試確認只釋放自己的預留、保留 peer charge，重新開啟 SQLite／
+quota ledger 與同 writer 重試均正常；不將 wrapper 當成 Composer
+匯入已採用的流程。
+
+**FiliconTests 1183 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；相關 App **84 methods／
+七 suites** 全過，84 PNG。追加 channel **六 methods／一 suite**
+全過，56 PNG；本批相關 App 共 **90 methods／八 suites、140 PNG**。
+七個雙 Swift 程序情境／14 個 worker 再次通過。
+
+472 份產品／建置輸入與前批相同，沿用其三份原生產物與簽章／
+資源結果，核對 376 個 bundle 檔案雜湊，沒有重跑原生建置。九份
+固定 manifests 共 1465 筆 SHA-256 entries 核對，詳見
+[來源變更後索引與容量驗收](Attachment-source-rollback-validation.md)。
+來源快照、quota release 自身的持久化失敗及真人 GUI 仍有邊界；
+更早一次 data stage corrupt 原因未確認，整體 partial／48 項分類不變。
+
 ## 附件來源複製期間變更（2026-10-25）
 
 接續 `ec6d60a`，重現同 inode 改寫、截短或增長在 file ingest

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 import CustomDump
@@ -74,6 +75,71 @@ private final class SingleQuotaWriteFault: @unchecked Sendable {
 
 @Suite("App quota write sequencing", .serialized, .timeLimit(.minutes(1)))
 struct AppQuotaWriterTests {
+    @Test(arguments: [AttachmentStoreFaultPoint.afterSourceChunkCopy, .beforeTemporaryInstall],
+        ["empty", "owned", "quarantined"].flatMap { state in ["rewrite", "truncate"].map { (state, $0) } })
+    func sourceChangeReleasesOnlyTheWritersReservation(point: AttachmentStoreFaultPoint, scenario: (String, String)) async throws {
+        let (state, mutation) = scenario
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-source-quota-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let ledger = try StorageQuotaLedger.live(dataRoot: root), writer = AppQuotaWriter(ledger: ledger)
+        let peer = try await ledger.reserve(.init(scope: "settings", key: "keep", byteCount: 17, generation: 1))
+        let peerRecord = try await ledger.commit(peer.id), beforeQuota = await ledger.usage()
+        let bytes = Data(repeating: 42, count: 256 * 1_024 + 1), source = root.appending(path: "source.txt")
+        let id = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(), marker = root.appending(path: "mutated")
+        try bytes.write(to: source)
+        let cas = root.appending(path: "attachments"), database = root.appending(path: "attachments.sqlite")
+        let store = AttachmentStore(rootURL: cas), references = try AttachmentReferenceRepository(databaseURL: database)
+        let normal = AttachmentLifecycle(store: store, references: references)
+        if state != "empty" {
+            let staged = try await normal.stage(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "existing.txt"))
+            if state == "owned" { _ = try await normal.commit(staged, to: AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())) }
+            else { try await normal.abort(staged) }
+        }
+        let beforeBlobs = try await references.blobs(), beforeUsage = try await references.usage(), beforeInventory = try await store.inventory()
+        let changing = AttachmentStore(rootURL: cas, faultInjector: { event in
+            guard event == point, !FileManager.default.fileExists(atPath: marker.path) else { return }
+            try Data().write(to: marker)
+            let handle = try FileHandle(forWritingTo: source); defer { try? handle.close() }
+            if mutation == "truncate" { try handle.truncate(atOffset: UInt64(bytes.count / 2)) }
+            else { try handle.write(contentsOf: Data(repeating: 43, count: bytes.count)) }
+            try handle.synchronize()
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: source.path)
+        })
+        let incoming = AttachmentLifecycle(store: changing, references: references)
+        var unexpected: StagedAttachment?
+        do {
+            unexpected = try await writer.perform(scope: "attachment-source", key: "incoming", data: bytes) { try await incoming.stage(fileURL: source) }
+            Issue.record("Changed source committed a quota record")
+        } catch { #expect(error as? AttachmentStoreError == .sourceChanged(filename: "source.txt")) }
+        let reopened = try StorageQuotaLedger.live(dataRoot: root), quota = await reopened.usage()
+        let memoryQuota = await ledger.usage(), preservedPeer = await reopened.record(scope: "settings", key: "keep")
+        let failedRecord = await reopened.record(scope: "attachment-source", key: "incoming")
+        expectNoDifference(memoryQuota, quota)
+        expectNoDifference(quota.reservationCount, 0); expectNoDifference(quota.recordCount, 1)
+        expectNoDifference(quota.committedBytes, beforeQuota.committedBytes); expectNoDifference(quota.projectedBytes, beforeQuota.projectedBytes)
+        expectNoDifference(preservedPeer, peerRecord)
+        expectNoDifference(failedRecord, nil)
+        let diskReferences = try AttachmentReferenceRepository(databaseURL: database)
+        #expect(try await diskReferences.blobs() == beforeBlobs)
+        #expect(try await diskReferences.uploads().isEmpty)
+        #expect(try await diskReferences.usage() == beforeUsage)
+        #expect(try await store.inventory() == beforeInventory)
+        if let unexpected { try await normal.abort(unexpected); try await ledger.remove(scope: "attachment-source", key: "incoming") }
+        try bytes.write(to: source, options: .atomic)
+        let retry = try await writer.perform(scope: "attachment-source", key: "incoming", data: bytes) { try await normal.stage(fileURL: source) }
+        let owner = AttachmentReferenceOwner(conversationID: UUID(), messageID: UUID())
+        _ = try await normal.commit(retry, to: owner)
+        #expect(try await normal.data(for: retry.metadata, owner: owner) == bytes)
+        let final = try StorageQuotaLedger.live(dataRoot: root), usage = await final.usage()
+        let finalPeer = await final.record(scope: "settings", key: "keep"), finalRecord = await final.record(scope: "attachment-source", key: "incoming")
+        expectNoDifference(usage.reservationCount, 0); expectNoDifference(usage.recordCount, 2)
+        expectNoDifference(finalPeer, peerRecord)
+        expectNoDifference(finalRecord?.generation, 1)
+        #expect(try await diskReferences.referenceCount(blobID: id) == (state == "owned" ? 2 : 1))
+        #expect(try await store.inventory().temporaryFiles.isEmpty)
+    }
+
     @Test(arguments: ["reserve", "commit"], [false, true])
     func nativePersistenceFailureLeavesSameWriterRetryable(phase: String, persisted: Bool) async throws {
         let fault = SingleQuotaWriteFault(), probe = QuotaWriteProbe()
