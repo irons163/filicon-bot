@@ -89,8 +89,123 @@ private final class QuotaReleaseFault: @unchecked Sendable {
     }
 }
 
+private final class QuotaReleaseHold: @unchecked Sendable {
+    private let lock = NSLock(), signal = DispatchSemaphore(value: 0)
+    private let point: StorageQuotaFaultPoint
+    private var armed = false, entered = false, released = false
+    init(_ point: StorageQuotaFaultPoint) { self.point = point }
+    func arm() { lock.withLock { armed = true } }
+    var hasEntered: Bool { lock.withLock { entered } }
+    func release() { lock.withLock { if !released { released = true; signal.signal() } } }
+    func inject(_ point: StorageQuotaFaultPoint) {
+        let hold = lock.withLock {
+            guard armed, self.point == point else { return false }
+            armed = false; entered = true; return true
+        }
+        if hold { #expect(signal.wait(timeout: .now() + 10) == .success) }
+    }
+}
+
 @Suite("App quota write sequencing", .serialized, .timeLimit(.minutes(1)))
 struct AppQuotaWriterTests {
+    @Test(arguments: [StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename, .afterReleasePersist],
+        ["perform", "retire"].flatMap { action in ["none", "during", "already"].map { (action, $0) } })
+    func recoveredReleaseRechecksCancellationBeforeNativeWork(point: StorageQuotaFaultPoint, scenario: (String, String)) async throws {
+        let (action, cancellation) = scenario
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-release-cancel-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fault = SingleQuotaWriteFault(), hold = QuotaReleaseHold(point), entry = QuotaWriteGate(), probe = QuotaWriteProbe()
+        defer { hold.release(); Task { await entry.open() } }
+        let ledger = try StorageQuotaLedger.live(dataRoot: root, faultInjector: { try fault.inject($0); hold.inject($0) })
+        let writer = AppQuotaWriter(ledger: ledger), original = Data([1, 2, 3]), proposed = Data([4, 5, 6, 7, 8])
+        try await writer.perform(scope: "conversation", key: "target", data: original) { }
+        let peer = try await ledger.reserve(.init(scope: "settings", key: "pending-peer", byteCount: 17, generation: 1))
+        let before = await ledger.record(scope: "conversation", key: "target")
+        await #expect(throws: InjectedQuotaWriteFailure.operation) {
+            try await writer.perform(scope: "conversation", key: "target", data: proposed) {
+                fault.arm(.afterTemporaryWriteBeforeRename)
+                throw InjectedQuotaWriteFailure.operation
+            }
+        }
+        #expect(fault.count == 1)
+        hold.arm()
+        let attempt = Task {
+            if cancellation == "already" { await entry.wait(); #expect(Task.isCancelled) }
+            if action == "retire" {
+                try await writer.retire(scope: "conversation", key: "target") { await probe.record("native") }
+            } else {
+                try await writer.perform(scope: "conversation", key: "target", data: proposed) { await probe.record("native") }
+            }
+        }
+        defer { attempt.cancel() }
+        if cancellation == "already" {
+            try await waitUntil { await entry.entered }
+            attempt.cancel(); await entry.open()
+        }
+        try await waitUntil { hold.hasEntered }
+        if cancellation == "during" { attempt.cancel() }
+        hold.release()
+        if cancellation == "during" { await #expect(throws: CancellationError.self) { try await attempt.value } }
+        else { try await attempt.value }
+        let disk = try StorageQuotaLedger.live(dataRoot: root), usage = await disk.usage()
+        let memory = await ledger.usage(), target = await disk.record(scope: "conversation", key: "target")
+        let ran = cancellation != "during"
+        expectNoDifference(memory, usage); expectNoDifference(usage.reservationCount, 1)
+        #expect(await probe.operations == (ran ? ["native"] : []))
+        if !ran { expectNoDifference(target, before) }
+        else { expectNoDifference(target?.generation, action == "retire" ? nil : 2) }
+        if !ran {
+            if action == "retire" { try await writer.retire(scope: "conversation", key: "target") { await probe.record("retry") } }
+            else { try await writer.perform(scope: "conversation", key: "target", data: proposed) { await probe.record("retry") } }
+            #expect(await probe.operations == ["retry"])
+        }
+        let preserved = try await ledger.commit(peer.id)
+        #expect(preserved.byteCount == 17)
+        let final = try StorageQuotaLedger.live(dataRoot: root), finalUsage = await final.usage()
+        let finalTarget = await final.record(scope: "conversation", key: "target")
+        expectNoDifference(finalUsage.reservationCount, 0)
+        expectNoDifference(finalTarget?.generation, action == "retire" ? nil : 2)
+    }
+
+    @Test(arguments: ["released", "expired"])
+    func staleReleaseTokenPreservesAnotherWritersReservation(staleState: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-release-peer-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fault = SingleQuotaWriteFault(), gate = QuotaWriteGate(), probe = QuotaWriteProbe()
+        defer { Task { await gate.open() } }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let ledger = try StorageQuotaLedger.live(dataRoot: root, clock: { now }, faultInjector: { try fault.inject($0) })
+        let writer = AppQuotaWriter(ledger: ledger), other = AppQuotaWriter(ledger: ledger)
+        try await writer.perform(scope: "conversation", key: "target", data: Data([1])) { }
+        await #expect(throws: InjectedQuotaWriteFailure.operation) {
+            try await writer.perform(scope: "conversation", key: "target", data: Data([2])) {
+                fault.arm(staleState == "released" ? .afterReleasePersist : .afterTemporaryWriteBeforeRename)
+                throw InjectedQuotaWriteFailure.operation
+            }
+        }
+        if staleState == "expired" { _ = try await ledger.reconcile(now: now.addingTimeInterval(3_600)) }
+        let peer = Task {
+            try await other.perform(scope: "conversation", key: "target", data: Data([3, 4])) {
+                await probe.record("peer"); await gate.wait()
+            }
+        }
+        defer { peer.cancel() }
+        try await waitUntil { await gate.entered }
+        await #expect(throws: StorageQuotaError.reservationConflict) {
+            try await writer.perform(scope: "conversation", key: "target", data: Data([5])) { await probe.record("forbidden") }
+        }
+        let disk = try StorageQuotaLedger.live(dataRoot: root, clock: { now })
+        #expect(await disk.usage().reservationCount == 1)
+        #expect(await probe.operations == ["peer"])
+        await gate.open(); try await peer.value
+        try await writer.perform(scope: "conversation", key: "target", data: Data([5])) { await probe.record("retry") }
+        let final = try StorageQuotaLedger.live(dataRoot: root, clock: { now })
+        let record = await final.record(scope: "conversation", key: "target")
+        expectNoDifference(record?.generation, 3); expectNoDifference(record?.byteCount, 1)
+        #expect(await final.usage().reservationCount == 0)
+        #expect(await probe.operations == ["peer", "retry"])
+    }
+
     @Test(arguments: ["pre-once", "pre-twice", "post"], ["perform", "retire", "queued"])
     func failedReleaseRemainsRecoverableByTheSameWriter(failure: String, recovery: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-pending-release-\(UUID())")

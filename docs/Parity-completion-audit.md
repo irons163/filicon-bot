@@ -1,5 +1,32 @@
 # 完成驗收入口（2026-09-27）
 
+## 預留清理恢復後的取消（2026-10-25）
+
+接續 `f3bde0a`，重現等待前次預留清理期間取消任務，perform／
+retire 仍執行新 operation。正式 red 三 methods／23 cases 共
+18 issues，產品與 baseline 相同；只加兩處清理返回後的取消
+檢查，正式 red 測試完全不改即通過。
+
+取消只影響進入時尚未取消的呼叫，已取消而用於保存終止狀態的
+例外保留；取消後無新預留或 operation，原 record 保留且可重試。
+另一 AppQuotaWriter 的同筆新預留控制也通過：舊 token 已釋放或
+過期時，恢復清理不刪除 peer token，peer 完成後原 writer 可重試。
+
+**FiliconTests 1183 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用。766 份來源自 initial
+green 凍結，七個雙 Swift 程序情境／14 個 worker 再次通過。
+相關 App **87 methods／七 suites** 全過，84 PNG。
+
+追加 channel **六 methods／一 suite** 全過，56 PNG；本批相關
+App 合計 **93 methods／八 suites、140 PNG**，其餘 App suites 未重跑。
+三份新原生產物的建置、簽章與七語資源驗證均通過，九份固定
+manifests 共 1477 筆 SHA-256 entries 核對。
+
+詳見[預留恢復取消驗收](Quota-recovery-cancellation-validation.md)。
+本批只驗證清理返回後的取消邊界，恢復記錄仍限同一 writer，另一
+writer 使用相同 ledger actor；不宣稱涵蓋所有非同步或跨程序邊界。
+更早一次 data stage corrupt 原因未確認，整體 partial／48 項分類不變。
+
 ## 容量預留釋放失敗後的重試（2026-10-25）
 
 接續 `c14c9b1`，重現 release 在持久化前失敗後 token 遺失，讓

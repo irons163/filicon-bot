@@ -188,6 +188,7 @@ actor AppQuotaWriter {
         if !allowsCancelledCleanup { try Task.checkCancellation() }
         // Inventory may legitimately reset an untouched record's generation.
         try await releasePendingReservation(identity)
+        if !allowsCancelledCleanup { try Task.checkCancellation() }
         // Read the authority after acquiring this record's write permit.
         let current = await ledger.record(scope: scope, key: key)?.generation ?? 0
         let generation = current + 1
@@ -219,6 +220,7 @@ actor AppQuotaWriter {
         if !allowsCancelledCleanup { try Task.checkCancellation() }
         // Keep the charge if storage deletion fails. A retry is idempotent.
         try await releasePendingReservation(identity)
+        if !allowsCancelledCleanup { try Task.checkCancellation() }
         try await operation()
         // Once storage deletion succeeds, even a later quota error must not
         // let a captured startup inventory seed this retired identity again.
