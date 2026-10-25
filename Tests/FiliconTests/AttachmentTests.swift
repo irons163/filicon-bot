@@ -234,6 +234,90 @@ private final class AttachmentLifecycleChild: @unchecked Sendable {
 
 @Suite("Attachment store")
 struct AttachmentTests {
+    @Test(arguments: ["data", "file", "prepared"], [
+        "installed", "before-write", "before-install"
+    ].flatMap { outcome in
+        ["none", "own-hardlink", "replaced-valid", "replaced-corrupt", "link", "dangling-link", "missing", "directory", "fifo"]
+            .map { (outcome, $0) }
+    })
+    func ingestCleanupPreservesForeignTemporaryEntries(entry: String, scenario: (String, String)) async throws {
+        let (outcome, replacement) = scenario
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "ingest-owned-cleanup-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        let root = sandbox.appending(path: "blobs"), source = sandbox.appending(path: "source.txt")
+        let protected = sandbox.appending(path: "protected"), retained = sandbox.appending(path: "retained")
+        let absent = sandbox.appending(path: "absent"), marker = sandbox.appending(path: "cleanup-name")
+        let identity = sandbox.appending(path: "replacement-identity")
+        let bytes = Data(repeating: 42, count: 256 * 1_024 + 1), changed = Data(repeating: 43, count: bytes.count)
+        try bytes.write(to: source); try bytes.write(to: protected)
+        let store = AttachmentStore(rootURL: root, faultInjector: { point in
+            if (outcome == "before-write" && point == .afterTemporaryFileCreation)
+                || (outcome == "before-install" && point == .beforeTemporaryInstall) {
+                throw AttachmentIngestFailure.interrupted
+            }
+            guard point == .beforeTemporaryCleanup else { return }
+            let candidates = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent.hasPrefix(".ingest-") }
+            try #require(candidates.count == 1)
+            let target = candidates[0]
+            try target.lastPathComponent.write(to: marker, atomically: true, encoding: .utf8)
+            if replacement != "none" {
+                try FileManager.default.moveItem(at: target, to: retained)
+                if replacement == "own-hardlink" { try #require(link(retained.path, target.path) == 0) }
+                else if replacement == "replaced-valid" { try bytes.write(to: target) }
+                else if replacement == "replaced-corrupt" { try changed.write(to: target) }
+                else if replacement == "link" || replacement == "dangling-link" {
+                    try FileManager.default.createSymbolicLink(at: target, withDestinationURL: replacement == "link" ? protected : absent)
+                } else if replacement == "directory" {
+                    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+                    try bytes.write(to: target.appending(path: "keep"))
+                } else if replacement == "fifo" { try #require(mkfifo(target.path, 0o600) == 0) }
+            }
+            if replacement != "missing" {
+                var info = stat(); try #require(lstat(target.path, &info) == 0)
+                try "\(info.st_mode):\(info.st_ino):\(info.st_size)".write(to: identity, atomically: true, encoding: .utf8)
+            }
+        })
+        do {
+            let metadata: AttachmentMetadata
+            if entry == "data" { metadata = try await store.ingest(data: bytes, filename: "data.txt", declaredMIMEType: "text/plain") }
+            else if entry == "file" { metadata = try await store.ingest(fileURL: source, declaredMIMEType: "text/plain") }
+            else { metadata = try await store.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "prepared.txt"), createdAt: .now) }
+            #expect(outcome == "installed")
+            #expect(try await store.data(for: metadata) == bytes)
+        } catch {
+            #expect(outcome != "installed")
+            #expect(error is AttachmentIngestFailure)
+        }
+        let name = try String(contentsOf: marker, encoding: .utf8), target = root.appending(path: name)
+        let foreign = !["none", "own-hardlink", "missing"].contains(replacement)
+        if foreign {
+            let expected = try String(contentsOf: identity, encoding: .utf8)
+            #expect(transferFileIdentity(target) == expected)
+            if transferFileIdentity(target) != nil {
+                if replacement == "replaced-valid" { #expect(try Data(contentsOf: target) == bytes) }
+                else if replacement == "replaced-corrupt" { #expect(try Data(contentsOf: target) == changed) }
+                else if replacement == "link" || replacement == "dangling-link" {
+                    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: target.path) == (replacement == "link" ? protected : absent).path)
+                } else if replacement == "directory" { #expect(try Data(contentsOf: target.appending(path: "keep")) == bytes) }
+            }
+            // Only the test removes the preserved replacement, after assertions.
+            if transferFileIdentity(target) != nil { try FileManager.default.removeItem(at: target) }
+        } else { #expect(transferFileIdentity(target) == nil) }
+        #expect(try Data(contentsOf: source) == bytes)
+        #expect(try Data(contentsOf: protected) == bytes)
+        #expect(transferFileIdentity(absent) == nil)
+        if replacement != "none" {
+            #expect(try Data(contentsOf: retained) == (outcome == "before-write" ? Data() : bytes))
+        }
+        let recovered = AttachmentStore(rootURL: root)
+        #expect(try await recovered.inventory().active.isEmpty == (outcome != "installed"))
+        let retry = try await recovered.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "retry.txt"), createdAt: .now)
+        #expect(try await recovered.data(for: retry) == bytes)
+        #expect(try await recovered.inventory().temporaryFiles.isEmpty)
+    }
+
     @Test(arguments: ["data", "file", "prepared"],
         ["none", "replaced-valid", "replaced-corrupt", "inplace-corrupt", "truncated", "link", "missing", "directory", "fifo"])
     func installationRequiresItsOwnVerifiedTemporary(entry: String, replacement: String) async throws {
@@ -306,7 +390,11 @@ struct AttachmentTests {
         }
         let temporary = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
             .filter { $0.lastPathComponent.hasPrefix(".ingest-") }
-        #expect(temporary.count == (!afterInstallation && replacement == "directory" ? 1 : 0))
+        let foreignTemporary = !afterInstallation && ["replaced-valid", "replaced-corrupt", "link", "directory", "fifo"].contains(replacement)
+        #expect(temporary.count == (foreignTemporary ? 1 : 0))
+        if foreignTemporary, let file = temporary.first {
+            #expect(transferFileIdentity(file) == (try String(contentsOf: marker, encoding: .utf8)))
+        }
         for file in temporary { try FileManager.default.removeItem(at: file) }
         if replacement != "none", lstat(destination.path, &info) == 0 {
             try FileManager.default.removeItem(at: destination)

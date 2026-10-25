@@ -53,6 +53,7 @@ public enum AttachmentStoreFaultPoint: String, Sendable {
     case beforeInventoryShardListing
     case beforeInventoryEntryStat
     case afterCASInstallation
+    case beforeTemporaryCleanup
 }
 
 /// Content-addressed attachment storage rooted in Application Support.
@@ -103,8 +104,8 @@ public actor AttachmentStore {
         let temporaryName = ".ingest-\(UUID().uuidString)"
         let output = try createCASTemporary(root, name: temporaryName)
         defer {
+            try? removeOwnCASTemporary(root, name: temporaryName, descriptor: output.fileDescriptor)
             try? output.close()
-            unlinkat(root, temporaryName, 0)
         }
         let input = try FileHandle(forReadingFrom: fileURL)
         defer { try? input.close() }
@@ -174,7 +175,10 @@ public actor AttachmentStore {
         if try !validateCASFile(directory, id: digest, expectedByteCount: Int64(data.count)) {
             let temporaryName = ".ingest-data-\(UUID().uuidString)"
             let output = try createCASTemporary(root, name: temporaryName, protectUnlessOpen: true)
-            defer { try? output.close(); unlinkat(root, temporaryName, 0) }
+            defer {
+                try? removeOwnCASTemporary(root, name: temporaryName, descriptor: output.fileDescriptor)
+                try? output.close()
+            }
             try injectFault(.afterTemporaryFileCreation)
             try output.write(contentsOf: data)
             try output.synchronize()
@@ -255,7 +259,10 @@ public actor AttachmentStore {
         if try !validateCASFile(directory, id: prepared.digest, expectedByteCount: Int64(prepared.bytes.count)) {
             let name = ".ingest-publication-\(UUID().uuidString)"
             let handle = try createCASTemporary(root, name: name)
-            defer { try? handle.close(); unlinkat(root, name, 0) }
+            defer {
+                try? removeOwnCASTemporary(root, name: name, descriptor: handle.fileDescriptor)
+                try? handle.close()
+            }
             try injectFault(.afterTemporaryFileCreation)
             try handle.write(contentsOf: prepared.bytes)
             try handle.synchronize()
@@ -277,12 +284,30 @@ public actor AttachmentStore {
             let protectionClassB: Int32 = 2
             if fcntl(descriptor, F_SETPROTECTIONCLASS, protectionClassB) != 0 {
                 let failure = errno
+                try? removeOwnCASTemporary(root, name: name, descriptor: descriptor)
                 Darwin.close(descriptor)
-                unlinkat(root, name, 0)
                 throw casFileSystemError(failure, id: "unsafe-temporary-path")
             }
         }
         return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
+    /// Keep the writer open while proving the name still belongs to this ingest.
+    /// A replacement is left for explicit maintenance, never unlinked by name alone.
+    private nonisolated func removeOwnCASTemporary(_ root: Int32, name: String, descriptor: Int32) throws {
+        try injectFault(.beforeTemporaryCleanup)
+        var owned = stat(), current = stat()
+        guard fstat(descriptor, &owned) == 0 else { throw casFileSystemError(errno, id: "unsafe-temporary-path") }
+        guard fstatat(root, name, &current, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return }
+            throw casFileSystemError(errno, id: "unsafe-temporary-path")
+        }
+        guard (owned.st_mode & S_IFMT) == S_IFREG,
+              (current.st_mode & S_IFMT) == S_IFREG,
+              owned.st_dev == current.st_dev, owned.st_ino == current.st_ino else { return }
+        guard unlinkat(root, name, 0) == 0 || errno == ENOENT else {
+            throw casFileSystemError(errno, id: "unsafe-temporary-path")
+        }
     }
 
     /// Exclusive installation never overwrites another publisher's winner.

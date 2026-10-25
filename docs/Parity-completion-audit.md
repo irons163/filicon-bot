@@ -1,5 +1,35 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件 ingest 自身暫存清理（2026-10-25）
+
+接續 `6062d34`，重現三個 ingest 入口結束時直接依名稱 unlinkat，
+會刪除已替換成其他 inode 的暫存項目。正式 red 三 methods／126
+cases 共 57 issues，產品只有清理觀測點及格式變更；只改 Store，
+原正式 red 測試完全不改即轉 green。
+
+自身清理改在 writer descriptor 仍開啟時，以 fstat 與固定 root
+的 fstatat(AT_SYMLINK_NOFOLLOW) 核對 regular file、device／inode，
+符合才刪除，之後才關閉 writer。外部 regular file、link、FIFO
+與目錄保留，原 inode hardlink 可清理；成功與兩種早期失敗均驗證。
+保護設定失敗分支也共用清理，保留原 errno；本批未強制重現該分支。
+
+**FiliconTests 1175 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；原相關 App **83 methods／
+七 suites** 全過，84 PNG。766 份來源自 initial green 凍結，七個
+既有雙 Swift 程序情境／14 個 worker 再次通過。
+
+追加 foreground channel publication **六 methods／一 suite** 全過，
+56 PNG；本批相關 App 合計 **89 methods／八 suites、140 PNG**，
+其餘 App suites 未重跑。三份原生 build／封裝／正式 verify、簽章
+與七語各 1822 keys／values 全過；九份固定 manifests 共 1477 筆
+SHA-256 entries 核對。
+
+詳見[附件自身暫存清理驗收](Attachment-owned-temporary-cleanup-validation.md)。
+Fstatat／unlinkat 之間仍有 syscall 邊界；後續 maintenance 沿用
+既有暫存政策，不宣稱永久保留或任意外部 writer 的全域原子性。
+更早一次 data stage corrupt 原因仍未確認；真人 UI／VoiceOver、
+macOS 14 實機、外部帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件暫存 inode 與發布後驗證（2026-10-25）
 
 接續 `d347d09`，重現暫存名稱在安裝前被換成其他 inode 或內容
