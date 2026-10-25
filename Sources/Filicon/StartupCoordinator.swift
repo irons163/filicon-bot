@@ -198,6 +198,7 @@ actor AppQuotaWriter {
         do {
             let reservation = try await ledger.reserve(.init(scope: scope, key: key, byteCount: Int64(data.count), generation: generation), token: token)
             guard !retiredRecords.contains(identity) else { throw CancellationError() }
+            if !allowsCancelledCleanup { try Task.checkCancellation() }
             let value = try await operation()
             _ = try await ledger.commit(reservation.id)
             return value

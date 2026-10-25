@@ -108,6 +108,70 @@ private final class QuotaReleaseHold: @unchecked Sendable {
 
 @Suite("App quota write sequencing", .serialized, .timeLimit(.minutes(1)))
 struct AppQuotaWriterTests {
+    @Test(arguments: [
+        ("reserve", StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename), ("reserve", .afterReservationPersist),
+        ("commit", .afterTemporaryWriteBeforeRename), ("commit", .afterCommitPersist)
+    ], ["none", "during", "already"])
+    func reserveCancellationPreventsNewWorkWithoutDroppingDurableCharges(phase: (String, StorageQuotaFaultPoint), cancellation: String) async throws {
+        let (stage, point) = phase
+        let f = try await boundFixture(), hold = QuotaReleaseHold(point), entry = QuotaWriteGate(), probe = QuotaWriteProbe()
+        defer { hold.release(); Task { await entry.open() }; try? FileManager.default.removeItem(at: f.root) }
+        let ledger = try StorageQuotaLedger.live(dataRoot: f.root, faultInjector: { hold.inject($0) })
+        let writer = AppQuotaWriter(ledger: ledger)
+        for conversation in [f.original, f.peer] {
+            try await writer.perform(scope: "conversation", key: conversation.id.uuidString, data: JSONEncoder().encode(conversation)) { }
+        }
+        let originalCharge = try #require(await ledger.record(scope: "conversation", key: f.key))
+        let peerCharge = try #require(await ledger.record(scope: "conversation", key: f.peer.id.uuidString))
+        var changed = f.original
+        changed.title = "Accepted native save at \(stage) cancellation boundary"
+        changed.updatedAt = Date(timeIntervalSince1970: 1_300)
+        let proposed = changed, data = try JSONEncoder().encode(proposed)
+        if stage == "reserve" { hold.arm() }
+        let attempt = Task {
+            if cancellation == "already" { await entry.wait(); #expect(Task.isCancelled) }
+            try await writer.perform(scope: "conversation", key: f.key, data: data) {
+                await probe.record("native")
+                try await f.store.upsert(proposed, replacingLoadedMessageIDs: Set(f.original.messages.map(\.id)), historyComplete: true)
+                if stage == "commit" { hold.arm() }
+            }
+        }
+        defer { attempt.cancel() }
+        if cancellation == "already" {
+            try await waitUntil { await entry.entered }
+            attempt.cancel(); await entry.open()
+        }
+        try await waitUntil { hold.hasEntered }
+        if cancellation == "during" { attempt.cancel() }
+        hold.release()
+        let rejected = stage == "reserve" && cancellation == "during"
+        if rejected { await #expect(throws: CancellationError.self) { try await attempt.value } }
+        else { try await attempt.value }
+        let repository = try ConversationRepository(databaseURL: f.root.appending(path: "conversations.sqlite3"))
+        let saved = try await repository.conversation(id: f.original.id), peer = try await repository.conversation(id: f.peer.id)
+        expectNoDifference(saved, rejected ? f.original : proposed); expectNoDifference(peer, f.peer)
+        #expect(await probe.operations == (rejected ? [] : ["native"]))
+        let disk = try StorageQuotaLedger.live(dataRoot: f.root), usage = await disk.usage()
+        let memory = await ledger.usage(), target = await disk.record(scope: "conversation", key: f.key)
+        let preservedPeer = await disk.record(scope: "conversation", key: f.peer.id.uuidString)
+        expectNoDifference(memory, usage); expectNoDifference(preservedPeer, peerCharge)
+        expectNoDifference(usage.reservationCount, 0); expectNoDifference(usage.recordCount, 2)
+        expectNoDifference(target?.generation, rejected ? 1 : 2)
+        expectNoDifference(target?.byteCount, rejected ? originalCharge.byteCount : Int64(data.count))
+        expectNoDifference(usage.committedBytes, peerCharge.byteCount + (rejected ? originalCharge.byteCount : Int64(data.count)))
+        if rejected {
+            try await writer.perform(scope: "conversation", key: f.key, data: data) {
+                await probe.record("retry")
+                try await f.store.upsert(proposed, replacingLoadedMessageIDs: Set(f.original.messages.map(\.id)), historyComplete: true)
+            }
+            let final = try StorageQuotaLedger.live(dataRoot: f.root), finalRecord = await final.record(scope: "conversation", key: f.key)
+            let finalSaved = try await repository.conversation(id: f.original.id)
+            expectNoDifference(finalRecord?.generation, 2); expectNoDifference(finalSaved, proposed)
+            #expect(await final.usage().reservationCount == 0)
+            #expect(await probe.operations == ["retry"])
+        }
+    }
+
     @Test(arguments: [StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename, .afterReleasePersist],
         ["perform", "retire"].flatMap { action in ["none", "during", "already"].map { (action, $0) } })
     func recoveredReleaseRechecksCancellationBeforeNativeWork(point: StorageQuotaFaultPoint, scenario: (String, String)) async throws {

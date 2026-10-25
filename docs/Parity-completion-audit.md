@@ -1,5 +1,30 @@
 # 完成驗收入口（2026-09-27）
 
+## Quota 預留返回後的取消（2026-10-26）
+
+接續 `6e6cd8a`，重現 reserve 等待期間取消後仍執行新儲存。
+正式 red 四 methods／35 cases 共 16 issues，產品與 baseline 相同；
+只在 reserve 返回後補一行取消檢查，正式 red 測試不改即通過。
+
+等待期間取消會回 CancellationError、釋放自己的預留，SQLite 與
+quota 原 record／generation、peer charge 保留，同 writer 可重試。
+進入時已取消的終止清理例外維持；SQLite 已寫入、quota commit
+等待中取消的控制仍完成記錄容量，不回滾已接受的 native 儲存。
+
+**FiliconTests 1183 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用。766 份來源自 initial
+green 凍結，七個雙 Swift 程序情境／14 個 worker 再次通過。
+相關 App **88 methods／七 suites** 全過，84 PNG。
+
+追加 channel **六 methods／一 suite** 全過，56 PNG；本批相關
+App 合計 **94 methods／八 suites、140 PNG**，其餘 App suites 未重跑。
+三份新原生產物的建置、簽章與七語資源驗證均通過，九份固定
+manifests 共 1477 筆 SHA-256 entries 核對。
+
+詳見[預留取消驗收](Quota-reservation-cancellation-validation.md)。
+這是 reserve 返回後的取消邊界，沒有任意中止或跨程序恢復保證；
+更早一次 data stage corrupt 原因未確認，整體 partial／48 項分類不變。
+
 ## 預留清理恢復後的取消（2026-10-25）
 
 接續 `f3bde0a`，重現等待前次預留清理期間取消任務，perform／
