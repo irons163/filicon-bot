@@ -1,5 +1,34 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件來源父目錄固定（2026-10-25）
+
+接續 `df29d5d`，重現 leaf 開啟前父目錄或祖先被移走、改成目錄
+或 symlink，仍可能讀入另一個同名檔案。正式 red 五 methods／54
+cases 共 28 issues，產品只加兩個觀測點；只改 Store，正式 red
+測試不改即轉 green。
+
+File ingest 在建立 CAS root／暫存檔前，以 O_SEARCH／O_CLOEXEC
+固定解析到的父目錄，之後用 openat 開啟安全檔名，保留 leaf 的
+O_NOFOLLOW、O_NONBLOCK、型別與大小驗證。固定後的目錄換名不會
+改讀外部來源，既有 symlink 父目錄與 chmod 0100 搜尋權限均可用。
+
+**FiliconTests 1180 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用。766 份來源自 initial
+green 凍結，七個既有雙 Swift 程序情境／14 個 worker 再次通過。
+原相關 App **83 methods／七 suites** 全過，84 PNG。
+
+追加 foreground channel publication **六 methods／一 suite** 全過，
+56 PNG；本批相關 App 合計 **89 methods／八 suites、140 PNG**，
+其餘 App suites 未重跑。三份原生 build／封裝／正式 verify、簽章
+與七語各 1822 keys／values 全過；九份固定 manifests 共 1477 筆
+SHA-256 entries 核對。
+
+詳見[附件來源父目錄驗收](Attachment-source-parent-validation.md)。父目錄
+第一次解析仍接受該時點的目錄，沒有逐層綁定歷史身分；固定目錄
+內的合規 leaf 替換與同 inode 並行改寫仍有邊界。更早一次 data
+stage corrupt 原因仍未確認；真人 UI／VoiceOver、macOS 14 實機、
+外部帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件來源開啟與型別驗證（2026-10-25）
 
 接續 `7c4b2ca`，重現 URL metadata 檢查後、FileHandle 開啟前換入

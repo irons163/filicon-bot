@@ -234,6 +234,131 @@ private final class AttachmentLifecycleChild: @unchecked Sendable {
 
 @Suite("Attachment store")
 struct AttachmentTests {
+    @Test(arguments: [AttachmentStoreFaultPoint.afterSourceParentOpen, .beforeSourceFileOpen, .afterSourceFileOpen],
+        ["parent", "ancestor"].flatMap { scope in ["none", "link", "directory", "missing"].map { (scope, $0) } })
+    func fileIngestPinsResolvedParentBeforeLeafOpen(point: AttachmentStoreFaultPoint, scenario: (String, String)) async throws {
+        let (scope, replacement) = scenario
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "ingest-pinned-parent-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let selected = sandbox.appending(path: "selected"), parent = selected.appending(path: "nested")
+        let root = sandbox.appending(path: "blobs"), source = parent.appending(path: "source.txt")
+        let outside = sandbox.appending(path: "outside"), retained = sandbox.appending(path: "retained")
+        let marker = sandbox.appending(path: "replacement-identity")
+        let original = Data(repeating: 42, count: 256 * 1_024 + 1), changed = Data(repeating: 43, count: original.count + 2)
+        let target = scope == "parent" ? parent : selected
+        let relative = scope == "parent" ? "source.txt" : "nested/source.txt"
+        let externalSource = outside.appending(path: relative)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: externalSource.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try original.write(to: source); try changed.write(to: externalSource)
+        try changed.write(to: outside.appending(path: "keep"))
+        let outsideNames = try FileManager.default.subpathsOfDirectory(atPath: outside.path).sorted()
+        let store = AttachmentStore(rootURL: root, faultInjector: { event in
+            guard event == point else { return }
+            if replacement != "none" {
+                try FileManager.default.moveItem(at: target, to: retained)
+                if replacement == "link" { try FileManager.default.createSymbolicLink(at: target, withDestinationURL: outside) }
+                else if replacement == "directory" {
+                    let leaf = target.appending(path: relative)
+                    try FileManager.default.createDirectory(at: leaf.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try changed.write(to: leaf)
+                }
+            }
+            if replacement != "missing" {
+                var info = stat(); try #require(lstat(target.path, &info) == 0)
+                try "\(info.st_mode):\(info.st_ino):\(info.st_size)".write(to: marker, atomically: true, encoding: .utf8)
+            }
+        })
+        do {
+            let metadata = try await store.ingest(fileURL: source)
+            #expect(metadata.id == SHA256.hash(data: original).map { String(format: "%02x", $0) }.joined())
+            #expect(metadata.byteCount == Int64(original.count))
+            #expect(try await store.data(for: metadata) == original)
+        } catch { Issue.record("Pinned source directory changed the ingest: \(error)") }
+        #expect(try await store.inventory().temporaryFiles.isEmpty)
+        #expect(try FileManager.default.subpathsOfDirectory(atPath: outside.path).sorted() == outsideNames)
+        #expect(try Data(contentsOf: externalSource) == changed)
+        #expect(try Data(contentsOf: outside.appending(path: "keep")) == changed)
+        if replacement == "missing" { #expect(transferFileIdentity(target) == nil) }
+        else { #expect(transferFileIdentity(target) == (try String(contentsOf: marker, encoding: .utf8))) }
+        if replacement != "none" {
+            #expect(try Data(contentsOf: retained.appending(path: relative)) == original)
+            if replacement == "directory" { #expect(try Data(contentsOf: source) == changed) }
+            if replacement == "link" { #expect(try FileManager.default.destinationOfSymbolicLink(atPath: target.path) == outside.path) }
+            if replacement != "missing" { try FileManager.default.removeItem(at: target) }
+            try FileManager.default.moveItem(at: retained, to: target)
+        }
+        let retry = try await AttachmentStore(rootURL: root).ingest(fileURL: source)
+        #expect(try await store.data(for: retry) == original)
+        #expect(try await store.inventory().temporaryFiles.isEmpty)
+    }
+
+    @Test(arguments: ["none", "link", "directory", "missing", "file", "denied"])
+    func fileIngestResolvesParentAtPinTime(replacement: String) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "ingest-parent-open-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let parent = sandbox.appending(path: "selected"), source = parent.appending(path: "source.txt")
+        let root = sandbox.appending(path: "blobs"), outside = sandbox.appending(path: "outside"), retained = sandbox.appending(path: "retained")
+        let original = Data("Original selected directory".utf8), changed = Data("Directory resolved at pin time".utf8)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try original.write(to: source); try changed.write(to: outside.appending(path: "source.txt"))
+        let store = AttachmentStore(rootURL: root, faultInjector: { event in
+            guard event == .beforeSourceParentOpen, replacement != "none" else { return }
+            try FileManager.default.moveItem(at: parent, to: retained)
+            if replacement == "link" { try FileManager.default.createSymbolicLink(at: parent, withDestinationURL: outside) }
+            else if replacement == "directory" || replacement == "denied" {
+                try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+                try changed.write(to: source)
+                if replacement == "denied" { try #require(chmod(parent.path, 0) == 0) }
+            } else if replacement == "file" { try changed.write(to: parent) }
+        })
+        let succeeds = ["none", "link", "directory"].contains(replacement)
+        do {
+            let metadata = try await store.ingest(fileURL: source)
+            #expect(succeeds)
+            #expect(try await store.data(for: metadata) == (replacement == "none" ? original : changed))
+        } catch {
+            #expect(!succeeds)
+            #expect((error as? POSIXError)?.code == (replacement == "missing" ? .ENOENT : replacement == "file" ? .ENOTDIR : .EACCES))
+        }
+        #expect(try await store.inventory().temporaryFiles.isEmpty)
+        #expect(try await store.inventory().active.isEmpty == !succeeds)
+        #expect(try Data(contentsOf: outside.appending(path: "source.txt")) == changed)
+        if replacement == "denied" { try #require(chmod(parent.path, 0o700) == 0) }
+        if replacement != "none" {
+            #expect(try Data(contentsOf: retained.appending(path: "source.txt")) == original)
+            if replacement != "missing" { try FileManager.default.removeItem(at: parent) }
+            try FileManager.default.moveItem(at: retained, to: parent)
+        }
+        let retry = try await AttachmentStore(rootURL: root).ingest(fileURL: source)
+        #expect(try await store.data(for: retry) == original)
+    }
+
+    @Test(arguments: ["direct", "parent-link", "ancestor-link"], [mode_t(0o100), 0o500, 0o700])
+    func fileIngestSupportsSearchOnlyAndLinkedParents(layout: String, permissions: mode_t) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "ingest-parent-permission-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let selected = sandbox.appending(path: "selected"), actual = sandbox.appending(path: "actual")
+        let parent = actual.appending(path: "nested"), root = sandbox.appending(path: "blobs")
+        let filename = "source #資料.txt", original = Data("Search permission is sufficient".utf8)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try original.write(to: parent.appending(path: filename))
+        let source: URL
+        if layout == "direct" { source = parent.appending(path: filename) }
+        else {
+            try FileManager.default.createSymbolicLink(at: selected, withDestinationURL: layout == "parent-link" ? parent : actual)
+            source = (layout == "parent-link" ? selected : selected.appending(path: "nested")).appending(path: filename)
+        }
+        try #require(chmod(parent.path, permissions) == 0)
+        defer { _ = chmod(parent.path, 0o700) }
+        let store = AttachmentStore(rootURL: root), metadata = try await store.ingest(fileURL: source)
+        #expect(metadata.filename == filename && metadata.mimeType == "text/plain")
+        #expect(try await store.data(for: metadata) == original)
+        #expect(try Data(contentsOf: parent.appending(path: filename)) == original)
+        #expect(try await store.inventory().temporaryFiles.isEmpty)
+    }
+
     @Test(arguments: ["none", "regular", "link", "dangling-link", "directory", "fifo", "missing", "oversized", "denied"])
     func fileIngestRevalidatesSourceAtOpen(replacement: String) async throws {
         try await verifyFileSourceReplacement(replacement, afterOpen: false)

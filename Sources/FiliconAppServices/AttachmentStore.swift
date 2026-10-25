@@ -56,6 +56,8 @@ public enum AttachmentStoreFaultPoint: String, Sendable {
     case beforeTemporaryCleanup
     case beforeSourceFileOpen
     case afterSourceFileOpen
+    case beforeSourceParentOpen
+    case afterSourceParentOpen
 }
 
 /// Content-addressed attachment storage rooted in Application Support.
@@ -95,6 +97,13 @@ public actor AttachmentStore {
             throw AttachmentStoreError.tooLarge(filename: filename, limitBytes: limit)
         }
 
+        try injectFault(.beforeSourceParentOpen)
+        // Preserve existing parent symlinks and search-only permissions, then
+        // keep this resolved directory even if an ancestor pathname is rebound.
+        let sourceParent = open(fileURL.deletingLastPathComponent().path, O_SEARCH | O_CLOEXEC)
+        guard sourceParent >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { Darwin.close(sourceParent) }
+        try injectFault(.afterSourceParentOpen)
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try validateRootDirectory()
         // Maintenance takes LOCK_EX. Keep this shared lock until the ingest
@@ -112,7 +121,7 @@ public actor AttachmentStore {
         try injectFault(.beforeSourceFileOpen)
         // URL metadata is only a preflight. Validate the inode actually opened;
         // a replaced symlink must not redirect the read, and a FIFO must not wait.
-        let source = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        let source = openat(sourceParent, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard source >= 0 else {
             if errno == ELOOP { throw AttachmentStoreError.notRegularFile }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
