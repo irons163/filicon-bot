@@ -235,6 +235,65 @@ private final class AttachmentLifecycleChild: @unchecked Sendable {
 @Suite("Attachment store")
 struct AttachmentTests {
     @Test(arguments: ["data", "file", "prepared"],
+        ["creation-moved", "creation-link", "install-moved", "install-link"])
+    func ingestTemporaryWritesStayInPinnedRoot(entry: String, transition: String) async throws {
+        let point: AttachmentStoreFaultPoint = transition.hasPrefix("creation") ? .beforeTemporaryCreation : .beforeTemporaryInstall
+        let replaceWithLink = transition.hasSuffix("link")
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "ingest-pinned-write-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let root = sandbox.appending(path: "blobs"), retained = sandbox.appending(path: "retained"), outside = sandbox.appending(path: "outside")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let bytes = Data(repeating: 42, count: 256 * 1_024 + 1), protected = outside.appending(path: "keep")
+        try bytes.write(to: protected)
+        let source = sandbox.appending(path: "source.txt"); try bytes.write(to: source)
+        let store = AttachmentStore(rootURL: root, faultInjector: {
+            guard $0 == point else { return }
+            try FileManager.default.moveItem(at: root, to: retained)
+            if replaceWithLink { try FileManager.default.createSymbolicLink(at: root, withDestinationURL: outside) }
+        })
+        var metadata: AttachmentMetadata?
+        do {
+            if entry == "data" { metadata = try await store.ingest(data: bytes, filename: "data.txt", declaredMIMEType: "text/plain") }
+            else if entry == "file" { metadata = try await store.ingest(fileURL: source, declaredMIMEType: "text/plain") }
+            else { metadata = try await store.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "prepared.txt"), createdAt: .now) }
+        } catch { Issue.record("Pinned ingest failed after root pathname replacement: \(error)") }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path) == ["keep"])
+        #expect(try Data(contentsOf: protected) == bytes)
+        #expect(try Data(contentsOf: source) == bytes)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: retained.path).allSatisfy { !$0.hasPrefix(".ingest-") })
+        if let metadata {
+            #expect(try await AttachmentStore(rootURL: retained).data(for: metadata) == bytes)
+        }
+        if replaceWithLink { try FileManager.default.removeItem(at: root) }
+        try FileManager.default.moveItem(at: retained, to: root)
+        let recovered = AttachmentStore(rootURL: root)
+        let retry = try await recovered.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "retry.txt"), createdAt: .now)
+        #expect(try await recovered.data(for: retry) == bytes)
+        #expect(try await recovered.inventory().active == [retry.id: Int64(bytes.count)])
+    }
+
+    @Test(arguments: [0, 256 * 1_024 + 1])
+    func dataTemporaryProtectionMatchesFoundation(byteCount: Int) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "ingest-protection-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        let bytes = Data(repeating: 42, count: byteCount), baseline = sandbox.appending(path: "foundation")
+        try bytes.write(to: baseline, options: [.atomic, .completeFileProtectionUnlessOpen])
+        let baselineFD = Darwin.open(baseline.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        try #require(baselineFD >= 0); defer { Darwin.close(baselineFD) }
+        let protection = fcntl(baselineFD, F_GETPROTECTIONCLASS)
+        try #require(protection >= 0)
+        let root = sandbox.appending(path: "blobs"), store = AttachmentStore(rootURL: root)
+        let metadata = try await store.ingest(data: bytes, filename: "data.txt", declaredMIMEType: "text/plain")
+        let active = root.appending(path: String(metadata.id.prefix(2))).appending(path: metadata.id)
+        let descriptor = Darwin.open(active.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        try #require(descriptor >= 0); defer { Darwin.close(descriptor) }
+        #expect(fcntl(descriptor, F_GETPROTECTIONCLASS) == protection)
+        #expect(try await store.data(for: metadata) == bytes)
+        #expect(try await store.inventory().temporaryFiles.isEmpty)
+    }
+
+    @Test(arguments: ["data", "file", "prepared"],
         ["valid", "same-size", "truncated", "blob-link", "dangling-link", "shard-link", "directory", "fifo", "access-denied"])
     func ingestValidatesExistingCASBeforeReusingIt(entry: String, replacement: String) async throws {
         try await verifyIngestDestination(entry: entry, replacement: replacement, racing: false)

@@ -47,6 +47,7 @@ public enum AttachmentStoreFaultPoint: String, Sendable {
     case afterTemporaryFileCreation
     case beforeTemporaryInstall
     case beforeCASInstallation
+    case beforeTemporaryCreation
 }
 
 /// Content-addressed attachment storage rooted in Application Support.
@@ -95,18 +96,13 @@ public actor AttachmentStore {
         defer { Darwin.close(root) }
         try coordinateCASRoot(root, id: "unsafe-root-directory", operation: LOCK_SH)
         let temporaryName = ".ingest-\(UUID().uuidString)"
-        let temporaryURL = rootURL.appending(path: temporaryName)
-        guard fileManager.createFile(atPath: temporaryURL.path, contents: nil) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        defer { unlinkat(root, temporaryName, 0) }
-
-        let input = try FileHandle(forReadingFrom: fileURL)
-        let output = try FileHandle(forWritingTo: temporaryURL)
+        let output = try createCASTemporary(root, name: temporaryName)
         defer {
-            try? input.close()
             try? output.close()
+            unlinkat(root, temporaryName, 0)
         }
+        let input = try FileHandle(forReadingFrom: fileURL)
+        defer { try? input.close() }
         try injectFault(.afterTemporaryFileCreation)
 
         var hasher = SHA256()
@@ -171,9 +167,11 @@ public actor AttachmentStore {
         defer { Darwin.close(directory) }
         if try !validateCASFile(directory, id: digest, expectedByteCount: Int64(data.count)) {
             let temporaryName = ".ingest-data-\(UUID().uuidString)"
-            let temporary = rootURL.appending(path: temporaryName)
-            defer { unlinkat(root, temporaryName, 0) }
-            try data.write(to: temporary, options: [.atomic, .completeFileProtectionUnlessOpen])
+            let output = try createCASTemporary(root, name: temporaryName, protectUnlessOpen: true)
+            defer { try? output.close(); unlinkat(root, temporaryName, 0) }
+            try injectFault(.afterTemporaryFileCreation)
+            try output.write(contentsOf: data)
+            try output.synchronize()
             try injectFault(.beforeTemporaryInstall)
             try installCASFile(root: root, directory: directory, temporaryName: temporaryName,
                 id: digest, byteCount: Int64(data.count))
@@ -250,9 +248,7 @@ public actor AttachmentStore {
         defer { Darwin.close(directory) }
         if try !validateCASFile(directory, id: prepared.digest, expectedByteCount: Int64(prepared.bytes.count)) {
             let name = ".ingest-publication-\(UUID().uuidString)"
-            let descriptor = openat(root, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard descriptor >= 0 else { throw AttachmentStoreError.corrupt("cannot-create-temporary") }
-            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            let handle = try createCASTemporary(root, name: name)
             defer { try? handle.close(); unlinkat(root, name, 0) }
             try injectFault(.afterTemporaryFileCreation)
             try handle.write(contentsOf: prepared.bytes)
@@ -263,6 +259,24 @@ public actor AttachmentStore {
                 id: prepared.digest, byteCount: Int64(prepared.bytes.count))
         }
         return metadata
+    }
+
+    /// Creation and writes stay relative to the already pinned CAS root.
+    private nonisolated func createCASTemporary(_ root: Int32, name: String, protectUnlessOpen: Bool = false) throws -> FileHandle {
+        try injectFault(.beforeTemporaryCreation)
+        let descriptor = openat(root, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw casFileSystemError(errno, id: "unsafe-temporary-path") }
+        if protectUnlessOpen {
+            // Data Protection class B: NSFileProtectionCompleteUnlessOpen.
+            let protectionClassB: Int32 = 2
+            if fcntl(descriptor, F_SETPROTECTIONCLASS, protectionClassB) != 0 {
+                let failure = errno
+                Darwin.close(descriptor)
+                unlinkat(root, name, 0)
+                throw casFileSystemError(failure, id: "unsafe-temporary-path")
+            }
+        }
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
 
     /// Exclusive installation never overwrites another publisher's winner.

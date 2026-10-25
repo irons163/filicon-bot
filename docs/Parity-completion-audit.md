@@ -1,5 +1,34 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件暫存建立與 descriptor 寫入（2026-10-25）
+
+接續 `c6f206c`，重現 data／file 在暫存建立前 root 被移走或改成
+symlink 時，仍重開 pathname 寫入，正常 ingest 失敗，外部目錄另
+留下暫存檔。正式 red 兩 methods／14 cases 共六 issues，產品只
+增加觀測點；prepared 與安裝前替換、原 Foundation 保護類別作 controls。
+
+三入口現在共用 openat 獨占建立，直接以同一 descriptor 寫入與同步，
+安裝／清理沿用固定 root。Data 在寫第一個 byte 前設 Class B，兩種
+大小的正式對照確認 F_GETPROTECTIONCLASS 與 Foundation 原選項相同。
+保護類別設定失敗即清理空檔並回傳系統錯誤；CAS 的 linkat 原子發布
+與共享 root 鎖保留。原測試不改轉 green，14 cases 全過。
+
+**FiliconTests 1170 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；766 份來源自 initial
+green 凍結，七個既有雙 Swift 程序情境／14 個 worker 再次通過。
+原相關 App **83 methods／七 suites** 全過，84 PNG。
+
+追加 foreground channel publication **六 methods／一 suite** 全過，
+56 PNG；本批相關 App 合計 **89 methods／八 suites、140 PNG**，
+其餘 App suites 未重跑。三份原生 build／封裝／正式 verify、簽章
+及七語各 1822 keys／values 全過；九份固定 manifests 共 1486 筆
+SHA-256 entries 核對，詳見
+[附件暫存寫入驗收](Attachment-descriptor-write-validation.md)。
+來源 fileURL 替換、不同 authority、不支援 Data Protection 的檔案
+系統、完整 transition generation、跨主機／雙 GUI App 仍有邊界。
+更早一次 data stage corrupt 原因仍未確認；真人 UI／VoiceOver、
+macOS 14 實機、外部帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件 CAS 副本驗證與獨占安裝（2026-10-24）
 
 接續 `0ffb223`，重現 data／file ingest 接受同長度損壞與截短的既有
