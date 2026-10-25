@@ -1,5 +1,35 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件來源開啟與型別驗證（2026-10-25）
+
+接續 `7c4b2ca`，重現 URL metadata 檢查後、FileHandle 開啟前換入
+symlink／FIFO，其他來源的 bytes 會被匯入；換入過大檔案則先
+複製到上限再拒絕。正式 red 三 methods／96 cases 共 11 issues，
+產品只加兩個來源觀測點；只改 Store，正式 red 測試不改即轉 green。
+
+File ingest 改用 O_NOFOLLOW／O_NONBLOCK／O_CLOEXEC 開啟來源，
+再以 fstat 檢查實際 inode 的 regular file 型別與大小，通過才
+複製。Leaf symlink 拒絕；來源開啟的缺失／拒絕讀取保留 POSIX
+code。合規 regular file 在開啟前替換可接受，開啟後換名仍讀
+原 descriptor，沒有要求綁定 preflight 時的 inode。
+
+**FiliconTests 1177 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用。766 份來源自 initial
+green 凍結，七個既有雙 Swift 程序情境／14 個 worker 再次通過。
+原相關 App **83 methods／七 suites** 全過，84 PNG。
+
+追加 foreground channel publication **六 methods／一 suite** 全過，
+56 PNG；本批相關 App 合計 **89 methods／八 suites、140 PNG**，
+其餘 App suites 未重跑。三份原生 build／封裝／正式 verify、簽章
+與七語各 1822 keys／values 全過；九份固定 manifests 共 1477 筆
+SHA-256 entries 核對。
+
+詳見[附件來源開啟驗收](Attachment-source-open-validation.md)。父目錄
+解析未新增逐層固定，同 inode 並行改寫不具不可變快照保證；早期
+URL preflight 的錯誤仍沿用 Foundation。更早一次 data stage
+corrupt 原因仍未確認；真人 UI／VoiceOver、macOS 14 實機、外部
+帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件 ingest 自身暫存清理（2026-10-25）
 
 接續 `6062d34`，重現三個 ingest 入口結束時直接依名稱 unlinkat，

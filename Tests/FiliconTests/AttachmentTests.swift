@@ -234,6 +234,109 @@ private final class AttachmentLifecycleChild: @unchecked Sendable {
 
 @Suite("Attachment store")
 struct AttachmentTests {
+    @Test(arguments: ["none", "regular", "link", "dangling-link", "directory", "fifo", "missing", "oversized", "denied"])
+    func fileIngestRevalidatesSourceAtOpen(replacement: String) async throws {
+        try await verifyFileSourceReplacement(replacement, afterOpen: false)
+    }
+
+    @Test(arguments: ["none", "regular", "link", "dangling-link", "directory", "missing"])
+    func fileIngestKeepsItsOpenedSource(replacement: String) async throws {
+        try await verifyFileSourceReplacement(replacement, afterOpen: true)
+    }
+
+    private func verifyFileSourceReplacement(_ replacement: String, afterOpen: Bool) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "ingest-source-open-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        let root = sandbox.appending(path: "blobs"), source = sandbox.appending(path: "source.txt")
+        let retained = sandbox.appending(path: "retained"), protected = sandbox.appending(path: "protected")
+        let absent = sandbox.appending(path: "absent"), fifo = sandbox.appending(path: "fifo")
+        let marker = sandbox.appending(path: "replacement-identity"), copied = sandbox.appending(path: "temporary-size")
+        let original = Data(repeating: 42, count: 256 * 1_024 + 1), changed = Data(repeating: 43, count: original.count + 2)
+        try original.write(to: source); try changed.write(to: protected)
+        let fifoWriter: FileHandle?
+        if replacement == "fifo" {
+            try #require(mkfifo(fifo.path, 0o600) == 0)
+            let descriptor = Darwin.open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+            try #require(descriptor >= 0)
+            fifoWriter = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            try fifoWriter?.write(contentsOf: Data("FIFO must not become an attachment".utf8))
+        } else { fifoWriter = nil }
+        defer { try? fifoWriter?.close() }
+        let point: AttachmentStoreFaultPoint = afterOpen ? .afterSourceFileOpen : .beforeSourceFileOpen
+        let store = AttachmentStore(rootURL: root, faultInjector: { event in
+            // Keep a peer until the old blocking open has returned, then EOF
+            // makes the red control safe to run without a hanging FIFO read.
+            if event == .afterSourceFileOpen { try fifoWriter?.close() }
+            if event == .beforeTemporaryCleanup {
+                let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                    .filter { $0.lastPathComponent.hasPrefix(".ingest-") }
+                try #require(files.count == 1)
+                var info = stat(); try #require(lstat(files[0].path, &info) == 0)
+                try String(info.st_size).write(to: copied, atomically: true, encoding: .utf8)
+            }
+            guard event == point else { return }
+            if replacement != "none" {
+                try FileManager.default.moveItem(at: source, to: retained)
+                if replacement == "regular" || replacement == "denied" {
+                    try changed.write(to: source)
+                    if replacement == "denied" { try #require(chmod(source.path, 0) == 0) }
+                } else if replacement == "link" || replacement == "dangling-link" {
+                    try FileManager.default.createSymbolicLink(at: source, withDestinationURL: replacement == "link" ? protected : absent)
+                } else if replacement == "directory" {
+                    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+                    try changed.write(to: source.appending(path: "keep"))
+                } else if replacement == "fifo" { try FileManager.default.moveItem(at: fifo, to: source) }
+                else if replacement == "oversized" {
+                    try Data().write(to: source)
+                    let handle = try FileHandle(forWritingTo: source); defer { try? handle.close() }
+                    try handle.truncate(atOffset: UInt64(AttachmentLimits.regularBytes + 1))
+                }
+            }
+            if replacement != "missing" {
+                var info = stat(); try #require(lstat(source.path, &info) == 0)
+                try "\(info.st_mode):\(info.st_ino):\(info.st_size)".write(to: marker, atomically: true, encoding: .utf8)
+            }
+        })
+        let succeeds = afterOpen || ["none", "regular"].contains(replacement)
+        do {
+            let metadata = try await store.ingest(fileURL: source)
+            #expect(succeeds)
+            if succeeds {
+                let expected = !afterOpen && replacement == "regular" ? changed : original
+                #expect(metadata.id == SHA256.hash(data: expected).map { String(format: "%02x", $0) }.joined())
+                #expect(metadata.byteCount == Int64(expected.count))
+                #expect(metadata.filename == "source.txt" && metadata.mimeType == "text/plain")
+                #expect(try await store.data(for: metadata) == expected)
+            }
+        } catch {
+            #expect(!succeeds)
+            if ["link", "dangling-link", "directory", "fifo"].contains(replacement) {
+                #expect(error as? AttachmentStoreError == .notRegularFile)
+            } else if replacement == "missing" || replacement == "denied" {
+                #expect((error as? POSIXError)?.code == (replacement == "missing" ? .ENOENT : .EACCES))
+            } else if replacement == "oversized" {
+                #expect(error as? AttachmentStoreError == .tooLarge(filename: "source.txt", limitBytes: AttachmentLimits.regularBytes))
+            } else { Issue.record("Unexpected source failure: \(error)") }
+        }
+        if !succeeds {
+            #expect(try String(contentsOf: copied, encoding: .utf8) == "0")
+            #expect(try await store.inventory().active.isEmpty)
+        }
+        #expect(try await store.inventory().temporaryFiles.isEmpty)
+        #expect(try Data(contentsOf: protected) == changed)
+        #expect(transferFileIdentity(absent) == nil)
+        if replacement == "missing" { #expect(transferFileIdentity(source) == nil) }
+        else { #expect(transferFileIdentity(source) == (try String(contentsOf: marker, encoding: .utf8))) }
+        if replacement != "none" { #expect(try Data(contentsOf: retained) == original) }
+        if replacement == "denied" { try #require(chmod(source.path, 0o600) == 0) }
+        if replacement != "none" && replacement != "missing" { try FileManager.default.removeItem(at: source) }
+        if replacement != "none" { try FileManager.default.moveItem(at: retained, to: source) }
+        let retry = try await AttachmentStore(rootURL: root).ingest(fileURL: source)
+        #expect(try await store.data(for: retry) == original)
+        #expect(try await store.inventory().temporaryFiles.isEmpty)
+    }
+
     @Test(arguments: ["data", "file", "prepared"], [
         "installed", "before-write", "before-install"
     ].flatMap { outcome in

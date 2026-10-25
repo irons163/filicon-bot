@@ -54,6 +54,8 @@ public enum AttachmentStoreFaultPoint: String, Sendable {
     case beforeInventoryEntryStat
     case afterCASInstallation
     case beforeTemporaryCleanup
+    case beforeSourceFileOpen
+    case afterSourceFileOpen
 }
 
 /// Content-addressed attachment storage rooted in Application Support.
@@ -107,8 +109,23 @@ public actor AttachmentStore {
             try? removeOwnCASTemporary(root, name: temporaryName, descriptor: output.fileDescriptor)
             try? output.close()
         }
-        let input = try FileHandle(forReadingFrom: fileURL)
+        try injectFault(.beforeSourceFileOpen)
+        // URL metadata is only a preflight. Validate the inode actually opened;
+        // a replaced symlink must not redirect the read, and a FIFO must not wait.
+        let source = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard source >= 0 else {
+            if errno == ELOOP { throw AttachmentStoreError.notRegularFile }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let input = FileHandle(fileDescriptor: source, closeOnDealloc: true)
         defer { try? input.close() }
+        try injectFault(.afterSourceFileOpen)
+        var sourceInfo = stat()
+        guard fstat(source, &sourceInfo) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard (sourceInfo.st_mode & S_IFMT) == S_IFREG else { throw AttachmentStoreError.notRegularFile }
+        guard sourceInfo.st_size <= limit else {
+            throw AttachmentStoreError.tooLarge(filename: filename, limitBytes: limit)
+        }
         try injectFault(.afterTemporaryFileCreation)
 
         var hasher = SHA256()
