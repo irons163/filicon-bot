@@ -52,6 +52,7 @@ public enum AttachmentStoreFaultPoint: String, Sendable {
     case beforeInventoryQuarantineListing
     case beforeInventoryShardListing
     case beforeInventoryEntryStat
+    case afterCASInstallation
 }
 
 /// Content-addressed attachment storage rooted in Application Support.
@@ -130,7 +131,8 @@ public actor AttachmentStore {
         }
         defer { Darwin.close(directory) }
         if try !validateCASFile(directory, id: digest, expectedByteCount: byteCount) {
-            try installCASFile(root: root, directory: directory, temporaryName: temporaryName, id: digest, byteCount: byteCount)
+            try installCASFile(root: root, directory: directory, temporaryName: temporaryName,
+                temporaryDescriptor: output.fileDescriptor, id: digest, byteCount: byteCount)
         }
 
         let mimeType = cleanMIME
@@ -178,7 +180,7 @@ public actor AttachmentStore {
             try output.synchronize()
             try injectFault(.beforeTemporaryInstall)
             try installCASFile(root: root, directory: directory, temporaryName: temporaryName,
-                id: digest, byteCount: Int64(data.count))
+                temporaryDescriptor: output.fileDescriptor, id: digest, byteCount: Int64(data.count))
         }
         return AttachmentMetadata(
             id: digest,
@@ -260,7 +262,7 @@ public actor AttachmentStore {
             try Task.checkCancellation()
             try injectFault(.beforeTemporaryInstall)
             try installCASFile(root: root, directory: directory, temporaryName: name,
-                id: prepared.digest, byteCount: Int64(prepared.bytes.count))
+                temporaryDescriptor: handle.fileDescriptor, id: prepared.digest, byteCount: Int64(prepared.bytes.count))
         }
         return metadata
     }
@@ -285,14 +287,29 @@ public actor AttachmentStore {
 
     /// Exclusive installation never overwrites another publisher's winner.
     /// A collision is reusable only after full validation on the pinned shard.
-    private nonisolated func installCASFile(root: Int32, directory: Int32, temporaryName: String, id: String, byteCount: Int64) throws {
+    private nonisolated func installCASFile(root: Int32, directory: Int32, temporaryName: String,
+        temporaryDescriptor: Int32, id: String, byteCount: Int64) throws {
         try injectFault(.beforeCASInstallation)
+        var writtenFile = stat()
+        guard fstat(temporaryDescriptor, &writtenFile) == 0 else { throw casFileSystemError(errno, id: id) }
+        guard (writtenFile.st_mode & S_IFMT) == S_IFREG, writtenFile.st_size == byteCount else {
+            throw AttachmentStoreError.corrupt(id)
+        }
+        guard try validateCASFile(root, id: id, expectedByteCount: byteCount,
+            name: temporaryName, matching: writtenFile) else { throw AttachmentStoreError.missing(id) }
         if linkat(root, temporaryName, directory, id, 0) != 0 {
             let failure = errno
             guard failure == EEXIST else { throw casFileSystemError(failure, id: id) }
             guard try validateCASFile(directory, id: id, expectedByteCount: byteCount) else {
                 throw AttachmentStoreError.missing(id)
             }
+        } else {
+            try injectFault(.afterCASInstallation)
+            // Do not return metadata for a rebound name or mutated inode.
+            // Preserve an unproven destination rather than deleting a later
+            // publisher's file while handling the verification failure.
+            guard try validateCASFile(directory, id: id, expectedByteCount: byteCount,
+                matching: writtenFile) else { throw AttachmentStoreError.missing(id) }
         }
         guard fsync(directory) == 0, fsync(root) == 0 else { throw casFileSystemError(errno, id: id) }
     }
@@ -518,8 +535,9 @@ public actor AttachmentStore {
         try validateCASFile(directory, id: metadata.id, expectedByteCount: metadata.byteCount)
     }
 
-    private nonisolated func validateCASFile(_ directory: Int32, id: String, expectedByteCount: Int64? = nil) throws -> Bool {
-        let descriptor = openat(directory, id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    private nonisolated func validateCASFile(_ directory: Int32, id: String, expectedByteCount: Int64? = nil,
+        name: String? = nil, matching expectedFile: stat? = nil) throws -> Bool {
+        let descriptor = openat(directory, name ?? id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if descriptor < 0 {
             if errno == ENOENT { return false }
             throw casFileSystemError(errno, id: id)
@@ -530,6 +548,9 @@ public actor AttachmentStore {
         guard fstat(descriptor, &info) == 0 else { throw casFileSystemError(errno, id: id) }
         guard (info.st_mode & S_IFMT) == S_IFREG,
               info.st_size >= 0, info.st_size <= AttachmentLimits.videoBytes else { throw AttachmentStoreError.corrupt(id) }
+        if let expectedFile, info.st_dev != expectedFile.st_dev || info.st_ino != expectedFile.st_ino {
+            throw AttachmentStoreError.corrupt(id)
+        }
         if let expectedByteCount, info.st_size != expectedByteCount { throw AttachmentStoreError.corrupt(id) }
         let fileByteCount = Int64(info.st_size)
         var hasher = SHA256(), byteCount: Int64 = 0

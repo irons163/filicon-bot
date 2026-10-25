@@ -1,5 +1,34 @@
 # 完成驗收入口（2026-09-27）
 
+## 附件暫存 inode 與發布後驗證（2026-10-25）
+
+接續 `d347d09`，重現暫存名稱在安裝前被換成其他 inode 或內容
+被改寫，Store 仍回原 digest metadata；link 成功後也沒有再驗證
+新目的地。正式 red 兩 methods／45 cases 回報 57 issues，產品
+只增加觀測點；只改 Store，原測試完全不改即轉 green。
+
+三種入口把開啟中的 writer descriptor 傳給安裝器，安裝前核對
+device／inode／大小與 SHA-256，新 link 後再檢查預期 inode 與
+內容。EEXIST 的有效競爭勝出者依既有完整內容規則重用；無法證明
+的新目的地回錯並保留現場，避免誤刪後來出現的有效副本。壞 CAS
+修復不會自動執行，測試只在狀態 assertion 後修復自己的 sandbox。
+
+**FiliconTests 1174 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用；原相關 App **83 methods／
+七 suites** 全過，84 PNG。766 份來源自 initial green 凍結，七個
+既有雙 Swift 程序情境／14 個 worker 再次通過。
+
+追加 foreground channel publication **六 methods／一 suite** 全過，
+56 PNG；本批相關 App 合計 **89 methods／八 suites、140 PNG**，
+其餘 App suites 未重跑。三份原生 build／封裝／正式 verify、簽章
+及七語各 1822 keys／values 全過；九份固定 manifests 共 1483 筆
+SHA-256 entries 核對，詳見
+[附件暫存身分驗收](Attachment-temporary-identity-validation.md)。
+任意協定外 writer 的所有 syscall 邊界、不同 authority、完整
+transition generation、跨主機／雙 GUI App 仍有邊界。更早一次
+data stage corrupt 原因仍未確認；真人 UI／VoiceOver、macOS 14
+實機、外部帳號／公證仍待，整體 partial／48 項分類不變。
+
 ## 附件 inventory descriptor 掃描（2026-10-25）
 
 接續 `1241dfa`，重現 inventory 在 URL metadata 檢查與 pathname

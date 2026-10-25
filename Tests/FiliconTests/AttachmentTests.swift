@@ -234,6 +234,89 @@ private final class AttachmentLifecycleChild: @unchecked Sendable {
 
 @Suite("Attachment store")
 struct AttachmentTests {
+    @Test(arguments: ["data", "file", "prepared"],
+        ["none", "replaced-valid", "replaced-corrupt", "inplace-corrupt", "truncated", "link", "missing", "directory", "fifo"])
+    func installationRequiresItsOwnVerifiedTemporary(entry: String, replacement: String) async throws {
+        try await verifyTemporarySubstitution(entry: entry, replacement: replacement, afterInstallation: false)
+    }
+
+    @Test(arguments: ["data", "file", "prepared"],
+        ["none", "inplace-corrupt", "replaced-valid", "replaced-corrupt", "link", "directory"])
+    func installationRechecksPublishedIdentityAndContent(entry: String, replacement: String) async throws {
+        try await verifyTemporarySubstitution(entry: entry, replacement: replacement, afterInstallation: true)
+    }
+
+    private func verifyTemporarySubstitution(entry: String, replacement: String, afterInstallation: Bool) async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appending(path: "ingest-temp-identity-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        let root = sandbox.appending(path: "blobs"), source = sandbox.appending(path: "source.txt")
+        let protected = sandbox.appending(path: "protected"), retained = sandbox.appending(path: "retained")
+        let marker = sandbox.appending(path: "replacement-identity")
+        let bytes = Data(repeating: 42, count: 256 * 1_024 + 1), changed = Data(repeating: 43, count: 256 * 1_024 + 1)
+        try bytes.write(to: source); try bytes.write(to: protected)
+        let id = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let destination = root.appending(path: String(id.prefix(2))).appending(path: id)
+        let point: AttachmentStoreFaultPoint = afterInstallation ? .afterCASInstallation : .beforeCASInstallation
+        let store = AttachmentStore(rootURL: root, faultInjector: {
+            guard $0 == point, replacement != "none" else { return }
+            let candidates = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent.hasPrefix(".ingest-") }
+            try #require(candidates.count == 1)
+            let target = afterInstallation ? destination : candidates[0]
+            if replacement == "inplace-corrupt" || replacement == "truncated" {
+                let handle = try FileHandle(forWritingTo: target); defer { try? handle.close() }
+                if replacement == "truncated" { try handle.truncate(atOffset: 3) }
+                else { try handle.write(contentsOf: changed) }
+                try handle.synchronize()
+            } else {
+                try FileManager.default.moveItem(at: target, to: retained)
+                if replacement == "replaced-valid" { try bytes.write(to: target) }
+                else if replacement == "replaced-corrupt" { try changed.write(to: target) }
+                else if replacement == "link" { try FileManager.default.createSymbolicLink(at: target, withDestinationURL: protected) }
+                else if replacement == "directory" {
+                    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+                    try bytes.write(to: target.appending(path: "keep"))
+                } else if replacement == "fifo" { try #require(mkfifo(target.path, 0o600) == 0) }
+            }
+            if replacement != "missing" {
+                var info = stat(); try #require(lstat(target.path, &info) == 0)
+                try "\(info.st_mode):\(info.st_ino):\(info.st_size)".write(to: marker, atomically: true, encoding: .utf8)
+            }
+        })
+        do {
+            let metadata: AttachmentMetadata
+            if entry == "data" { metadata = try await store.ingest(data: bytes, filename: "data.txt", declaredMIMEType: "text/plain") }
+            else if entry == "file" { metadata = try await store.ingest(fileURL: source, declaredMIMEType: "text/plain") }
+            else { metadata = try await store.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "prepared.txt"), createdAt: .now) }
+            #expect(replacement == "none")
+            if replacement == "none" { #expect(try await store.data(for: metadata) == bytes) }
+        } catch {
+            #expect(replacement != "none")
+            #expect(error as? AttachmentStoreError == (replacement == "missing" ? .missing(id) : .corrupt(id)))
+        }
+        #expect(try Data(contentsOf: source) == bytes)
+        #expect(try Data(contentsOf: protected) == bytes)
+        var info = stat()
+        if !afterInstallation && replacement != "none" { #expect(lstat(destination.path, &info) != 0) }
+        if afterInstallation && replacement != "none" {
+            let identity = try String(contentsOf: marker, encoding: .utf8)
+            #expect(transferFileIdentity(destination) == identity)
+            if replacement == "directory" { #expect(try Data(contentsOf: destination.appending(path: "keep")) == bytes) }
+        }
+        let temporary = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(".ingest-") }
+        #expect(temporary.count == (!afterInstallation && replacement == "directory" ? 1 : 0))
+        for file in temporary { try FileManager.default.removeItem(at: file) }
+        if replacement != "none", lstat(destination.path, &info) == 0 {
+            try FileManager.default.removeItem(at: destination)
+        }
+        let recovered = AttachmentStore(rootURL: root)
+        let metadata = try await recovered.ingest(prepared: PreparedAgentPublicationFile(bytes: bytes, filename: "retry.txt"), createdAt: .now)
+        #expect(try await recovered.data(for: metadata) == bytes)
+        #expect(try await recovered.inventory().temporaryFiles.isEmpty)
+    }
+
     @Test(arguments: ["active-root", "quarantine-root", "quarantine", "active-shard", "quarantine-shard"], [false, true])
     func inventoryStaysInPinnedDirectories(boundary: String, replaceWithLink: Bool) async throws {
         let sandbox = FileManager.default.temporaryDirectory.appending(path: "inventory-pinned-\(UUID())")
