@@ -1849,3 +1849,12 @@
 "Shared chat excerpt" = "Shared chat excerpt";
 "The group or account changed. Choose the group again to review the current audience." = "The group or account changed. Choose the group again to review the current audience.";
 "Create a group before sharing a chat excerpt." = "Create a group before sharing a chat excerpt.";
+"Continue in a new group…" = "Continue in a new group…";
+"New group name" = "New group name";
+"Create branch" = "Create branch";
+"Discussion branch" = "Discussion branch";
+"Context from the original discussion" = "Context from the original discussion";
+"A new group keeps this reviewed text context. No tasks run until you send a new message. Attachments, reactions, tools and approvals are not copied." = "A new group keeps this reviewed text context. No tasks run until you send a new message. Attachments, reactions, tools and approvals are not copied.";
+"The copied context is saved for current and future group members. Changes to the original discussion do not update it." = "The copied context is saved for current and future group members. Changes to the original discussion do not update it.";
+"The group or account changed. Open a new branch preview to review the current audience." = "The group or account changed. Open a new branch preview to review the current audience.";
+"Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives." = "Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives.";

@@ -29,3 +29,31 @@ public struct GroupChatExcerpt: Codable, Hashable, Sendable {
 }
 
 public typealias GroupMessageCommitGuard = @Sendable (_ operation: () throws -> Void) throws -> Void
+
+/// Bounded text history reviewed for a new discussion. Original message IDs,
+/// replies, reactions, tools and media are deliberately not execution inputs.
+public struct GroupForkContext: Codable, Hashable, Sendable {
+    public let sourceGroupName: String
+    public let entries: [GroupChatExcerpt]
+    public let omittedMessageCount: Int
+
+    public init(sourceGroupName: String, entries: [GroupChatExcerpt], omittedMessageCount: Int) throws {
+        guard sourceGroupName.utf8.count <= 1_024, !sourceGroupName.contains("\0"),
+              !entries.isEmpty, entries.count <= 40, (0...1_000_000).contains(omittedMessageCount),
+              try JSONEncoder().encode(entries).count <= 64_000 else { throw AgentPublicationError.invalid }
+        self.sourceGroupName = sourceGroupName; self.entries = entries; self.omittedMessageCount = omittedMessageCount
+    }
+    private enum CodingKeys: String, CodingKey { case sourceGroupName, entries, omittedMessageCount }
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(sourceGroupName: values.decode(String.self, forKey: .sourceGroupName),
+            entries: values.decode([GroupChatExcerpt].self, forKey: .entries),
+            omittedMessageCount: values.decode(Int.self, forKey: .omittedMessageCount))
+    }
+    public static func canCopy(_ message: RoomMessage) -> Bool {
+        message.memberOutcome == nil && message.toolActivities.isEmpty && message.question == nil
+            && message.secretRequest == nil && message.cursorAgent == nil && message.routineWake == nil
+            && message.externalPublication == nil && message.sharedExcerpt == nil
+            && (try? GroupChatExcerpt(sourceTitle: "", role: message.senderID == nil ? .user : .assistant, text: message.text)) != nil
+    }
+}

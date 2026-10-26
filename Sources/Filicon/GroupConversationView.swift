@@ -72,6 +72,7 @@ struct GroupConversationView: View {
     @State private var importingImages = false
     @State private var posting = false
     @State private var threadPresentation = GroupThreadPresentationState()
+    @State private var forkReview: AppModel.GroupForkReview?
 
     private var messages: [RoomMessage] { model.groupMessages[group.id] ?? [] }
     private var isRunning: Bool { model.runningGroups.contains(group.id) || model.runningAgentMessageScopes.contains(group.id) }
@@ -127,6 +128,7 @@ struct GroupConversationView: View {
             GroupInspector(group: group, onClose: { compactInspectorPresented = false })
                 .frame(width: 340, height: 650)
         }
+        .sheet(item: $forkReview) { review in GroupForkSheet(review: review).environmentObject(model) }
         .background(FiliconTheme.canvas)
         .onChange(of: model.settings.accountScope) { threadPresentation = .init() }
     }
@@ -154,7 +156,8 @@ struct GroupConversationView: View {
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
-                    if messages.isEmpty {
+                    if let context = group.forkContext { GroupForkContextView(context: context) }
+                    if messages.isEmpty && group.forkContext == nil {
                         VStack(spacing: 12) {
                             GroupAvatar(group: group, agents: model.agents, size: 70)
                             Text(group.name).font(.system(size: 22, weight: .semibold, design: .rounded))
@@ -220,6 +223,9 @@ struct GroupConversationView: View {
             replyAuthor: replyAuthor(for: message), inlineReferences: references,
             onShowReply: { threadPresentation.reveal($0, in: threads) },
             onReply: threads.canReply(to: message.id) ? { beginReply(to: message.id) } : nil,
+            onFork: model.canReviewGroupFork(groupID: group.id, messageID: message.id) ? {
+                Task { forkReview = await model.reviewGroupFork(groupID: group.id, messageID: message.id) }
+            } : nil,
             onOpenFile: { model.openGroupMessageFile($0, messageID: message.id, groupID: group.id) },
             onPreviewExternalAttachment: message.externalPublication.flatMap {
                 model.externalChannelAttachmentPreviewAction(for: $0, at: .group(groupID: group.id, messageID: message.id))
@@ -571,6 +577,7 @@ struct GroupMessageBubble: View {
     var inlineReferences: GroupMessageReferenceDirectory?
     var onShowReply: ((UUID) -> Void)?
     var onReply: (() -> Void)?
+    var onFork: (() -> Void)?
     var onOpenFile: ((AttachmentMetadata) -> Void)?
     var onPreviewExternalAttachment: ((ExternalChannelTranscriptPublication.File) -> Void)? = nil
     var onPreviewRemote: ((RemoteAttachmentReference, @escaping RemoteRedirectReview) async throws -> Void)?
@@ -633,6 +640,7 @@ struct GroupMessageBubble: View {
                     .contextMenu {
                         Button(FiliconLocalization.string("Copy"), action: copy)
                         if let onReply { Button(l10n("Reply"), systemImage: "arrowshape.turn.up.left", action: onReply) }
+                        if let onFork { Button(l10n("Continue in a new group…"), systemImage: "arrow.triangle.branch", action: onFork) }
                         if !isUser { Button("👍", action: onReaction) }
                     }
                 }

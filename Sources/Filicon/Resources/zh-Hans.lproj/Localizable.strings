@@ -1849,3 +1849,12 @@
 "Shared chat excerpt" = "已分享的聊天节选";
 "The group or account changed. Choose the group again to review the current audience." = "群组或账号已更改。请重新选择群组，检查当前分享对象。";
 "Create a group before sharing a chat excerpt." = "请先创建群组，再分享聊天节选。";
+"Continue in a new group…" = "在新群组继续讨论…";
+"New group name" = "新群组名称";
+"Create branch" = "创建分支";
+"Discussion branch" = "讨论分支";
+"Context from the original discussion" = "原讨论的上下文";
+"A new group keeps this reviewed text context. No tasks run until you send a new message. Attachments, reactions, tools and approvals are not copied." = "新群组会保留这份已确认的文字上下文。发送新消息后才会执行任务，不复制附件、反应、工具与批准。";
+"The copied context is saved for current and future group members. Changes to the original discussion do not update it." = "复制的上下文会保存供当前及未来的群组成员查看。原讨论之后的更改不会更新此副本。";
+"The group or account changed. Open a new branch preview to review the current audience." = "群组或账号已更改。请重新打开分支预览，检查当前分享对象。";
+"Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives." = "不包含部分较早消息与非文字内容。预览显示此分支实际收到的内容。";

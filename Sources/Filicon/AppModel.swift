@@ -10882,6 +10882,95 @@ final class AppModel: ObservableObject {
         }
     }
 
+    final class GroupForkReview: Identifiable, @unchecked Sendable {
+        let id = UUID()
+        let source: AgentGroup
+        let context: GroupForkContext
+        let members: [AgentProfile]
+        fileprivate let accountID: String
+        fileprivate let generation: UInt64
+        private let membership: GroupReadStateLease
+        private let lock = NSLock()
+        private var started = false
+        private var consumed = false
+        private var closed = false
+        fileprivate init(source: AgentGroup, context: GroupForkContext, members: [AgentProfile],
+                         accountID: String, generation: UInt64, membership: GroupReadStateLease) {
+            self.source = source; self.context = context; self.members = members
+            self.accountID = accountID; self.generation = generation; self.membership = membership
+        }
+        var isActive: Bool { lock.withLock { !closed && !consumed } && membership.isActive }
+        fileprivate func begin() -> Bool {
+            lock.withLock { if closed || started { return false }; started = true; return true }
+        }
+        fileprivate func commit(_ operation: () throws -> Void) throws {
+            try membership.withValidMembership {
+                try lock.withLock {
+                    guard started, !closed, !consumed else { throw CancellationError() }
+                    try operation(); consumed = true
+                }
+            }
+        }
+        func close() { lock.withLock { closed = true }; membership.close() }
+    }
+
+    func canReviewGroupFork(groupID: UUID, messageID: UUID) -> Bool {
+        !agentMessagingAccountTransition && !isConversationWorking(groupID)
+            && groups.contains { $0.id == groupID && !$0.memberIDs.isEmpty }
+            && groupMessages[groupID]?.filter { $0.id == messageID }.count == 1
+            && groupMessages[groupID]?.first { $0.id == messageID }.map(GroupForkContext.canCopy) == true
+    }
+
+    func reviewGroupFork(groupID: UUID, messageID: UUID) async -> GroupForkReview? {
+        guard canReviewGroupFork(groupID: groupID, messageID: messageID),
+              let groupService, let agentService,
+              let source = groups.first(where: { $0.id == groupID }) else { return nil }
+        let account = settings.accountScope ?? "local", generation = autoReviewAccountGeneration
+        do {
+            var lease = try workflowExecutionScope.capture()
+            var members: [AgentProfile] = []
+            for id in source.memberIDs {
+                guard let member = try await agentService.captureDirectTurnIdentity(agentID: id) else { return nil }
+                lease = try lease.inheriting(member.lease); members.append(member.profile)
+            }
+            let membership = try await groupService.leaseReadState(groupID: groupID, inheriting: lease)
+            let context = try await groupService.forkContext(groupID: groupID, through: messageID)
+            guard membership.isActive, generation == autoReviewAccountGeneration,
+                  account == (settings.accountScope ?? "local"), membership.memberIDs == source.memberIDs,
+                  canReviewGroupFork(groupID: groupID, messageID: messageID) else { membership.close(); return nil }
+            return .init(source: source, context: context, members: members,
+                accountID: account, generation: generation, membership: membership)
+        } catch { return nil }
+    }
+
+    func canCreateGroupFork(_ review: GroupForkReview) -> Bool {
+        !agentMessagingAccountTransition && review.isActive && review.generation == autoReviewAccountGeneration
+            && review.accountID == (settings.accountScope ?? "local") && !isConversationWorking(review.source.id)
+            && groups.first(where: { $0.id == review.source.id })?.memberIDs == review.source.memberIDs
+            && review.members.allSatisfy { agents.contains($0) && $0.archivedAt == nil }
+    }
+
+    @discardableResult
+    func createGroupFork(_ review: GroupForkReview, name: String) async -> AgentGroup? {
+        guard let groupService, canCreateGroupFork(review),
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, name.count <= 120,
+              review.begin() else { return nil }
+        defer { review.close() }
+        do {
+            let created = try await groupService.fork(source: review.source, name: name,
+                context: review.context, commit: { try review.commit($0) })
+            let current = await groupService.list()
+            if review.generation == autoReviewAccountGeneration {
+                groups = current; groupMessages[created.id] = []
+                selectGroup(id: created.id)
+            }
+            return created
+        } catch {
+            if review.generation == autoReviewAccountGeneration { errorMessage = error.localizedDescription }
+            return nil
+        }
+    }
+
     func updateGroupMembers(groupID: UUID, memberIDs: [UUID]) async {
         guard let groupService else { return }
         invalidateBackgroundMemorySynthesis(originID: groupID)

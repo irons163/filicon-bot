@@ -1849,3 +1849,12 @@
 "Shared chat excerpt" = "Extrait de chat partagé";
 "The group or account changed. Choose the group again to review the current audience." = "Le groupe ou le compte a changé. Choisissez à nouveau le groupe pour vérifier les destinataires actuels.";
 "Create a group before sharing a chat excerpt." = "Créez un groupe avant de partager un extrait de chat.";
+"Continue in a new group…" = "Continuer dans un nouveau groupe…";
+"New group name" = "Nom du nouveau groupe";
+"Create branch" = "Créer une branche";
+"Discussion branch" = "Branche de discussion";
+"Context from the original discussion" = "Contexte de la discussion d’origine";
+"A new group keeps this reviewed text context. No tasks run until you send a new message. Attachments, reactions, tools and approvals are not copied." = "Le nouveau groupe conserve ce contexte textuel vérifié. Aucune tâche ne démarre avant votre prochain message. Les pièces jointes, réactions, outils et autorisations ne sont pas copiés.";
+"The copied context is saved for current and future group members. Changes to the original discussion do not update it." = "Le contexte copié est conservé pour les membres actuels et futurs du groupe. Les modifications de la discussion d’origine ne mettent pas cette copie à jour.";
+"The group or account changed. Open a new branch preview to review the current audience." = "Le groupe ou le compte a changé. Ouvrez un nouvel aperçu de branche pour vérifier les destinataires actuels.";
+"Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives." = "Certains messages anciens et contenus non textuels sont exclus. L’aperçu montre exactement ce que cette branche reçoit.";

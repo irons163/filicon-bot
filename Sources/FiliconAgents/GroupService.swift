@@ -289,6 +289,53 @@ public actor GroupService {
 
     public func list() -> [AgentGroup] { state.groups }
 
+    /// Capture only public room text through the selected canonical message.
+    /// This read has no scheduling, unread or approval effects.
+    public func forkContext(groupID: UUID, through messageID: UUID) async throws -> GroupForkContext {
+        guard let group = state.groups.first(where: { $0.id == groupID }),
+              let index = state.roomMessages.firstIndex(where: { $0.groupID == groupID && $0.id == messageID }),
+              state.roomMessages.filter({ $0.id == messageID }).count == 1,
+              GroupForkContext.canCopy(state.roomMessages[index]) else { throw AgentPublicationError.invalid }
+        let source = state.roomMessages[...index].filter { $0.groupID == groupID }
+        let counts = Dictionary(grouping: state.roomMessages, by: \.id).mapValues(\.count)
+        let members = await resolveMembers(group.memberIDs)
+        guard state.groups.first(where: { $0.id == groupID }) == group else { throw CancellationError() }
+        var entries = group.forkContext?.entries ?? []
+        var omitted = group.forkContext?.omittedMessageCount ?? 0
+        for message in source {
+            guard counts[message.id] == 1, GroupForkContext.canCopy(message),
+                  let entry = try? GroupChatExcerpt(
+                    sourceTitle: message.senderID.flatMap { id in members.first { $0.id == id }?.name } ?? "",
+                    role: message.senderID == nil ? .user : .assistant, text: message.text)
+            else { omitted = min(1_000_000, omitted + 1); continue }
+            entries.append(entry)
+        }
+        if entries.count > 40 { omitted = min(1_000_000, omitted + entries.count - 40); entries = Array(entries.suffix(40)) }
+        while (try JSONEncoder().encode(entries).count) > 64_000 {
+            entries.removeFirst(); omitted = min(1_000_000, omitted + 1)
+        }
+        return try .init(sourceGroupName: group.name, entries: entries, omittedMessageCount: omitted)
+    }
+
+    /// Creates an empty, independent room with reviewed context in one save.
+    /// No old task, permission, reply target or message identity is resumed.
+    public func fork(source: AgentGroup, name: String, context: GroupForkContext,
+                     commit: GroupMessageCommitGuard) throws -> AgentGroup {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 120,
+              state.groups.filter({ $0.id == source.id }).count == 1,
+              state.groups.first(where: { $0.id == source.id })?.memberIDs == source.memberIDs,
+              !source.memberIDs.isEmpty else { throw AgentPublicationError.invalid }
+        var group = AgentGroup(name: name, summary: source.summary, memberIDs: source.memberIDs)
+        group.forkContext = context
+        try commit {
+            state.groups.append(group)
+            state.groupReadBookkeeping?.records.append(.init(groupID: group.id, state: .init()))
+            try persist()
+        }
+        return group
+    }
+
     /// Host-bound image handles for this request only. Being a room member is
     /// insufficient: the user must also have addressed this member in this turn.
     public func imagesForCurrentUserRequest(groupID: UUID, messageID: UUID, memberID: UUID) async throws -> [AttachmentMetadata] {

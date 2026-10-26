@@ -118,3 +118,82 @@ struct SharedChatExcerptView: View {
         .background(FiliconTheme.input, in: RoundedRectangle(cornerRadius: 10))
     }
 }
+
+struct GroupForkSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let review: AppModel.GroupForkReview
+    @State private var name = ""
+    @State private var saving = false
+    @State private var failed = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(l10n("Continue in a new group…")).font(.title2.bold())
+            TextField(l10n("New group name"), text: $name)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    GroupForkContextView(context: review.context, expanded: true)
+                    Text(l10n("Group members and models")).font(.headline)
+                    ForEach(review.members) { member in
+                        Text(verbatim: "\(member.name) · \(member.providerID.rawValue) · \(member.modelID.rawValue)")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text(l10n("A new group keeps this reviewed text context. No tasks run until you send a new message. Attachments, reactions, tools and approvals are not copied."))
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Text(l10n("The copied context is saved for current and future group members. Changes to the original discussion do not update it."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }.frame(maxHeight: 500)
+            if failed || !model.canCreateGroupFork(review) {
+                Text(l10n("The group or account changed. Open a new branch preview to review the current audience."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Button(l10n("Cancel")) { review.close(); dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(l10n("Create branch")) {
+                    saving = true
+                    Task {
+                        if await model.createGroupFork(review, name: name) != nil { dismiss() }
+                        else { failed = true }
+                        saving = false
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.count > 120
+                          || !model.canCreateGroupFork(review))
+            }
+        }.padding(24).frame(width: 560).disabled(saving)
+        .task { name = l10n("Discussion branch") }
+        .onDisappear { review.close() }
+        .onChange(of: model.settings.accountScope) { _, _ in review.close(); dismiss() }
+    }
+}
+
+struct GroupForkContextView: View {
+    let context: GroupForkContext
+    @State var expanded = false
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(context.entries.enumerated()), id: \.offset) { _, entry in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.role == .user ? l10n("You") : entry.sourceTitle.isEmpty ? l10n("Agent") : entry.sourceTitle)
+                            .font(.caption.bold())
+                        Text(verbatim: entry.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if context.omittedMessageCount > 0 {
+                    Text(l10n("Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }.padding(.top, 8)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(l10n("Context from the original discussion")).font(.headline)
+                Text(verbatim: context.sourceGroupName).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(12).background(FiliconTheme.input, in: RoundedRectangle(cornerRadius: 10))
+    }
+}

@@ -33,6 +33,15 @@ original do not update it. Attachments, reasoning, tool approvals and private
 memory are excluded. Mentions inside the excerpt do not select responders;
 mentions in the new request do.
 
+In a group, open a text message's context menu and choose **Continue in a new
+group…** to start an independent discussion from that point. Review the copied
+context and members, name the new group, then press **Create branch**. The branch
+retains the group's members and public goal, with up to 40 eligible text entries
+through the chosen message. Earlier or unsupported content is excluded and shown
+as omitted in the preview. No model runs until you send a new message. Old
+mentions, message links, reactions, media, tools and approvals do not become new
+actions; later changes in either discussion leave the other unchanged.
+
 The native workspace includes rich conversations, attachment and voice input,
 search and durable transcript replicas, local tools, MCP accounts and approval
 policy, agents/groups/cloud runs, channels, automations and importable

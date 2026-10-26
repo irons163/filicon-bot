@@ -1849,3 +1849,12 @@
 "Shared chat excerpt" = "已分享的聊天節錄";
 "The group or account changed. Choose the group again to review the current audience." = "群組或帳號已變更。請重新選擇群組，檢查目前的分享對象。";
 "Create a group before sharing a chat excerpt." = "請先建立群組，再分享聊天節錄。";
+"Continue in a new group…" = "在新群組延續討論⋯";
+"New group name" = "新群組名稱";
+"Create branch" = "建立分支";
+"Discussion branch" = "討論分支";
+"Context from the original discussion" = "原討論的脈絡";
+"A new group keeps this reviewed text context. No tasks run until you send a new message. Attachments, reactions, tools and approvals are not copied." = "新群組會保留這份已確認的文字脈絡。送出新訊息後才會執行任務，不複製附件、反應、工具與核准。";
+"The copied context is saved for current and future group members. Changes to the original discussion do not update it." = "複製的脈絡會保存供目前及未來的群組成員查看。原討論之後的變更不會更新這份副本。";
+"The group or account changed. Open a new branch preview to review the current audience." = "群組或帳號已變更。請重新開啟分支預覽，檢查目前的分享對象。";
+"Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives." = "部分較早訊息與非文字內容未包含在內。預覽顯示此分支實際收到的內容。";

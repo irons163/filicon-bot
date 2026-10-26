@@ -1849,3 +1849,12 @@
 "Shared chat excerpt" = "공유된 채팅 발췌문";
 "The group or account changed. Choose the group again to review the current audience." = "그룹 또는 계정이 변경되었습니다. 그룹을 다시 선택하여 현재 공유 대상을 확인하세요.";
 "Create a group before sharing a chat excerpt." = "채팅 발췌문을 공유하려면 먼저 그룹을 만드세요.";
+"Continue in a new group…" = "새 그룹에서 계속…";
+"New group name" = "새 그룹 이름";
+"Create branch" = "분기 만들기";
+"Discussion branch" = "토론 분기";
+"Context from the original discussion" = "원래 토론의 문맥";
+"A new group keeps this reviewed text context. No tasks run until you send a new message. Attachments, reactions, tools and approvals are not copied." = "새 그룹에 검토한 텍스트 문맥을 저장합니다. 새 메시지를 보내기 전에는 작업이 실행되지 않습니다. 첨부 파일, 반응, 도구 및 승인은 복사되지 않습니다.";
+"The copied context is saved for current and future group members. Changes to the original discussion do not update it." = "복사한 문맥은 현재 및 향후 그룹 구성원이 볼 수 있습니다. 원래 토론을 변경해도 이 사본은 업데이트되지 않습니다.";
+"The group or account changed. Open a new branch preview to review the current audience." = "그룹 또는 계정이 변경되었습니다. 분기 미리보기를 다시 열어 현재 공유 대상을 확인하세요.";
+"Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives." = "일부 이전 메시지와 텍스트 이외의 내용은 제외됩니다. 미리보기에는 이 분기에 전달되는 내용이 표시됩니다.";

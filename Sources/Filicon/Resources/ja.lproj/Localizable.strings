@@ -1849,3 +1849,12 @@
 "Shared chat excerpt" = "共有されたチャットの抜粋";
 "The group or account changed. Choose the group again to review the current audience." = "グループまたはアカウントが変更されました。グループを選び直し、現在の共有相手を確認してください。";
 "Create a group before sharing a chat excerpt." = "チャットの抜粋を共有するには、先にグループを作成してください。";
+"Continue in a new group…" = "新しいグループで続ける…";
+"New group name" = "新しいグループ名";
+"Create branch" = "分岐を作成";
+"Discussion branch" = "議論の分岐";
+"Context from the original discussion" = "元の議論のコンテキスト";
+"A new group keeps this reviewed text context. No tasks run until you send a new message. Attachments, reactions, tools and approvals are not copied." = "新しいグループに確認済みのテキストを保存します。新しいメッセージを送信するまでタスクは実行されません。添付ファイル、リアクション、ツール、承認はコピーされません。";
+"The copied context is saved for current and future group members. Changes to the original discussion do not update it." = "コピーしたコンテキストは現在および将来のグループメンバーが閲覧できます。元の議論を変更しても、このコピーは更新されません。";
+"The group or account changed. Open a new branch preview to review the current audience." = "グループまたはアカウントが変更されました。分岐のプレビューを開き直し、現在の共有相手を確認してください。";
+"Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives." = "一部の古いメッセージとテキスト以外の内容は含まれません。プレビューには分岐に渡す内容が表示されています。";

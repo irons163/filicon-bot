@@ -375,6 +375,7 @@ public struct AgentGroup: Identifiable, Codable, Hashable, Sendable {
     public var summary: String
     public var memberIDs: [UUID]
     public var nextSpeakerOffset: Int
+    public internal(set) var forkContext: GroupForkContext?
 
     public init(id: UUID = UUID(), name: String, summary: String = "", memberIDs: [UUID], nextSpeakerOffset: Int = 0) {
         self.id = id; self.name = name; self.summary = summary
