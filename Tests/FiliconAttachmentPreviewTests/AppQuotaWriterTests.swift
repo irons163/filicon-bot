@@ -174,6 +174,60 @@ private final class QuotaReleaseHold: @unchecked Sendable {
 
 @Suite("App quota write sequencing", .serialized, .timeLimit(.minutes(1)))
 struct AppQuotaWriterTests {
+    @Test(arguments: [UInt64(0), UInt64(1), UInt64(2)], ["perform", "retire"].flatMap { action in [false, true].map { (action, $0) } })
+    func writerRejectsKnownInsufficientCounterRoomBeforeNativeWork(remaining: UInt64, scenario: (String, Bool)) async throws {
+        let (action, indexed) = scenario, f = try await boundFixture(), probe = QuotaWriteProbe()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        for conversation in indexed ? [f.original, f.peer] : [f.peer] {
+            try await f.writer.perform(scope: "conversation", key: conversation.id.uuidString, data: JSONEncoder().encode(conversation)) { }
+        }
+        let file = f.root.appending(path: "quota/storage-quota-v1.json"), original = try String(contentsOf: file, encoding: .utf8)
+        let expression = try NSRegularExpression(pattern: #""ledgerGeneration"\s*:\s*[0-9]+"#)
+        let range = NSRange(original.startIndex..., in: original)
+        try #require(expression.numberOfMatches(in: original, range: range) == 1)
+        let fixture = expression.stringByReplacingMatches(in: original, range: range, withTemplate: "\"ledgerGeneration\":\(UInt64.max - remaining)")
+        try fixture.write(to: file, atomically: true, encoding: .utf8)
+        let ledger = try StorageQuotaLedger.live(dataRoot: f.root), writer = AppQuotaWriter(ledger: ledger)
+        let before = await ledger.usage(), peerBefore = await ledger.record(scope: "conversation", key: f.peer.id.uuidString)
+        let targetBefore = await ledger.record(scope: "conversation", key: f.key), bytes = try Data(contentsOf: file)
+        var changed = f.original; changed.title = "New write with enough counter room"; changed.updatedAt = Date(timeIntervalSince1970: 1_500)
+        let proposed = changed, data = try JSONEncoder().encode(proposed)
+        let allowed = action == "perform" ? remaining >= 2 : !indexed || remaining >= 1
+        do {
+            if action == "perform" {
+                try await writer.perform(scope: "conversation", key: f.key, data: data) {
+                    await probe.record("native")
+                    try await f.store.upsert(proposed, replacingLoadedMessageIDs: Set(f.original.messages.map(\.id)), historyComplete: true)
+                }
+            } else {
+                try await writer.retire(scope: "conversation", key: f.key) { await probe.record("native"); try await f.store.delete(id: f.original.id) }
+            }
+            #expect(allowed)
+        } catch {
+            #expect(!allowed)
+            #expect(error as? StorageQuotaError == (remaining == 0 ? .corruptLedger : .generationExhausted))
+        }
+        let repository = try ConversationRepository(databaseURL: f.root.appending(path: "conversations.sqlite3"))
+        let saved = try await repository.conversation(id: f.original.id), peer = try await repository.conversation(id: f.peer.id)
+        expectNoDifference(saved, !allowed ? f.original : action == "perform" ? proposed : nil)
+        expectNoDifference(peer, f.peer)
+        #expect(await probe.operations == (allowed ? ["native"] : []))
+        let disk = try StorageQuotaLedger.live(dataRoot: f.root), usage = await disk.usage(), memory = await ledger.usage()
+        let target = await disk.record(scope: "conversation", key: f.key), peerAfter = await disk.record(scope: "conversation", key: f.peer.id.uuidString)
+        expectNoDifference(memory, usage); expectNoDifference(peerAfter, peerBefore); expectNoDifference(usage.reservationCount, 0)
+        if !allowed {
+            expectNoDifference(usage, before); expectNoDifference(target, targetBefore)
+            expectNoDifference(try Data(contentsOf: file), bytes)
+        } else if action == "perform" {
+            expectNoDifference(target?.generation, indexed ? 2 : 1)
+            expectNoDifference(target?.byteCount, Int64(data.count))
+            expectNoDifference(usage.ledgerGeneration, .max)
+        } else {
+            expectNoDifference(target, nil)
+            expectNoDifference(usage.ledgerGeneration, indexed ? before.ledgerGeneration + 1 : before.ledgerGeneration)
+        }
+    }
+
     @Test(arguments: [UInt64(0), 1, .max - 1, .max], ["perform", "retire"])
     func generationLimitIsReportedWithoutCrashingTheWriter(generation: UInt64, action: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-generation-\(UUID())")

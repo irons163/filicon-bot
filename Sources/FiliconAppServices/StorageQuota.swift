@@ -207,6 +207,13 @@ public actor StorageQuotaLedger {
         try injectFault(.afterReleasePersist)
     }
 
+    /// Checks current counter room before native deletion of an indexed record.
+    /// This preflight does not reserve a counter slot across an awaited operation.
+    public func checkRemovalCapacity(scope: String, key: String) throws {
+        guard state.records["\(scope)\u{1f}\(key)"] != nil else { return }
+        try requirePersistenceCapacity()
+    }
+
     /// Removes a committed logical record. CAS bytes remain charged while any
     /// other logical record references the same content id.
     public func remove(scope: String, key: String, expectedGeneration: UInt64? = nil) throws {
@@ -356,8 +363,17 @@ public actor StorageQuotaLedger {
         for item in remove { state.completed.removeValue(forKey: item.key) }
     }
 
-    private func persist() throws {
+    private func requirePersistenceCapacity() throws {
         guard state.ledgerGeneration < .max else { throw StorageQuotaError.corruptLedger }
+        // Every pending token must retain one future commit/release mutation.
+        // Check the proposed state, including any token just added or removed.
+        guard UInt64.max - state.ledgerGeneration > UInt64(state.reservations.count) else {
+            throw StorageQuotaError.generationExhausted
+        }
+    }
+
+    private func persist() throws {
+        try requirePersistenceCapacity()
         state.ledgerGeneration += 1
         let data = try JSONEncoder.stable.encode(state)
         try Self.ensureSafeRoot(rootURL)

@@ -223,6 +223,8 @@ actor AppQuotaWriter {
         // Keep the charge if storage deletion fails. A retry is idempotent.
         try await releasePendingReservation(identity)
         if !allowsCancelledCleanup { try Task.checkCancellation() }
+        try await ledger.checkRemovalCapacity(scope: scope, key: key)
+        if !allowsCancelledCleanup { try Task.checkCancellation() }
         try await operation()
         // Once storage deletion succeeds, even a later quota error must not
         // let a captured startup inventory seed this retired identity again.

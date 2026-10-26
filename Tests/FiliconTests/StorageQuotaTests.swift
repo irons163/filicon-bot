@@ -40,6 +40,45 @@ private final class OneShotQuotaRemovalFault: @unchecked Sendable {
 
 @Suite("App-wide storage quota")
 struct StorageQuotaTests {
+    @Test(arguments: ["commit", "release"], [false, true])
+    func pendingReservationsKeepTheirCounterCompletionRoom(firstAction: String, reversed: Bool) async throws {
+        let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(timeIntervalSince1970: 1_000), setup = try StorageQuotaLedger(rootURL: root, clock: { Date(timeIntervalSince1970: 1_000) })
+        let peer = StorageQuotaRecord(scope: "records", key: "peer", byteCount: 3, generation: 1)
+        let first = StorageQuotaRecord(scope: "records", key: "first", byteCount: 5, generation: 1)
+        let second = StorageQuotaRecord(scope: "records", key: "second", byteCount: 7, generation: 1)
+        let peerToken = try await setup.reserve(peer).id; _ = try await setup.commit(peerToken)
+        let firstToken = try await setup.reserve(first).id
+        let file = root.appending(path: "storage-quota-v1.json"), original = try String(contentsOf: file, encoding: .utf8)
+        let expression = try NSRegularExpression(pattern: #""ledgerGeneration"\s*:\s*[0-9]+"#)
+        let range = NSRange(original.startIndex..., in: original)
+        try #require(expression.numberOfMatches(in: original, range: range) == 1)
+        let fixture = expression.stringByReplacingMatches(in: original, range: range, withTemplate: "\"ledgerGeneration\":\(UInt64.max - 3)")
+        try fixture.write(to: file, atomically: true, encoding: .utf8)
+        let ledger = try StorageQuotaLedger(rootURL: root, clock: { now }), secondToken = try await ledger.reserve(second).id
+        let before = await ledger.usage(), bytes = try Data(contentsOf: file)
+        #expect(before.ledgerGeneration == .max - 2 && before.reservationCount == 2)
+        await #expect(throws: StorageQuotaError.generationExhausted) {
+            _ = try await ledger.reserve(.init(scope: "records", key: "third", byteCount: 1, generation: 1))
+        }
+        await #expect(throws: StorageQuotaError.generationExhausted) { try await ledger.remove(scope: peer.scope, key: peer.key) }
+        await #expect(throws: StorageQuotaError.generationExhausted) { _ = try await ledger.reconcile(authoritativeRecords: [peer], now: now) }
+        #expect(await ledger.usage() == before)
+        #expect(try Data(contentsOf: file) == bytes)
+        let completedFirst = reversed ? secondToken : firstToken, completedRecord = reversed ? second : first
+        let completedLast = reversed ? firstToken : secondToken, lastRecord = reversed ? first : second
+        if firstAction == "commit" { #expect(try await ledger.commit(completedFirst) == completedRecord) }
+        else { try await ledger.release(completedFirst) }
+        #expect(await ledger.usage().ledgerGeneration == .max - 1)
+        #expect(try await ledger.commit(completedLast) == lastRecord)
+        let disk = try StorageQuotaLedger(rootURL: root, clock: { now })
+        #expect(await ledger.usage() == (await disk.usage()))
+        let finalUsage = await disk.usage()
+        #expect(finalUsage.ledgerGeneration == .max && finalUsage.reservationCount == 0)
+        #expect(await disk.record(scope: peer.scope, key: peer.key) == peer)
+        #expect(await disk.record(scope: completedRecord.scope, key: completedRecord.key) == (firstAction == "commit" ? completedRecord : nil))
+    }
+
     @Test(arguments: ["reserve", "commit", "release", "remove", "reconcile"], [false, true])
     func ledgerCounterLimitKeepsFailedMutationsOffDiskAndOutOfMemory(operation: String, exhausted: Bool) async throws {
         let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
@@ -57,7 +96,8 @@ struct StorageQuotaTests {
         let expression = try NSRegularExpression(pattern: #""ledgerGeneration"\s*:\s*[0-9]+"#)
         let range = NSRange(original.startIndex..., in: original)
         try #require(expression.numberOfMatches(in: original, range: range) == 1)
-        let limit = exhausted ? UInt64.max : UInt64.max - 1
+        let pendingAfterWrite = operation == "reserve" ? 2 : ["commit", "release"].contains(operation) ? 0 : 1
+        let limit = exhausted ? UInt64.max : UInt64.max - UInt64(pendingAfterWrite + 1)
         let fixture = expression.stringByReplacingMatches(in: original, range: range, withTemplate: "\"ledgerGeneration\":\(limit)")
         try fixture.write(to: file, atomically: true, encoding: .utf8)
         let ledger = try StorageQuotaLedger(rootURL: root, clock: { now })
@@ -75,7 +115,7 @@ struct StorageQuotaTests {
             #expect(error as? StorageQuotaError == .corruptLedger)
         }
         let disk = try StorageQuotaLedger(rootURL: root, clock: { now }), live = await ledger.usage(), durable = await disk.usage()
-        #expect(live == durable && durable.ledgerGeneration == .max)
+        #expect(live == durable && durable.ledgerGeneration == (exhausted ? .max : limit + 1))
         #expect(await ledger.record(scope: peer.scope, key: peer.key) == peer)
         if exhausted { #expect(live == before); #expect(try Data(contentsOf: file) == beforeBytes) }
         else {
@@ -91,7 +131,8 @@ struct StorageQuotaTests {
         let keys = ["peer", "target", "pending", "new", "blocked"]
         var records: [StorageQuotaRecord?] = []
         for key in keys { records.append(await ledger.record(scope: "records", key: key)) }
-        await #expect(throws: StorageQuotaError.corruptLedger) {
+        let unavailable: StorageQuotaError = snapshot.ledgerGeneration == .max ? .corruptLedger : .generationExhausted
+        await #expect(throws: unavailable) {
             _ = try await ledger.reserve(.init(scope: "records", key: "blocked", byteCount: 1, generation: 1))
         }
         #expect(await ledger.usage() == snapshot)

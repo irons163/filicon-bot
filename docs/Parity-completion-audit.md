@@ -1,5 +1,31 @@
 # 完成驗收入口（2026-09-27）
 
+## Quota 預留完成額度與刪除前檢查（2026-10-26）
+
+接續 `731aa19`，重現只剩一次 ledger 持久化時 reserve 用盡額度，
+native SQL 已寫入卻無法 commit quota；retire 也可能先刪 SQL，
+再因已知容量不足而無法移除 charge。正式 red 兩 methods／16 cases
+共 38 issues，產品與 baseline 相同；修正後原測試不改即通過。
+
+Persist 為修改後每個 pending token 保留一次 commit／release
+額度，新 reserve、remove 與保留 pending 的 reconcile 不可消耗它。
+已達 max 沿用 corruptLedger，完成額度不足回 generationExhausted；
+indexed retire 在 native 刪除前 preflight 並再檢查取消。無 record
+的冪等移除維持可用，preflight 不構成跨 SQLite／ledger 原子交易。
+
+**FiliconTests 1185 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用，七個雙 Swift 程序情境／
+14 個 worker 再次通過，來源與測試自最後 initial green 凍結。
+
+相關 App **97 methods／八 suites、140 PNG** 通過，另核對八次
+generation worker。Debug、雙架構 Release 與獨立 ad-hoc package
+均驗證成功；原未完成的 Release log 留存，同來源接續建置完成。
+十份固定 manifests／**1551 筆 SHA-256 entries** 在提交前後核對。
+
+詳見[預留完成額度驗收](Quota-generation-headroom-validation.md)。
+不提供跨程序多 ledger 交易或計數器重設；更早一次 data stage
+corrupt 原因未確認，整體 partial／48 項分類不變。
+
 ## Quota ledger 計數器上限（2026-10-26）
 
 接續 `c06f8ca`，新增一個 method／十 cases，檢查 global
