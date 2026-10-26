@@ -56,6 +56,14 @@ public struct ChannelConnection: Identifiable, Codable, Hashable, Sendable {
 
 public enum ChannelAuthKind: String, Codable, Hashable, Sendable { case botToken, oauth }
 
+/// Read-only display metadata. Selecting a name copies its canonical ID;
+/// this value is neither a connection nor an event-matching permission.
+public struct ChannelConversationInfo: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public init(id: String, name: String) { self.id = id; self.name = name }
+}
+
 public struct ChannelProfile: Codable, Hashable, Sendable {
     public let id: String
     public let displayName: String

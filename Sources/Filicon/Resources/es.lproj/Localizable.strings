@@ -1858,3 +1858,11 @@
 "The copied context is saved for current and future group members. Changes to the original discussion do not update it." = "El contexto copiado se guarda para los miembros actuales y futuros del grupo. Los cambios en la discusión original no actualizan esta copia.";
 "The group or account changed. Open a new branch preview to review the current audience." = "El grupo o la cuenta ha cambiado. Abre una nueva vista previa de la rama para revisar los destinatarios actuales.";
 "Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives." = "Se excluyen algunos mensajes anteriores y el contenido que no sea texto. La vista previa muestra exactamente lo que recibe esta rama.";
+"Connect Slack in Channels to look up connected conversation names." = "Conecta Slack en Canales para buscar los nombres de las conversaciones conectadas.";
+"Slack connection" = "Conexión de Slack";
+"Find a connected channel by name" = "Buscar un canal conectado por nombre";
+"Look up names" = "Buscar nombres";
+"No connected conversation matches this name." = "Ninguna conversación conectada coincide con este nombre.";
+"Names are read from this connection's configured channels. Selecting a name fills the exact ID above; Save keeps the existing ID-based matching rules. No channel is joined and no user identity is inferred." = "Solo se leen los nombres de los canales configurados en esta conexión. Al elegir un nombre se rellena el ID exacto de arriba; al guardar se mantienen las reglas de coincidencia por ID. No se une a ningún canal ni se deduce la identidad del usuario.";
+"Configure up to 50 Slack conversation IDs before looking up names." = "Configura hasta 50 ID de conversaciones de Slack antes de buscar nombres.";
+"This Slack connection cannot read channel names. Enter a conversation ID or update the connection's read permissions." = "Esta conexión de Slack no puede leer los nombres de los canales. Introduce un ID de conversación o actualiza los permisos de lectura de la conexión.";

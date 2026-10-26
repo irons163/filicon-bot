@@ -1858,3 +1858,11 @@
 "The copied context is saved for current and future group members. Changes to the original discussion do not update it." = "복사한 문맥은 현재 및 향후 그룹 구성원이 볼 수 있습니다. 원래 토론을 변경해도 이 사본은 업데이트되지 않습니다.";
 "The group or account changed. Open a new branch preview to review the current audience." = "그룹 또는 계정이 변경되었습니다. 분기 미리보기를 다시 열어 현재 공유 대상을 확인하세요.";
 "Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives." = "일부 이전 메시지와 텍스트 이외의 내용은 제외됩니다. 미리보기에는 이 분기에 전달되는 내용이 표시됩니다.";
+"Connect Slack in Channels to look up connected conversation names." = "채널에서 Slack을 연결하면 연결된 채널 이름을 조회할 수 있습니다.";
+"Slack connection" = "Slack 연결";
+"Find a connected channel by name" = "이름으로 연결된 채널 찾기";
+"Look up names" = "이름 조회";
+"No connected conversation matches this name." = "연결된 채널 중 이 이름과 일치하는 항목이 없습니다.";
+"Names are read from this connection's configured channels. Selecting a name fills the exact ID above; Save keeps the existing ID-based matching rules. No channel is joined and no user identity is inferred." = "이 연결에 설정된 채널 이름만 읽습니다. 이름을 선택하면 위에 정확한 ID가 입력되며 저장 후에도 기존 ID 일치 규칙을 사용합니다. 채널에 참여하거나 사용자 신원을 추정하지 않습니다.";
+"Configure up to 50 Slack conversation IDs before looking up names." = "이름을 조회하기 전에 Slack 채널 ID를 최대 50개 설정하세요.";
+"This Slack connection cannot read channel names. Enter a conversation ID or update the connection's read permissions." = "이 Slack 연결은 채널 이름을 읽을 수 없습니다. 채널 ID를 입력하거나 연결의 읽기 권한을 업데이트하세요.";

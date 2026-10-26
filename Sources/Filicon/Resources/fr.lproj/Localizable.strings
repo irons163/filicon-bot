@@ -1858,3 +1858,11 @@
 "The copied context is saved for current and future group members. Changes to the original discussion do not update it." = "Le contexte copié est conservé pour les membres actuels et futurs du groupe. Les modifications de la discussion d’origine ne mettent pas cette copie à jour.";
 "The group or account changed. Open a new branch preview to review the current audience." = "Le groupe ou le compte a changé. Ouvrez un nouvel aperçu de branche pour vérifier les destinataires actuels.";
 "Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives." = "Certains messages anciens et contenus non textuels sont exclus. L’aperçu montre exactement ce que cette branche reçoit.";
+"Connect Slack in Channels to look up connected conversation names." = "Connectez Slack dans Canaux pour rechercher les noms des conversations connectées.";
+"Slack connection" = "Connexion Slack";
+"Find a connected channel by name" = "Rechercher un canal connecté par nom";
+"Look up names" = "Rechercher les noms";
+"No connected conversation matches this name." = "Aucune conversation connectée ne correspond à ce nom.";
+"Names are read from this connection's configured channels. Selecting a name fills the exact ID above; Save keeps the existing ID-based matching rules. No channel is joined and no user identity is inferred." = "Seuls les noms des canaux configurés pour cette connexion sont lus. Le choix d’un nom renseigne l’ID exact ci-dessus ; l’enregistrement conserve les règles de correspondance par ID. Aucun canal n’est rejoint et aucune identité utilisateur n’est déduite.";
+"Configure up to 50 Slack conversation IDs before looking up names." = "Configurez au maximum 50 ID de conversations Slack avant de rechercher les noms.";
+"This Slack connection cannot read channel names. Enter a conversation ID or update the connection's read permissions." = "Cette connexion Slack ne peut pas lire les noms des canaux. Saisissez un ID de conversation ou mettez à jour les droits de lecture de la connexion.";

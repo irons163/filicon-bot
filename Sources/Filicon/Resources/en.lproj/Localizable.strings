@@ -1858,3 +1858,11 @@
 "The copied context is saved for current and future group members. Changes to the original discussion do not update it." = "The copied context is saved for current and future group members. Changes to the original discussion do not update it.";
 "The group or account changed. Open a new branch preview to review the current audience." = "The group or account changed. Open a new branch preview to review the current audience.";
 "Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives." = "Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives.";
+"Connect Slack in Channels to look up connected conversation names." = "Connect Slack in Channels to look up connected conversation names.";
+"Slack connection" = "Slack connection";
+"Find a connected channel by name" = "Find a connected channel by name";
+"Look up names" = "Look up names";
+"No connected conversation matches this name." = "No connected conversation matches this name.";
+"Names are read from this connection's configured channels. Selecting a name fills the exact ID above; Save keeps the existing ID-based matching rules. No channel is joined and no user identity is inferred." = "Names are read from this connection's configured channels. Selecting a name fills the exact ID above; Save keeps the existing ID-based matching rules. No channel is joined and no user identity is inferred.";
+"Configure up to 50 Slack conversation IDs before looking up names." = "Configure up to 50 Slack conversation IDs before looking up names.";
+"This Slack connection cannot read channel names. Enter a conversation ID or update the connection's read permissions." = "This Slack connection cannot read channel names. Enter a conversation ID or update the connection's read permissions.";

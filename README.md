@@ -42,6 +42,14 @@ as omitted in the preview. No model runs until you send a new message. Old
 mentions, message links, reactions, media, tools and approvals do not become new
 actions; later changes in either discussion leave the other unchanged.
 
+Slack conditions in the manual routine creation and edit screens can look up
+names from an existing Slack connection. Choose the connection, press **Look up
+names**, filter the results, then select a name and its displayed ID. The editor
+saves the canonical ID using the existing matching rules. Lookup reads only the
+connection's configured C/G channels (up to 50 configured conversation IDs),
+skips archived channels, and does not join channels or infer a human identity.
+Direct messages and model-supplied channel names remain outside this helper.
+
 The native workspace includes rich conversations, attachment and voice input,
 search and durable transcript replicas, local tools, MCP accounts and approval
 policy, agents/groups/cloud runs, channels, automations and importable

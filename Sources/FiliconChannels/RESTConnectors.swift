@@ -108,6 +108,35 @@ public struct SlackChannelConnector: ChannelConnector {
         let token = try await resolveSecret(connection.secretReference)
         return try await profile(token: token)
     }
+    public func conversations(connection: ChannelConnection) async throws -> [ChannelConversationInfo] {
+        let configured = connection.accountLabel.split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard !configured.isEmpty, configured.count <= 50,
+              configured.allSatisfy({ $0.utf8.count <= 80 && $0.range(of: #"^[CGD][A-Z0-9]+$"#, options: .regularExpression) != nil })
+        else { throw RESTChannelConnectorError.invalidConfiguration("Configure up to 50 Slack conversation IDs before looking up names.") }
+        let token = try await resolveSecret(connection.secretReference)
+        var seen: Set<String> = [], result: [ChannelConversationInfo] = []
+        for id in configured where !id.hasPrefix("D") && seen.insert(id).inserted {
+            try Task.checkCancellation()
+            let response: [String: Any]
+            do { response = try await get("conversations.info", query: [.init(name: "channel", value: id)], token: token) }
+            catch RESTChannelConnectorError.remote("missing_scope") {
+                throw RESTChannelConnectorError.invalidConfiguration("This Slack connection cannot read channel names. Enter a conversation ID or update the connection's read permissions.")
+            }
+            guard let channel = response["channel"] as? [String: Any], channel["id"] as? String == id,
+                  channel["is_im"] as? Bool != true, channel["is_mpim"] as? Bool != true,
+                  let archived = channel["is_archived"] as? Bool,
+                  channel["is_channel"] as? Bool == true || channel["is_group"] as? Bool == true
+            else { throw RESTChannelConnectorError.invalidResponse }
+            if archived { continue }
+            guard let name = channel["name"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  name.count <= 80, name.utf8.count <= 320, name.rangeOfCharacter(from: .controlCharacters) == nil
+            else { throw RESTChannelConnectorError.invalidResponse }
+            result.append(.init(id: id, name: name))
+        }
+        try Task.checkCancellation()
+        return result
+    }
     private func profile(token: String) async throws -> ChannelProfile? {
         let j = try await api("auth.test", token: token)
         guard let id = j["user_id"] as? String else { return nil }

@@ -1858,3 +1858,11 @@
 "The copied context is saved for current and future group members. Changes to the original discussion do not update it." = "複製的脈絡會保存供目前及未來的群組成員查看。原討論之後的變更不會更新這份副本。";
 "The group or account changed. Open a new branch preview to review the current audience." = "群組或帳號已變更。請重新開啟分支預覽，檢查目前的分享對象。";
 "Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives." = "部分較早訊息與非文字內容未包含在內。預覽顯示此分支實際收到的內容。";
+"Connect Slack in Channels to look up connected conversation names." = "請在「頻道」連接 Slack，再查詢已連接頻道的名稱。";
+"Slack connection" = "Slack 連線";
+"Find a connected channel by name" = "依名稱尋找已連接的頻道";
+"Look up names" = "查詢名稱";
+"No connected conversation matches this name." = "已連接的頻道中沒有符合此名稱的項目。";
+"Names are read from this connection's configured channels. Selecting a name fills the exact ID above; Save keeps the existing ID-based matching rules. No channel is joined and no user identity is inferred." = "僅讀取此連線已設定的頻道名稱。選取名稱會填入上方的確切 ID；保存後沿用既有的 ID 比對規則。不會加入頻道，也不會推定使用者身分。";
+"Configure up to 50 Slack conversation IDs before looking up names." = "查詢名稱前，請先設定最多 50 個 Slack 頻道 ID。";
+"This Slack connection cannot read channel names. Enter a conversation ID or update the connection's read permissions." = "此 Slack 連線無法讀取頻道名稱。請輸入頻道 ID，或更新連線的讀取權限。";

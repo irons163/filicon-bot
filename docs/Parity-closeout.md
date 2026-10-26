@@ -12,7 +12,7 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 | AGENT-01 代理人管理與記憶 | 建立與管理代理人；模型提案經核准修改設定；私人／共享／專案記憶、歷史搜尋、自動整理與 episode | 其餘狀態路由的當前對照，以及與群組／mailbox 共用的 persona、context 生命週期 | 真實模型的完整管理與記憶流程 |
 | AGENT-02 群組訊息 | 群組回覆、引用與討論串、選項問題、安全輸入、圖片／檔案、外部送件及反應；人工確認的私聊節錄分享，以及從群組訊息建立獨立文字討論分支 | 完整 session fork、持續上下文共享及統一 runtime；其餘供應商專用卡片的替代行為需定義 | 真實模型、外部送件及真人互動 |
 | AGENT-04 跨代理協作 | 手動與模型委派、核准、固定收件人、優先中止、群組續接、保存與重開；本批增加失敗／中止人工訊息的草稿恢復 | 跨 session 共用上下文、hidden fallback 及跨程序排程 | 真實多代理工作流與跨主機環境 |
-| AUTO-03 平台事件 | 既有平台事件篩選、簽章／去重、條件編輯、模型提案核准及本機觸發 | GitHub CI-completed 範圍、Slack 名稱／人類身分目錄、Teams 已登入使用者驗證與後端對接 | 平台帳號、訂閱及事件端到端驗收 |
+| AUTO-03 平台事件 | 既有平台事件篩選、簽章／去重、條件編輯、模型提案核准及本機觸發；手動排程可查詢已連接 Slack 頻道名稱並選取 ID | GitHub CI-completed 範圍、Slack 模型名稱解析／可信人類身分目錄、Teams 已登入使用者驗證與後端對接 | 平台帳號、訂閱及事件端到端驗收 |
 
 原版差異沿用既有固定 commit 的核對；[矩陣](PARITY.md)、
 [協作紀錄](Agent-collaboration-parity.md)、[圖形引擎](Offline-mermaid.md)
@@ -25,6 +25,27 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 缺少可信身分時維持既有拒絕行為。
 
 ## 本批流程
+
+### 手動 Slack 排程的頻道名稱選取
+
+建立或編輯排程的 Slack 條件可選擇目前帳號已啟用的 Slack 連線，
+按「查詢名稱」後依名稱搜尋；每筆同時列出名稱與確切 ID，點選
+才填入條件欄位。保存仍使用原有 ID 比對規則，不保存名稱別名，
+後續改名不會改寫條件；排程不會因查詢或保存而立即執行。
+
+查詢只讀取連線內已設定的 C／G 頻道，最多 50 個設定 ID，重複
+ID 只查一次，已封存頻道略過；私人訊息不推定名稱。資料來自
+[Slack conversations.info](https://docs.slack.dev/reference/methods/conversations.info/)，
+沿用既有 token、HTTPS、redirect 拒絕與 rate-limit 處理。沒有
+加入頻道、取得新 scope 或寫入 Slack。缺少讀取權限時仍可直接
+輸入 ID，權限的調整由使用者自行完成。
+
+帳號、憑證、連線設定或 connector 變更會拒收仍在等待的結果；
+關閉或切換查詢會取消舊請求。同名或相似名稱由使用者依 ID 選取，
+不自動猜測。Bot 的認證不是人類身分證明，參見
+[Slack auth.test](https://docs.slack.dev/reference/methods/auth.test/)。
+模型提案的 raw channel name 與 bySelf 仍拒絕，這批只完成手動
+編輯器的名稱轉 ID 流程，沒有改變 ingress 的可信身分政策。
 
 ### 從群組訊息建立討論分支
 
@@ -88,6 +109,25 @@ UTF-8 bytes 上限。較早、超限、工具活動、卡片、例行任務種�
 
 新版本的外部驗收與發佈，和歷史版本已通過的驗收分開記錄。
 完成條件仍以[完成驗收入口](Parity-completion-audit.md)與原需求為準。
+
+## Slack 頻道名稱選取驗證
+
+新增八 methods／29 情境，涵蓋實際 HTTP 請求只查設定內的頻道
+metadata、去重／已封存略過、錯誤與權限不足、查詢不改檔或送件、
+帳號／設定／憑證／connector 變更與取消的晚到結果，以及選取後
+建立／編輯／重開仍保存確切 ID，沒有執行排程。
+
+最後相關 **224 methods／19 suites** 全過、零 issues，範圍為
+頻道、automations、平台事件與排程編輯器，沒有另跑整份 App
+suite。保存 238 PNG，含七語查詢控制項的 14 張明暗渲染；已抽查
+繁中明色與法文暗色。774 份輸入保持凍結，一次 arm64 Debug
+原生建置、簽章／資源驗證與七語各 1855 keys 的 bundle maps 全過。
+
+證據前綴為 `.build/validation/slack-name-`。早期 Swift 編譯器在
+測試 macro 串接時的 assertion、巢狀 macro 與 fixture 缺參數的
+失敗日誌保留；改為明確分步表達式及補齊參數後，focused v4
+與相關回歸通過。測試使用離線 HTTP／connector fixture，未使用
+真實 Slack 帳號；真人操作、平台端到端、Release／公證仍待。
 
 ## 群組討論分支驗證
 

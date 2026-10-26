@@ -2211,6 +2211,7 @@ struct RoutineAutomationWorkspaceView: View {
                 }
             }
         }.formStyle(.grouped).navigationTitle(l10n("Automations"))
+            .environment(\.slackDirectoryAccess, model.slackDirectoryAccess)
             .task { await model.reloadAutomationDetails() }
             .sheet(item: $editSession) { session in
                 RoutineAutomationEditView(session: session)
@@ -2475,6 +2476,7 @@ struct RoutineAutomationEditView: View {
             Text(model.agents.first { $0.id == session.automation.agentID }?.name ?? session.automation.agentID.uuidString)
                 .font(.caption).foregroundStyle(.secondary)
             RoutineAutomationEditFields(draft: $draft).disabled(isSaving)
+                .environment(\.slackDirectoryAccess, model.slackDirectoryAccess)
             if let saveError {
                 Text(FiliconLocalization.string(saveError, language: uiLocale.identifier))
                     .font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -2830,6 +2832,7 @@ struct AutomationListenerEditor: View {
             notice(Self.connectorNotice)
         case .slack:
             idField("Slack conversation ID or *", text: $listener.primary)
+            SlackConversationNamePicker(conversationID: $listener.primary)
             Picker(FiliconLocalization.string("Match", language: uiLocale.identifier), selection: $listener.secondary) {
                 ForEach(["message", "mention", "keyword", "reaction"], id: \.self) { match in
                     Text(FiliconLocalization.string(match.capitalized, language: uiLocale.identifier)).tag(match)

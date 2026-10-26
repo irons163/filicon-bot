@@ -11442,6 +11442,22 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var slackDirectoryAccess: SlackDirectoryAccess {
+        let generation = autoReviewAccountGeneration, account = settings.accountScope ?? "local"
+        let available = channelConnections.filter { $0.connectorID == "slack" && $0.enabled && $0.authorizationAccountID == account }.map {
+            var value = $0; value.cursor = nil; value.lastActivityAt = nil; return value
+        }
+        return .init(accountID: account, generation: generation, connections: available) { [weak self] id in
+            guard let self, !self.agentMessagingAccountTransition,
+                  self.autoReviewAccountGeneration == generation, account == (self.settings.accountScope ?? "local"),
+                  let service = self.channelService else { throw CancellationError() }
+            let directory = try await service.conversations(connectionID: id, accountID: account)
+            guard !Task.isCancelled, self.autoReviewAccountGeneration == generation,
+                  account == (self.settings.accountScope ?? "local") else { throw CancellationError() }
+            return directory
+        }
+    }
+
     private func startChannelConnection(id: UUID) async throws {
         guard let channelService else { return }
         try await channelService.start(connectionID: id) { [weak self] envelope in

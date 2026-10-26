@@ -1858,3 +1858,11 @@
 "The copied context is saved for current and future group members. Changes to the original discussion do not update it." = "コピーしたコンテキストは現在および将来のグループメンバーが閲覧できます。元の議論を変更しても、このコピーは更新されません。";
 "The group or account changed. Open a new branch preview to review the current audience." = "グループまたはアカウントが変更されました。分岐のプレビューを開き直し、現在の共有相手を確認してください。";
 "Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives." = "一部の古いメッセージとテキスト以外の内容は含まれません。プレビューには分岐に渡す内容が表示されています。";
+"Connect Slack in Channels to look up connected conversation names." = "「チャンネル」でSlackに接続すると、接続済みチャンネルの名前を検索できます。";
+"Slack connection" = "Slack接続";
+"Find a connected channel by name" = "接続済みチャンネルを名前で検索";
+"Look up names" = "名前を取得";
+"No connected conversation matches this name." = "接続済みチャンネルに一致する名前がありません。";
+"Names are read from this connection's configured channels. Selecting a name fills the exact ID above; Save keeps the existing ID-based matching rules. No channel is joined and no user identity is inferred." = "この接続に設定されたチャンネル名だけを取得します。名前を選ぶと上の欄に正確なIDが入力され、保存後も既存のID照合ルールを使います。チャンネルへの参加やユーザーの本人確認は行いません。";
+"Configure up to 50 Slack conversation IDs before looking up names." = "名前を取得する前に、SlackのチャンネルIDを50件以内で設定してください。";
+"This Slack connection cannot read channel names. Enter a conversation ID or update the connection's read permissions." = "このSlack接続ではチャンネル名を取得できません。チャンネルIDを入力するか、接続の読み取り権限を更新してください。";

@@ -10,12 +10,16 @@ public protocol ChannelConnector: Sendable {
         idempotencyKey: UUID
     ) async throws
     func profile(connection: ChannelConnection) async throws -> ChannelProfile?
+    func conversations(connection: ChannelConnection) async throws -> [ChannelConversationInfo]
     func addReaction(_ emoji: String, eventID: String, address: ChannelAddress, connection: ChannelConnection) async throws
     func removeReaction(_ emoji: String, eventID: String, address: ChannelAddress, connection: ChannelConnection) async throws
 }
 
 public extension ChannelConnector {
     func profile(connection: ChannelConnection) async throws -> ChannelProfile? { nil }
+    func conversations(connection: ChannelConnection) async throws -> [ChannelConversationInfo] {
+        throw ChannelServiceError.unsupportedCapability("conversation names")
+    }
     func addReaction(_ emoji: String, eventID: String, address: ChannelAddress, connection: ChannelConnection) async throws {
         throw ChannelServiceError.unsupportedCapability("reactions")
     }
@@ -188,6 +192,32 @@ public actor ChannelService {
 
     public func connections() -> [ChannelConnection] {
         state.connections.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
+    /// Directory reads cannot follow replacement credentials or a connection
+    /// edited away and back while the API request is suspended.
+    public func conversations(connectionID: UUID, accountID: String) async throws -> [ChannelConversationInfo] {
+        guard let connection = state.connections.first(where: { $0.id == connectionID }),
+              connection.enabled, connection.authorizationAccountID == accountID,
+              connection.connectorID == "slack",
+              let connector = connectors[connection.connectorID] else { throw ChannelServiceError.invalidConnection }
+        let revision = connectionRevisions[connectionID], connectorRevision = connectorRevisions[connection.connectorID]
+        let values = try await connector.conversations(connection: connection)
+        try Task.checkCancellation()
+        guard connectionRevisions[connectionID] == revision,
+              connectorRevisions[connection.connectorID] == connectorRevision,
+              let current = state.connections.first(where: { $0.id == connectionID }),
+              current.enabled, current.authorizationAccountID == accountID,
+              current.secretReference == connection.secretReference, current.accountLabel == connection.accountLabel else {
+            throw CancellationError()
+        }
+        let configured = Set(connection.accountLabel.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        guard values.count <= 50, Set(values.map(\.id)).count == values.count,
+              values.allSatisfy({ configured.contains($0.id) && $0.id.range(of: #"^[CG][A-Z0-9]+$"#, options: .regularExpression) != nil
+                  && $0.id.utf8.count <= 80 && !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                  && $0.name.count <= 80 && $0.name.utf8.count <= 320
+                  && $0.name.rangeOfCharacter(from: .controlCharacters) == nil }) else { throw ChannelServiceError.invalidEnvelope }
+        return values.sorted { $0.name == $1.name ? $0.id < $1.id : $0.name < $1.name }
     }
 
     public func verifyOwnCredential(agentID: UUID, accountID: String, platform: String) async throws -> String {

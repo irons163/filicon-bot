@@ -1,6 +1,125 @@
 import AppKit
 import SwiftUI
 import FiliconAutomations
+import FiliconChannels
+
+struct SlackDirectoryAccess: Sendable {
+    let accountID: String
+    let generation: UInt64
+    let connections: [ChannelConnection]
+    let lookup: @MainActor @Sendable (UUID) async throws -> [ChannelConversationInfo]
+}
+
+private struct SlackDirectoryAccessKey: EnvironmentKey {
+    static let defaultValue: SlackDirectoryAccess? = nil
+}
+extension EnvironmentValues {
+    var slackDirectoryAccess: SlackDirectoryAccess? {
+        get { self[SlackDirectoryAccessKey.self] }
+        set { self[SlackDirectoryAccessKey.self] = newValue }
+    }
+}
+
+@MainActor final class SlackConversationLookup: ObservableObject {
+    @Published private(set) var values: [ChannelConversationInfo] = []
+    @Published private(set) var loading = false
+    @Published private(set) var hasLoaded = false
+    @Published private(set) var failure: String?
+    private var task: Task<Void, Never>?
+    private var requestID = UUID()
+    private var accountID: String?
+    private var generation: UInt64?
+    private var connection: ChannelConnection?
+
+    func clear() {
+        task?.cancel(); task = nil; requestID = UUID()
+        values = []; failure = nil; loading = false; hasLoaded = false
+        accountID = nil; generation = nil; connection = nil
+    }
+    func load(access: SlackDirectoryAccess, connectionID: UUID) {
+        clear()
+        guard let selected = access.connections.first(where: { $0.id == connectionID }) else { return }
+        let ticket = requestID
+        accountID = access.accountID; generation = access.generation; connection = selected; loading = true
+        task = Task { [weak self] in
+            do {
+                let values = try await access.lookup(connectionID)
+                guard let self, !Task.isCancelled, requestID == ticket else { return }
+                self.values = values; loading = false; hasLoaded = true; task = nil
+            } catch {
+                guard let self, requestID == ticket else { return }
+                if !(error is CancellationError) { failure = error.localizedDescription }
+                loading = false; task = nil
+            }
+        }
+    }
+    func matches(_ query: String) -> [ChannelConversationInfo] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        return values.filter { term.isEmpty || $0.name.localizedStandardContains(term) || $0.id.localizedStandardContains(term) }
+    }
+    func selectedID(_ value: ChannelConversationInfo, access: SlackDirectoryAccess) -> String? {
+        guard !loading, accountID == access.accountID, generation == access.generation,
+              let connection, access.connections.contains(connection), values.contains(value) else { return nil }
+        return value.id
+    }
+}
+
+struct SlackConversationNamePicker: View {
+    @Environment(\.slackDirectoryAccess) private var access
+    @Binding var conversationID: String
+    @StateObject private var lookup = SlackConversationLookup()
+    @State private var connectionID: UUID?
+    @State private var query = ""
+    var body: some View {
+        if let access {
+            VStack(alignment: .leading, spacing: 8) {
+                if access.connections.isEmpty {
+                    Text(l10n("Connect Slack in Channels to look up connected conversation names."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Picker(l10n("Slack connection"), selection: $connectionID) {
+                        Text(l10n("Choose…")).tag(Optional<UUID>.none)
+                        ForEach(access.connections) { Text(verbatim: $0.displayName).tag(Optional($0.id)) }
+                    }
+                    HStack {
+                        TextField(l10n("Find a connected channel by name"), text: $query)
+                        Button(l10n("Look up names")) {
+                            if let connectionID { lookup.load(access: access, connectionID: connectionID) }
+                        }.disabled(connectionID == nil || lookup.loading)
+                        if lookup.loading { ProgressView().controlSize(.small) }
+                    }
+                    if !lookup.values.isEmpty { ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(lookup.matches(query)) { value in
+                                Button {
+                                    if let id = lookup.selectedID(value, access: access) { conversationID = id }
+                                } label: {
+                                    HStack {
+                                        Text(verbatim: "#\(value.name)")
+                                        Spacer()
+                                        Text(verbatim: value.id).font(.system(.caption, design: .monospaced))
+                                    }
+                                }.buttonStyle(.borderless)
+                                .accessibilityIdentifier("slack-conversation-\(value.id)")
+                            }
+                        }
+                    }.frame(maxHeight: 140) }
+                    if lookup.hasLoaded && lookup.matches(query).isEmpty {
+                        Text(l10n("No connected conversation matches this name.")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let failure = lookup.failure { Text(FiliconLocalization.string(failure)).font(.caption).foregroundStyle(.red) }
+                    Text(l10n("Names are read from this connection's configured channels. Selecting a name fills the exact ID above; Save keeps the existing ID-based matching rules. No channel is joined and no user identity is inferred."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .onChange(of: connectionID) { _, _ in lookup.clear() }
+            .onChange(of: access.accountID) { _, _ in lookup.clear(); connectionID = nil }
+            .onChange(of: access.generation) { _, _ in lookup.clear(); connectionID = nil }
+            .onChange(of: access.connections) { _, _ in lookup.clear(); connectionID = nil }
+            .onDisappear { lookup.clear() }
+        }
+    }
+}
 
 struct AutomationIngressSettingsView: View {
     @Environment(\.locale) private var uiLocale
