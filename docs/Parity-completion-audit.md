@@ -1,5 +1,30 @@
 # 完成驗收入口（2026-09-27）
 
+## Quota 寫入與退休邊界（2026-10-26）
+
+接續 `4d9e5dd`，新增一個 method／18 cases，驗證退休在清理、
+reserve、commit 六個等待時點，以及 SQL 前後刪除失敗時的順序。
+只暫時移除三處退休檢查的負向控制回報 110 issues；產品完整還原
+後，原三 methods／42 cases 全過。本批只補測試與文件，產品不改。
+
+尚未儲存的操作與已排隊儲存被退休限制拒絕；commit 已開始時
+完成後再刪除。刪除失敗保留 charge，可重試 retire；延後返回的
+舊 inventory 不恢復已刪除 charge，peer 對話與容量保留。
+
+**FiliconTests 1183 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用，七個雙 Swift 程序情境／
+14 個 worker 再次通過。472 份產品輸入未變，沿用前批三份原生
+產物與驗證結果，核對 376 個 bundle 檔案雜湊，沒有重跑原生建置。
+
+相關 App **89 methods／七 suites** 全過，84 PNG；追加 channel
+**六 methods／一 suite** 全過，56 PNG，本批相關 App 共 **95 methods／
+八 suites、140 PNG**。九份固定 manifests 共 1464 筆 SHA-256
+entries 核對，其餘 App suites 未重跑。
+
+詳見[寫入與退休邊界驗收](Quota-retirement-boundaries-validation.md)。
+本批不擴大既有產品保證；更早一次 data stage corrupt 原因未確認，
+整體 partial／48 項分類不變。
+
 ## Quota 預留返回後的取消（2026-10-26）
 
 接續 `6e6cd8a`，重現 reserve 等待期間取消後仍執行新儲存。

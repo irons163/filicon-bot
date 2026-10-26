@@ -109,6 +109,109 @@ private final class QuotaReleaseHold: @unchecked Sendable {
 @Suite("App quota write sequencing", .serialized, .timeLimit(.minutes(1)))
 struct AppQuotaWriterTests {
     @Test(arguments: [
+        ("recovery", StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename), ("recovery", .afterReleasePersist),
+        ("reserve", .afterTemporaryWriteBeforeRename), ("reserve", .afterReservationPersist),
+        ("commit", .afterTemporaryWriteBeforeRename), ("commit", .afterCommitPersist)
+    ], ["none", "before-SQL", "after-SQL"])
+    func retirementFencesRecoveryReservationAndDurableCommit(boundary: (String, StorageQuotaFaultPoint), deletionFailure: String) async throws {
+        let (stage, point) = boundary, fault = SingleQuotaWriteFault(), hold = QuotaReleaseHold(point)
+        let f = try await boundFixture(quotaFaultInjector: { try fault.inject($0); hold.inject($0) })
+        let scanGate = QuotaWriteGate(), queuedProbe = QuotaWriteProbe(), retireProbe = QuotaWriteProbe(), probe = QuotaWriteProbe()
+        defer { hold.release(); Task { await scanGate.open() }; try? FileManager.default.removeItem(at: f.root) }
+        for conversation in [f.original, f.peer] {
+            try await f.writer.perform(scope: "conversation", key: conversation.id.uuidString, data: JSONEncoder().encode(conversation)) { }
+        }
+        let originalCharge = try #require(await f.ledger.record(scope: "conversation", key: f.key))
+        let peerCharge = try #require(await f.ledger.record(scope: "conversation", key: f.peer.id.uuidString))
+        if stage == "recovery" {
+            await #expect(throws: InjectedQuotaWriteFailure.operation) {
+                try await f.writer.perform(scope: "conversation", key: f.key, data: Data([1])) {
+                    fault.arm(.afterTemporaryWriteBeforeRename); throw InjectedQuotaWriteFailure.operation
+                }
+            }
+        }
+        let scan = Task {
+            try await f.writer.reconcile {
+                let records = try await conversationInventory(f.store)
+                await scanGate.wait(); return records
+            }
+        }
+        defer { scan.cancel() }
+        try await waitUntil { await scanGate.entered }
+        var changed = f.original
+        changed.title = "Accepted before retirement at \(stage) boundary"
+        changed.updatedAt = Date(timeIntervalSince1970: 1_400)
+        let proposed = changed, data = try JSONEncoder().encode(proposed)
+        if stage != "commit" { hold.arm() }
+        let first = Task {
+            try await f.writer.perform(scope: "conversation", key: f.key, data: data) {
+                await probe.record("save")
+                try await f.store.upsert(proposed, replacingLoadedMessageIDs: Set(f.original.messages.map(\.id)), historyComplete: true)
+                if stage == "commit" { hold.arm() }
+            }
+        }
+        defer { first.cancel() }
+        try await waitUntil { hold.hasEntered }
+        let captured = Task {
+            await queuedProbe.start()
+            try await f.writer.perform(scope: "conversation", key: f.key, data: data) {
+                await probe.record("forbidden-queued")
+                try await f.store.upsert(proposed, replacingLoadedMessageIDs: [], historyComplete: true)
+            }
+        }
+        defer { captured.cancel() }
+        try await waitUntil { await queuedProbe.started }
+        try await Task.sleep(for: .milliseconds(30))
+        let retirement = Task {
+            await retireProbe.start()
+            try await f.writer.retire(scope: "conversation", key: f.key) {
+                await probe.record("delete")
+                let saved = try await f.store.conversation(id: f.original.id)
+                expectNoDifference(saved, stage == "commit" ? proposed : f.original)
+                if deletionFailure == "before-SQL" { throw InjectedQuotaWriteFailure.operation }
+                try await f.store.delete(id: f.original.id)
+                if deletionFailure == "after-SQL" { throw InjectedQuotaWriteFailure.operation }
+            }
+        }
+        defer { retirement.cancel() }
+        try await waitUntil { await retireProbe.started }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await probe.operations == (stage == "commit" ? ["save"] : []))
+        hold.release()
+        if stage == "commit" { try await first.value }
+        else { await #expect(throws: CancellationError.self) { try await first.value } }
+        await #expect(throws: CancellationError.self) { try await captured.value }
+        if deletionFailure == "none" { try await retirement.value }
+        else { await #expect(throws: InjectedQuotaWriteFailure.operation) { try await retirement.value } }
+        let disk = try StorageQuotaLedger.live(dataRoot: f.root), target = await disk.record(scope: "conversation", key: f.key)
+        let peer = await disk.record(scope: "conversation", key: f.peer.id.uuidString), usage = await disk.usage()
+        let expectedGeneration: UInt64 = stage == "commit" ? 2 : 1
+        expectNoDifference(peer, peerCharge); expectNoDifference(usage.reservationCount, 0)
+        expectNoDifference(target?.generation, deletionFailure == "none" ? nil : expectedGeneration)
+        expectNoDifference(target?.byteCount, deletionFailure == "none" ? nil : stage == "commit" ? Int64(data.count) : originalCharge.byteCount)
+        await #expect(throws: CancellationError.self) {
+            try await f.writer.perform(scope: "conversation", key: f.key, data: data) {
+                await probe.record("forbidden-fresh")
+                try await f.store.upsert(proposed, replacingLoadedMessageIDs: [], historyComplete: true)
+            }
+        }
+        if deletionFailure != "none" {
+            try await f.writer.retire(scope: "conversation", key: f.key) {
+                await probe.record("retry-delete"); try await f.store.delete(id: f.original.id)
+            }
+        }
+        await scanGate.open(); _ = try await scan.value
+        let reopened = try StorageQuotaLedger.live(dataRoot: f.root), finalTarget = await reopened.record(scope: "conversation", key: f.key)
+        let finalPeer = await reopened.record(scope: "conversation", key: f.peer.id.uuidString)
+        let finalSaved = try await f.store.conversation(id: f.original.id), savedPeer = try await f.store.conversation(id: f.peer.id)
+        expectNoDifference(finalTarget, nil); expectNoDifference(finalPeer, peerCharge)
+        expectNoDifference(finalSaved, nil); expectNoDifference(savedPeer, f.peer)
+        #expect(await reopened.usage().reservationCount == 0)
+        let expected = (stage == "commit" ? ["save"] : []) + ["delete"] + (deletionFailure == "none" ? [] : ["retry-delete"])
+        #expect(await probe.operations == expected)
+    }
+
+    @Test(arguments: [
         ("reserve", StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename), ("reserve", .afterReservationPersist),
         ("commit", .afterTemporaryWriteBeforeRename), ("commit", .afterCommitPersist)
     ], ["none", "during", "already"])
