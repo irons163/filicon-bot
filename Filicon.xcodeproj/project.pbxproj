@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		01A92452736E4F0194294F6D /* ChatExcerptShareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D019FB5FA46542D2880F1DF3 /* ChatExcerptShareView.swift */; };
 		93C2A12E95CAC664B7F74C3D099FF394 /* ExternalChannelAttachmentPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17847BDCA03E20EEDBCD1F45275CC941 /* ExternalChannelAttachmentPreview.swift */; };
 		CAFDE57372FB3AEA67170E53995C76C0 /* AgentPublicationFileSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBC5029479EEB32218E8FD369D6EB440 /* AgentPublicationFileSource.swift */; };
 		004C5F6A717FE0B25C7A878B5E83AC37 /* AgentAvatarSourceReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDD4117D0531835C5E1561DDBE51E9DF /* AgentAvatarSourceReader.swift */; };
@@ -168,6 +169,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		D019FB5FA46542D2880F1DF3 /* ChatExcerptShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatExcerptShareView.swift; sourceTree = "<group>"; };
 		17847BDCA03E20EEDBCD1F45275CC941 /* ExternalChannelAttachmentPreview.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ExternalChannelAttachmentPreview.swift; sourceTree = "<group>"; };
 		FBC5029479EEB32218E8FD369D6EB440 /* AgentPublicationFileSource.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AgentPublicationFileSource.swift; sourceTree = "<group>"; };
 		052C4C896FED416ABDF0BEA4265EA2C1 /* FiliconLocalToolService.xpc */ = {isa = PBXFileReference; includeInIndex = 0; path = FiliconLocalToolService.xpc; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -404,6 +406,7 @@
 				FBC5029479EEB32218E8FD369D6EB440 /* AgentPublicationFileSource.swift */,
 				EA9A27EED6559AA419EEF567223DE283 /* AgentMemorySuggestionsSection.swift */,
 				6C6DD3B18A3D9DA8A0AAF49D38C99DCB /* AgentMessagingView.swift */,
+				D019FB5FA46542D2880F1DF3 /* ChatExcerptShareView.swift */,
 				EAE08D2666248EAD0C74396858EBFBA1 /* AgentNotificationProjection.swift */,
 				0F19F6BC27AF6F936CE7D265BE310162 /* AgentSecretRequestCard.swift */,
 				C5F2B8935D1846BA29CA5800CCCF1CD6 /* AgentWorkflowApprovalDetails.swift */,
@@ -743,6 +746,7 @@
 				CAFDE57372FB3AEA67170E53995C76C0 /* AgentPublicationFileSource.swift in Sources */,
 				C1FB42A59247D47CAACFEBB0A7FE851B /* AgentMemorySuggestionsSection.swift in Sources */,
 				C456029E70A2574199E7267404E5D6E9 /* AgentMessagingView.swift in Sources */,
+				01A92452736E4F0194294F6D /* ChatExcerptShareView.swift in Sources */,
 				9BB5ACAD4A2AD8DE1B1BF4A701D5494A /* AgentNotificationProjection.swift in Sources */,
 				2C172309C51A966916EDEADE3B7C925A /* AgentSecretRequestCard.swift in Sources */,
 				B4DC5B0D487F2E262DE0184E524B9B2E /* AgentWorkflowApprovalDetails.swift in Sources */,

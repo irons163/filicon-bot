@@ -2,6 +2,8 @@
 
 五項尚未完成分類的當前工作與外部驗收集中見[功能收尾清單](Parity-closeout.md)。2026-10-26 的人工訊息草稿恢復已接線；分類仍為 42 個歷史 complete／5 partial／1 NA。
 
+2026-10-26 補人工確認的私聊文字節錄分享：來源文字、群組成員與模型先預覽，再以獨立要求啟動群組；只複製單段文字及標題，不帶附件、推理、核准或私人記憶。副本保存供未來成員查看，來源後續變更不影響副本；節錄中的提及不決定回應成員。這是 AGENT-02／04 的人工分享流程，持續 context 同步、session fork、統一 runtime 與外部驗收仍保留，詳見功能收尾清單。
+
 2026-10-12 側欄設定核准補強：`hidden_from_sidebar` 的 App 入口與人工恢復已存在；此次修正等待核准期間聊天 binding／unique binding／legacy hiddenAt 變更後還原仍可使用舊核准的缺陷。核准前取得的原 binding 憑證持續至保存，改名仍可完成；通知與可見性同存、防護與驗證見 [側欄設定核准驗收](Sidebar-settings-approval-validation.md)。此批不增加功能分類，48 分類與整體 partial 不變。
 
 最新增量（2026-10-12，基線 `e1707b7`，本批必要 gates 通過）：有界對話圖片擴充靜態 WebP，保留原始 bytes 與既有核准／取消／保存防護；另修真正 Slack／Discord 下載的 WebP MIME 辨識。最後 focused v2 的 57 methods／425 cases、七語各 1,821 keys／0 missing、同一產品 source 的兩種隔離 Debug build／獨立 verify 通過；fresh 無 filter full v1 terminal exit 0：2,311 Swift Testing methods／268 suites＋135 XCTest／0 failures（各 17 runners；App 867／105、1,012.309 秒），兩項 opt-in live skipped。保留原 PNG／GIF、完整 card／routine／workflow 與長全文核准範圍；七語 WebP peer 說明及兩張明暗／寬窄核准卡已目視。最後 source hashes／diff check 通過，隨本批本機提交，未 push。細節與真正格式／connector 紅燈歷史見 [靜態 WebP 輸入驗收](Static-WebP-input-validation.md)。48 分類與整體 partial 不變；其他格式／host／真人／外部服務／Release／公證仍保留，未 launch／重啟使用者 App 或 Xcode／改真實資料。

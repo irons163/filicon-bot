@@ -434,6 +434,7 @@ public struct RoomMessage: Identifiable, Codable, Hashable, Sendable {
     public var shortAddress: String?
     public internal(set) var routineWake: GroupRoutineWake?
     public internal(set) var externalPublication: ExternalChannelTranscriptPublication?
+    public internal(set) var sharedExcerpt: GroupChatExcerpt?
     public init(id: UUID = UUID(), groupID: UUID, senderID: UUID?, text: String, createdAt: Date = Date(), toolActivities: [RoomToolActivity] = [], memberOutcome: RoomMemberOutcome? = nil, images: [AttachmentMetadata] = [], files: [AttachmentMetadata] = [], remoteAttachment: RemoteAttachmentReference? = nil, remoteImages: RemoteImageGallery? = nil, imageGalleryLayout: ImageGalleryLayout? = nil, externalPublication: ExternalChannelTranscriptPublication? = nil) {
         self.id = id; self.groupID = groupID; self.senderID = senderID; self.text = text; self.createdAt = createdAt
         self.toolActivities = toolActivities
@@ -446,7 +447,7 @@ public struct RoomMessage: Identifiable, Codable, Hashable, Sendable {
         self.externalPublication = externalPublication
     }
 
-    private enum CodingKeys: String, CodingKey { case id, groupID, senderID, text, createdAt, toolActivities, memberOutcome, images, files, remoteAttachment, remoteImages, imageGalleryLayout, question, secretRequest, cursorAgent, questionReplyTo, replyToMessageID, shortAddress, routineWake, externalPublication }
+    private enum CodingKeys: String, CodingKey { case id, groupID, senderID, text, createdAt, toolActivities, memberOutcome, images, files, remoteAttachment, remoteImages, imageGalleryLayout, question, secretRequest, cursorAgent, questionReplyTo, replyToMessageID, shortAddress, routineWake, externalPublication, sharedExcerpt }
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decode(UUID.self, forKey: .id)
@@ -473,6 +474,15 @@ public struct RoomMessage: Identifiable, Codable, Hashable, Sendable {
         shortAddress = try values.decodeIfPresent(String.self, forKey: .shortAddress)
         routineWake = try values.decodeIfPresent(GroupRoutineWake.self, forKey: .routineWake)
         externalPublication = try values.decodeIfPresent(ExternalChannelTranscriptPublication.self, forKey: .externalPublication)
+        sharedExcerpt = try values.decodeIfPresent(GroupChatExcerpt.self, forKey: .sharedExcerpt)
+        guard sharedExcerpt == nil || (senderID == nil && routineWake == nil && question == nil
+            && secretRequest == nil && cursorAgent == nil && externalPublication == nil
+            && (images ?? []).isEmpty && (files ?? []).isEmpty && toolActivities.isEmpty
+            && memberOutcome == nil && remoteAttachment == nil && remoteImages == nil
+            && imageGalleryLayout == nil && replyToMessageID == nil && questionReplyTo == nil) else {
+            throw DecodingError.dataCorruptedError(forKey: .sharedExcerpt, in: values,
+                debugDescription: "Shared excerpts belong to ordinary human group input")
+        }
         if let externalPublication, !matchesExternalPublication(externalPublication) {
             throw DecodingError.dataCorruptedError(forKey: .externalPublication, in: values,
                 debugDescription: "External publication must match the saved message")

@@ -10751,6 +10751,122 @@ final class AppModel: ObservableObject {
         catch { errorMessage = error.localizedDescription; return false }
     }
 
+    struct ChatExcerpt: Identifiable, Sendable {
+        let id = UUID()
+        let content: GroupChatExcerpt
+        fileprivate let accountID: String
+        fileprivate let generation: UInt64
+        fileprivate let lease: AgentWorkflowExecutionScope.Lease
+    }
+
+    final class ChatExcerptReview: Identifiable, @unchecked Sendable {
+        let id = UUID()
+        let excerpt: ChatExcerpt
+        let group: AgentGroup
+        let members: [AgentProfile]
+        private let membership: GroupReadStateLease
+        private let lock = NSLock()
+        private var sending = false
+        private var consumed = false
+        private var closed = false
+
+        fileprivate init(excerpt: ChatExcerpt, group: AgentGroup, members: [AgentProfile], membership: GroupReadStateLease) {
+            self.excerpt = excerpt; self.group = group; self.members = members; self.membership = membership
+        }
+        var isActive: Bool {
+            let available = lock.withLock { !consumed && !closed }
+            return available && membership.isActive
+        }
+        fileprivate func begin() -> Bool {
+            lock.withLock {
+                guard !sending, !consumed, !closed else { return false }
+                sending = true
+                return true
+            }
+        }
+        fileprivate func commit(_ operation: () throws -> Void) throws {
+            try membership.withValidMembership {
+                try lock.withLock {
+                    guard sending, !consumed, !closed else { throw CancellationError() }
+                    try operation()
+                    consumed = true
+                }
+            }
+        }
+        func close() {
+            lock.withLock { closed = true }
+            membership.close()
+        }
+    }
+
+    func chatExcerpt(conversationID: UUID, messageID: UUID) -> ChatExcerpt? {
+        guard !agentMessagingAccountTransition, !isConversationWorking(conversationID),
+              !deletedConversationIDs.contains(conversationID),
+              let conversation = conversations.first(where: { $0.id == conversationID }),
+              conversation.hiddenAt == nil, !isConversationHidden(conversation),
+              conversation.agentBinding == nil || conversation.agentBinding?.accountID == (settings.accountScope ?? "local"),
+              conversation.messages.filter({ $0.id == messageID }).count == 1,
+              let message = conversation.messages.first(where: { $0.id == messageID }),
+              message.deliveryStatus == .succeeded, message.transcriptCards.isEmpty,
+              !message.isAutomationActivityCardBody,
+              let content = try? GroupChatExcerpt(sourceTitle: conversation.title, role: message.role, text: message.text),
+              let lease = try? workflowExecutionScope.capture() else { return nil }
+        return .init(content: content, accountID: settings.accountScope ?? "local",
+                     generation: autoReviewAccountGeneration, lease: lease)
+    }
+
+    private func isCurrentChatExcerpt(_ excerpt: ChatExcerpt) -> Bool {
+        !agentMessagingAccountTransition && excerpt.generation == autoReviewAccountGeneration
+            && excerpt.accountID == (settings.accountScope ?? "local") && excerpt.lease.isActive
+    }
+
+    func reviewChatExcerpt(_ excerpt: ChatExcerpt, groupID: UUID) async -> ChatExcerptReview? {
+        guard isCurrentChatExcerpt(excerpt), let groupService, let agentService,
+              !isConversationWorking(groupID),
+              let group = groups.first(where: { $0.id == groupID }), !group.memberIDs.isEmpty else { return nil }
+        do {
+            var lease = excerpt.lease
+            var members: [AgentProfile] = []
+            for id in group.memberIDs {
+                guard let member = try await agentService.captureDirectTurnIdentity(agentID: id) else { return nil }
+                members.append(member.profile)
+                lease = try lease.inheriting(member.lease)
+            }
+            let membership = try await groupService.leaseReadState(groupID: groupID, inheriting: lease)
+            guard isCurrentChatExcerpt(excerpt), membership.isActive, membership.memberIDs == group.memberIDs,
+                  groups.first(where: { $0.id == groupID }) == group, !isConversationWorking(groupID) else {
+                membership.close(); return nil
+            }
+            return .init(excerpt: excerpt, group: group, members: members, membership: membership)
+        } catch { return nil }
+    }
+
+    func canShareChatExcerpt(_ review: ChatExcerptReview) -> Bool {
+        isCurrentChatExcerpt(review.excerpt) && review.isActive && !isConversationWorking(review.group.id)
+            && groups.first(where: { $0.id == review.group.id }) == review.group
+            && review.members.allSatisfy { member in agents.contains(member) && member.archivedAt == nil }
+    }
+
+    @discardableResult
+    func shareChatExcerpt(_ review: ChatExcerptReview, request: String,
+                          onPosted: @MainActor () -> Void = {}) async -> Bool {
+        let request = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !request.isEmpty, request.count <= 2_000, request.utf8.count <= 8_000 else {
+            errorMessage = l10n("Enter a request of up to 2,000 characters.")
+            return false
+        }
+        guard canShareChatExcerpt(review), review.begin() else { return false }
+        defer { review.close() }
+        var posted = false
+        await sendGroupMessage(groupID: review.group.id, text: request, sharedExcerpt: review.excerpt.content,
+            excerptReview: review) {
+                posted = true
+                self.selectGroup(id: review.group.id)
+                onPosted()
+            }
+        return posted
+    }
+
     func saveGroupSettings(groupID: UUID, name: String, summary: String, memberIDs: [UUID]) async -> Bool {
         guard let groupService else { errorMessage = l10n("Group storage is unavailable."); return false }
         do {
@@ -10781,6 +10897,8 @@ final class AppModel: ObservableObject {
     func sendGroupMessage(groupID: UUID, text: String, images: [AttachmentMetadata] = [],
                           replyToMessageID: UUID? = nil,
                           questionReply: (UUID, AgentQuestionAnswer)? = nil,
+                          sharedExcerpt: GroupChatExcerpt? = nil,
+                          excerptReview: ChatExcerptReview? = nil,
                           onPosted: @MainActor () -> Void = {}) async {
         guard let groupService, !agentMessagingAccountTransition,
               !runningGroups.contains(groupID), !stoppingGroups.contains(groupID),
@@ -10788,7 +10906,7 @@ final class AppModel: ObservableObject {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !images.isEmpty || questionReply != nil,
               let group = groups.first(where: { $0.id == groupID }), !group.memberIDs.isEmpty else { return }
-        guard questionReply == nil || (images.isEmpty && replyToMessageID == nil) else { return }
+        guard questionReply == nil || (images.isEmpty && replyToMessageID == nil && sharedExcerpt == nil) else { return }
         let generation = autoReviewAccountGeneration
         let executionLease: AgentWorkflowExecutionScope.Lease
         do { executionLease = try workflowExecutionScope.capture() }
@@ -10841,7 +10959,11 @@ final class AppModel: ObservableObject {
                     accountID: settings.accountScope ?? "local", lifetime: questionLifetime)
             } else {
                 posted = try await groupService.postUserMessage(text, groupID: groupID, images: images,
-                    expectedMemberIDs: group.memberIDs, replyToMessageID: replyToMessageID)
+                    expectedMemberIDs: group.memberIDs, replyToMessageID: replyToMessageID,
+                    sharedExcerpt: sharedExcerpt, commit: { operation in
+                        if let excerptReview { try excerptReview.commit(operation) }
+                        else { try operation() }
+                    })
             }
             guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition else { throw CancellationError() }
             onPosted()

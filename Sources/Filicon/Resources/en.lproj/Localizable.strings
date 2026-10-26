@@ -1837,3 +1837,15 @@
 "Clear the current draft before reusing a message." = "Clear the current draft before reusing a message.";
 "This message cannot be reused in the current account." = "This message cannot be reused in the current account.";
 "Message copied to a new draft. Review the recipient and content before sending; earlier work may already have taken effect." = "Message copied to a new draft. Review the recipient and content before sending; earlier work may already have taken effect.";
+"Share to group…" = "Share to group…";
+"Choose a group" = "Choose a group";
+"Share and discuss" = "Share and discuss";
+"Discuss this excerpt." = "Discuss this excerpt.";
+"Only this text is shared. Attachments, reasoning, tool approvals and private memory are excluded." = "Only this text is shared. Attachments, reasoning, tool approvals and private memory are excluded.";
+"Group members and models" = "Group members and models";
+"This text becomes part of the group history, including for future members. Later changes to the original chat do not update this copy." = "This text becomes part of the group history, including for future members. Later changes to the original chat do not update this copy.";
+"What should the group do?" = "What should the group do?";
+"Enter a request of up to 2,000 characters." = "Enter a request of up to 2,000 characters.";
+"Shared chat excerpt" = "Shared chat excerpt";
+"The group or account changed. Choose the group again to review the current audience." = "The group or account changed. Choose the group again to review the current audience.";
+"Create a group before sharing a chat excerpt." = "Create a group before sharing a chat excerpt.";

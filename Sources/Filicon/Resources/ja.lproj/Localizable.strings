@@ -1837,3 +1837,15 @@
 "Clear the current draft before reusing a message." = "メッセージを再利用する前に、現在の下書きを空にしてください。";
 "This message cannot be reused in the current account." = "現在のアカウントでは、このメッセージを再利用できません。";
 "Message copied to a new draft. Review the recipient and content before sending; earlier work may already have taken effect." = "新しい下書きにコピーしました。送信前に宛先と内容を確認してください。以前の作業がすでに反映されている場合があります。";
+"Share to group…" = "グループに共有…";
+"Choose a group" = "グループを選択";
+"Share and discuss" = "共有して話し合う";
+"Discuss this excerpt." = "この抜粋について話し合ってください。";
+"Only this text is shared. Attachments, reasoning, tool approvals and private memory are excluded." = "このテキストだけを共有します。添付ファイル、推論、ツールの承認、非公開のメモリは含まれません。";
+"Group members and models" = "グループのメンバーとモデル";
+"This text becomes part of the group history, including for future members. Later changes to the original chat do not update this copy." = "このテキストはグループの履歴に保存され、今後参加するメンバーも閲覧できます。元のチャットを変更しても、このコピーは更新されません。";
+"What should the group do?" = "グループへの依頼";
+"Enter a request of up to 2,000 characters." = "2,000文字以内で依頼を入力してください。";
+"Shared chat excerpt" = "共有されたチャットの抜粋";
+"The group or account changed. Choose the group again to review the current audience." = "グループまたはアカウントが変更されました。グループを選び直し、現在の共有相手を確認してください。";
+"Create a group before sharing a chat excerpt." = "チャットの抜粋を共有するには、先にグループを作成してください。";

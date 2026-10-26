@@ -1837,3 +1837,15 @@
 "Clear the current draft before reusing a message." = "Borra el borrador actual antes de reutilizar un mensaje.";
 "This message cannot be reused in the current account." = "Este mensaje no se puede reutilizar en la cuenta actual.";
 "Message copied to a new draft. Review the recipient and content before sending; earlier work may already have taken effect." = "Mensaje copiado en un nuevo borrador. Revisa el destinatario y el contenido antes de enviarlo; el trabajo anterior puede haber tenido efectos.";
+"Share to group…" = "Compartir con el grupo…";
+"Choose a group" = "Elegir un grupo";
+"Share and discuss" = "Compartir y debatir";
+"Discuss this excerpt." = "Debatid este extracto.";
+"Only this text is shared. Attachments, reasoning, tool approvals and private memory are excluded." = "Solo se comparte este texto. Se excluyen los archivos adjuntos, el razonamiento, las aprobaciones de herramientas y la memoria privada.";
+"Group members and models" = "Miembros y modelos del grupo";
+"This text becomes part of the group history, including for future members. Later changes to the original chat do not update this copy." = "Este texto se guardará en el historial del grupo y será visible para futuros miembros. Los cambios en el chat original no actualizan esta copia.";
+"What should the group do?" = "¿Qué debe hacer el grupo?";
+"Enter a request of up to 2,000 characters." = "Escribe una solicitud de hasta 2.000 caracteres.";
+"Shared chat excerpt" = "Extracto de chat compartido";
+"The group or account changed. Choose the group again to review the current audience." = "El grupo o la cuenta ha cambiado. Vuelve a elegir el grupo para revisar los destinatarios actuales.";
+"Create a group before sharing a chat excerpt." = "Crea un grupo antes de compartir un extracto de chat.";

@@ -24,6 +24,15 @@ a new delivery. Previously published results stay in history. The current
 [five-item closeout list](docs/Parity-closeout.md) separates remaining product
 work from external acceptance checks.
 
+Completed text messages in a private chat have a **Share to group…** action.
+Choose an existing group, review the exact excerpt and the members' configured
+models, then enter a request and press **Share and discuss**. The copy contains
+only that message's text and source title, with a 4,000-character limit. It is
+saved in group history for current and future members; later edits to the
+original do not update it. Attachments, reasoning, tool approvals and private
+memory are excluded. Mentions inside the excerpt do not select responders;
+mentions in the new request do.
+
 The native workspace includes rich conversations, attachment and voice input,
 search and durable transcript replicas, local tools, MCP accounts and approval
 policy, agents/groups/cloud runs, channels, automations and importable

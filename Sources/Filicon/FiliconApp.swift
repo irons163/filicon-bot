@@ -1484,6 +1484,7 @@ struct TranscriptMessageView: View {
     var isReplyJumpTarget = false
     let onJumpToMessage: (UUID) -> Void
     @State private var isHovered = false
+    @State private var sharingExcerpt: AppModel.ChatExcerpt?
 
     var body: some View {
         let _ = uiLocale.identifier
@@ -1532,6 +1533,9 @@ struct TranscriptMessageView: View {
         }
         .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
         .onHover { isHovered = $0 }
+        .sheet(item: $sharingExcerpt) { excerpt in
+            ChatExcerptShareView(excerpt: excerpt).environmentObject(model)
+        }
     }
 
     @ViewBuilder
@@ -1701,6 +1705,13 @@ struct TranscriptMessageView: View {
             FiliconIconButton(label: l10n("Reply"), systemName: "arrowshape.turn.up.left", size: 25) { model.beginReply(to: message.id) }
             FiliconIconButton(label: l10n("Copy Message"), systemName: "doc.on.doc", size: 25) {
                 TranscriptPasteboard.copy(TranscriptClipboardContent.messageText(message))
+            }
+            if let excerpt = model.chatExcerpt(conversationID: conversation.id, messageID: message.id) {
+                FiliconIconButton(label: l10n("Share to group…"), systemName: "person.2.badge.plus", size: 25) {
+                    sharingExcerpt = excerpt
+                }
+                .disabled(model.groups.isEmpty)
+                .help(model.groups.isEmpty ? l10n("Create a group before sharing a chat excerpt.") : l10n("Share to group…"))
             }
             Menu {
                 ForEach(["👍", "❤️", "😂", "🎉", "👀"], id: \.self) { emoji in

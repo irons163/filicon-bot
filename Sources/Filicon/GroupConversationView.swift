@@ -615,6 +615,9 @@ struct GroupMessageBubble: View {
                 if let reference = message.remoteAttachment {
                     RemoteAttachmentCard(reference: reference, onPreview: onPreviewRemote.map { action in { review in try await action(reference, review) } })
                 }
+                if let excerpt = message.sharedExcerpt {
+                    SharedChatExcerptView(excerpt: excerpt)
+                }
                 if !message.text.isEmpty && message.question == nil && message.cursorAgent == nil {
                     Group {
                         if isUser {

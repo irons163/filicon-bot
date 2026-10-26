@@ -1837,3 +1837,15 @@
 "Clear the current draft before reusing a message." = "重用消息前，请先清空当前草稿。";
 "This message cannot be reused in the current account." = "当前账号无法重用这条消息。";
 "Message copied to a new draft. Review the recipient and content before sending; earlier work may already have taken effect." = "消息已复制到新草稿。发送前请检查收件人与内容；先前的工作可能已产生实际变更。";
+"Share to group…" = "分享到群组…";
+"Choose a group" = "选择群组";
+"Share and discuss" = "分享并讨论";
+"Discuss this excerpt." = "讨论这段节选。";
+"Only this text is shared. Attachments, reasoning, tool approvals and private memory are excluded." = "仅分享这段文字，不包含附件、推理、工具批准与私人记忆。";
+"Group members and models" = "群组成员与模型";
+"This text becomes part of the group history, including for future members. Later changes to the original chat do not update this copy." = "这段文字会存入群组历史，未来加入的成员也能看到。原聊天之后的更改不会更新此副本。";
+"What should the group do?" = "希望群组做什么？";
+"Enter a request of up to 2,000 characters." = "请输入最多 2,000 字的要求。";
+"Shared chat excerpt" = "已分享的聊天节选";
+"The group or account changed. Choose the group again to review the current audience." = "群组或账号已更改。请重新选择群组，检查当前分享对象。";
+"Create a group before sharing a chat excerpt." = "请先创建群组，再分享聊天节选。";
