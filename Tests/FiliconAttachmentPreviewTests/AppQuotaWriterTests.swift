@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Testing
+import XCTest
 import CustomDump
 import FiliconAppServices
 import FiliconAgents
@@ -37,6 +38,71 @@ private actor QueuedQuotaWriteProbe {
 }
 
 private enum InjectedQuotaWriteFailure: Error, Equatable { case operation, persisted }
+
+private struct QuotaGenerationRequest: Codable {
+    let root: URL
+    let output: URL
+    let generation: UInt64
+    let action: String
+}
+
+private struct QuotaGenerationResponse: Codable {
+    let pid: Int32
+    let generation: UInt64?
+    let nativeRan: Bool
+    let error: String?
+    let unchangedOnFailure: Bool
+    let reservations: Int
+    let peerPreserved: Bool
+    let sameWriterContinues: Bool
+}
+
+final class QuotaGenerationProcessWorker: XCTestCase {
+    override class var defaultTestSuite: XCTestSuite {
+        guard ProcessInfo.processInfo.environment["FILICON_QUOTA_GENERATION_REQUEST"] != nil else {
+            return XCTestSuite(name: "Quota generation child worker (inactive)")
+        }
+        return super.defaultTestSuite
+    }
+
+    func testRunGeneration() async throws {
+        let input = try XCTUnwrap(ProcessInfo.processInfo.environment["FILICON_QUOTA_GENERATION_REQUEST"])
+        let request = try JSONDecoder().decode(QuotaGenerationRequest.self, from: Data(contentsOf: URL(fileURLWithPath: input)))
+        let ledger = try StorageQuotaLedger.live(dataRoot: request.root), writer = AppQuotaWriter(ledger: ledger)
+        let peer = StorageQuotaRecord(scope: "settings", key: "peer", byteCount: 17, generation: 1)
+        let target = StorageQuotaRecord(scope: "conversation", key: "target", byteCount: 3, generation: request.generation)
+        _ = try await ledger.reconcile(authoritativeRecords: request.generation == 0 ? [peer] : [peer, target])
+        let file = request.root.appending(path: "quota/storage-quota-v1.json"), marker = request.root.appending(path: "native-ran")
+        let before = try Data(contentsOf: file), beforeUsage = await ledger.usage()
+        var operationError: String?
+        do {
+            if request.action == "retire" {
+                try await writer.retire(scope: "conversation", key: "target") { try Data().write(to: marker) }
+            } else {
+                try await writer.perform(scope: "conversation", key: "target", data: Data([4, 5, 6, 7])) { try Data().write(to: marker) }
+            }
+        } catch {
+            operationError = (error as? StorageQuotaError) == .generationExhausted ? "generationExhausted" : String(describing: error)
+        }
+        let disk = try StorageQuotaLedger.live(dataRoot: request.root), current = await disk.record(scope: "conversation", key: "target")
+        let usage = await disk.usage(), savedPeer = await disk.record(scope: "settings", key: "peer")
+        let unchanged = try Data(contentsOf: file) == before && usage == beforeUsage
+        try await writer.retire(scope: "conversation", key: "target") { }
+        try await writer.perform(scope: "settings", key: "independent", data: Data([8])) { }
+        let continued = await ledger.record(scope: "settings", key: "independent")
+        let response = QuotaGenerationResponse(pid: ProcessInfo.processInfo.processIdentifier, generation: current?.generation,
+            nativeRan: FileManager.default.fileExists(atPath: marker.path), error: operationError, unchangedOnFailure: unchanged,
+            reservations: usage.reservationCount, peerPreserved: savedPeer == peer, sameWriterContinues: continued?.generation == 1)
+        try JSONEncoder().encode(response).write(to: request.output.appending(path: "response.json"), options: .atomic)
+    }
+}
+
+private final class QuotaGenerationExit: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var finished: Bool { lock.withLock { value } }
+    func finish() { lock.withLock { value = true } }
+}
 
 private final class QuotaWriterRenameHold: @unchecked Sendable {
     private let lock = NSLock()
@@ -108,6 +174,49 @@ private final class QuotaReleaseHold: @unchecked Sendable {
 
 @Suite("App quota write sequencing", .serialized, .timeLimit(.minutes(1)))
 struct AppQuotaWriterTests {
+    @Test(arguments: [UInt64(0), 1, .max - 1, .max], ["perform", "retire"])
+    func generationLimitIsReportedWithoutCrashingTheWriter(generation: UInt64, action: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-generation-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outputRoot = ProcessInfo.processInfo.environment["FILICON_QUOTA_GENERATION_OUTPUT"].map { URL(fileURLWithPath: $0) }
+            ?? root.appending(path: "workers")
+        let output = outputRoot.appending(path: "\(generation)-\(action)")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let request = QuotaGenerationRequest(root: root.appending(path: "data"), output: output, generation: generation, action: action)
+        let input = output.appending(path: "request.json"), log = output.appending(path: "process.log")
+        try JSONEncoder().encode(request).write(to: input); try Data().write(to: log)
+        let handle = try FileHandle(forWritingTo: log); defer { try? handle.close() }
+        let process = Process(), exited = QuotaGenerationExit()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        process.arguments = ["xctest", "-XCTest", NSStringFromClass(QuotaGenerationProcessWorker.self), Bundle(for: QuotaGenerationProcessWorker.self).bundleURL.path]
+        try JSONEncoder().encode(process.arguments).write(to: output.appending(path: "launch.json"))
+        var environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "FILICON_QUOTA_GENERATION_REQUEST": input.path]
+        for key in ["HOME", "USER", "TMPDIR", "DEVELOPER_DIR", "SDKROOT", "DYLD_FRAMEWORK_PATH", "DYLD_LIBRARY_PATH"] {
+            if let value = ProcessInfo.processInfo.environment[key] { environment[key] = value }
+        }
+        process.environment = environment; process.standardOutput = handle; process.standardError = handle
+        process.terminationHandler = { _ in exited.finish() }
+        try process.run(); defer { if process.isRunning { process.terminate() } }
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !exited.finished, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(exited.finished, "Quota generation child did not exit")
+        try JSONEncoder().encode(["pid": Int(process.processIdentifier), "status": Int(process.terminationStatus), "reason": process.terminationReason.rawValue])
+            .write(to: output.appending(path: "exit.json"))
+        #expect(process.terminationStatus == 0, Comment(rawValue: "Quota child exited with \(process.terminationStatus); log: \(log.path)"))
+        guard process.terminationStatus == 0 else { return }
+        let data = try Data(contentsOf: output.appending(path: "response.json"))
+        let response = try JSONDecoder().decode(QuotaGenerationResponse.self, from: data)
+        #expect(response.pid == process.processIdentifier)
+        #expect(response.reservations == 0 && response.peerPreserved && response.sameWriterContinues)
+        if action == "perform", generation == .max {
+            #expect(response.error == "generationExhausted" && !response.nativeRan)
+            #expect(response.generation == .max && response.unchangedOnFailure)
+        } else {
+            #expect(response.error == nil && response.nativeRan)
+            #expect(response.generation == (action == "perform" ? generation + 1 : nil))
+        }
+    }
+
     @Test(arguments: [
         ("recovery", StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename), ("recovery", .afterReleasePersist),
         ("reserve", .afterTemporaryWriteBeforeRename), ("reserve", .afterReservationPersist),

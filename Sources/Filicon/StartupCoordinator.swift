@@ -191,6 +191,7 @@ actor AppQuotaWriter {
         if !allowsCancelledCleanup { try Task.checkCancellation() }
         // Read the authority after acquiring this record's write permit.
         let current = await ledger.record(scope: scope, key: key)?.generation ?? 0
+        guard current < .max else { throw StorageQuotaError.generationExhausted }
         let generation = current + 1
         // Own the token before reserve: a durable reservation may exist even
         // when reserve throws after its write. Release only our own attempt.

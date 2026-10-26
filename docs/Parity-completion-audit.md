@@ -1,5 +1,35 @@
 # 完成驗收入口（2026-09-27）
 
+## Quota record generation 上限（2026-10-26）
+
+接續 `7775973`，重現合法 UInt64.max record 在 current + 1 處
+溢位的風險。隔離 red worker 的 max／perform 以 signal 5 終止，
+父 runner 完成另外七個情境；red 一 method／八 cases 回報一 issue。
+只先宣告未使用的新錯誤，writer 維持 baseline；補上遞增前檢查後，
+原測試不改即通過。
+
+上限時回 generationExhausted，不建立預留、不執行 operation，
+原 ledger bytes 與 usage 保留；max-1 可寫到 max，retire 可移除
+最大值紀錄，同 writer 隨後仍可寫另一個 identity，peer charge 保留。
+
+**FiliconTests 1183 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用，七個雙 Swift 程序情境／
+14 個 worker 再次通過。Parent 回報檢查補強前後，generation worker
+共 48 次，46 次正常回報、兩次 red 重現 signal 5，保存 238 個固定
+artifacts；正常退出卻缺少 response 的情況會明確失敗，不直接略過。
+相關 App **90 methods／七 suites** 全過，84 PNG。
+
+追加 channel **六 methods／一 suite** 全過，56 PNG；本批相關 App
+合計 **96 methods／八 suites、140 PNG**，其餘 App suites 未重跑。
+三份新原生產物的建置、簽章與七語資源驗證均通過；它們在 parent
+檢查補強前完成，472 份產品輸入與最終版本相同，未重建產品。
+十三份固定 manifests 共 2025 筆 SHA-256 entries 核對，初步與最終
+回歸資料分開保留，不重複計為最終通過方法。
+
+詳見[generation 上限驗收](Quota-generation-limit-validation.md)。
+不重設或環繞 generation，也不提供自動遷移；更早一次 data stage
+corrupt 原因未確認，整體 partial／48 項分類不變。
+
 ## Quota 寫入與退休邊界（2026-10-26）
 
 接續 `4d9e5dd`，新增一個 method／18 cases，驗證退休在清理、

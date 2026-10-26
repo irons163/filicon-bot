@@ -44,6 +44,7 @@ public enum StorageQuotaError: Error, Equatable, Sendable {
     case expiredReservation(UUID)
     case corruptLedger
     case unsafeRoot
+    case generationExhausted
 }
 
 public enum StorageQuotaFaultPoint: String, Sendable {
