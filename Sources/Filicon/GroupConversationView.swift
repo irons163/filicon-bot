@@ -1204,6 +1204,20 @@ struct AgentRoutineApprovalDetails: View {
                     .font(.caption).foregroundStyle(FiliconTheme.textSecondary)
             }
             if metadata["agentRoutineSlackTrigger"] == "true" {
+                if let raw = metadata["agentRoutineSlackNameResolutions"],
+                   let resolutions = try? JSONDecoder().decode([AutomationSlackNameResolution].self, from: Data(raw.utf8)),
+                   !resolutions.isEmpty {
+                    Text(l10n("Resolved Slack channel names")).font(.headline)
+                    ForEach(Array(resolutions.enumerated()), id: \.offset) { _, resolution in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: "\(resolution.name) → \(resolution.channelID)")
+                                .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                            Text(verbatim: resolution.connectionName).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(l10n("Names were resolved through this agent's existing Slack connection. Approval saves the displayed IDs; it does not connect an account or enable self-only matching."))
+                        .font(.caption).foregroundStyle(FiliconTheme.textSecondary).fixedSize(horizontal: false, vertical: true)
+                }
                 Text(l10n("Slack requires an existing authenticated connection; no webhook is installed or started. Use conversation IDs, not names. * matches all delivered conversations across connections. Mentions mean app/bot mentions; mentions and reactions require verified event ingress. Verified event ingress accepts only plain human messages and added reactions to messages. An empty emoji list allows any emoji. Own-user filtering is unavailable. Queued events may trigger after approval and incur model costs."))
                     .font(.caption).foregroundStyle(FiliconTheme.textSecondary)
             }

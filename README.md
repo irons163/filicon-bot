@@ -48,7 +48,16 @@ names**, filter the results, then select a name and its displayed ID. The editor
 saves the canonical ID using the existing matching rules. Lookup reads only the
 connection's configured C/G channels (up to 50 configured conversation IDs),
 skips archived channels, and does not join channels or infer a human identity.
-Direct messages and model-supplied channel names remain outside this helper.
+Direct messages continue to use their exact IDs.
+
+In supervised agent turns, Slack routine proposals can also use an exact
+`#channel-name`. Filicon resolves all names in the proposal through that agent's
+single enabled Slack connection in the current account, using only configured
+channels. Missing names, duplicate names or multiple eligible connections require
+an exact ID instead. The approval shows the name, resolved ID and connection;
+the saved routine retains IDs. Connection or credential changes during approval
+invalidate the proposal. User-name lookup and self-only reaction matching remain
+unavailable.
 
 The native workspace includes rich conversations, attachment and voice input,
 search and durable transcript replicas, local tools, MCP accounts and approval

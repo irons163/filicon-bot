@@ -1866,3 +1866,8 @@
 "Names are read from this connection's configured channels. Selecting a name fills the exact ID above; Save keeps the existing ID-based matching rules. No channel is joined and no user identity is inferred." = "この接続に設定されたチャンネル名だけを取得します。名前を選ぶと上の欄に正確なIDが入力され、保存後も既存のID照合ルールを使います。チャンネルへの参加やユーザーの本人確認は行いません。";
 "Configure up to 50 Slack conversation IDs before looking up names." = "名前を取得する前に、SlackのチャンネルIDを50件以内で設定してください。";
 "This Slack connection cannot read channel names. Enter a conversation ID or update the connection's read permissions." = "このSlack接続ではチャンネル名を取得できません。チャンネルIDを入力するか、接続の読み取り権限を更新してください。";
+"A Slack channel name needs one enabled Slack connection owned by this agent in the current account." = "Slackのチャンネル名は、現在のアカウントでこのエージェントが所有する有効なSlack接続が1つだけある場合に解決できます。";
+"The Slack connection or channel name is ambiguous. Use an exact conversation ID instead." = "Slack接続またはチャンネル名が曖昧です。正確な会話IDを使用してください。";
+"No configured Slack channel has this exact name. Use an exact conversation ID or review the connection in Channels." = "設定済みのSlackチャンネルに、この正確な名前はありません。会話IDを使用するか、「チャンネル」で接続を確認してください。";
+"Resolved Slack channel names" = "解決されたSlackチャンネル名";
+"Names were resolved through this agent's existing Slack connection. Approval saves the displayed IDs; it does not connect an account or enable self-only matching." = "名前はこのエージェントの既存のSlack接続で解決されました。承認後は表示されたIDを保存します。新しいアカウントへの接続や本人のみのリアクション照合は有効になりません。";

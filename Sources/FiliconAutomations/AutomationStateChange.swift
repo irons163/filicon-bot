@@ -1,5 +1,16 @@
 import Foundation
 
+/// Approval-only display metadata. Persisted triggers keep canonical IDs.
+public struct AutomationSlackNameResolution: Codable, Equatable, Sendable {
+    public let name: String
+    public let channelID: String
+    public let connectionID: UUID
+    public let connectionName: String
+    public init(name: String, channelID: String, connectionID: UUID, connectionName: String) {
+        self.name = name; self.channelID = channelID; self.connectionID = connectionID; self.connectionName = connectionName
+    }
+}
+
 /// The host captures the complete definition presented for approval. Runtime
 /// history may advance meanwhile; definition edits invalidate this proposal.
 public struct AutomationStateChange: Equatable, Sendable {
@@ -7,8 +18,11 @@ public struct AutomationStateChange: Equatable, Sendable {
     public let operation: Operation
     public let automation: Automation
     public let previous: Automation?
-    public init(operation: Operation, automation: Automation, previous: Automation? = nil) {
+    public let resolvedSlackNames: [AutomationSlackNameResolution]
+    public init(operation: Operation, automation: Automation, previous: Automation? = nil,
+                resolvedSlackNames: [AutomationSlackNameResolution] = []) {
         self.operation = operation; self.automation = automation; self.previous = previous
+        self.resolvedSlackNames = resolvedSlackNames
     }
     public var isDefinitionWrite: Bool { operation == .create || operation == .update }
     public var enabled: Bool { isDefinitionWrite ? automation.enabled : operation == .resume }
@@ -97,9 +111,11 @@ extension AutomationTrigger {
 /// Closing the originating request revokes even an already-approved actor hop.
 /// Receipts distinguish a durable write from a later UI/bookkeeping failure.
 public final class AutomationStateChangeLifetime: @unchecked Sendable {
+    public typealias CommitGuard = @Sendable (_ operation: () throws -> Automation) throws -> Automation
     private let lock = NSLock()
     private var active = true
     private var receipts: [(AutomationStateChange, Automation)] = []
+    private var guards: [(AutomationStateChange, CommitGuard)] = []
     public init() {}
     public func close() { lock.withLock { active = false } }
     public func check() throws {
@@ -109,11 +125,25 @@ public final class AutomationStateChangeLifetime: @unchecked Sendable {
     public func committed(for change: AutomationStateChange) -> Automation? {
         lock.withLock { receipts.last(where: { $0.0 == change })?.1 }
     }
+    public func requireCommitGuard(for change: AutomationStateChange, _ guardOperation: @escaping CommitGuard) throws {
+        try lock.withLock {
+            guard active else { throw CancellationError() }
+            guards.append((change, guardOperation))
+        }
+    }
+    public func clearCommitGuards(for change: AutomationStateChange) {
+        lock.withLock { guards.removeAll { $0.0 == change } }
+    }
+    private func guarded(_ operations: [CommitGuard], index: Int = 0, operation: () throws -> Automation) throws -> Automation {
+        if index == operations.count { return try operation() }
+        let guardOperation = operations[index]
+        return try guardOperation { try guarded(operations, index: index + 1, operation: operation) }
+    }
     func commit(_ change: AutomationStateChange, operation: () throws -> Automation) throws -> Automation {
         try lock.withLock {
             guard active else { throw CancellationError() }
             try Task.checkCancellation()
-            let value = try operation()
+            let value = try guarded(guards.filter { $0.0 == change }.map(\.1), operation: operation)
             receipts.append((change, value))
             return value
         }

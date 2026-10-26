@@ -9431,6 +9431,10 @@ final class AppModel: ObservableObject {
         if [.create, .update, .resume].contains(change.operation), change.automation.trigger.platformSources.contains("slack") {
             metadata["agentRoutineSlackTrigger"] = "true"
         }
+        if !change.resolvedSlackNames.isEmpty {
+            let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            metadata["agentRoutineSlackNameResolutions"] = String(decoding: try encoder.encode(change.resolvedSlackNames), as: UTF8.self)
+        }
         if [.create, .update, .resume].contains(change.operation), change.automation.trigger.platformSources.contains("linear") {
             metadata["agentRoutineLinearTrigger"] = "true"
         }

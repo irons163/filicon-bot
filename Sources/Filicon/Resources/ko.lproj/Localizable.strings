@@ -1866,3 +1866,8 @@
 "Names are read from this connection's configured channels. Selecting a name fills the exact ID above; Save keeps the existing ID-based matching rules. No channel is joined and no user identity is inferred." = "이 연결에 설정된 채널 이름만 읽습니다. 이름을 선택하면 위에 정확한 ID가 입력되며 저장 후에도 기존 ID 일치 규칙을 사용합니다. 채널에 참여하거나 사용자 신원을 추정하지 않습니다.";
 "Configure up to 50 Slack conversation IDs before looking up names." = "이름을 조회하기 전에 Slack 채널 ID를 최대 50개 설정하세요.";
 "This Slack connection cannot read channel names. Enter a conversation ID or update the connection's read permissions." = "이 Slack 연결은 채널 이름을 읽을 수 없습니다. 채널 ID를 입력하거나 연결의 읽기 권한을 업데이트하세요.";
+"A Slack channel name needs one enabled Slack connection owned by this agent in the current account." = "Slack 채널 이름을 확인하려면 현재 계정에서 이 에이전트가 소유한 활성 Slack 연결이 하나만 있어야 합니다.";
+"The Slack connection or channel name is ambiguous. Use an exact conversation ID instead." = "Slack 연결 또는 채널 이름이 모호합니다. 정확한 대화 ID를 사용하세요.";
+"No configured Slack channel has this exact name. Use an exact conversation ID or review the connection in Channels." = "설정된 Slack 채널에 이 정확한 이름이 없습니다. 대화 ID를 사용하거나 채널에서 연결을 확인하세요.";
+"Resolved Slack channel names" = "확인된 Slack 채널 이름";
+"Names were resolved through this agent's existing Slack connection. Approval saves the displayed IDs; it does not connect an account or enable self-only matching." = "이름은 이 에이전트의 기존 Slack 연결을 통해 확인되었습니다. 승인하면 표시된 ID를 저장합니다. 새 계정을 연결하거나 본인 반응만 일치시키는 기능을 활성화하지 않습니다.";

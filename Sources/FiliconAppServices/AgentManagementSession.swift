@@ -50,6 +50,7 @@ public actor AgentManagementSession {
     private let commitSettings: SettingsCommitter
     private let prepareSidebarSettings: SidebarSettingsPreparer?
     public nonisolated let supportsSidebarSettings: Bool
+    public nonisolated let supportsSlackConversationNames: Bool
     private let channels: ChannelService?
     private let channelLifetime = ChannelDisconnectionLifetime()
     private let authorizeChannel: ChannelAuthorizer
@@ -81,6 +82,7 @@ public actor AgentManagementSession {
     private var results: [Key: (String, String)] = [:]
     private var reserved: Set<Key> = []
     private var fingerprints: Set<String> = []
+    private var routineNameFingerprints: [Key: String] = [:]
     private struct MemorySearchCursor {
         let senderID: UUID
         let runID: UUID
@@ -141,6 +143,7 @@ public actor AgentManagementSession {
         self.authorizeProject = authorizeProject
         self.commitProject = commitProject ?? { try await agents.applyProjectChange($0, lifetime: $1) }
         self.channels = channels; self.authorizeChannel = authorizeChannel
+        supportsSlackConversationNames = channels != nil
         self.commitChannel = commitChannel ?? { change, lifetime in
             guard let channels else { throw ChannelDisconnectionError.unavailable }
             try await channels.applyDisconnection(change, lifetime: lifetime)
@@ -687,21 +690,60 @@ public actor AgentManagementSession {
 
     private func executeRoutine(_ call: NormalizedToolCall, context: ToolContext, senderID: UUID,
                                 object: [String: Any]) async throws -> NormalizedToolResult {
-        let arguments = try AgentRoutineArguments.parse(call.argumentsJSON, object: object)
+        var arguments = try AgentRoutineArguments.parse(call.argumentsJSON, object: object)
         guard let operation = arguments.operation else { throw AutomationStateChangeError.invalid }
         let fingerprint = "\(senderID):routine:" + String(decoding: try JSONEncoder.sortedProfileArguments.encode(arguments), as: UTF8.self)
         let key = Key(sender: senderID, run: context.runID, call: call.id)
         if let (prior, text) = results[key] {
-            guard prior == fingerprint else { throw AgentProfileChangeError.duplicate }
+            guard prior == fingerprint || routineNameFingerprints[key] == fingerprint else { throw AgentProfileChangeError.duplicate }
             return .init(callID: call.id, content: [.text(text)])
         }
         guard !reserved.contains(key), !fingerprints.contains(fingerprint) else { throw AgentProfileChangeError.duplicate }
         guard results.count + reserved.count < Self.maximumChanges else { throw AgentProfileChangeError.limitReached }
         reserved.insert(key); fingerprints.insert(fingerprint)
         var succeeded = false
-        defer { reserved.remove(key); if !succeeded { fingerprints.remove(fingerprint) } }
+        var canonicalFingerprint = fingerprint
+        var insertedCanonicalFingerprint = false
+        var guardedChange: AutomationStateChange?
+        defer {
+            reserved.remove(key)
+            if !succeeded {
+                fingerprints.remove(fingerprint)
+                if insertedCanonicalFingerprint { fingerprints.remove(canonicalFingerprint) }
+                if let guardedChange { routineLifetime.clearCommitGuards(for: guardedChange) }
+            }
+        }
         guard let automations, let sender = await agents.profile(id: senderID), sender.archivedAt == nil else {
             throw AutomationStateChangeError.unavailable
+        }
+        let names = arguments.trigger?.listeners.compactMap { member -> String? in
+            guard case .slack(let slack) = member, ChannelConversationNameResolution.accepts(slack.channel) else { return nil }
+            return slack.channel
+        } ?? []
+        var resolutions: [ChannelConversationNameResolution] = []
+        if !names.isEmpty {
+            guard let channels else { throw AutomationStateChangeError.invalidSlackTrigger }
+            try routineLifetime.check()
+            resolutions = try await channels.resolveConversationNames(names, agentID: senderID, accountID: accountID)
+            try routineLifetime.check()
+            if let trigger = arguments.trigger {
+                arguments.trigger = try AgentRoutineTrigger(listeners: trigger.listeners.map { member in
+                    guard case .slack(var slack) = member,
+                          let resolution = resolutions.first(where: { $0.requestedName == slack.channel }) else { return member }
+                    slack.channel = resolution.channelID
+                    return .slack(slack)
+                }).normalized()
+            }
+            canonicalFingerprint = "\(senderID):routine:" + String(decoding: try JSONEncoder.sortedProfileArguments.encode(arguments), as: UTF8.self)
+            if canonicalFingerprint != fingerprint {
+                guard !fingerprints.contains(canonicalFingerprint) else { throw AgentProfileChangeError.duplicate }
+                fingerprints.insert(canonicalFingerprint)
+                insertedCanonicalFingerprint = true
+            }
+        }
+        let notes = resolutions.map {
+            AutomationSlackNameResolution(name: $0.requestedName, channelID: $0.channelID,
+                connectionID: $0.connectionID, connectionName: $0.connectionName)
         }
         let change: AutomationStateChange
         if operation == .create {
@@ -712,7 +754,7 @@ public actor AgentManagementSession {
                 ?? routineTrigger(schedule: arguments.schedule ?? "")
             let automation = Automation(id: makeID(), agentID: senderID, name: name, prompt: prompt,
                 trigger: trigger, enabled: arguments.enabled ?? true, createdAt: now())
-            change = .init(operation: .create, automation: automation)
+            change = .init(operation: .create, automation: automation, resolvedSlackNames: notes)
         } else {
             guard let automation = await automations.list(agentID: senderID).first(where: { $0.id.uuidString == arguments.id }) else {
                 throw AutomationStateChangeError.unavailable
@@ -727,10 +769,21 @@ public actor AgentManagementSession {
                 }
                 proposed.enabled = arguments.enabled ?? automation.enabled
             }
-            change = .init(operation: operation, automation: proposed, previous: operation == .update ? automation : nil)
+            change = .init(operation: operation, automation: proposed, previous: operation == .update ? automation : nil,
+                resolvedSlackNames: notes)
         }
         let id = change.automation.id
+        guardedChange = change
         try routineLifetime.check()
+        // Several listeners can use one connection. Hold its scope only once;
+        // nesting the same connection's non-recursive lock would deadlock.
+        var guardedConnections: Set<UUID> = []
+        for resolution in resolutions.sorted(by: { $0.connectionID.uuidString < $1.connectionID.uuidString }) {
+            try resolution.withValidResolution {}
+            if guardedConnections.insert(resolution.connectionID).inserted {
+                try routineLifetime.requireCommitGuard(for: change) { try resolution.withValidResolution($0) }
+            }
+        }
         try await automations.validateStateChange(change, now: now())
         try await authorizeRoutine(sender, change, call, context)
         try routineLifetime.check()
@@ -774,7 +827,9 @@ public actor AgentManagementSession {
             }
             text = "\(operation == .create ? "Created" : "Updated") routine \(id). Enabled: \(change.enabled). The approved trigger applies to future runs and may incur model costs when enabled. No immediate run or catch-up was requested. Existing history is preserved; already started/queued runs keep their original task. No tools or permissions were granted." + eventNotice
         }
-        results[key] = (fingerprint, text); succeeded = true
+        results[key] = (canonicalFingerprint, text)
+        if !resolutions.isEmpty { routineNameFingerprints[key] = fingerprint }
+        succeeded = true
         return .init(callID: call.id, content: [.text(text)])
     }
 
@@ -1318,7 +1373,9 @@ private struct AgentSlackRoutineTrigger: Codable {
             value.match.emoji = Array(Set(raw.compactMap(Self.proposedEmoji))).sorted()
             value.match.bySelf = match.bySelf ?? false
         }
-        _ = try value.automationTrigger()
+        var validated = value
+        if ChannelConversationNameResolution.accepts(value.channel) { validated.channel = "C0" }
+        _ = try validated.automationTrigger()
         return value
     }
     private static func proposedEmoji(_ raw: String) -> String? {
@@ -1450,6 +1507,17 @@ private struct AgentProfileTool: ToolExecutor, ToolRuntimeContextProviding {
             description = "Propose state changes after explicit approval: target routine/action pause|resume|delete with id changes your own existing routine; target profile/action set with name/description; target avatar/action set with pet_id or clear with no pet_id (restore Codex); OR target memory/action write|forget with fact. Routine resume enables future triggers and possible model costs; pause does not cancel started/queued runs. Delete removes the definition and future triggers, retaining execution history in storage; it has no undo and does not cancel started/queued runs. Routine create needs name (up to 80 characters), prompt and either schedule or a cron/GitHub/Slack/Linear/Sentry/PagerDuty/Teams trigger (never both), with optional boolean enabled (default true) and no id. Update needs own id and changed name/prompt/schedule/trigger/enabled; omitted fields stay unchanged. Time schedules, GitHub/Slack/Linear/Sentry/PagerDuty events, or restricted Teams definitions only. A flat OR group {type:\"group\",listeners:[...]} or bare array of 1 to 8 cron/GitHub/Slack/Linear/Sentry/PagerDuty/Teams conditions is supported. Time members use {type:\"cron\",schedule:\"...\"}. Any one condition fires the same prompt; a matching delivery is included once, while different deliveries may cause additional runs. Invalid members reject the whole proposal. Time and event members may mix. Earliest time wins; coincident times fire once without catch-up. Event/manual runs also reset @every intervals because all members share the last-run anchor. Each time zone is pinned. Nested groups and other platforms remain unsupported. GitHub needs existing authenticated ingress; this does not install/start a listener. CI requires one branch and ignores userAllowlist, covering each push workflow completion, not aggregate checks. Slack supports {type:\"slack\",channel:\"C/G/D conversation ID or *\",match:{kind:\"mention\"|\"message\"|\"keyword\"|\"reaction\",...}}. Keyword requires keyword (up to 120 characters); reaction accepts up to 8 emoji short names (empty/omitted means any emoji) and bySelf false only. Channel/user names cannot be resolved; bySelf true is unsupported because human identity is unavailable. * includes every delivered conversation across configured connections. Mentions mean app/bot mentions, not your own mentions; mention/reaction require verified event ingress. Verified event ingress handles only plain human messages and added reactions on messages; edits, deletions, bot messages, removed/file reactions are ignored. Linear supports {type:\"linear\",event:{case:\"issueCreated\"|\"statusChanged\"|\"endOfCycle\",statusIds?:[...],cycleIds?:[...]},teamIds?:[...],projectIds?:[...]}. statusIds applies only to statusChanged and filters the NEW status. Each list accepts up to 50 exact UUIDs; omitted/empty means any. Names cannot be resolved; never guess IDs. endOfCycle uses event:{case:endOfCycle,cycleIds?:[...]} and optional teamIds. cycleIds applies only to endOfCycle. Native cycles have no project relationship: projectIds must be omitted/empty for endOfCycle; never discard a requested project filter or infer projects from issues. Only authenticated Issue create, real stateId changes, and Cycle update with completedAt transitioning from explicit null to a valid completion time can match. Cycle completion can be scheduled or early; endsAt alone or advancing the clock never triggers it. Replay protection is bounded. Requires existing authenticated ingress, with no webhook installed or started. Sentry supports {type:\"sentry\",event:{case:\"issueCreated\"|\"issueResolved\"|\"issueAssigned\"|\"issueArchived\"|\"issueUnresolved\"|\"issueAny\"},projectIds?:[...]}. Up to 50 exact decimal ID strings of 1 to 200 digits; empty/omitted means any project. No names, slugs or guessed IDs. issueAny covers only the five supported issue cases, not every Sentry event. Requires existing authenticated ingress; no connection or webhook is installed or started. Signature verification does not prove freshness; replay protection is bounded. PagerDuty supports type pagerduty with event.case incidentTriggered, incidentAcknowledged, incidentResolved, incidentEscalated or incidentAny, and optional serviceIds. Each list accepts up to 50 exact case-sensitive service ID strings of 1 to 200 characters; empty/omitted means any service. No whitespace, control characters, wildcard IDs, name lookup or guessed IDs. incidentAny covers only those four incident events, not all PagerDuty activity. Requires existing authenticated ingress; no connection or webhook is installed or started. Replay protection is bounded; occurred_at is event time, not delivery freshness. Teams supports type microsoftTeams, tenantId (UUID), teamId and/or teamIds (1 to 50 raw entries total), optional channelIds (up to 50; empty means any), and required messageContains literal text (1 to 120 characters). Use exact Graph team UUIDs or Bot team IDs, never names or guessed IDs; IDs are at most 200 UTF-8 bytes, with no whitespace, control characters, commas or wildcards. messageContainsIsRegex must be false and blockUnauthenticatedTeamsUsers must be true; omission uses those safe defaults. Teams events CANNOT execute because trusted application-user identity is unavailable. Approval saves a definition only, not a working Teams listener, login, connection or permission. Other OR conditions and explicit Run Now may still run and incur model costs. The host previews the complete definition, time zone and enabled state before approval. No immediate run, new tool access or spend-guard bypass. Avatar changes use built-in companions only, not paths or URLs, and require preview approval. Memory scope agent (default) is PRIVATE; explicit scope user shares with ALL current/future agents in this account, only in supervised agent turns. Write accepts tier profile, log (default), or note (low importance, lower recall priority, not automatically deleted). Recall is ranked and budgeted, not the entire store. Forget only your own recorded fact, exact text and same scope, no tier. Never mix fields from different targets. Your identity/account are fixed by the host; no agent_id is accepted. Private instructions, provider/model, chat membership and permissions are unchanged. Other unlisted state routes remain unsupported; workflow writing is described below. Explicit memory scope project additionally requires project:exact-slug and active membership, shares the fact with current/future project members only, and uses the same limits per project across all writers. Models can forget only their own project facts while joined. Membership changes during approval invalidate the proposal; leaving preserves facts but revokes future reads. The user can inspect/delete all project facts in the editor."
         }
         if operation == .setOwnProfile {
+            if session.supportsSlackConversationNames {
+                fields = fields.replacingOccurrences(
+                    of: "Exact Slack conversation ID (C/G/D...) or *. Names cannot be resolved. * includes all delivered conversations across configured connections.",
+                    with: "Exact conversation ID or *, or #channel-name resolved only through your own single enabled Slack connection in this account. Exact configured name matching; missing or ambiguous names reject. The approved definition stores IDs, not names.")
+                fields = fields.replacingOccurrences(
+                    of: #""channel":{"type":"string","minLength":1,"maxLength":80"#,
+                    with: #""channel":{"type":"string","minLength":1,"maxLength":81"#)
+                description = description.replacingOccurrences(
+                    of: "Channel/user names cannot be resolved; bySelf true is unsupported because human identity is unavailable.",
+                    with: "#channel-name can resolve to one exact configured channel through your own single enabled Slack connection in this account. Missing or ambiguous names reject; user names never resolve. Human approval shows name, ID and connection. bySelf true remains unsupported because human identity is unavailable.")
+            }
             if session.supportsImageAvatars {
                 fields = fields.replacingOccurrences(of: "No paths or URLs.", with: "Alternatively omit pet_id and use path for an image; no URLs.")
                 fields += #", "path":{"type":"string","minLength":1,"maxLength":4096,"description":"avatar set only; absolute host or own configured remote-runtime image path, mutually exclusive with pet_id. Requires source authorization and separate image preview approval. No URL or parent traversal. At most 5 MiB."}"#

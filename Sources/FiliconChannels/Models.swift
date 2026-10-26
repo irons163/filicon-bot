@@ -64,6 +64,48 @@ public struct ChannelConversationInfo: Identifiable, Hashable, Sendable {
     public init(id: String, name: String) { self.id = id; self.name = name }
 }
 
+public enum ChannelConversationNameError: String, LocalizedError, Sendable {
+    case unavailable = "A Slack channel name needs one enabled Slack connection owned by this agent in the current account."
+    case ambiguous = "The Slack connection or channel name is ambiguous. Use an exact conversation ID instead."
+    case notFound = "No configured Slack channel has this exact name. Use an exact conversation ID or review the connection in Channels."
+    public var errorDescription: String? { rawValue }
+}
+
+final class ChannelConversationNameScope: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+    func close() { lock.withLock { active = false } }
+    func commit<Value>(_ operation: () throws -> Value) throws -> Value {
+        try lock.withLock {
+            try Task.checkCancellation()
+            guard active else { throw CancellationError() }
+            return try operation()
+        }
+    }
+}
+
+/// Issued by the channel actor for one verified lookup. Not model-decodable.
+/// The scope is revoked before configuration or credential replacement.
+public final class ChannelConversationNameResolution: Sendable {
+    public let requestedName: String
+    public let channelID: String
+    public let connectionID: UUID
+    public let connectionName: String
+    private let scope: ChannelConversationNameScope
+    init(requestedName: String, channelID: String, connection: ChannelConnection, scope: ChannelConversationNameScope) {
+        self.requestedName = requestedName; self.channelID = channelID
+        connectionID = connection.id; connectionName = connection.displayName; self.scope = scope
+    }
+    public static func accepts(_ value: String) -> Bool {
+        value.hasPrefix("#") && (2...81).contains(value.count) && value.utf8.count <= 321
+            && !value.dropFirst().contains("#")
+            && value.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil
+    }
+    public func withValidResolution<Value>(_ operation: () throws -> Value) throws -> Value {
+        try scope.commit(operation)
+    }
+}
+
 public struct ChannelProfile: Codable, Hashable, Sendable {
     public let id: String
     public let displayName: String

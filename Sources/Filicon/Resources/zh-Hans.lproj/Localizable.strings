@@ -1866,3 +1866,8 @@
 "Names are read from this connection's configured channels. Selecting a name fills the exact ID above; Save keeps the existing ID-based matching rules. No channel is joined and no user identity is inferred." = "仅读取此连接已设置的频道名称。选择名称会填入上方的确切 ID；保存后沿用现有的 ID 匹配规则。不会加入频道，也不会推定用户身份。";
 "Configure up to 50 Slack conversation IDs before looking up names." = "查询名称前，请先设置最多 50 个 Slack 频道 ID。";
 "This Slack connection cannot read channel names. Enter a conversation ID or update the connection's read permissions." = "此 Slack 连接无法读取频道名称。请输入频道 ID，或更新连接的读取权限。";
+"A Slack channel name needs one enabled Slack connection owned by this agent in the current account." = "Slack 频道名称必须通过当前账号中属于此代理人的唯一已启用 Slack 连接解析。";
+"The Slack connection or channel name is ambiguous. Use an exact conversation ID instead." = "Slack 连接或频道名称有歧义，请改用确切的对话 ID。";
+"No configured Slack channel has this exact name. Use an exact conversation ID or review the connection in Channels." = "已设置的 Slack 频道中没有此确切名称。请使用对话 ID，或到“频道”检查连接。";
+"Resolved Slack channel names" = "已解析的 Slack 频道名称";
+"Names were resolved through this agent's existing Slack connection. Approval saves the displayed IDs; it does not connect an account or enable self-only matching." = "名称通过此代理人现有的 Slack 连接解析。批准后保存所列 ID，不会连接新账号，也不会启用本人反应匹配。";

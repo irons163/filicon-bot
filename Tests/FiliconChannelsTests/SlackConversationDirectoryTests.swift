@@ -129,4 +129,42 @@ struct SlackConversationDirectoryTests {
         await #expect(throws: (any Error).self) { try await reader.conversations(connection: connection(ids: ids)) }
         #expect(capture.requests.isEmpty)
     }
+
+    @Test func exactNamesResolveInOneOwnedDirectoryReadAndProduceNoStoredAlias() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "slack-name-resolution-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "channels.json"), service = try ChannelService(storeURL: file), owner = UUID()
+        var connection = connection(ids: "C123,G456"); connection.agentID = owner
+        _ = try await service.saveConnection(connection)
+        let capture = DirectoryRequests(); await service.register(connector(capture: capture))
+        let bytes = try Data(contentsOf: file)
+        let values = try await service.resolveConversationNames(["#design", "#private-team", "#design"], agentID: owner, accountID: "local")
+        expectNoDifference(values.map(\.requestedName), ["#design", "#private-team"])
+        expectNoDifference(values.map(\.channelID), ["C123", "G456"])
+        expectNoDifference(capture.requests.count, 2)
+        expectNoDifference(try Data(contentsOf: file), bytes)
+        try values[0].withValidResolution {}
+        try await service.commitCredential(connectionID: connection.id) { _ in (result: (), changed: false) }
+        #expect(throws: CancellationError.self) { try values[0].withValidResolution {} }
+    }
+
+    @Test(arguments: ["foreign-owner", "foreign-account", "disabled", "multiple", "missing", "unmatched"])
+    func nameResolutionNeverBorrowsAnotherOwnerOrGuessesAConnection(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "slack-name-ownership-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try ChannelService(storeURL: root.appending(path: "channels.json")), owner = UUID()
+        var configured = connection(ids: "C123"); configured.agentID = mode == "foreign-owner" ? UUID() : owner
+        if mode == "foreign-account" { configured.ownerAccountID = "other" }
+        if mode == "disabled" { configured.enabled = false }
+        if mode != "missing" { _ = try await service.saveConnection(configured) }
+        if mode == "multiple" {
+            _ = try await service.saveConnection(.init(connectorID: "slack", displayName: "Second",
+                accountLabel: "G456", secretReference: "keychain://channels/second", agentID: owner, ownerAccountID: "local"))
+        }
+        let capture = DirectoryRequests(); await service.register(connector(capture: capture))
+        await #expect(throws: (any Error).self) {
+            try await service.resolveConversationNames([mode == "unmatched" ? "#not-found" : "#design"], agentID: owner, accountID: "local")
+        }
+        #expect(capture.requests.count == (mode == "unmatched" ? 1 : 0))
+    }
 }

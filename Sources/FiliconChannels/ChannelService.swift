@@ -66,6 +66,7 @@ public actor ChannelService {
     // with the same ID, must invalidate suspended profile requests.
     private var connectionRevisions: [UUID: UUID] = [:]
     private var profileRequests: [UUID: UUID] = [:]
+    private var conversationNameScopes: [UUID: ChannelConversationNameScope] = [:]
     private var sendingDeliveryIDs: Set<UUID> = []
     // Approval snapshots cover counts as well as configuration, including ABA
     // edits. This is a process-local fence, not cross-process compare-and-swap.
@@ -158,6 +159,9 @@ public actor ChannelService {
     deinit { for listener in listeners.values { listener.task.cancel() } }
 
     public func register(_ connector: any ChannelConnector) {
+        for connection in state.connections where connection.connectorID == connector.descriptor.id {
+            conversationNameScopes.removeValue(forKey: connection.id)?.close()
+        }
         retireInboundAdmissions { $0.envelope.address.platform == connector.descriptor.id }
         connectors[connector.descriptor.id] = connector
         connectorRevisions[connector.descriptor.id] = UUID()
@@ -175,6 +179,7 @@ public actor ChannelService {
             throw ChannelServiceError.invalidConnection
         }
         var connection = connection
+        conversationNameScopes.removeValue(forKey: connection.id)?.close()
         connection.displayName = ChannelCompatibility.normalizedLabel(connection.displayName, platform: connectorID)
         if let index = state.connections.firstIndex(where: { $0.id == connection.id }) {
             state.connections[index] = connection
@@ -218,6 +223,32 @@ public actor ChannelService {
                   && $0.name.count <= 80 && $0.name.utf8.count <= 320
                   && $0.name.rangeOfCharacter(from: .controlCharacters) == nil }) else { throw ChannelServiceError.invalidEnvelope }
         return values.sorted { $0.name == $1.name ? $0.id < $1.id : $0.name < $1.name }
+    }
+
+    /// One bounded directory read for all names in a proposal. A model never
+    /// chooses the account, credentials or a different agent's connection.
+    public func resolveConversationNames(_ names: [String], agentID: UUID, accountID: String) async throws -> [ChannelConversationNameResolution] {
+        guard !names.isEmpty, names.count <= 8, names.allSatisfy(ChannelConversationNameResolution.accepts) else {
+            throw ChannelConversationNameError.notFound
+        }
+        let matches = state.connections.filter {
+            $0.connectorID == "slack" && $0.enabled && $0.agentID == agentID && $0.authorizationAccountID == accountID
+        }
+        guard matches.count == 1, let connection = matches.first else {
+            throw matches.isEmpty ? ChannelConversationNameError.unavailable : .ambiguous
+        }
+        let scope = conversationNameScopes[connection.id] ?? ChannelConversationNameScope()
+        conversationNameScopes[connection.id] = scope
+        let values = try await conversations(connectionID: connection.id, accountID: accountID)
+        return try scope.commit {
+            try Array(Set(names)).sorted().map { name in
+                let matching = values.filter { $0.name == String(name.dropFirst()) }
+                guard matching.count == 1, let value = matching.first else {
+                    throw matching.isEmpty ? ChannelConversationNameError.notFound : .ambiguous
+                }
+                return .init(requestedName: name, channelID: value.id, connection: connection, scope: scope)
+            }
+        }
     }
 
     public func verifyOwnCredential(agentID: UUID, accountID: String, platform: String) async throws -> String {
@@ -276,6 +307,7 @@ public actor ChannelService {
         // retire a suspended proposal or profile request. This local fence is
         // advanced before entering the writer, not only on its success path.
         connectionRevisions[connectionID] = UUID()
+        conversationNameScopes.removeValue(forKey: connectionID)?.close()
         retireInboundAdmissions { $0.receipt.connectionID == connectionID }
         let outcome = try operation(state.connections)
         if outcome.changed {
@@ -333,6 +365,7 @@ public actor ChannelService {
         }
         // Merge only the remote profile; retain cursor/activity updates accepted
         // while the remote call was in flight. Never retain an index across await.
+        conversationNameScopes.removeValue(forKey: connectionID)?.close()
         state.connections[index].profile = value
         state.connections[index].accountID = value?.workspaceID ?? value?.id
         advancePublicationRevision(connectionID: connectionID)
@@ -349,6 +382,7 @@ public actor ChannelService {
 
     public func setConnectionEnabled(id: UUID, enabled: Bool) throws {
         guard let index = state.connections.firstIndex(where: { $0.id == id }) else { throw ChannelServiceError.unknownConnection(id) }
+        conversationNameScopes.removeValue(forKey: id)?.close()
         state.connections[index].enabled = enabled
         advancePublicationRevision(connectionID: id)
         try persist()
@@ -359,6 +393,7 @@ public actor ChannelService {
     @discardableResult
     public func removeConnection(id: UUID) throws -> ChannelConnection {
         guard let value = state.connections.first(where: { $0.id == id }) else { throw ChannelServiceError.unknownConnection(id) }
+        conversationNameScopes.removeValue(forKey: id)?.close()
         state.connections.removeAll { $0.id == id }
         state.inbound.removeAll { $0.connectionID == id }
         state.deliveries.removeAll { $0.connectionID == id }
