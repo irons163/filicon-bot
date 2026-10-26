@@ -1833,3 +1833,7 @@
 "Images not sent" = "Images not sent";
 "External channel message" = "External channel message";
 "Conversation deletion failed." = "Conversation deletion failed.";
+"Reuse as draft" = "Reuse as draft";
+"Clear the current draft before reusing a message." = "Clear the current draft before reusing a message.";
+"This message cannot be reused in the current account." = "This message cannot be reused in the current account.";
+"Message copied to a new draft. Review the recipient and content before sending; earlier work may already have taken effect." = "Message copied to a new draft. Review the recipient and content before sending; earlier work may already have taken effect.";

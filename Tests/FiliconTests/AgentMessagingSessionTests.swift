@@ -92,6 +92,43 @@ private func prioritySendCall(_ target: UUID, _ text: String, id: ToolCallID = "
 
 @Suite("SendToAgent messaging session", .timeLimit(.minutes(1)))
 struct AgentMessagingSessionTests {
+    @Test(arguments: [AgentMessageDelivery.State.queued, .running, .failed, .cancelled, .completed])
+    func onlyExplicitHumanInputCanBecomeANewDraftWithoutChangingStoredWork(state: AgentMessageDelivery.State) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let manual = AgentMessage(senderID: f.sender.id, recipientID: f.recipient.id, text: "Review this work",
+            delivery: .init(chainID: UUID(), originConversationID: f.origin))
+        let peer = AgentMessage(senderID: f.sender.id, recipientID: f.recipient.id, text: "Private delegated work",
+            delivery: .init(chainID: UUID(), originConversationID: f.origin))
+        try await f.messenger.sendUserMessage(manual, accountID: "local", lifetime: .init())
+        try await f.messenger.send(peer)
+        for message in [manual, peer] where state != .queued {
+            try await f.messenger.updateDelivery(id: message.id, state: state)
+        }
+        let file = f.root.appending(path: "messages.json"), before = try Data(contentsOf: file)
+        let original = await f.messenger.allMessages(), eligible = state == .failed || state == .cancelled
+        let manualDraft = await f.messenger.messageForNewDraft(id: manual.id)
+        let peerDraft = await f.messenger.messageForNewDraft(id: peer.id)
+        let candidates = await f.messenger.navigationSnapshot().reusableMessageIDs
+        expectNoDifference(manualDraft, eligible ? original.first : nil)
+        expectNoDifference(peerDraft, nil)
+        expectNoDifference(candidates, eligible ? [manual.id] : [])
+        expectNoDifference(try Data(contentsOf: file), before)
+        let unchanged = await f.messenger.allMessages()
+        expectNoDifference(unchanged, original)
+
+        let reopened = try AgentMessenger(service: f.agents, storeURL: file)
+        let recovered = await reopened.allMessages(), recoveredBytes = try Data(contentsOf: file)
+        let reusable = state != .completed
+        let recoveredDraft = await reopened.messageForNewDraft(id: manual.id)
+        let recoveredPeerDraft = await reopened.messageForNewDraft(id: peer.id)
+        expectNoDifference(recoveredDraft, reusable ? recovered.first : nil)
+        expectNoDifference(recoveredPeerDraft, nil)
+        expectNoDifference(try Data(contentsOf: file), recoveredBytes)
+        let unchangedRecovery = await reopened.allMessages(), requests = await f.probe.requests.count
+        expectNoDifference(unchangedRecovery, recovered)
+        expectNoDifference(requests, 0)
+    }
+
     @Test func nativeMailboxCommitReturnsReceiptAndRejectsClosedWrites() throws {
         let lifetime = AgentPublicationLifetime()
         var values: [String] = []

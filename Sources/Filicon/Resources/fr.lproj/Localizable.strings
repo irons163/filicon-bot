@@ -1833,3 +1833,7 @@
 "Images not sent" = "Images non envoyées";
 "External channel message" = "Message du canal externe";
 "Conversation deletion failed." = "La suppression de la conversation a échoué.";
+"Reuse as draft" = "Réutiliser comme brouillon";
+"Clear the current draft before reusing a message." = "Videz le brouillon actuel avant de réutiliser un message.";
+"This message cannot be reused in the current account." = "Ce message ne peut pas être réutilisé dans le compte actuel.";
+"Message copied to a new draft. Review the recipient and content before sending; earlier work may already have taken effect." = "Message copié dans un nouveau brouillon. Vérifiez le destinataire et le contenu avant l’envoi ; le travail précédent a peut-être déjà eu des effets.";

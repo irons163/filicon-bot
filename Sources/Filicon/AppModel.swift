@@ -369,6 +369,8 @@ final class AppModel: ObservableObject {
     @Published var agentAsyncTasks: [AgentAsyncTask] = []
     @Published private(set) var agentMessages: [AgentMessage] = []
     @Published private(set) var mailboxMessageReferences = MailboxMessageReferences()
+    @Published private(set) var reusableAgentMessageIDs: Set<UUID> = []
+    private var agentMessageSnapshotGeneration: UInt64?
     private var revealedMailboxIncomingID: UUID?
     @Published private(set) var agentMessageUnreadCounts: [UUID: Int] = [:]
     @Published private(set) var notificationTrays: [InAppNotificationTray] = []
@@ -6654,6 +6656,45 @@ final class AppModel: ObservableObject {
         }.suffix(Self.maximumVisibleAgentMessages))
     }
 
+    struct AgentMessageDraft {
+        let message: AgentMessage
+        fileprivate let accountID: String
+        fileprivate let generation: UInt64
+    }
+
+    func canReuseAgentMessage(_ message: AgentMessage) -> Bool {
+        guard !agentMessagingAccountTransition,
+              agentMessageSnapshotGeneration == autoReviewAccountGeneration,
+              reusableAgentMessageIDs.contains(message.id),
+              agentMessages.contains(message),
+              let origin = message.delivery?.originConversationID,
+              knownManualMailboxScopes.contains(origin),
+              !runningAgentMessageScopes.contains(origin) else { return false }
+        return [message.senderID, message.recipientID].allSatisfy { id in
+            agents.contains { $0.id == id && $0.archivedAt == nil }
+        }
+    }
+
+    func agentMessageForNewDraft(id: UUID) async -> AgentMessageDraft? {
+        let generation = autoReviewAccountGeneration, account = settings.accountScope ?? "local"
+        guard !Task.isCancelled, let agentMessenger, let agentConversations,
+              let visible = agentMessages.first(where: { $0.id == id }),
+              canReuseAgentMessage(visible),
+              let saved = await agentMessenger.messageForNewDraft(id: id), saved == visible,
+              let origin = saved.delivery?.originConversationID,
+              let participants = await agentConversations.mailboxParticipants(accountID: account, originID: origin),
+              participants == [saved.senderID, saved.recipientID].sorted(by: { $0.uuidString < $1.uuidString }),
+              !Task.isCancelled, generation == autoReviewAccountGeneration,
+              account == (settings.accountScope ?? "local"), canReuseAgentMessage(saved) else { return nil }
+        return .init(message: saved, accountID: account, generation: generation)
+    }
+
+    func canUseAgentMessageDraft(_ draft: AgentMessageDraft) -> Bool {
+        draft.generation == autoReviewAccountGeneration
+            && draft.accountID == (settings.accountScope ?? "local")
+            && canReuseAgentMessage(draft.message)
+    }
+
     @discardableResult
     func sendAgentMessage(
         senderID: UUID,
@@ -10425,6 +10466,8 @@ final class AppModel: ObservableObject {
     func reloadAgentMessages() async {
         guard let agentMessenger else {
             agentMessages = []
+            reusableAgentMessageIDs = []
+            agentMessageSnapshotGeneration = nil
             knownManualMailboxScopes = []
             mailboxMessageReferences = .init()
             revealedMailboxIncomingID = nil
@@ -10441,6 +10484,8 @@ final class AppModel: ObservableObject {
             return $0.id.uuidString < $1.id.uuidString
         }
         agentMessages = Array(stored.suffix(Self.maximumVisibleAgentMessages))
+        reusableAgentMessageIDs = snapshot.reusableMessageIDs
+        agentMessageSnapshotGeneration = generation
         mailboxMessageReferences = snapshot.references
         if let id = revealedMailboxIncomingID, let revealed = stored.first(where: { $0.id == id }) {
             revealMailboxIncoming(revealed)

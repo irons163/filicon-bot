@@ -177,9 +177,28 @@ public actor AgentMessenger {
     public func allMessages() -> [AgentMessage] { state.messages }
 
     /// Messages and navigation metadata are captured in the same actor turn.
-    public func navigationSnapshot() -> (messages: [AgentMessage], references: MailboxMessageReferences) {
+    public func navigationSnapshot() -> (messages: [AgentMessage], references: MailboxMessageReferences, reusableMessageIDs: Set<UUID>) {
         (state.messages, .init(history: state.messages, addresses: state.mailboxAddresses,
-                               humanInputs: state.mailboxHumanInputs))
+                               humanInputs: state.mailboxHumanInputs), Set(messagesForNewDrafts().map(\.id)))
+    }
+
+    /// Copies explicit human input only. This read never retries a delivery,
+    /// restores an approval, marks mail read or changes the saved result.
+    /// The host separately checks the current account and mailbox participants.
+    public func messageForNewDraft(id: UUID) -> AgentMessage? {
+        messagesForNewDrafts().first { $0.id == id }
+    }
+
+    private func messagesForNewDrafts() -> [AgentMessage] {
+        let ids = state.messages.flatMap { [$0.id] + ($0.delivery?.publications ?? []).map(\.id)
+            + [$0.delivery?.finalPublication?.id].compactMap { $0 } }
+        let counts = Dictionary(grouping: ids, by: { $0 }).mapValues(\.count)
+        return state.messages.filter { message in
+            counts[message.id] == 1 && state.mailboxHumanInputs.contains(message.id)
+                && message.questionResponse == nil && message.secretResponse == nil
+                && message.delivery?.directOriginBinding == nil
+                && (message.delivery?.state == .failed || message.delivery?.state == .cancelled)
+        }
     }
 
     /// Canonical anchor for a host-recorded human response. This is read-only

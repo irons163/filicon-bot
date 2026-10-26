@@ -1833,3 +1833,7 @@
 "Images not sent" = "不會傳送的圖片";
 "External channel message" = "外部頻道訊息";
 "Conversation deletion failed." = "無法完成聊天刪除。";
+"Reuse as draft" = "重用為草稿";
+"Clear the current draft before reusing a message." = "重用訊息前，請先清空目前的草稿。";
+"This message cannot be reused in the current account." = "目前帳號無法重用這則訊息。";
+"Message copied to a new draft. Review the recipient and content before sending; earlier work may already have taken effect." = "訊息已複製到新草稿。送出前請檢查收件人與內容；先前的工作可能已產生實際變更。";

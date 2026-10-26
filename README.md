@@ -17,6 +17,13 @@ Cloud API keys are stored in macOS Keychain. Ollama does not require a key.
 Filicon does not read credentials belonging to Codex, Claude Code, Cursor, or
 other applications.
 
+In **Agents → Messages**, failed or interrupted messages you sent manually have
+a **Reuse as draft** action. Clear the current draft first, then review the
+restored recipients, text, images and priority before pressing **Send** to create
+a new delivery. Previously published results stay in history. The current
+[five-item closeout list](docs/Parity-closeout.md) separates remaining product
+work from external acceptance checks.
+
 The native workspace includes rich conversations, attachment and voice input,
 search and durable transcript replicas, local tools, MCP accounts and approval
 policy, agents/groups/cloud runs, channels, automations and importable

@@ -36,6 +36,7 @@ struct AgentMessagingView: View {
     @State private var sending = false
     @State private var referenceTargetID: UUID?
     @State private var referenceRequestID = UUID()
+    @State private var draftRequestID = UUID()
 
     private enum Mailbox: String, CaseIterable, Identifiable {
         case thread = "Thread"
@@ -125,7 +126,9 @@ struct AgentMessagingView: View {
         .onChange(of: recipientID) { _, _ in referenceSelectionChanged() }
         .onChange(of: mailbox) { _, _ in referenceSelectionChanged() }
         .onChange(of: model.settings.accountScope) { _, _ in referenceSelectionChanged() }
-        .onChange(of: model.settings.accountScope) { _, _ in images.removeAll() }
+        .onChange(of: model.settings.accountScope) { _, _ in
+            draft = ""; images.removeAll(); feedback = nil
+        }
     }
 
     private var controls: some View {
@@ -218,16 +221,25 @@ struct AgentMessagingView: View {
                              ? FiliconLocalization.string(response) : response).font(.callout).textSelection(.enabled)
                     }
                 }
+                HStack {
+                    Button(agentMessageString("Reply")) {
+                        senderID = message.recipientID
+                        recipientID = message.senderID
+                        mailbox = .thread
+                        feedback = l10n("\(agentMessageString("Replying as")) \(agentName(message.recipientID)).")
+                    }
+                    .disabled(!activeAgents.contains(where: { $0.id == message.senderID })
+                              || !activeAgents.contains(where: { $0.id == message.recipientID }))
+                    if model.canReuseAgentMessage(message) {
+                        Button(l10n("Reuse as draft")) { reuseAsDraft(message) }
+                            .disabled(importing || sending || hasDraft)
+                            .help(hasDraft ? l10n("Clear the current draft before reusing a message.") : l10n("Reuse as draft"))
+                            .accessibilityIdentifier("agent-message-draft-\(message.id.uuidString)")
+                    }
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
             }
-            Button(agentMessageString("Reply")) {
-                senderID = message.recipientID
-                recipientID = message.senderID
-                mailbox = .thread
-                feedback = l10n("\(agentMessageString("Replying as")) \(agentName(message.recipientID)).")
-            }
-            .buttonStyle(.borderless)
-            .disabled(!activeAgents.contains(where: { $0.id == message.senderID })
-                      || !activeAgents.contains(where: { $0.id == message.recipientID }))
         }
         .padding(.vertical, 3)
     }
@@ -272,8 +284,36 @@ struct AgentMessagingView: View {
     }
 
     private func referenceSelectionChanged() {
+        draftRequestID = UUID()
         referenceTargetID = nil
         model.clearRevealedMailboxIncoming()
+    }
+
+    private var hasDraft: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty
+    }
+
+    private func reuseAsDraft(_ message: AgentMessage) {
+        guard !importing, !sending, !hasDraft else { return }
+        let requestID = UUID(), selectedPriority = priority
+        draftRequestID = requestID
+        sending = true
+        Task {
+            defer { sending = false }
+            let restored = await model.agentMessageForNewDraft(id: message.id)
+            guard draftRequestID == requestID, !hasDraft, priority == selectedPriority else { return }
+            guard let restored, model.canUseAgentMessageDraft(restored) else {
+                feedback = l10n("This message cannot be reused in the current account.")
+                return
+            }
+            senderID = restored.message.senderID
+            recipientID = restored.message.recipientID
+            draft = restored.message.text
+            images = restored.message.images ?? []
+            priority = restored.message.priority
+            mailbox = .thread
+            feedback = l10n("Message copied to a new draft. Review the recipient and content before sending; earlier work may already have taken effect.")
+        }
     }
 
     private var canSend: Bool {
