@@ -1,5 +1,30 @@
 # 完成驗收入口（2026-09-27）
 
+## Quota ledger 計數器上限（2026-10-26）
+
+接續 `c06f8ca`，新增一個 method／十 cases，檢查 global
+ledgerGeneration 在 max-1／max 時的五種修改。只暫時移除五處
+rollback 的負向控制回報 48 issues；產品完整還原後，三 methods／
+17 情境全過，產品處理正確，本批只補測試與文件。
+
+最後一次修改可達 max，後續修改回既有 corruptLedger，記憶體、
+磁碟 bytes 與重新開啟的 ledger 一致。既有 token 重播與缺失項目的
+冪等操作不需新持久化，仍可讀取；peer charge 與暫存清理正常。
+
+**FiliconTests 1184 Swift Testing methods／122 suites，加 16 XCTest**
+全過，零 issues，一個外部 live 方法未啟用，七個雙 Swift 程序情境／
+14 個 worker 再次通過。472 份產品輸入未變，沿用前批三份原生
+產物與結果，核對 376 個 bundle 檔案雜湊，沒有重跑原生建置。
+
+相關 App **90 methods／七 suites** 全過，84 PNG；追加 channel
+**六 methods／一 suite** 全過，56 PNG，本批相關 App 共 **96 methods／
+八 suites、140 PNG**。八個 generation worker 另有 40 個 artifacts。
+十份固定 manifests 共 1507 筆 SHA-256 entries 核對，其餘 App suites 未重跑。
+
+詳見[ledger 計數器上限驗收](Quota-ledger-counter-limit-validation.md)。
+不新增計數器重設或跨程序交易保證；更早一次 data stage corrupt
+原因未確認，整體 partial／48 項分類不變。
+
 ## Quota record generation 上限（2026-10-26）
 
 接續 `7775973`，重現合法 UInt64.max record 在 current + 1 處

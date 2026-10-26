@@ -40,6 +40,74 @@ private final class OneShotQuotaRemovalFault: @unchecked Sendable {
 
 @Suite("App-wide storage quota")
 struct StorageQuotaTests {
+    @Test(arguments: ["reserve", "commit", "release", "remove", "reconcile"], [false, true])
+    func ledgerCounterLimitKeepsFailedMutationsOffDiskAndOutOfMemory(operation: String, exhausted: Bool) async throws {
+        let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(timeIntervalSince1970: 1_000), setup = try StorageQuotaLedger(rootURL: root, clock: { Date(timeIntervalSince1970: 1_000) })
+        let peer = StorageQuotaRecord(scope: "records", key: "peer", byteCount: 3, generation: 5)
+        let target = StorageQuotaRecord(scope: "records", key: "target", byteCount: 5, generation: 3)
+        let pending = StorageQuotaRecord(scope: "records", key: "pending", byteCount: 11, generation: 1)
+        let fresh = StorageQuotaRecord(scope: "records", key: "new", byteCount: 13, generation: 1)
+        let updated = StorageQuotaRecord(scope: "records", key: "target", byteCount: 17, generation: 4)
+        let peerToken = try await setup.reserve(peer).id; _ = try await setup.commit(peerToken)
+        let targetToken = try await setup.reserve(target).id; _ = try await setup.commit(targetToken)
+        let pendingToken = try await setup.reserve(pending).id, freshToken = UUID()
+        let file = root.appending(path: "storage-quota-v1.json")
+        let original = try String(contentsOf: file, encoding: .utf8)
+        let expression = try NSRegularExpression(pattern: #""ledgerGeneration"\s*:\s*[0-9]+"#)
+        let range = NSRange(original.startIndex..., in: original)
+        try #require(expression.numberOfMatches(in: original, range: range) == 1)
+        let limit = exhausted ? UInt64.max : UInt64.max - 1
+        let fixture = expression.stringByReplacingMatches(in: original, range: range, withTemplate: "\"ledgerGeneration\":\(limit)")
+        try fixture.write(to: file, atomically: true, encoding: .utf8)
+        let ledger = try StorageQuotaLedger(rootURL: root, clock: { now })
+        let before = await ledger.usage(), beforeBytes = try Data(contentsOf: file)
+        #expect(before.ledgerGeneration == limit)
+        do {
+            if operation == "reserve" { _ = try await ledger.reserve(fresh, token: freshToken) }
+            else if operation == "commit" { _ = try await ledger.commit(pendingToken) }
+            else if operation == "release" { try await ledger.release(pendingToken) }
+            else if operation == "remove" { try await ledger.remove(scope: target.scope, key: target.key) }
+            else { _ = try await ledger.reconcile(authoritativeRecords: [peer, updated]) }
+            #expect(!exhausted)
+        } catch {
+            #expect(exhausted)
+            #expect(error as? StorageQuotaError == .corruptLedger)
+        }
+        let disk = try StorageQuotaLedger(rootURL: root, clock: { now }), live = await ledger.usage(), durable = await disk.usage()
+        #expect(live == durable && durable.ledgerGeneration == .max)
+        #expect(await ledger.record(scope: peer.scope, key: peer.key) == peer)
+        if exhausted { #expect(live == before); #expect(try Data(contentsOf: file) == beforeBytes) }
+        else {
+            #expect(durable.recordCount == (operation == "commit" ? 3 : operation == "remove" ? 1 : 2))
+            #expect(durable.reservationCount == (operation == "reserve" ? 2 : ["commit", "release"].contains(operation) ? 0 : 1))
+            #expect(await ledger.record(scope: target.scope, key: target.key) == (operation == "remove" ? nil : operation == "reconcile" ? updated : target))
+            if operation == "reserve" { #expect(try await ledger.reserve(fresh, token: freshToken).id == freshToken) }
+            else if operation == "commit" { #expect(try await ledger.commit(pendingToken) == pending) }
+            else if operation == "release" { try await ledger.release(pendingToken) }
+            else if operation == "remove" { try await ledger.remove(scope: target.scope, key: target.key) }
+        }
+        let snapshot = await ledger.usage(), bytes = try Data(contentsOf: file)
+        let keys = ["peer", "target", "pending", "new", "blocked"]
+        var records: [StorageQuotaRecord?] = []
+        for key in keys { records.append(await ledger.record(scope: "records", key: key)) }
+        await #expect(throws: StorageQuotaError.corruptLedger) {
+            _ = try await ledger.reserve(.init(scope: "records", key: "blocked", byteCount: 1, generation: 1))
+        }
+        #expect(await ledger.usage() == snapshot)
+        #expect(try Data(contentsOf: file) == bytes)
+        for (index, key) in keys.enumerated() { #expect(await ledger.record(scope: "records", key: key) == records[index]) }
+        #expect(try await ledger.commit(peerToken) == peer)
+        #expect(try await ledger.commit(targetToken) == target)
+        try await ledger.release(UUID())
+        try await ledger.remove(scope: "missing", key: "record")
+        #expect(await ledger.usage() == snapshot)
+        #expect(try Data(contentsOf: file) == bytes)
+        let reopened = try StorageQuotaLedger(rootURL: root, clock: { now })
+        #expect(await reopened.usage() == snapshot)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).allSatisfy { !$0.hasPrefix(".storage-quota-") })
+    }
+
     @Test(arguments: ["reserve", "commit", "release"], [false, true])
     func sameLedgerRetryAfterPersistenceFailureMatchesDurableState(operation: String, persisted: Bool) async throws {
         let root = try makeSandbox(); defer { try? FileManager.default.removeItem(at: root) }
