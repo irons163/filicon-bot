@@ -152,6 +152,7 @@ private struct RoutineGroupProvider: InteractiveToolProvider {
             expectNoDifference(request.conversationID, group.id)
             #expect(request.tools.contains { $0.name == "SendMessage" })
             expectNoDifference(request.tools.contains { $0.name == "SearchMemory" }, memory)
+            #expect(!request.tools.contains { $0.name == "ReadOwnWorkflow" })
             let engineer = request.messages.first?.text.contains("ENGINEER_PERSONA") == true
             let text = request.messages.map(\.text).joined(separator: "\n")
             expectNoDifference(text.contains(engineer ? "ENGINEER_SAVED_PRIVATE" : "DESIGNER_SAVED_PRIVATE"), memory)

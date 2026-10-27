@@ -9,7 +9,7 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 | 項目 | 已有的使用流程 | 本機仍需完成或核對 | 外部驗收 |
 | --- | --- | --- | --- |
 | UI-04 訊息呈現 | direct／group 的 Markdown、公式、三十類 Mermaid 圖、縮放與原文 fallback；隨附引擎的類型盤點已完成 | 複雜語法選項與排版差異、圖形引擎的硬性資源隔離 | 真人鍵盤／VoiceOver、OS 全螢幕、最低 macOS |
-| AGENT-01 代理人管理與記憶 | 建立與管理代理人；模型提案經核准修改設定；私人／共享／專案記憶、歷史搜尋、自動整理與 episode | 其餘狀態路由的當前對照，以及與群組／mailbox 共用的 persona、context 生命週期 | 真實模型的完整管理與記憶流程 |
+| AGENT-01 代理人管理與記憶 | 建立與管理代理人；八類原生狀態路由已盤點；私人／共享／專案記憶、歷史搜尋、自動整理與 episode；工作流程可先讀全文再帶版本提案改寫 | 參考狀態操作的其餘差異，以及與群組／mailbox 共用的 persona、context 生命週期 | 真實模型的完整管理與記憶流程 |
 | AGENT-02 群組訊息 | 群組回覆、引用與討論串、選項問題、安全輸入、圖片／檔案、外部送件及反應；人工確認的私聊節錄分享，以及從群組訊息建立獨立文字討論分支 | 完整 session fork、持續上下文共享及統一 runtime；其餘供應商專用卡片的替代行為需定義 | 真實模型、外部送件及真人互動 |
 | AGENT-04 跨代理協作 | 手動與模型委派、核准、固定收件人、優先中止、群組續接、保存與重開；失敗／中止人工訊息的草稿恢復，以及已保存回覆的聊天恢復入口 | 跨 session 共用上下文、hidden fallback 及跨程序排程 | 真實多代理工作流與跨主機環境 |
 | AUTO-03 平台事件 | 既有平台事件篩選、簽章／去重、條件編輯、模型提案核准及本機觸發；手動名稱選取與模型 Slack 頻道名稱解析後的 ID 核准 | GitHub CI-completed 範圍、Slack 可信人類身分目錄、Teams 已登入使用者驗證與後端對接 | 平台帳號、訂閱及事件端到端驗收 |
@@ -25,6 +25,45 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 缺少可信身分時維持既有拒絕行為。
 
 ## 本批流程
+
+### 先讀工作流程再提案改寫
+
+互動中的私聊、群組與人工 mailbox 回合可使用 `ReadOwnWorkflow`，
+只傳一個自己的可編輯定義 ID，取得完整名稱、說明、本文、啟用
+狀態及 library revision。目錄仍只列 metadata，不自動把所有
+本文注入模型；讀取不改檔、不執行、不建立核准或新權限。
+
+改寫可帶 `expected_revision`，限既有 ID 的完整替換。讀取後
+任何 library save，包括修改後還原或不相關定義變更，都會拒絕
+舊版本提案；核准後的變更繼續由原生 commit revision 擋下。
+成功收據重播仍可回報已保存的結果，不重複改寫。未帶版本的
+相容入口仍逐次顯示完整 before／after 並核准。
+
+讀取僅接受自己擁有的本機、手動、單提示定義，每 session
+最多 16 次，與四次變更額度分開；本文最多 8,000 UTF-8 bytes，
+回應 JSON 最多 65,536 bytes，不截斷。來源連結、managed、其他
+owner、多步驟及非手動定義拒絕。背景例行任務即使同意讀取
+saved facts，仍不取得此能力；外部 host 須明確 opt in。
+
+### 八類原生狀態路由盤點
+
+目前 `update_state` 的可達路由皆經管理 session、個別核准與
+native commit，以下記錄當前接線，並非重新取得原版 source 的
+完整逐行對照。`CreateAgent`／`UpdateAgent` 為另外兩個工具。
+
+| target | 已接線操作 | 主要界線 |
+| --- | --- | --- |
+| profile | set | 自身公開名稱／摘要，私人 persona 不由此改寫 |
+| memory | write／forget | 自身、明確共享及已加入專案的事實，維持帳號／成員防護 |
+| avatar | set／clear | 內建頭像或另經來源／圖片核准的自身頭像 |
+| routine | create／update／pause／resume／delete | 自身定義，平台事件限制依原生入口，不因核准建立連線 |
+| workflow | write／delete | 自身可編輯定義，完整全文核准；ReadOwnWorkflow 為額外唯讀工具 |
+| settings | set | 通知及自身唯一 bound chat 的側欄顯示 |
+| channel | disconnect | 自身單一 Slack／Discord 既有連線；狀態查詢另走唯讀工具 |
+| project | create／join／leave | 目前帳號、精確 slug 與自身成員關係 |
+
+跨 session 的持續上下文共享、完整 fork 及統一 runtime 仍是
+共同剩餘工作；工作流程庫為本機共享內容，不當作私人記憶。
 
 ### 隨附圖表引擎的完整類型盤點
 
@@ -203,6 +242,35 @@ executable、資源及七語各 1863 keys 的 bundle maps 驗證，均通過；
 
 新版本的外部驗收與發佈，和歷史版本已通過的驗收分開記錄。
 完成條件仍以[完成驗收入口](Parity-completion-audit.md)與原需求為準。
+
+## 工作流程檢視與版本改寫驗證（2026-10-27）
+
+新增六 methods／39 情境，涵蓋 8,000-byte 完整本文、錯誤型別／
+owner／來源回合、非手動與多步驟拒絕、並行讀取的 16 次上限，以及
+讀取不耗用四次明確核准變更。讀後定義修改後還原、不相關
+library edit、核准前後變更、成功收據重播及重新讀取後重試皆保留。
+
+App 透過真正的群組、bound direct 與人工 mailbox 入口，各走
+同一組核准／拒絕／Stop／帳號／核准前後變更，完整舊／新本文
+在核准中可見，read 階段不產生核准或寫入。既有背景例行任務
+測試另確認，不論是否允許 saved facts，都沒有 ReadOwnWorkflow。
+
+最後相關 **1340 methods／138 suites，加 16 XCTest** 全過、零
+issues：core 1205／126、agents 57／8、App 78／4。一項外部 live
+未啟用，保存 413 PNG，包含既有七語完整定義核准；七個雙程序
+情境／14 個 worker 的 125 個 artifacts 亦核對。
+
+一次 arm64 Debug 建置、deep strict 簽章、四個 executable、
+資源與七語各 1867 keys 的 bundle maps 通過。最後補正新增
+App 測試的執行紀錄路徑為正式的 `runs.json`，同一方法的
+18 cases 重跑確認沒有執行，不重複計入方法總數。最終 781
+份來源指紋已核對，474 份產品／建置輸入未變，沿用該次原生
+產物，沒有再重建或重跑全份 App suite。
+
+證據前綴為 `.build/validation/workflow-inspection-`。此批完成
+先檢視再提案改寫的互動流程與當前八類 native 路由盤點；真實
+模型、Release／公證、其餘參考操作及共用 context 仍待，AGENT-01
+與整體 partial 不變。
 
 ## 圖表類型目錄與 Architecture Treemap 驗證（2026-10-27）
 

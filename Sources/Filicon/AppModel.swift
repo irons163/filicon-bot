@@ -7550,7 +7550,10 @@ final class AppModel: ObservableObject {
                 guard let self else { throw CancellationError() }
                 return try await self.commitAgentRoutineChange(change, lifetime: lifetime, originID: originID, generation: generation)
             }, routineTimeZoneIdentifier: settings.timeZoneIdentifier ?? TimeZone.current.identifier,
-            workflows: workflowService, authorizeWorkflow: { [weak self] sender, change, call, context in
+            workflows: workflowService,
+            // An unattended saved-facts audience does not include library inspection.
+            allowsWorkflowInspection: allowsSavedMemory && savedMemoryAudience == nil,
+            authorizeWorkflow: { [weak self] sender, change, call, context in
                 guard let self else { throw CancellationError() }
                 try await self.authorizeAgentWorkflowWrite(sender: sender, change: change, call: call, context: context)
             }, commitWorkflow: { [weak self] change, lifetime in

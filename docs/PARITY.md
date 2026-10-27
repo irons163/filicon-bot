@@ -2,6 +2,8 @@
 
 五項尚未完成分類的當前工作與外部驗收集中見[功能收尾清單](Parity-closeout.md)。2026-10-26 的人工訊息草稿恢復已接線；分類仍為 42 個歷史 complete／5 partial／1 NA。
 
+2026-10-27 補工作流程「先讀全文再改寫」：互動中的 direct／group／人工 mailbox 透過 ReadOwnWorkflow 讀取自身可編輯定義與 library revision，更新可帶 expected_revision，拒絕讀取後已變更的版本；完整人工核准及 commit revision 防護保留。16 次唯讀額度與四次變更分開，背景排程不取得讀取能力。八類原生狀態路由亦已定位至管理、核准及保存；其餘來源差異與共用 context 生命週期仍見[功能收尾清單](Parity-closeout.md)，AGENT-01／整體維持 partial。
+
 2026-10-27 完成隨附 Mermaid 引擎的類型盤點：40 個登記 IDs 分為 30 個圖表家族及控制／診斷入口。三十類均有真實私聊／群組代表例，新增類型亦核對 figure／viewer；修正 Architecture 巢狀向量圖示與 Treemap 文字樣式的拒絕，並補 Treemap 明暗輪廓。目錄、別名及診斷 fallback 見[圖形引擎](Offline-mermaid.md#bundled-diagram-catalog)；複雜語法選項、排版、硬性資源隔離與真人驗收仍待，UI-04 及整體 partial 不變。
 
 2026-10-27 一次補七類 Mermaid 圖表的真實聊天與 viewer 流程：修正 GitGraph、Sankey、C4 context 的輸出拒絕，並核對原已可渲染的 XY、block、packet、Kanban，實際圖形入口覆蓋擴為十九類。C4 預設關係標籤及線條隨畫布文字色適應明暗外觀；輸出只增加靜態樣式、標準文字空白及既有固定 PNG。完整圖形語法、硬性資源隔離與真人驗收仍待，UI-04 及整體維持 partial，見[功能收尾清單](Parity-closeout.md)。

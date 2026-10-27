@@ -312,7 +312,8 @@ profile changes are preserved. These fences apply within the current service and
 its conversation repository, not external file edits or multiple app processes.
 Other settings fields remain unsupported and are rejected, including mixed proposals.
 
-Group and mailbox agents can propose **saving or rewriting their own reusable workflow**:
+Agents in interactive direct, group and manual mailbox turns can propose
+**saving or rewriting their own reusable workflow**:
 
 ```json
 {"target":"workflow","action":"write","name":"Review layout","description":"Use for visual accessibility reviews.","body":"Check keyboard access and text contrast."}
@@ -324,6 +325,16 @@ All three text fields are required, including the entire replacement body. Limit
 80 characters for name, 1,536 for description, and 8,000 UTF-8 bytes for body.
 Outer whitespace is trimmed; name/description are single-line. Body frontmatter
 is plain prompt text, never parsed as triggers or permissions.
+
+In those interactive turns, **ReadOwnWorkflow** accepts one exact own editable
+workflow ID and returns its full current name, description, body, enabled state
+and library revision. Bodies are read on demand, rather than included in the
+directory. A rewrite with `id` may include `expected_revision` from that read;
+if the library changed in between, the proposal is rejected before asking for
+approval. Legacy writes without that field retain the full approval and save
+revision checks. Reads are limited to 16 per session, use a separate budget from
+the four mutations, and do not run or modify anything. Unattended routines do
+not receive this read capability, including routines allowed to recall saved facts.
 
 Only owned, local, manual, single-prompt definitions are eligible. Source-linked
 imports, the managed learning workflow, unowned or other agents' definitions,

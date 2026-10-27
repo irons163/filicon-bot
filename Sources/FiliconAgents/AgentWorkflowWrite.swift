@@ -37,6 +37,14 @@ public enum AgentWorkflowWriteError: LocalizedError, Equatable, Sendable {
     }
 }
 
+public enum AgentWorkflowInspectionError: String, LocalizedError, Sendable {
+    case invalid = "ReadOwnWorkflow requires one exact workflow ID and no other fields."
+    case unavailable = "Only your own local manual single-prompt workflows can be inspected here."
+    case limit = "Workflow inspection limit reached for this session."
+    case stale = "The workflow library changed after inspection. Read the workflow again before proposing an update."
+    public var errorDescription: String? { rawValue }
+}
+
 /// Stop/account changes fence the synchronous atomic save itself, not just the
 /// async call before it. Receipts distinguish a saved write from bookkeeping failure.
 public final class AgentWorkflowWriteLifetime: @unchecked Sendable {

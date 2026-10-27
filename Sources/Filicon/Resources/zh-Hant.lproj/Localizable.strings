@@ -1877,3 +1877,11 @@
 "Saved replies are available in the recipient's chat." = "已保存的回覆可在收件人的聊天中查看。";
 
 "Copy saved replies to the recipient's existing chat without running the task again." = "將已保存的回覆補回收件人的既有聊天，不會重新執行工作。";
+
+"ReadOwnWorkflow requires one exact workflow ID and no other fields." = "ReadOwnWorkflow 只接受一個確切的工作流程 ID，不接受其他欄位。";
+
+"Only your own local manual single-prompt workflows can be inspected here." = "此處只能檢視自己擁有的本機、手動、單提示工作流程。";
+
+"Workflow inspection limit reached for this session." = "此工作階段的工作流程檢視次數已達上限。";
+
+"The workflow library changed after inspection. Read the workflow again before proposing an update." = "工作流程庫在檢視後已變更。請重新讀取工作流程，再提出更新。";

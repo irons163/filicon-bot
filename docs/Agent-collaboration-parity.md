@@ -1,5 +1,7 @@
 # 協作能力核對紀錄（更新至 2026-10-12）
 
+2026-10-27 補互動式工作流程檢視：ReadOwnWorkflow 只讀自身可編輯的本機手動單提示定義，回傳全文與 library revision，更新可帶 expected_revision 防止以舊讀取內容覆蓋後續變更；讀取與改寫核准分開，背景例行任務不取得能力。本頁歷史「只有 own workflow 目錄、沒有本文」的範圍在這些互動入口已更新。八類原生狀態路由的當前盤點及其餘限制見[功能收尾清單](Parity-closeout.md)。
+
 2026-10-27 的人工 mailbox 回覆恢復新增於 [功能收尾清單](Parity-closeout.md)：由使用者把已保存的 publication 依原 ID 補回原收件人的既有聊天，不重新執行原請求。這取代本頁歷史「未提供重啟後鏡射恢復」在人工訊息入口的缺口；不延伸至所有 background／group host，也不建立私人上下文共享或統一 runtime。驗證狀態與目前限制以收尾清單為準。
 
 2026-10-12 側欄設定核准補強：實際 App 早已支援 own `hidden_from_sidebar`，詳見完成驗收入口的 2026-09-27 模型入口；本頁較早「未還原」說明已過時。此次重現等待核准期間 binding／legacy hiddenAt／unique binding 變更後還原會借用新憑證的缺陷，改為核准前捕捉並持有原憑證直到保存，並保留只改聊天名稱的正常案例。此補強與驗證範圍見 [側欄設定核准驗收](Sidebar-settings-approval-validation.md)，不提高整體 partial 分類。

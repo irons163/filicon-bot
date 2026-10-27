@@ -1,5 +1,26 @@
 # 完成驗收入口（2026-09-27）
 
+## 互動式工作流程全文檢視與版本改寫（2026-10-27）
+
+模型原先只有自身可編輯工作流程的 metadata 目錄，現在可在
+互動回合用 ReadOwnWorkflow 取得完整本文與 library revision。
+更新可帶 expected_revision，讀後 library 變更會在核准前拒絕，
+核准後仍由原生保存 revision 防護；完整 before／after 核准保留。
+能力只讀自身本機手動單提示定義，不授予背景排程或新執行權。
+
+新增六 methods／39 情境，三個 App 入口的完整流程皆通過。
+最後相關 **1340 methods／138 suites＋16 XCTest** 全過、零
+issues，一項外部 live 未啟用，保存 413 PNG；七個雙程序
+情境／14 個 worker 的 125 個 artifacts 亦通過核對。
+
+一次 arm64 Debug 建置／簽章／資源與七語各 1867 keys 的 maps
+通過。其後只補正新增測試的正式執行紀錄路徑，該方法的 18
+cases 重新驗證無 run；最終 781 份來源指紋及未變的 474 份
+產品／建置輸入已核對，原生產物沿用，未重複計算方法數。
+當前八類 native 狀態路由另已盤點，詳見[功能收尾清單](Parity-closeout.md)；
+其餘參考操作、共用 persona／context 及外部驗收仍保留，
+AGENT-01 與整體維持 partial。
+
 ## 隨附圖表引擎的類型盤點與原生顯示（2026-10-27）
 
 固定引擎登記的 40 個 parser IDs 已對應至 30 個家族及控制／

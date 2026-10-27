@@ -1877,3 +1877,11 @@
 "Saved replies are available in the recipient's chat." = "保存済みの返信は受信者のチャットで確認できます。";
 
 "Copy saved replies to the recipient's existing chat without running the task again." = "タスクを再実行せずに、保存済みの返信を受信者の既存のチャットに復元します。";
+
+"ReadOwnWorkflow requires one exact workflow ID and no other fields." = "ReadOwnWorkflow には正確なワークフロー ID を1つだけ指定できます。ほかのフィールドは指定できません。";
+
+"Only your own local manual single-prompt workflows can be inspected here." = "ここでは自分が所有する、単一プロンプトのローカル手動ワークフローのみ確認できます。";
+
+"Workflow inspection limit reached for this session." = "このセッションで確認できるワークフローの回数が上限に達しました。";
+
+"The workflow library changed after inspection. Read the workflow again before proposing an update." = "確認後にワークフローライブラリが変更されました。更新を提案する前にもう一度読み取ってください。";

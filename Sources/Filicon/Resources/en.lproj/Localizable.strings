@@ -1877,3 +1877,11 @@
 "Saved replies are available in the recipient's chat." = "Saved replies are available in the recipient's chat.";
 
 "Copy saved replies to the recipient's existing chat without running the task again." = "Copy saved replies to the recipient's existing chat without running the task again.";
+
+"ReadOwnWorkflow requires one exact workflow ID and no other fields." = "ReadOwnWorkflow requires one exact workflow ID and no other fields.";
+
+"Only your own local manual single-prompt workflows can be inspected here." = "Only your own local manual single-prompt workflows can be inspected here.";
+
+"Workflow inspection limit reached for this session." = "Workflow inspection limit reached for this session.";
+
+"The workflow library changed after inspection. Read the workflow again before proposing an update." = "The workflow library changed after inspection. Read the workflow again before proposing an update.";

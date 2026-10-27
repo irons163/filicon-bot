@@ -1877,3 +1877,11 @@
 "Saved replies are available in the recipient's chat." = "Las respuestas guardadas están disponibles en el chat del destinatario.";
 
 "Copy saved replies to the recipient's existing chat without running the task again." = "Copiar las respuestas guardadas al chat existente del destinatario sin volver a ejecutar la tarea.";
+
+"ReadOwnWorkflow requires one exact workflow ID and no other fields." = "ReadOwnWorkflow solo acepta un ID exacto de flujo de trabajo y ningún otro campo.";
+
+"Only your own local manual single-prompt workflows can be inspected here." = "Aquí solo puedes consultar tus propios flujos locales, manuales y de una sola instrucción.";
+
+"Workflow inspection limit reached for this session." = "Se alcanzó el límite de consultas de flujos de trabajo de esta sesión.";
+
+"The workflow library changed after inspection. Read the workflow again before proposing an update." = "La biblioteca cambió después de la consulta. Vuelve a leer el flujo antes de proponer una actualización.";
