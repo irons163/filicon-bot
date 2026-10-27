@@ -11,7 +11,7 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 | UI-04 訊息呈現 | direct／group 的 Markdown、公式、十二類 Mermaid 圖、縮放與原文 fallback | 完整圖形語法與排版差異、圖形引擎的硬性資源隔離 | 真人鍵盤／VoiceOver、OS 全螢幕、最低 macOS |
 | AGENT-01 代理人管理與記憶 | 建立與管理代理人；模型提案經核准修改設定；私人／共享／專案記憶、歷史搜尋、自動整理與 episode | 其餘狀態路由的當前對照，以及與群組／mailbox 共用的 persona、context 生命週期 | 真實模型的完整管理與記憶流程 |
 | AGENT-02 群組訊息 | 群組回覆、引用與討論串、選項問題、安全輸入、圖片／檔案、外部送件及反應；人工確認的私聊節錄分享，以及從群組訊息建立獨立文字討論分支 | 完整 session fork、持續上下文共享及統一 runtime；其餘供應商專用卡片的替代行為需定義 | 真實模型、外部送件及真人互動 |
-| AGENT-04 跨代理協作 | 手動與模型委派、核准、固定收件人、優先中止、群組續接、保存與重開；本批增加失敗／中止人工訊息的草稿恢復 | 跨 session 共用上下文、hidden fallback 及跨程序排程 | 真實多代理工作流與跨主機環境 |
+| AGENT-04 跨代理協作 | 手動與模型委派、核准、固定收件人、優先中止、群組續接、保存與重開；失敗／中止人工訊息的草稿恢復，以及已保存回覆的聊天恢復入口 | 跨 session 共用上下文、hidden fallback 及跨程序排程 | 真實多代理工作流與跨主機環境 |
 | AUTO-03 平台事件 | 既有平台事件篩選、簽章／去重、條件編輯、模型提案核准及本機觸發；手動名稱選取與模型 Slack 頻道名稱解析後的 ID 核准 | GitHub CI-completed 範圍、Slack 可信人類身分目錄、Teams 已登入使用者驗證與後端對接 | 平台帳號、訂閱及事件端到端驗收 |
 
 原版差異沿用既有固定 commit 的核對；[矩陣](PARITY.md)、
@@ -113,6 +113,43 @@ UTF-8 bytes 上限。較早、超限、工具活動、卡片、例行任務種�
 封存會讓舊確認失效。最終保存仍持有原帳號、成員及模型生命週期
 憑證，同一份確認只保存一次。這是人工單段分享，持續 context
 同步、完整 session fork 與統一 runtime 繼續列為剩餘工作。
+
+### 人工訊息的已保存回覆恢復
+
+Agents → Messages 的「恢復已保存回覆」只處理已開始且已結束的
+原人工訊息。Host 核對目前帳號、原 mailbox 參與者、canonical
+publication 與收件人的唯一既有聊天，按原訊息 ID 補回缺失回覆。
+包含明確 SendMessage 及無工具模型的 final publication，不把
+未發布草稿或錯誤文字當成回覆；不建立私人 context 或重跑工作。
+
+這是保存成功但畫面寫入失敗後的人工恢復入口，不自動重播。
+原聊天隱藏、刪除、歧義、已退休或缺少原 context 時拒絕；附件
+仍驗證已保存 bytes，損壞不補入。原帳號、Stop、persona 與唯一
+binding 憑證保留至同步保存，變更後還原不復活舊恢復請求。
+已存在的回覆保持原樣，同一筆恢復可重試且不重複新增。
+
+新增六 methods／33 情境通過，包含真正保存成功但投影失敗後的
+重啟、文字／圖片／無工具模型回覆、重複恢復及拒絕案例。最後
+相關 **1309 methods／138 suites，加 16 XCTest** 全過、零 issues；
+一項外部 live 測試未啟用。範圍為 core、agents 與五組相關 App
+suites，沒有重跑整份 App suite。七個雙程序生命週期情境的
+14 個 worker／125 個 artifacts 亦已核對。
+
+最後相關回歸保存 133 PNG，含七語恢復操作的 14 張明暗畫面；
+繁中明色及法文暗色已抽查。777 份輸入自 focused v4 保持凍結。
+初次 Debug 建置後新增原生擁有者／隱藏變更的即時撤銷，因此
+最後來源另做增量 arm64 Debug 建置、deep strict 簽章、四個
+executable、資源及七語各 1863 keys 的 bundle maps 驗證，均通過；
+沒有重建 Release 或獨立 package。
+
+證據前綴為 `.build/validation/manual-reply-recovery-`。最初鎖定
+時的受保護檔案讀取失敗、fixture 日期精度／圖片色彩警告，以及
+重啟 fixture 未走 Messages 頁快照重載的失敗日誌保留；原版面、
+檔案保護及完整資料比對仍在。binding ABA fixture 改走原生 host
+的已載入聊天變更，並補即時撤銷與 legacy／原生隱藏案例；憑證
+只涵蓋原 host／repository 生命週期，不保證獨立 repository 或
+跨程序的 ABA 偵測。真人／VoiceOver 與 Release／公證仍待；這不
+取代跨 session 上下文共享或統一 runtime。
 
 ### 人工訊息草稿恢復
 

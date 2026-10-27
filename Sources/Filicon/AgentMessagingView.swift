@@ -34,6 +34,7 @@ struct AgentMessagingView: View {
     @State private var images: [AttachmentMetadata] = []
     @State private var importing = false
     @State private var sending = false
+    @State private var restoringMessageID: UUID?
     @State private var referenceTargetID: UUID?
     @State private var referenceRequestID = UUID()
     @State private var draftRequestID = UUID()
@@ -236,6 +237,10 @@ struct AgentMessagingView: View {
                             .help(hasDraft ? l10n("Clear the current draft before reusing a message.") : l10n("Reuse as draft"))
                             .accessibilityIdentifier("agent-message-draft-\(message.id.uuidString)")
                     }
+                    if model.canRecoverAgentMessage(message) || restoringMessageID == message.id {
+                        AgentSavedRepliesAction(messageID: message.id, busy: restoringMessageID == message.id,
+                            disabled: importing || sending || restoringMessageID != nil) { restoreSavedReplies(message) }
+                    }
                 }
                 .buttonStyle(.borderless)
                 .controlSize(.small)
@@ -318,7 +323,19 @@ struct AgentMessagingView: View {
 
     private var canSend: Bool {
         guard let senderID, let recipientID else { return false }
-        return !importing && !sending && senderID != recipientID && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return !importing && !sending && restoringMessageID == nil && senderID != recipientID && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func restoreSavedReplies(_ message: AgentMessage) {
+        guard restoringMessageID == nil else { return }
+        restoringMessageID = message.id
+        let requestID = draftRequestID
+        Task {
+            defer { restoringMessageID = nil }
+            let restored = await model.recoverAgentMessage(id: message.id)
+            guard requestID == draftRequestID else { return }
+            feedback = restored ? l10n("Saved replies are available in the recipient's chat.") : model.errorMessage
+        }
     }
 
     private func deliveryTitle(_ state: AgentMessageDelivery.State) -> String {
@@ -649,6 +666,25 @@ private struct AgentImageFitLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         subviews.first?.place(at: bounds.origin, anchor: .topLeading,
                              proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+    }
+}
+
+struct AgentSavedRepliesAction: View {
+    let messageID: UUID
+    let busy: Bool
+    let disabled: Bool
+    let restore: () -> Void
+
+    var body: some View {
+        Button(action: restore) {
+            HStack(spacing: 5) {
+                if busy { ProgressView().controlSize(.mini) }
+                Text(l10n("Restore saved replies"))
+            }
+        }
+        .disabled(disabled)
+        .help(l10n("Copy saved replies to the recipient's existing chat without running the task again."))
+        .accessibilityIdentifier("agent-message-restore-\(messageID.uuidString)")
     }
 }
 

@@ -1,5 +1,7 @@
 # 協作能力核對紀錄（更新至 2026-10-12）
 
+2026-10-27 的人工 mailbox 回覆恢復新增於 [功能收尾清單](Parity-closeout.md)：由使用者把已保存的 publication 依原 ID 補回原收件人的既有聊天，不重新執行原請求。這取代本頁歷史「未提供重啟後鏡射恢復」在人工訊息入口的缺口；不延伸至所有 background／group host，也不建立私人上下文共享或統一 runtime。驗證狀態與目前限制以收尾清單為準。
+
 2026-10-12 側欄設定核准補強：實際 App 早已支援 own `hidden_from_sidebar`，詳見完成驗收入口的 2026-09-27 模型入口；本頁較早「未還原」說明已過時。此次重現等待核准期間 binding／legacy hiddenAt／unique binding 變更後還原會借用新憑證的缺陷，改為核准前捕捉並持有原憑證直到保存，並保留只改聊天名稱的正常案例。此補強與驗證範圍見 [側欄設定核准驗收](Sidebar-settings-approval-validation.md)，不提高整體 partial 分類。
 
 2026-10-12 靜態 WebP 本批必要 gates 通過：`e1707b7` 後擴充同一有界圖片 transport，保留原始 bytes，不新增群組廣播、私人 history 分享或對外權限。最後 focused v2 的 57 methods／425 cases、七語各 1,821 keys／0 missing、兩種同一產品 source 隔離 Debug build／獨立 verify 通過；fresh 無 filter full v1 terminal exit 0：2,311 Swift Testing methods／268 suites＋135 XCTest／0 failures（各 17 runners；App 867／105、1,012.309 秒），兩項 opt-in live skipped。真正 Slack／Discord 下載的 MIME 漏點已紅燈重現並修正，原 PNG／GIF、完整核准／保存／撤銷與 card／routine／workflow 回歸保留；七語 WebP peer 說明與兩張核准卡已目視。最後 source hashes／diff check 通過，隨本批本機提交，未 push；紅燈、native 畫面及精確邊界見 [靜態 WebP 輸入驗收](Static-WebP-input-validation.md)。其他格式／host／真人／外部服務／Release／公證、48 分類及整體 partial 保留；未 launch／重啟使用者 App 或 Xcode／改真實資料。

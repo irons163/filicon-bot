@@ -1871,3 +1871,9 @@
 "No configured Slack channel has this exact name. Use an exact conversation ID or review the connection in Channels." = "已设置的 Slack 频道中没有此确切名称。请使用对话 ID，或到“频道”检查连接。";
 "Resolved Slack channel names" = "已解析的 Slack 频道名称";
 "Names were resolved through this agent's existing Slack connection. Approval saves the displayed IDs; it does not connect an account or enable self-only matching." = "名称通过此代理人现有的 Slack 连接解析。批准后保存所列 ID，不会连接新账号，也不会启用本人反应匹配。";
+
+"Restore saved replies" = "恢复已保存回复";
+
+"Saved replies are available in the recipient's chat." = "已保存的回复可在收件人的聊天中查看。";
+
+"Copy saved replies to the recipient's existing chat without running the task again." = "将已保存的回复补回收件人的现有聊天，不会重新执行任务。";

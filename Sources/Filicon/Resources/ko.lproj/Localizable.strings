@@ -1871,3 +1871,9 @@
 "No configured Slack channel has this exact name. Use an exact conversation ID or review the connection in Channels." = "설정된 Slack 채널에 이 정확한 이름이 없습니다. 대화 ID를 사용하거나 채널에서 연결을 확인하세요.";
 "Resolved Slack channel names" = "확인된 Slack 채널 이름";
 "Names were resolved through this agent's existing Slack connection. Approval saves the displayed IDs; it does not connect an account or enable self-only matching." = "이름은 이 에이전트의 기존 Slack 연결을 통해 확인되었습니다. 승인하면 표시된 ID를 저장합니다. 새 계정을 연결하거나 본인 반응만 일치시키는 기능을 활성화하지 않습니다.";
+
+"Restore saved replies" = "저장된 답장 복원";
+
+"Saved replies are available in the recipient's chat." = "저장된 답장을 받는 사람의 채팅에서 확인할 수 있습니다.";
+
+"Copy saved replies to the recipient's existing chat without running the task again." = "작업을 다시 실행하지 않고 저장된 답장을 받는 사람의 기존 채팅에 복원합니다.";

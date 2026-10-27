@@ -177,9 +177,10 @@ public actor AgentMessenger {
     public func allMessages() -> [AgentMessage] { state.messages }
 
     /// Messages and navigation metadata are captured in the same actor turn.
-    public func navigationSnapshot() -> (messages: [AgentMessage], references: MailboxMessageReferences, reusableMessageIDs: Set<UUID>) {
+    public func navigationSnapshot() -> (messages: [AgentMessage], references: MailboxMessageReferences, reusableMessageIDs: Set<UUID>, recoverableMessageIDs: Set<UUID>) {
         (state.messages, .init(history: state.messages, addresses: state.mailboxAddresses,
-                               humanInputs: state.mailboxHumanInputs), Set(messagesForNewDrafts().map(\.id)))
+                               humanInputs: state.mailboxHumanInputs), Set(messagesForNewDrafts().map(\.id)),
+         Set(state.messages.filter(Self.hasSavedManualReplies).filter { state.mailboxHumanInputs.contains($0.id) }.map(\.id)))
     }
 
     /// Copies explicit human input only. This read never retries a delivery,
@@ -626,14 +627,42 @@ public actor AgentMessenger {
     /// origin binding, destination and account generation before saving a chat.
     /// Legacy data is not assigned a guessed account or a guessed start event.
     public func directPeerTranscript(originID: UUID, binding: DirectConversationAgentBinding) throws -> [AgentPeerTranscriptEntry] {
-        guard !binding.accountID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              binding.accountID.utf8.count <= 1_024 else { throw AgentPublicationError.invalid }
+        try peerTranscript(originID: originID, accountID: binding.accountID, binding: binding)
+    }
+
+    /// Read-only restoration candidates for one explicit human mailbox request.
+    /// The host must independently verify the saved account/participant namespace
+    /// and the recipient's unique existing chat. This grants no execution rights.
+    public func manualPeerPublications(messageID: UUID, accountID: String, originID: UUID,
+                                       participants: [UUID]) throws -> [AgentPeerTranscriptEntry] {
+        guard participants.count == 2, Set(participants).count == 2,
+              participants == participants.sorted(by: { $0.uuidString < $1.uuidString }),
+              state.mailboxHumanInputs.contains(messageID),
+              let message = state.messages.first(where: { $0.id == messageID }),
+              Self.hasSavedManualReplies(message), message.delivery?.originConversationID == originID,
+              participants == [message.senderID, message.recipientID].sorted(by: { $0.uuidString < $1.uuidString }) else {
+            throw AgentPublicationError.invalid
+        }
+        return try peerTranscript(originID: originID, accountID: accountID, binding: nil, manualMessageID: messageID)
+    }
+
+    private static func hasSavedManualReplies(_ message: AgentMessage) -> Bool {
+        guard let delivery = message.delivery, delivery.directOriginBinding == nil,
+              delivery.startedAt != nil, [.completed, .failed, .cancelled].contains(delivery.state),
+              message.questionResponse == nil, message.secretResponse == nil else { return false }
+        return delivery.publications?.isEmpty == false || (delivery.state == .completed && delivery.finalPublication != nil)
+    }
+
+    private func peerTranscript(originID: UUID, accountID: String, binding: DirectConversationAgentBinding?,
+                                manualMessageID: UUID? = nil) throws -> [AgentPeerTranscriptEntry] {
+        guard !accountID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              accountID.utf8.count <= 1_024 else { throw AgentPublicationError.invalid }
         let allIDs = state.messages.flatMap { item in
             [item.id] + (item.delivery?.publications ?? []).map(\.id) + [item.delivery?.finalPublication?.id].compactMap { $0 }
         }
         let counts = Dictionary(grouping: allIDs, by: { $0 }).mapValues(\.count)
         func validQuestionResponse(_ item: AgentMessage) -> Bool {
-            guard let response = item.questionResponse, response.accountID == binding.accountID,
+            guard let response = item.questionResponse, response.accountID == accountID,
                   item.delivery?.directOriginBinding == binding,
                   item.delivery?.originConversationID == originID,
                   counts[item.id] == 1, counts[response.incomingMessageID] == 1,
@@ -645,7 +674,7 @@ public actor AgentMessenger {
                   original.delivery?.state == .completed,
                   let publication = original.delivery?.publications?.first(where: { $0.id == response.publicationID }),
                   publication.groupID == originID, publication.senderID == item.recipientID,
-                  let question = publication.question, question.accountID == binding.accountID,
+                  let question = publication.question, question.accountID == accountID,
                   question.memberIDs == [item.senderID, item.recipientID],
                   question.responseMessageID == item.id, question.answer == response.answer,
                   question.question == response.question,
@@ -654,7 +683,7 @@ public actor AgentMessenger {
         }
         func validSecretResponse(_ item: AgentMessage) -> Bool {
             guard item.questionResponse == nil,
-                  let response = item.secretResponse, response.accountID == binding.accountID,
+                  let response = item.secretResponse, response.accountID == accountID,
                   item.delivery?.directOriginBinding == binding,
                   item.delivery?.originConversationID == originID,
                   counts[item.id] == 1, counts[response.incomingMessageID] == 1,
@@ -666,7 +695,7 @@ public actor AgentMessenger {
                   original.delivery?.state == .completed,
                   let publication = original.delivery?.publications?.first(where: { $0.id == response.publicationID }),
                   publication.groupID == originID, publication.senderID == item.recipientID,
-                  let secret = publication.secretRequest, secret.accountID == binding.accountID,
+                  let secret = publication.secretRequest, secret.accountID == accountID,
                   publication.text == "Requested a credential securely: \(secret.request.label)",
                   publication.question == nil, publication.cursorAgent == nil,
                   (publication.images ?? []).isEmpty,
@@ -677,12 +706,12 @@ public actor AgentMessenger {
             return true
         }
         var result: [AgentPeerTranscriptEntry] = []
-        for item in state.messages {
+        for item in state.messages where manualMessageID == nil || item.id == manualMessageID {
             guard let delivery = item.delivery, delivery.originConversationID == originID,
                   delivery.directOriginBinding == binding, delivery.startedAt != nil,
                   [.completed, .failed, .cancelled].contains(delivery.state),
                   (item.secretResponse == nil || validSecretResponse(item)),
-                  (!MailboxMessageAddressing.isHuman(item, in: state) || validQuestionResponse(item) || validSecretResponse(item)),
+                  (manualMessageID == item.id || !MailboxMessageAddressing.isHuman(item, in: state) || validQuestionResponse(item) || validSecretResponse(item)),
                   item.senderID != item.recipientID, counts[item.id] == 1 else { continue }
             let incoming = RoomMessage(id: item.id, groupID: originID, senderID: item.senderID,
                 text: item.text, createdAt: item.createdAt, images: item.images ?? [])
@@ -711,7 +740,7 @@ public actor AgentMessenger {
                     } else if !(message.images ?? []).isEmpty { return }
                 }
                 if let secret = message.secretRequest {
-                    guard kind == .publication, secret.accountID == binding.accountID,
+                    guard kind == .publication, secret.accountID == accountID,
                           message.text == "Requested a credential securely: \(secret.request.label)",
                           secret.memberIDs == [item.senderID, item.recipientID],
                           message.question == nil, message.cursorAgent == nil,
@@ -731,7 +760,7 @@ public actor AgentMessenger {
                           message.question == nil, (message.images ?? []).isEmpty else { return }
                 }
                 if let question = message.question {
-                    guard kind == .publication, question.accountID == binding.accountID,
+                    guard kind == .publication, question.accountID == accountID,
                           question.memberIDs == [item.senderID, item.recipientID],
                           question.question.prompt == message.text else { return }
                     if question.answer != nil {
@@ -743,11 +772,11 @@ public actor AgentMessenger {
                 }
                 var message = message
                 message.shortAddress = nil
-                result.append(.init(source: try AgentMessageSource(accountID: binding.accountID,
+                result.append(.init(source: try AgentMessageSource(accountID: accountID,
                     originConversationID: originID, deliveryID: item.id, senderAgentID: item.senderID,
                     recipientAgentID: item.recipientID, kind: kind), message: message))
             }
-            if item.questionResponse == nil && item.secretResponse == nil { try append(incoming, kind: .incoming) }
+            if manualMessageID == nil && item.questionResponse == nil && item.secretResponse == nil { try append(incoming, kind: .incoming) }
             for report in delivery.publications ?? [] { try append(report, kind: .publication) }
             if delivery.state == .completed, delivery.publications?.isEmpty != false,
                let report = delivery.finalPublication {

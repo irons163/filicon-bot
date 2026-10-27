@@ -24,6 +24,13 @@ a new delivery. Previously published results stay in history. The current
 [five-item closeout list](docs/Parity-closeout.md) separates remaining product
 work from external acceptance checks.
 
+Finished manual deliveries also offer **Restore saved replies**. This copies
+already saved responses into the recipient's existing chat using their original
+message IDs. It can repair a missing chat projection after a save failure or
+restart without running the task again. The original account and participants
+must still be available; hidden, deleted or ambiguous chats cannot be restored
+through this action.
+
 Completed text messages in a private chat have a **Share to group…** action.
 Choose an existing group, review the exact excerpt and the members' configured
 models, then enter a request and press **Share and discuss**. The copy contains

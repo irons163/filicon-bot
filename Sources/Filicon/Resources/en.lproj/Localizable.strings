@@ -1871,3 +1871,9 @@
 "No configured Slack channel has this exact name. Use an exact conversation ID or review the connection in Channels." = "No configured Slack channel has this exact name. Use an exact conversation ID or review the connection in Channels.";
 "Resolved Slack channel names" = "Resolved Slack channel names";
 "Names were resolved through this agent's existing Slack connection. Approval saves the displayed IDs; it does not connect an account or enable self-only matching." = "Names were resolved through this agent's existing Slack connection. Approval saves the displayed IDs; it does not connect an account or enable self-only matching.";
+
+"Restore saved replies" = "Restore saved replies";
+
+"Saved replies are available in the recipient's chat." = "Saved replies are available in the recipient's chat.";
+
+"Copy saved replies to the recipient's existing chat without running the task again." = "Copy saved replies to the recipient's existing chat without running the task again.";

@@ -140,6 +140,15 @@ final class AppModel: ObservableObject {
                 if after == nil || before?.agentBinding != after?.agentBinding
                     || before?.hiddenAt != after?.hiddenAt { lifetime.close() }
             }
+            for (origin, binding) in peerRecoveryBindings {
+                let before = oldValue.first { $0.id == binding.conversationID }
+                let after = conversations.first { $0.id == binding.conversationID }
+                if (before != nil && after == nil)
+                    || after.map({ $0.agentBinding != binding.binding || $0.hiddenAt != binding.legacyHiddenAt || isConversationHidden($0) }) == true
+                    || conversations.filter({ $0.agentBinding == binding.binding }).count > 1 {
+                    peerRecoveryCancellationScopes[origin]?.invalidate()
+                }
+            }
             closeAgentSettingsReviews { review in
                 if review.originLease?.isActive == false { return true }
                 return review.bindingLease.map { !sidebarSettingsBindingMatchesLoadedChats($0) } ?? false
@@ -324,6 +333,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var agentSidebarVisibility: [AgentSidebarVisibility] = [] {
         didSet {
             if oldValue != agentSidebarVisibility {
+                for (origin, binding) in peerRecoveryBindings {
+                    if let chat = conversations.first(where: { $0.id == binding.conversationID }), isConversationHidden(chat) {
+                        peerRecoveryCancellationScopes[origin]?.invalidate()
+                    }
+                }
                 invalidateChannelInboundExecutions()
                 invalidateExternalAttachmentPreviewContexts()
                 invalidateConversationSpendGuardPresentations { _ in true }
@@ -370,6 +384,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var agentMessages: [AgentMessage] = []
     @Published private(set) var mailboxMessageReferences = MailboxMessageReferences()
     @Published private(set) var reusableAgentMessageIDs: Set<UUID> = []
+    @Published private(set) var recoverableAgentMessageIDs: Set<UUID> = []
     private var agentMessageSnapshotGeneration: UInt64?
     private var revealedMailboxIncomingID: UUID?
     @Published private(set) var agentMessageUnreadCounts: [UUID: Int] = [:]
@@ -624,6 +639,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var recoveringPeerConversations: Set<UUID> = []
     private var peerRecoveryOrigins: [UUID: UUID] = [:]
     private var cancelledPeerRecoveries: Set<UUID> = []
+    private var peerRecoveryCancellationScopes: [UUID: AgentWorkflowExecutionScope] = [:]
+    private var peerRecoveryBindings: [UUID: ConversationBindingLease] = [:]
 
     func isConversationWorking(_ id: UUID) -> Bool {
         isConversationWorking(id, excludingInboundPreparation: nil)
@@ -2154,6 +2171,11 @@ final class AppModel: ObservableObject {
         guard !agentMessagingAccountTransition, manualSidebarChanges[id] == nil, let agentService,
               let chat = conversations.first(where: { $0.id == id }), let binding = chat.agentBinding,
               binding.accountID == (settings.accountScope ?? "local") else { return false }
+        if hidden {
+            for (origin, recovery) in peerRecoveryBindings where recovery.conversationID == id {
+                peerRecoveryCancellationScopes[origin]?.invalidate()
+            }
+        }
         let generation = autoReviewAccountGeneration
         let lifetime = AgentSettingsChangeLifetime()
         manualSidebarChanges[id] = lifetime
@@ -4574,6 +4596,7 @@ final class AppModel: ObservableObject {
         guard isBootstrapped, let selection else { return }
         if let origin = peerRecoveryOrigins[selection] {
             cancelledPeerRecoveries.insert(origin)
+            peerRecoveryCancellationScopes[origin]?.invalidate()
             return
         }
         cancelConversationWork(directPeerExecutions[selection]?.originID ?? selection)
@@ -5366,6 +5389,7 @@ final class AppModel: ObservableObject {
 
     private func persistOrThrow(conversationID: UUID?, persistencePermit: UUID? = nil,
         accountLease: AgentWorkflowExecutionScope.Lease? = nil,
+        peerRecoveryBindingLease: ConversationBindingLease? = nil,
         commit: @escaping ConversationCommitGuard = { try $0() }) async throws {
         guard let conversationID else { return }
         let permit: UUID
@@ -5392,8 +5416,9 @@ final class AppModel: ObservableObject {
         let lease: AgentWorkflowExecutionScope.Lease?
         if let accountLease { lease = try contextLease?.inheriting(accountLease) ?? accountLease }
         else { lease = contextLease }
-        let bindingLease = routine?.boundWake?.bindingLease ?? cardContinuation?.bindingLease ?? humanTurn?.bindingLease
-        let expectedBinding = routine == nil && cardContinuation == nil && humanTurn == nil ? nil : conversation.agentBinding
+        let bindingLease = peerRecoveryBindingLease ?? routine?.boundWake?.bindingLease ?? cardContinuation?.bindingLease ?? humanTurn?.bindingLease
+        let expectedBinding = peerRecoveryBindingLease?.binding
+            ?? (routine == nil && cardContinuation == nil && humanTurn == nil ? nil : conversation.agentBinding)
         // The repository owns the binding-lease lock around its storage-only
         // commit. Wrapping its general save in the same lock re-enters lease
         // cleanup and deadlocks; credential writes use a separate fence below.
@@ -6695,6 +6720,90 @@ final class AppModel: ObservableObject {
             && canReuseAgentMessage(draft.message)
     }
 
+    func canRecoverAgentMessage(_ message: AgentMessage) -> Bool {
+        guard isBootstrapped, !agentMessagingAccountTransition,
+              agentMessageSnapshotGeneration == autoReviewAccountGeneration,
+              recoverableAgentMessageIDs.contains(message.id), agentMessages.contains(message),
+              let origin = message.delivery?.originConversationID,
+              knownManualMailboxScopes.contains(origin), !isConversationWorking(origin) else { return false }
+        return [message.senderID, message.recipientID].allSatisfy { id in
+            agents.contains { $0.id == id && $0.archivedAt == nil }
+        }
+    }
+
+    /// Restore a saved receipt into its original existing recipient chat. This
+    /// never creates a private context, resumes a delivery or acquires tools.
+    @discardableResult
+    func recoverAgentMessage(id: UUID) async -> Bool {
+        guard let message = agentMessages.first(where: { $0.id == id }), canRecoverAgentMessage(message),
+              let origin = message.delivery?.originConversationID,
+              let messenger = agentMessenger, let contexts = agentConversations, let service = agentService else { return false }
+        let generation = autoReviewAccountGeneration, account = settings.accountScope ?? "local"
+        let cancellation = AgentWorkflowExecutionScope()
+        peerRecoveryCancellationScopes[origin] = cancellation
+        recoveringPeerConversations.insert(origin)
+        peerRecoveryOrigins[origin] = origin
+        cancelledPeerRecoveries.remove(origin)
+        defer {
+            cancellation.invalidate()
+            peerRecoveryCancellationScopes[origin] = nil
+            peerRecoveryBindings[origin] = nil
+            recoveringPeerConversations.remove(origin)
+            peerRecoveryOrigins[origin] = nil
+            cancelledPeerRecoveries.remove(origin)
+            drainActivityAcknowledgments()
+        }
+        do {
+            var lease = try workflowExecutionScope.capture(inheriting: cancellation.capture())
+            for agentID in [message.senderID, message.recipientID] {
+                guard let identity = try await service.captureDirectTurnIdentity(agentID: agentID) else {
+                    throw AgentMessagingError.invalidRecipient
+                }
+                lease = try lease.inheriting(identity.lease)
+            }
+            let recoveryLease = lease
+            func check() throws {
+                try recoveryLease.check()
+                try peerRecoveryBindings[origin]?.withValidBinding {}
+                guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                      account == (settings.accountScope ?? "local"),
+                      agentMessages.first(where: { $0.id == id }) == message,
+                      !runningAgentMessageScopes.contains(origin), !cancelledPeerRecoveries.contains(origin) else {
+                    throw CancellationError()
+                }
+            }
+            try check()
+            guard let participants = await contexts.mailboxParticipants(accountID: account, originID: origin),
+                  let context = await contexts.existingContext(accountID: account, originID: origin, agentID: message.recipientID),
+                  await !contexts.isProjectionRetired(conversationID: context.conversationID),
+                  await !contexts.isProjectionRetired(conversationID: context.transcriptConversationID),
+                  let chat = try await store.uniqueBoundConversation(accountID: account, agentID: message.recipientID),
+                  chat.id == context.transcriptConversationID, chat.hiddenAt == nil, !isConversationHidden(chat),
+                  !deletedConversationIDs.contains(chat.id), !isConversationWorking(chat.id),
+                  await messenger.allMessages().first(where: { $0.id == id }) == message else {
+                throw AgentMessagingError.scopeMismatch
+            }
+            let binding = try await store.leaseUniqueBinding(accountID: account, agentID: message.recipientID, conversationID: chat.id)
+            defer { binding.close() }
+            guard binding.legacyHiddenAt == nil else { throw CancellationError() }
+            peerRecoveryBindings[origin] = binding
+            let entries = try await messenger.manualPeerPublications(messageID: id, accountID: account,
+                originID: origin, participants: participants)
+            guard !entries.isEmpty else { throw AgentMessagingError.scopeMismatch }
+            try check()
+            for entry in entries {
+                try await saveDirectPeerMessage(entry.source, message: entry.message, owner: nil,
+                    sessionID: nil, recoveryBinding: binding, checkScope: check,
+                    commit: { try recoveryLease.commit($0) })
+            }
+            try check()
+            return true
+        } catch {
+            if generation == autoReviewAccountGeneration { errorMessage = error.localizedDescription }
+            return false
+        }
+    }
+
     @discardableResult
     func sendAgentMessage(
         senderID: UUID,
@@ -6739,7 +6848,7 @@ final class AppModel: ObservableObject {
                 identities: [sender.id: senderIdentity, recipient.id: recipientIdentity])
             guard generation == autoReviewAccountGeneration,
                   accountID == (settings.accountScope ?? "local"), !Task.isCancelled,
-                  !runningAgentMessageScopes.contains(scopeID),
+                  !runningAgentMessageScopes.contains(scopeID), !recoveringPeerConversations.contains(scopeID),
                   let session = makeAgentMessagingSession(originID: scopeID, supportsMailboxQuestions: true,
                     manualOrigin: manualOrigin) else { return false }
             // Reserve before enqueue's first suspension. One conversation owns
@@ -10142,6 +10251,7 @@ final class AppModel: ObservableObject {
 
     private func saveDirectPeerMessage(_ source: AgentMessageSource, message: RoomMessage,
                                       owner: DirectConversationAgentBinding?, sessionID: UUID?,
+                                      recoveryBinding: ConversationBindingLease? = nil,
                                       checkScope: () throws -> Void,
                                       commit: @escaping ConversationCommitGuard = { try $0() }) async throws {
         try checkScope()
@@ -10151,7 +10261,8 @@ final class AppModel: ObservableObject {
             throw AgentMessagingError.invalidRecipient
         }
         let destination: UUID
-        if owner?.agentID == source.recipientAgentID { destination = origin }
+        if let recoveryBinding { destination = recoveryBinding.conversationID }
+        else if owner?.agentID == source.recipientAgentID { destination = origin }
         else {
             destination = try await canonicalPeerContext(account: source.accountID, originID: origin,
                 agentID: source.recipientAgentID, checkScope: checkScope).transcriptConversationID
@@ -10303,7 +10414,7 @@ final class AppModel: ObservableObject {
         conversations[index].messages.insert(projected, at: position)
         conversations[index].updatedAt = max(conversations[index].updatedAt, message.createdAt)
         do {
-            try await persistOrThrow(conversationID: destination, commit: commit)
+            try await persistOrThrow(conversationID: destination, peerRecoveryBindingLease: recoveryBinding, commit: commit)
             try checkScope()
             if let sessionID, source.kind == .incoming && destination != origin {
                 directPeerExecutions[destination] = .init(originID: origin, sessionID: sessionID)
@@ -10471,6 +10582,7 @@ final class AppModel: ObservableObject {
         guard let agentMessenger else {
             agentMessages = []
             reusableAgentMessageIDs = []
+            recoverableAgentMessageIDs = []
             agentMessageSnapshotGeneration = nil
             knownManualMailboxScopes = []
             mailboxMessageReferences = .init()
@@ -10489,6 +10601,7 @@ final class AppModel: ObservableObject {
         }
         agentMessages = Array(stored.suffix(Self.maximumVisibleAgentMessages))
         reusableAgentMessageIDs = snapshot.reusableMessageIDs
+        recoverableAgentMessageIDs = snapshot.recoverableMessageIDs
         agentMessageSnapshotGeneration = generation
         mailboxMessageReferences = snapshot.references
         if let id = revealedMailboxIncomingID, let revealed = stored.first(where: { $0.id == id }) {

@@ -1,5 +1,27 @@
 # 完成驗收入口（2026-09-27）
 
+## 人工訊息的已保存回覆恢復（2026-10-27）
+
+Agents → Messages 新增「恢復已保存回覆」，把已結束的原人工
+訊息所保存的 publications 依原 ID 補回收件人的唯一既有聊天。
+包含明確 SendMessage、無工具模型 final reply 及驗證過的圖片；
+不重跑推論、不重播工具核准、不建立新私人 context。原帳號與
+參與者、原 context、唯一聊天、隱藏／刪除／退休及最終保存的
+Stop／persona／binding 憑證皆檢查；已存在的回覆不重複加入。
+
+新增六 methods／33 情境，最後相關 **1309 methods／138 suites
+＋16 XCTest** 全過，零 issues，一項外部 live 未啟用，保存
+133 PNG。七個雙程序情境／14 個 worker 的 125 個 artifacts 已
+核對。相同 777 份凍結輸入的最終增量 arm64 Debug 建置／簽章／
+資源與七語各 1863 keys 的 bundle maps 通過。
+
+初次鎖定、日期 codec、重啟 fixture 快照及 binding fixture 的
+失敗歷史保留；最終核對沒有降低檔案保護或省略欄位。即時撤銷
+涵蓋原 host／repository，未提供跨程序 ABA 保證；初次 Debug
+之後有產品修正，以上最終增量建置取代其驗收。此批完成手動
+訊息的保存回覆恢復流程，AGENT-04 與整體仍為 partial，其餘
+工作見[功能收尾清單](Parity-closeout.md)。
+
 ## 模型 Slack 名稱提案與完整核准（2026-10-27）
 
 代理人可提出自身例行任務的 `#channel-name`，host 只從目前帳號

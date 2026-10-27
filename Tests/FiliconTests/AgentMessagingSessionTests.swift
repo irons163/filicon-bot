@@ -129,6 +129,72 @@ struct AgentMessagingSessionTests {
         expectNoDifference(requests, 0)
     }
 
+    @Test(arguments: [AgentMessageDelivery.State.completed, .failed, .cancelled])
+    func manualReplyRestorationReturnsOnlySavedPublicationsWithoutChangingWork(state: AgentMessageDelivery.State) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let incoming = AgentMessage(senderID: f.sender.id, recipientID: f.recipient.id, text: "Human request", createdAt: Date(timeIntervalSince1970: 2_000),
+            delivery: .init(chainID: UUID(), originConversationID: f.origin))
+        try await f.messenger.sendUserMessage(incoming, accountID: "local", lifetime: .init())
+        try await f.messenger.updateDelivery(id: incoming.id, state: .running, at: Date(timeIntervalSince1970: 2_001))
+        let publication = RoomMessage(groupID: f.origin, senderID: f.recipient.id, text: "Saved answer",
+            createdAt: Date(timeIntervalSince1970: 3_000))
+        _ = try await f.messenger.publish(publication, replyingTo: incoming.id, lifetime: .init())
+        try await f.messenger.updateDelivery(id: incoming.id, state: state)
+        let before = await f.messenger.allMessages(), bytes = try Data(contentsOf: f.root.appending(path: "messages.json"))
+        let participants = [f.sender.id, f.recipient.id].sorted { $0.uuidString < $1.uuidString }
+        let source = try AgentMessageSource(accountID: "local", originConversationID: f.origin, deliveryID: incoming.id,
+            senderAgentID: f.sender.id, recipientAgentID: f.recipient.id, kind: .publication)
+        let entries = try await f.messenger.manualPeerPublications(messageID: incoming.id, accountID: "local", originID: f.origin,
+            participants: participants)
+        expectNoDifference(entries.map(\.message), [publication]); expectNoDifference(entries.map(\.source), [source])
+        let snapshot = await f.messenger.navigationSnapshot()
+        expectNoDifference(snapshot.recoverableMessageIDs, [incoming.id])
+        let reopened = try AgentMessenger(service: f.agents, storeURL: f.root.appending(path: "messages.json"))
+        let replay = try await reopened.manualPeerPublications(messageID: incoming.id, accountID: "local", originID: f.origin,
+            participants: participants)
+        expectNoDifference(replay, entries)
+        let unchanged = await reopened.allMessages(), requests = await f.probe.requests
+        expectNoDifference(unchanged, before); expectNoDifference(requests.count, 0)
+        expectNoDifference(try Data(contentsOf: f.root.appending(path: "messages.json")), bytes)
+    }
+
+    @Test(arguments: ["peer", "participants", "origin", "running", "empty", "collision"])
+    func manualReplyRestorationRejectsUnprovenOrAmbiguousReceipts(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let incoming = AgentMessage(senderID: f.sender.id, recipientID: f.recipient.id, text: "Request",
+            delivery: .init(chainID: UUID(), originConversationID: f.origin))
+        if mode == "peer" { try await f.messenger.send(incoming) }
+        else { try await f.messenger.sendUserMessage(incoming, accountID: "local", lifetime: .init()) }
+        try await f.messenger.updateDelivery(id: incoming.id, state: .running, at: Date(timeIntervalSince1970: 2_001))
+        let publication = RoomMessage(groupID: f.origin, senderID: f.recipient.id, text: "Saved answer")
+        if mode != "empty" { _ = try await f.messenger.publish(publication, replyingTo: incoming.id, lifetime: .init()) }
+        if mode != "running" { try await f.messenger.updateDelivery(id: incoming.id, state: .completed) }
+        let file = f.root.appending(path: "messages.json")
+        if mode == "collision" {
+            var object = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            var messages = try #require(object["messages"] as? [[String: Any]])
+            var duplicate = messages[0]; duplicate["id"] = publication.id.uuidString
+            messages.append(duplicate); object["messages"] = messages
+            try JSONSerialization.data(withJSONObject: object).write(to: file)
+        }
+        let reopened: AgentMessenger
+        if mode == "running" { reopened = f.messenger }
+        else { reopened = try AgentMessenger(service: f.agents, storeURL: file) }
+        let bytes = try Data(contentsOf: file)
+        let participants = [f.sender.id, mode == "participants" ? UUID() : f.recipient.id].sorted { $0.uuidString < $1.uuidString }
+        if mode == "collision" {
+            let entries = try await reopened.manualPeerPublications(messageID: incoming.id, accountID: "local", originID: f.origin,
+                participants: participants)
+            expectNoDifference(entries, [])
+        } else {
+            await #expect(throws: AgentPublicationError.self) {
+                try await reopened.manualPeerPublications(messageID: incoming.id, accountID: "local",
+                    originID: mode == "origin" ? UUID() : f.origin, participants: participants)
+            }
+        }
+        expectNoDifference(try Data(contentsOf: file), bytes)
+    }
+
     @Test func nativeMailboxCommitReturnsReceiptAndRejectsClosedWrites() throws {
         let lifetime = AgentPublicationLifetime()
         var values: [String] = []

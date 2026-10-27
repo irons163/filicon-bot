@@ -1871,3 +1871,9 @@
 "No configured Slack channel has this exact name. Use an exact conversation ID or review the connection in Channels." = "設定済みのSlackチャンネルに、この正確な名前はありません。会話IDを使用するか、「チャンネル」で接続を確認してください。";
 "Resolved Slack channel names" = "解決されたSlackチャンネル名";
 "Names were resolved through this agent's existing Slack connection. Approval saves the displayed IDs; it does not connect an account or enable self-only matching." = "名前はこのエージェントの既存のSlack接続で解決されました。承認後は表示されたIDを保存します。新しいアカウントへの接続や本人のみのリアクション照合は有効になりません。";
+
+"Restore saved replies" = "保存済みの返信を復元";
+
+"Saved replies are available in the recipient's chat." = "保存済みの返信は受信者のチャットで確認できます。";
+
+"Copy saved replies to the recipient's existing chat without running the task again." = "タスクを再実行せずに、保存済みの返信を受信者の既存のチャットに復元します。";
