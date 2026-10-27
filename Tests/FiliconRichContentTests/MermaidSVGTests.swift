@@ -5,6 +5,46 @@ import CustomDump
 
 @Suite("Mermaid output SVG safety")
 struct MermaidSVGTests {
+    @Test(arguments: [1, 64, 65])
+    func architectureGlyphViewportsHaveIndependentBoundsAndANestingBudget(count: Int) throws {
+        let glyph = "<svg width=\"80\" height=\"30\" viewBox=\"0 0 80 80\"><g><circle cx=\"40\" cy=\"40\" r=\"20\"/></g></svg>"
+        let source = document(String(repeating: glyph, count: count))
+        if count > 64 { #expect(MermaidSVG.validated(source) == nil); return }
+        let svg = try #require(MermaidSVG.validated(source))
+        expectNoDifference(svg.width, 200); expectNoDifference(svg.height, 100)
+        expectNoDifference(svg.markup.components(separatedBy: "<svg ").count - 1, count + 1)
+        expectNoDifference(MermaidSVG.validated(svg.markup), svg)
+    }
+
+    @Test(arguments: [
+        "<svg viewBox=\"0 0 80 80\"/>",
+        "<svg width=\"80\" height=\"30\"/>",
+        "<svg width=\"0\" height=\"30\" viewBox=\"0 0 80 80\"/>",
+        "<svg width=\"20001\" height=\"30\" viewBox=\"0 0 80 80\"/>",
+        "<svg width=\"80%\" height=\"30\" viewBox=\"0 0 80 80\"/>",
+        "<svg width=\"80\" height=\"nan\" viewBox=\"0 0 80 80\"/>",
+        "<svg width=\"1e999\" height=\"30\" viewBox=\"0 0 80 80\"/>",
+        "<svg width=\"80\" height=\"-30\" viewBox=\"0 0 80 80\"/>",
+        "<svg width=\"80\" height=\"30\" viewBox=\"0 0 20001 80\"/>",
+        "<svg width=\"80\" height=\"30\" viewBox=\"0 0 80 80\"><use href=\"#node\"/></svg>",
+        "<foreignObject><div><svg width=\"80\" height=\"30\" viewBox=\"0 0 80 80\"/></div></foreignObject>"])
+    func nestedViewportsCannotBypassDimensionsNamespacesOrResourceChecks(body: String) {
+        #expect(MermaidSVG.validated(document(body)) == nil)
+    }
+
+    @Test(arguments: ["-webkit-box-orient:vertical", "-webkit-box-orient:horizontal", "text-overflow:ellipsis", "text-overflow:clip", "stroke-miterlimit:10"])
+    func architectureAndTreemapLabelStylesStayCanonical(style: String) throws {
+        let svg = try #require(MermaidSVG.validated(document("<style>#diagram text{\(style)}</style><text style=\"\(style)\">Delivery</text>")))
+        expectNoDifference(MermaidSVG.validated(svg.markup), svg)
+    }
+
+    @Test(arguments: ["-webkit-box-orient:vertical horizontal", "-webkit-box-orient:url(#resource)",
+        "-webkit-box-orient:var(--mermaid-font-family)", "text-overflow:ellipsis clip", "text-overflow:'custom'",
+        "text-overflow:url(https://example.invalid)", "text-overflow:var(--mermaid-font-family)", "stroke-miterlimit:0", "stroke-miterlimit:65", "stroke-miterlimit:1e999"])
+    func newLabelStylesRejectUnreviewedValuesAndResources(style: String) {
+        #expect(MermaidSVG.validated(document("<text style=\"\(style)\">Delivery</text>")) == nil)
+    }
+
     @Test(arguments: ["default", "preserve"])
     func gitTextSpacingRemainsStaticAndCanonical(space: String) throws {
         let value = try #require(MermaidSVG.validated(document("<text xml:space=\"\(space)\"><tspan xml:space=\"\(space)\">Delivery  branch</tspan></text>")))

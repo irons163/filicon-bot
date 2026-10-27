@@ -16,6 +16,22 @@ func mermaidGrammarFixture(_ kind: String) -> String? {
     case "packet": "packet-beta\n0-7: \"Delivery\"\n8-15: \"Kind\"\n16-31: \"Length\""
     case "kanban": "kanban\n  planned[Planned]\n    design[Delivery design]\n  active[In progress]\n    build[Delivery build]\n  complete[Complete]\n    review[Delivery review]"
     case "C4Context": "C4Context\ntitle Delivery\nPerson(reviewer, \"Reviewer\", \"Checks delivery\")\nSystem(service, \"Delivery service\", \"Queues jobs\")\nRel(reviewer, service, \"Reviews\")"
+    case "architecture": "architecture-beta\ngroup delivery(cloud)[Delivery]\nservice api(server)[API] in delivery\nservice store(database)[Storage] in delivery\napi:R -- L:store"
+    case "radar": "radar-beta\ntitle Delivery\naxis quality[\"Quality\"], pace[\"Pace\"], clarity[\"Clarity\"]\ncurve plan[\"Plan\"]{4, 3, 5}\ncurve actual[\"Actual\"]{3, 4, 4}\nmax 5\nmin 0"
+    case "treemap": "treemap-beta\n\"Delivery\"\n  \"Design\": 6\n  \"Build\": 10\n  \"Review\": 4"
+    case "venn": "venn-beta\ntitle Delivery\nset Design\nset Build\nset Review\nunion Design,Build[\"Prototype\"]\nunion Design,Build,Review[\"Ready\"]"
+    case "cynefin": "cynefin-beta\ntitle Delivery\ncomplex\n  \"Investigate\"\ncomplicated\n  \"Review\"\nclear\n  \"Release\"\nchaotic\n  \"Recover\"\nconfusion\n  \"Route\""
+    case "swimlane": "swimlane-beta LR\nsubgraph planning[Delivery planning]\n  draft[Design]\nend\nsubgraph team[Team]\n  build[Build]\n  review[Review]\nend\ndraft --> build --> review"
+    case "treeView": "treeView-beta\n├── Delivery/\n│   ├── design.txt\n│   └── review.txt\n└── release.txt"
+    case "ishikawa": "ishikawa-beta\n    Delivery\n    Process\n        Review delay\n    People\n        Missing context\n    Equipment\n        Build queue"
+    case "wardley": "wardley-beta\ntitle Delivery\nanchor User [0.95, 0.5]\ncomponent Delivery [0.6, 0.4]\ncomponent Storage [0.3, 0.8]\nUser -> Delivery\nDelivery -> Storage\nevolve Delivery 0.7"
+    case "eventmodeling": "eventmodeling\ntf 01 ui Delivery\ntf 02 cmd Review\ntf 03 evt Released"
+    case "railroad": "railroad-beta\ntitle Delivery\ndelivery = sequence(nonterminal(\"task\"), choice(terminal(\"Release\"), terminal(\"Wait\")));\ntask = terminal(\"Review\");"
+    case "railroadEbnf": "railroad-ebnf-beta\ntitle \"Delivery\"\ndelivery = task, [\"Release\"];\ntask = \"Review\";"
+    case "railroadAbnf": "railroad-abnf-beta\ntitle \"Delivery\"\ndelivery = task [ \"Release\" ] ;\ntask = \"Review\" ;"
+    case "railroadPeg": "railroad-peg-beta\ntitle \"Delivery\"\ndelivery <- task (\"Release\" / \"Wait\")? ;\ntask <- \"Review\" ;"
+    case "flowchart-elk": "flowchart-elk LR\nA[Delivery] --> B[Ready]"
+    case "info": "info"
     default: nil
     }
 }

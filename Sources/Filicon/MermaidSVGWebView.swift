@@ -22,6 +22,8 @@ enum MermaidSVGWebPolicy {
         #filicon-host-image{position:absolute!important;left:50%!important;top:50%!important;transform-origin:center center!important;visibility:hidden}
         svg[aria-roledescription="c4"] text[fill="#444444"]{fill:CanvasText!important}
         svg[aria-roledescription="c4"] line[stroke="#444444"]{stroke:CanvasText!important}
+        svg[aria-roledescription="treemap"] rect.treemapLeaf,svg[aria-roledescription="treemap"] rect.treemapSection{stroke:CanvasText!important;stroke-opacity:0.6!important}
+        svg[aria-roledescription="treemap"] text{stroke:CanvasText!important;stroke-width:2px!important;stroke-opacity:1!important;paint-order:stroke!important}
         </style></head><body><div id="filicon-host-image">\(svg.markup)</div></body></html>
         """
     }

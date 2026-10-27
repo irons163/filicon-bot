@@ -8,7 +8,7 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 
 | 項目 | 已有的使用流程 | 本機仍需完成或核對 | 外部驗收 |
 | --- | --- | --- | --- |
-| UI-04 訊息呈現 | direct／group 的 Markdown、公式、十九類 Mermaid 圖、縮放與原文 fallback | 其餘圖形語法與排版差異、圖形引擎的硬性資源隔離 | 真人鍵盤／VoiceOver、OS 全螢幕、最低 macOS |
+| UI-04 訊息呈現 | direct／group 的 Markdown、公式、三十類 Mermaid 圖、縮放與原文 fallback；隨附引擎的類型盤點已完成 | 複雜語法選項與排版差異、圖形引擎的硬性資源隔離 | 真人鍵盤／VoiceOver、OS 全螢幕、最低 macOS |
 | AGENT-01 代理人管理與記憶 | 建立與管理代理人；模型提案經核准修改設定；私人／共享／專案記憶、歷史搜尋、自動整理與 episode | 其餘狀態路由的當前對照，以及與群組／mailbox 共用的 persona、context 生命週期 | 真實模型的完整管理與記憶流程 |
 | AGENT-02 群組訊息 | 群組回覆、引用與討論串、選項問題、安全輸入、圖片／檔案、外部送件及反應；人工確認的私聊節錄分享，以及從群組訊息建立獨立文字討論分支 | 完整 session fork、持續上下文共享及統一 runtime；其餘供應商專用卡片的替代行為需定義 | 真實模型、外部送件及真人互動 |
 | AGENT-04 跨代理協作 | 手動與模型委派、核准、固定收件人、優先中止、群組續接、保存與重開；失敗／中止人工訊息的草稿恢復，以及已保存回覆的聊天恢復入口 | 跨 session 共用上下文、hidden fallback 及跨程序排程 | 真實多代理工作流與跨主機環境 |
@@ -25,6 +25,22 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 缺少可信身分時維持既有拒絕行為。
 
 ## 本批流程
+
+### 隨附圖表引擎的完整類型盤點
+
+固定版本的引擎登記 40 個 parser IDs，將別名合併後為 30 個圖表
+家族，另三個為控制／診斷入口。所有家族已有真實私聊及群組的
+代表例；這批新增類型也經 figure／viewer 流程，包含 architecture、
+radar、treemap、Venn、Cynefin、swimlane、tree view、Ishikawa、
+Wardley、event modeling 與四種 railroad 輸入。別名及入口分類見
+[圖表目錄](Offline-mermaid.md#bundled-diagram-catalog)。
+
+Architecture 與 Treemap 原先被輸出檢查擋下；本批只增加有界的
+巢狀 SVG viewport、有限文字樣式及數字描邊限制。Treemap 補上
+隨畫布變色的格線與文字描邊，保留圖表原填色。`info` 的診斷
+SVG 缺少 viewBox，維持顯示原文；`---`／`error` 是控制入口。
+沒有下載或註冊新外掛、圖示包或引擎版本。此盤點不代表每一種
+語法選項、layout 或原版像素排版都已相同。
 
 ### GitGraph Sankey C4 與其他圖表
 
@@ -187,6 +203,34 @@ executable、資源及七語各 1863 keys 的 bundle maps 驗證，均通過；
 
 新版本的外部驗收與發佈，和歷史版本已通過的驗收分開記錄。
 完成條件仍以[完成驗收入口](Parity-completion-audit.md)與原需求為準。
+
+## 圖表類型目錄與 Architecture Treemap 驗證（2026-10-27）
+
+從固定引擎的實際 registry 取得 40 IDs，測試將它們精確對應至
+30 個家族及三個控制／診斷入口。兩條真實聊天路由各 36 個
+參數案例，均涵蓋全部 30 家族、必要別名及原文 fallback；新增
+類型也經原生 figure／viewer。這完成隨附版本的類型盤點，不
+宣稱所有語法選項或配置均相同。
+
+在產品仍為 `fcce403`、474 份產品／建置輸入不變時，formal red
+32 個 cases 重現 Architecture／Treemap 在明暗兩種外觀的四個
+unsafeOutput issues。修正後原案例全過；新增六 methods／62
+情境，既有兩個 App methods 另增加 47 cases。最初探查誤把
+railroad 不顯示的 title 當作可見文字，以及將無 viewBox 的
+info 當作有效圖形，該 14-issue 日誌與後續正式 red 分開保留。
+
+最後相關 **167 methods／22 suites** 全過、零 issues：rich
+content 104／14、App 63／8，保存 383 PNG。確認巢狀圖示在
+viewer 的實際尺寸、明暗 Treemap 格線／文字描邊及既有危險
+資源、取消與縮放行為。30 類的實際路由案例另依 registry 分類
+核對，沒有把 parser 別名重複算成新家族。
+
+779 份輸入自最後 focused v3 凍結。同一來源的一次 arm64 Debug
+建置、deep strict 簽章、四個 executable、資源與七語各 1863
+keys 的 bundle maps 驗證全過；沒有重建 Release 或獨立
+package。證據前綴為 `.build/validation/mermaid-catalog-`。
+複雜語法、排版、硬性資源隔離與真人／VoiceOver／最低 macOS
+仍待驗收，UI-04 及整體 partial 不變。
 
 ## Mermaid 圖表擴充驗證（2026-10-27）
 

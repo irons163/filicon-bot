@@ -3,7 +3,7 @@
 Filicon bundles the clean public **Mermaid 11.16.0** IIFE distribution and its
 dependency notices. A serialized offline renderer now produces independently
 validated SVG for the actual direct and group transcripts and their native
-diagram viewer. Nineteen diagram families have real UI fixtures; unsafe, invalid
+diagram viewer. Thirty diagram families have real UI fixtures; unsafe, invalid
 or unavailable output stays readable as the original source. This is not proof
 of every Mermaid grammar or the reference's missing shipped assets.
 
@@ -126,6 +126,13 @@ theme rules, but external references remain forbidden. The output has at most
 must be finite, positive and no greater than 20,000; numeric geometry and shadows
 have separate bounds.
 
+Architecture's inline glyphs may use at most 64 nested SVG viewports. Each needs
+an explicit finite positive width/height no greater than 20,000 and its own
+bounded viewBox; the outer figure keeps its original dimensions. Namespace,
+node/depth, resource and script checks still apply to every child. Label styles
+add only horizontal/vertical box orientation, clip/ellipsis text overflow and a
+finite miter limit from 1–64.
+
 GitGraph text may preserve whitespace with `xml:space="default"` or
 `"preserve"` on SVG text/tspan elements. Sankey's `mix-blend-mode` is limited to
 `normal` or `multiply`; `paint-order` accepts `normal` or a unique ordering of
@@ -170,7 +177,7 @@ deprecated process-pool setting is presented as a separate-process guarantee.
 
 Focused backend tests cover FIFO, theme/cache isolation, count and byte eviction,
 overflow, shutdown, cancellation, stale deadlines/callbacks, output rejection and
-real WebKit recovery. Nineteen diagram families render with the actual public
+real WebKit recovery. Thirty diagram families render with the actual public
 engine in both themes. These fixtures establish backend behavior, not every
 supported grammar or reference geometry. Transcript evidence is separate below.
 
@@ -205,6 +212,10 @@ logical image. Appearance updates change the static canvas background without
 reloading the SVG or discarding the chosen transform. No file, tool, account or
 integration authority is added by opening a diagram.
 
+Treemap cell outlines and text outlines use the native canvas text color in
+both appearances. Fill and text colors from the diagram remain intact; the
+outlines keep pale labels and dark cell boundaries visible.
+
 The C4 renderer retains its fixed node colors. Its default neutral relationship
 text and lines use the native canvas text color, keeping them readable in both
 appearances while preserving explicitly different relationship colors.
@@ -217,7 +228,11 @@ Real `TranscriptMessageView` and `GroupMessageBubble` fixtures cover flowchart,
 sequence, state, pie, class, entity relationship, Gantt, mindmap, journey,
 timeline, quadrant and requirement output, plus unsafe-source fallback in both
 routes and appearances. GitGraph, XY, Sankey, block, packet, Kanban and C4 context
-join the same real transcript checks and native figure/viewer checks. C4's
+join the same real transcript checks and native figure/viewer checks.
+Architecture, radar, treemap, Venn, Cynefin, swimlane, tree view, Ishikawa,
+Wardley, event modeling and all four railroad input dialects extend that same
+coverage. Architecture's nested glyph dimensions are checked in the static
+viewer. C4's
 embedded image is decoded in the static viewer in both appearances. Unshown
 native windows verify figure
 actions, viewer dimensions, fitted SVG bounds, cancellation, late callbacks,
@@ -226,11 +241,58 @@ snapshots are inspected alongside native controls; a host bitmap alone does not
 establish that the SVG was drawn. These isolated checks are not a human
 VoiceOver, OS full-screen or minimum-macOS acceptance run.
 
+## Bundled diagram catalog
+
+The verified 11.16.0 engine registers 40 parser IDs. Grouping aliases yields
+30 diagram families with real direct/group transcript examples. The catalog
+check compares the live registry with the reviewed families and three control
+or diagnostic entries, so an engine update cannot silently add an unreviewed
+type. Examples establish family coverage, not every syntax option, renderer
+configuration, layout variation or reference geometry.
+
+| Family | Registered IDs | Representative input |
+| --- | --- | --- |
+| [architecture](https://mermaid.js.org/syntax/architecture.html) | `architecture` | `architecture-beta` |
+| block | `block` | `block-beta` |
+| c4 | `c4` | `C4Context` |
+| class | `class`, `classDiagram` | `classDiagram` |
+| [cynefin](https://mermaid.js.org/syntax/cynefin.html) | `cynefin` | `cynefin-beta` |
+| er | `er` | `erDiagram` |
+| [eventmodeling](https://mermaid.js.org/syntax/eventmodeling.html) | `eventmodeling` | `eventmodeling` |
+| flowchart | `flowchart`, `flowchart-elk`, `flowchart-v2` | `flowchart`, `flowchart-elk` |
+| gantt | `gantt` | `gantt` |
+| gitGraph | `gitGraph` | `gitGraph` |
+| [ishikawa](https://mermaid.js.org/syntax/ishikawa.html) | `ishikawa` | `ishikawa-beta` |
+| journey | `journey` | `journey` |
+| kanban | `kanban` | `kanban` |
+| mindmap | `mindmap` | `mindmap` |
+| packet | `packet` | `packet-beta` |
+| pie | `pie` | `pie` |
+| quadrantChart | `quadrantChart` | `quadrantChart` |
+| [radar](https://mermaid.js.org/syntax/radar.html) | `radar` | `radar-beta` |
+| [railroad](https://github.com/mermaid-js/mermaid/blob/develop/packages/mermaid/src/docs/syntax/railroad.md) | `railroad`, `railroadAbnf`, `railroadEbnf`, `railroadPeg` | `railroad-beta`, `railroad-ebnf-beta`, `railroad-abnf-beta`, `railroad-peg-beta` |
+| requirement | `requirement` | `requirementDiagram` |
+| sankey | `sankey` | `sankey-beta` |
+| sequence | `sequence` | `sequenceDiagram` |
+| state | `state`, `stateDiagram` | `stateDiagram-v2` |
+| [swimlane](https://github.com/mermaid-js/mermaid/blob/develop/packages/mermaid/src/docs/syntax/swimlanes.md) | `swimlane` | `swimlane-beta` |
+| timeline | `timeline` | `timeline` |
+| [treeView](https://mermaid.js.org/syntax/treeView.html) | `treeView` | `treeView-beta` |
+| [treemap](https://mermaid.js.org/syntax/treemap.html) | `treemap` | `treemap-beta` |
+| [venn](https://mermaid.js.org/syntax/venn.html) | `venn` | `venn-beta` |
+| [wardley](https://mermaid.js.org/syntax/wardley.html) | `wardley` | `wardley-beta` |
+| xychart | `xychart` | `xychart-beta` |
+
+`---` and `error` are frontmatter/control entries. `info` is diagnostic output
+whose SVG has no viewBox in this distribution; it remains source fallback in
+both chat routes. ZenUML is absent from the bundled registry. No diagram plugin,
+icon pack or new engine version is downloaded or registered by this increment.
+
 ## Remaining boundary
 
 The public engine is connected to the actual transcript and viewer, but the
 bounded output gate deliberately does not accept every possible public-engine
-output. Nineteen tested families do not establish the full grammar. Neither the
+output. Thirty tested families do not establish the full grammar. Neither the
 public archive nor dependency notices establish opaque-byte or pixel-identical
 parity. `UI-04`, human/minimum-macOS checks, hard runtime resource containment and
 external/release acceptance remain partial. Final test and build evidence is

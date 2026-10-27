@@ -1,5 +1,25 @@
 # 完成驗收入口（2026-09-27）
 
+## 隨附圖表引擎的類型盤點與原生顯示（2026-10-27）
+
+固定引擎登記的 40 個 parser IDs 已對應至 30 個家族及控制／
+診斷入口。每個家族都有真實私聊及群組代表例，新增類型另驗
+figure／viewer；別名不重複計為家族。Architecture 有界巢狀
+圖示及 Treemap 文字樣式的輸出拒絕已修正，Treemap 依畫布
+補格線／文字描邊並保留原填色。缺少 viewBox 的 info 維持原文。
+
+產品基線 `fcce403` 的正式 red 先重現四個 issues，修正後相同
+32 個 cases 全過；早期探查的 fixture 預期錯誤另行保留。新增
+六 methods／62 情境，另擴充 App 兩 methods／47 cases。
+最後相關 **167 methods／22 suites** 全過，零 issues，保存
+383 PNG；兩條聊天路由各 36 個案例覆蓋全部 30 家族及 fallback。
+
+779 份最終來源保持凍結，一次 arm64 Debug 建置、deep strict
+簽章、四個 executable、資源及七語各 1863 keys 的 bundle maps
+全過。精確範圍見[功能收尾清單](Parity-closeout.md)。此批完成隨附版本的類型
+盤點；完整語法、原版幾何、硬性資源隔離及真人驗收仍待，
+UI-04 與整體維持 partial。
+
 ## GitGraph Sankey C4 與其他 Mermaid 圖表（2026-10-27）
 
 修正 GitGraph 文字空白、Sankey 靜態繪圖屬性與 C4 既有圖示的

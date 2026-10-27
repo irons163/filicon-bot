@@ -160,7 +160,7 @@ import WebKit
         }
     }
 
-    @Test(arguments: ["journey", "timeline", "quadrantChart", "requirementDiagram", "gitGraph", "xychart", "sankey", "block", "packet", "kanban", "C4Context"])
+    @Test(arguments: ["journey", "timeline", "quadrantChart", "requirementDiagram", "gitGraph", "xychart", "sankey", "block", "packet", "kanban", "C4Context", "architecture", "radar", "treemap", "venn", "cynefin", "swimlane", "treeView", "ishikawa", "wardley", "eventmodeling", "railroad", "railroadEbnf", "railroadAbnf", "railroadPeg", "flowchart-elk"])
     func additionalGrammarFamiliesRenderInTheNativeFigureAndViewer(kind: String) async throws {
         let original = try #require(mermaidGrammarFixture(kind))
         for dark in [false, true] {
@@ -199,7 +199,26 @@ import WebKit
                 try await waitForTransform(viewer.state.transform, in: viewerSurface, host: viewerHost)
                 try await verifyFittedBounds(viewerSurface)
                 let text = try await viewerSurface.callAsyncJavaScript("return document.querySelector('svg').textContent", arguments: [:], in: nil, contentWorld: .defaultClient)
-                #expect((text as? String ?? "").contains("Delivery"))
+                #expect((text as? String ?? "").contains(kind.hasPrefix("railroad") ? "Review" : "Delivery"))
+                if kind == "architecture" {
+                    let glyphs = try await viewerSurface.callAsyncJavaScript("""
+                    return Array.from(document.querySelectorAll('svg svg')).map(svg => [svg.viewBox.baseVal.width, svg.viewBox.baseVal.height]);
+                    """, arguments: [:], in: nil, contentWorld: .defaultClient)
+                    expectNoDifference(glyphs as? [[Double]], [[80, 80], [80, 80], [80, 80]])
+                }
+                if kind == "treemap" {
+                    let contrast = try await viewerSurface.callAsyncJavaScript("""
+                    const svg = document.querySelector('svg[aria-roledescription="treemap"]');
+                    return {
+                        frame:getComputedStyle(svg.querySelector('rect.treemapLeaf')).stroke,
+                        labelOutline:getComputedStyle(svg.querySelector('text.treemapLabel')).stroke,
+                        canvasText:getComputedStyle(document.body).color
+                    };
+                    """, arguments: [:], in: nil, contentWorld: .defaultClient)
+                    let colors = try #require(contrast as? [String: String])
+                    expectNoDifference(colors["frame"], colors["canvasText"])
+                    expectNoDifference(colors["labelOutline"], colors["canvasText"])
+                }
                 if kind == "C4Context" {
                     let dimensions = try await viewerSurface.callAsyncJavaScript("""
                     const image = document.querySelector('svg image');

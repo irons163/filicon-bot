@@ -26,6 +26,14 @@ struct MermaidAdditionalGrammarTests {
             let directory = URL(fileURLWithPath: output)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try Data(raw.utf8).write(to: directory.appending(path: "\(kind)-\(theme.rawValue).svg"))
+            if kind == "gitGraph", theme == .light {
+                let web = try #require(driver.base.webView)
+                let catalog = try await web.callAsyncJavaScript("return mermaid.getRegisteredDiagramsMetadata()",
+                    arguments: [:], in: nil, contentWorld: .defaultClient)
+                let rows = try #require(catalog as? [[String: String]])
+                try JSONSerialization.data(withJSONObject: rows.sorted { $0["id", default: ""] < $1["id", default: ""] }, options: [.prettyPrinted, .sortedKeys])
+                    .write(to: directory.appending(path: "catalog.json"))
+            }
         }
         guard case .rendered(let svg) = result else {
             Issue.record("Expected validated \(kind) in \(theme.rawValue): \(result)")

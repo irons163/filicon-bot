@@ -17,7 +17,7 @@ struct RichMarkdownViewTests {
         expectNoDifference(RichMarkdownProjection.make(source: source).blocks, [.prose(source)])
     }
 
-    @Test(.serialized, .timeLimit(.minutes(1)), arguments: ["direct", "group"], ["flowchart", "sequence", "state", "pie", "class", "er", "gantt", "mindmap", "journey", "timeline", "quadrantChart", "requirementDiagram", "gitGraph", "xychart", "sankey", "block", "packet", "kanban", "C4Context", "fallback"])
+    @Test(.serialized, .timeLimit(.minutes(1)), arguments: ["direct", "group"], ["flowchart", "sequence", "state", "pie", "class", "er", "gantt", "mindmap", "journey", "timeline", "quadrantChart", "requirementDiagram", "gitGraph", "xychart", "sankey", "block", "packet", "kanban", "C4Context", "architecture", "radar", "treemap", "venn", "cynefin", "swimlane", "treeView", "ishikawa", "wardley", "eventmodeling", "railroad", "railroadEbnf", "railroadAbnf", "railroadPeg", "flowchart-elk", "info", "fallback"])
     @MainActor func diagramExpansionIsReachableInBothActualTranscriptRoutes(route: String, kind: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mermaid-route-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -37,9 +37,10 @@ struct RichMarkdownViewTests {
         case "er": body = "erDiagram\nCUSTOMER ||--o{ ORDER : places"
         case "gantt": body = "gantt\ntitle Project\ndateFormat YYYY-MM-DD\nsection Plan\nDesign :a1, 2026-09-01, 3d"
         case "mindmap": body = "mindmap\n  root((Team))\n    Design\n    Build"
-        case "journey", "timeline", "quadrantChart", "requirementDiagram", "gitGraph", "xychart", "sankey", "block", "packet", "kanban", "C4Context": body = try #require(mermaidGrammarFixture(kind))
+        case "journey", "timeline", "quadrantChart", "requirementDiagram", "gitGraph", "xychart", "sankey", "block", "packet", "kanban", "C4Context", "architecture", "radar", "treemap", "venn", "cynefin", "swimlane", "treeView", "ishikawa", "wardley", "eventmodeling", "railroad", "railroadEbnf", "railroadAbnf", "railroadPeg", "flowchart-elk", "info": body = try #require(mermaidGrammarFixture(kind))
         default: body = "flowchart LR\nA[\"<img src='https://example.invalid/image'>\"]"
         }
+        let renders = kind != "fallback" && kind != "info"
         let source = "```mermaid\n\(body)\n```"
         let direct = ChatMessage(id: messageID, role: .assistant, text: source, createdAt: date)
         let conversation = Conversation(id: UUID(uuidString: "00000000-0000-0000-0000-000000000054")!, messages: [direct], updatedAt: date)
@@ -67,7 +68,7 @@ struct RichMarkdownViewTests {
                 window.contentView = host
                 defer { window.contentView = nil; window.close() }
                 host.layoutSubtreeIfNeeded()
-                if kind != "fallback" {
+                if renders {
                     let webView = try await waitForMermaidSVG(in: host) {
                         window.setContentSize(host.fittingSize)
                         host.layoutSubtreeIfNeeded()
@@ -101,11 +102,11 @@ struct RichMarkdownViewTests {
                 window.setContentSize(host.fittingSize)
                 host.layoutSubtreeIfNeeded()
                 let buttons = descendants(in: host).compactMap { $0 as? MermaidExpandNativeButton }
-                expectNoDifference(buttons.count, kind == "fallback" ? 0 : 1)
+                expectNoDifference(buttons.count, !renders ? 0 : 1)
                 #expect(buttons.allSatisfy { $0.isEnabled && $0.keyEquivalent.isEmpty })
-                expectNoDifference(buttons.map(\.title), kind == "fallback" ? [] : ["Open diagram full screen"])
+                expectNoDifference(buttons.map(\.title), !renders ? [] : ["Open diagram full screen"])
                 let text = try recognizedText(in: host)
-                expectNoDifference(text.contains("Open diagram full screen"), kind != "fallback")
+                expectNoDifference(text.contains("Open diagram full screen"), renders)
                 #expect(!window.isVisible)
             }
         }

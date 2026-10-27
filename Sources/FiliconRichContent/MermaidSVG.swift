@@ -79,6 +79,7 @@ public struct MermaidSVG: Sendable, Equatable {
         var output = ""
         var outputBytes = 0
         var embeddedIcons = 0
+        var nestedSVGs = 0
 
         func reject(_ parser: XMLParser) { valid = false; parser.abortParsing() }
 
@@ -95,7 +96,18 @@ public struct MermaidSVG: Sendable, Equatable {
             switch namespace {
             case Self.svgNamespace:
                 guard (Self.svgElements.contains(name) || name == "image"), stack.last?.namespace != Self.htmlNamespace,
-                      stack.last?.namespace != Self.mathNamespace, name != "svg" || !rootSeen else { reject(parser); return }
+                      stack.last?.namespace != Self.mathNamespace else { reject(parser); return }
+                if name == "svg", rootSeen {
+                    // Architecture's bundled glyphs are nested vector viewports.
+                    // Explicit finite dimensions keep these distinct from a
+                    // second document, an unbounded viewport or a resource use.
+                    nestedSVGs += 1
+                    guard nestedSVGs <= 64, Self.viewBox(values["viewBox"] ?? "") != nil,
+                          let width = values["width"].flatMap(Double.init), width.isFinite, width > 0, width <= 20_000,
+                          let height = values["height"].flatMap(Double.init), height.isFinite, height > 0, height <= 20_000 else {
+                        reject(parser); return
+                    }
+                }
                 if name == "image" {
                     // The pinned C4 renderer embeds one built-in 48×48 PNG.
                     // No arbitrary image URL, SVG data, or new asset is trusted.
@@ -246,7 +258,7 @@ public struct MermaidSVG: Sendable, Equatable {
     }
 
     private enum CSS {
-        static let properties: Set<String> = ["--mermaid-font-family", "align-items", "alignment-baseline", "animation",
+        static let properties: Set<String> = ["--mermaid-font-family", "-webkit-box-orient", "align-items", "alignment-baseline", "animation",
             "animation-name", "animation-duration", "animation-timing-function", "animation-iteration-count",
             "animation-direction", "animation-delay", "animation-fill-mode", "background", "background-color",
             "border", "border-bottom", "border-color", "border-width", "border-style", "border-radius", "box-shadow",
@@ -255,8 +267,8 @@ public struct MermaidSVG: Sendable, Equatable {
             "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "max-width", "max-height",
             "min-width", "min-height", "mix-blend-mode", "opacity", "overflow", "overflow-x", "overflow-y", "padding", "padding-top", "paint-order",
             "padding-bottom", "padding-left", "padding-right", "pointer-events", "position", "rx", "ry", "scale",
-            "shape-rendering", "stroke", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin",
-            "stroke-opacity", "stroke-width", "text-align", "text-anchor", "text-decoration", "transform",
+            "shape-rendering", "stroke", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+            "stroke-opacity", "stroke-width", "text-align", "text-anchor", "text-decoration", "text-overflow", "transform",
             "transform-origin", "transition-duration", "vertical-align", "visibility", "white-space", "width",
             "word-break", "overflow-wrap", "z-index"]
         static let functions: Set<String> = ["rgb", "rgba", "hsl", "hsla", "var", "calc", "min", "max", "clamp", "url",
@@ -280,6 +292,11 @@ public struct MermaidSVG: Sendable, Equatable {
                 if ["width", "height", "font-size", "max-width", "max-height", "min-width", "min-height"].contains(property),
                    !Validator.boundedNumbers(contents, maximum: 20_000) { return false }
                 if property == "filter", !safeFilter(contents) { return false }
+                if property == "-webkit-box-orient", !["horizontal", "vertical"].contains(contents) { return false }
+                if property == "text-overflow", !["clip", "ellipsis"].contains(contents) { return false }
+                if property == "stroke-miterlimit" {
+                    guard let limit = Double(contents), limit.isFinite, (1...64).contains(limit) else { return false }
+                }
                 if property == "mix-blend-mode", !["normal", "multiply"].contains(contents) { return false }
                 if property == "paint-order", contents != "normal" {
                     let order = contents.split(whereSeparator: \.isWhitespace).map(String.init)
