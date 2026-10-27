@@ -1900,3 +1900,21 @@
 
 "Select at least one event. CI requires one exact branch and ignores allowed users. Standard routes report each completed push workflow; optional verified CI routes aggregate reported checks. Optional users: up to 50 logins, comma-separated. They filter PR owners, review actors and PR owners together, or the actor assigning an issue (not the assignee). Empty means any." = "イベントを1つ以上選択してください。CI は正確なブランチを1つ指定し、許可ユーザーを無視します。標準ルートは push workflow ごとの完了を報告し、任意の検証済み CI ルートは報告されたチェックを集約します。任意で最大50個のログイン名をカンマで区切り、PR 作成者、レビュー実行者と PR 作成者の両方、または issue を割り当てた人（担当者ではありません）を絞り込みます。空欄は制限なしです。";
 "GitHub events require an existing authenticated connection. This does not install or start a webhook. Queued events may trigger after approval. An empty user list allows everyone; PR events filter authors, review events require both author and actor. CI ignores the user list and watches one branch. Standard routes report each completed push workflow; optional verified CI routes aggregate reported checks. Future runs may incur model costs." = "GitHub イベントには認証済みの既存接続が必要です。webhook のインストールや起動は行いません。承認後にキュー内のイベントが実行される場合があります。ユーザー一覧が空なら制限なしです。PR は作成者、レビューは作成者と実行者の両方を絞り込みます。CI はユーザー一覧を無視し、1つのブランチを監視します。標準ルートは push workflow ごとの完了を報告し、任意の検証済み CI ルートは報告されたチェックを集約します。今後の実行でモデル料金が発生する場合があります。";
+
+/* Reviewed live group context */
+"This group context link is invalid or no longer available. Review the group and agent again." = "このグループコンテキストのリンクは無効か利用できません。グループとエージェントを再確認してください。";
+"Group context links are unavailable. No group context was shared." = "グループコンテキストのリンクを利用できません。コンテキストは共有されていません。";
+"The group context link limit has been reached. Remove an existing link first." = "グループコンテキストのリンク数が上限に達しました。既存のリンクを先に解除してください。";
+"Group context: {0}" = "グループコンテキスト：{0}";
+"Unlink group context" = "グループコンテキストのリンクを解除";
+"Group context source" = "コンテキストの参照元グループ";
+"Review group context…" = "グループコンテキストを確認…";
+"Link group context" = "グループコンテキストをリンク";
+"Source group: {0}" = "参照元グループ：{0}";
+"Recipient: {0} · {1} / {2}" = "送信先：{0} · {1} / {2}";
+"Each new human message in this private chat can send the group's latest text to this agent's model until you unlink. Future group text is included. Previous replies may retain shared information after unlinking." = "リンクを解除するまで、この個別チャットの新しい人間のメッセージごとに、グループの最新テキストをこのエージェントのモデルへ送信できます。今後のグループテキストも含まれます。解除後も以前の回答に共有済み情報が残る場合があります。";
+"Only recent text is read: up to 40 entries and 64 KB of JSON. Attachments, tool records, cards, private chats and memory are not imported. Background jobs do not use this link. Linking does not run an agent or grant tool access." = "最近のテキストのみを読み取り、最大40件、JSON で64 KBまでです。添付ファイル、ツール記録、カード、個別チャット、メモリは取り込みません。バックグラウンド処理はこのリンクを使いません。リンクしてもエージェントの実行やツール権限の付与は行いません。";
+"Membership, agent configuration or chat binding changes require a new review." = "メンバー、エージェント設定、チャットの紐付けを変更した場合は再確認が必要です。";
+"This group has no shareable text yet. Future text will be included." = "このグループにはまだ共有できるテキストがありません。今後のテキストが含まれます。";
+
+"Preview of current group text. Earlier or non-text content may be omitted; later human turns read a fresh snapshot." = "現在のグループテキストのプレビューです。古い内容やテキスト以外は省略される場合があります。以降の人間のターンでは最新の状態を読み取ります。";

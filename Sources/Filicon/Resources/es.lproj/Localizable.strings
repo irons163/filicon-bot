@@ -1900,3 +1900,21 @@
 
 "Select at least one event. CI requires one exact branch and ignores allowed users. Standard routes report each completed push workflow; optional verified CI routes aggregate reported checks. Optional users: up to 50 logins, comma-separated. They filter PR owners, review actors and PR owners together, or the actor assigning an issue (not the assignee). Empty means any." = "Selecciona al menos un evento. La CI requiere una rama exacta e ignora los usuarios permitidos. Las rutas estándar notifican cada workflow push completado; las rutas opcionales de CI verificada agrupan los controles notificados. Hasta 50 nombres de usuario opcionales separados por comas filtran autores de PR, autores y revisores, o quien asigna una incidencia (no su destinatario). Vacío permite cualquiera.";
 "GitHub events require an existing authenticated connection. This does not install or start a webhook. Queued events may trigger after approval. An empty user list allows everyone; PR events filter authors, review events require both author and actor. CI ignores the user list and watches one branch. Standard routes report each completed push workflow; optional verified CI routes aggregate reported checks. Future runs may incur model costs." = "Los eventos de GitHub requieren una conexión autenticada existente. No se instala ni inicia un webhook. Los eventos en cola pueden ejecutarse tras la aprobación. Una lista vacía permite a todos; las PR filtran autores y las revisiones exigen autor y revisor. La CI ignora la lista y observa una rama. Las rutas estándar notifican cada workflow push completado; las rutas opcionales de CI verificada agrupan los controles notificados. Las futuras ejecuciones pueden generar costes del modelo.";
+
+/* Reviewed live group context */
+"This group context link is invalid or no longer available. Review the group and agent again." = "Este vínculo de contexto ya no es válido o no está disponible. Revisa el grupo y el agente.";
+"Group context links are unavailable. No group context was shared." = "Los vínculos de contexto no están disponibles. No se compartió contexto del grupo.";
+"The group context link limit has been reached. Remove an existing link first." = "Se alcanzó el límite de vínculos de contexto. Elimina primero un vínculo existente.";
+"Group context: {0}" = "Contexto del grupo: {0}";
+"Unlink group context" = "Desvincular contexto del grupo";
+"Group context source" = "Grupo de origen del contexto";
+"Review group context…" = "Revisar contexto del grupo…";
+"Link group context" = "Vincular contexto del grupo";
+"Source group: {0}" = "Grupo de origen: {0}";
+"Recipient: {0} · {1} / {2}" = "Destinatario: {0} · {1} / {2}";
+"Each new human message in this private chat can send the group's latest text to this agent's model until you unlink. Future group text is included. Previous replies may retain shared information after unlinking." = "Cada nuevo mensaje humano de este chat privado puede enviar el texto más reciente del grupo al modelo de este agente hasta que lo desvincules. Se incluye el texto futuro del grupo. Las respuestas anteriores pueden conservar información ya compartida.";
+"Only recent text is read: up to 40 entries and 64 KB of JSON. Attachments, tool records, cards, private chats and memory are not imported. Background jobs do not use this link. Linking does not run an agent or grant tool access." = "Solo se lee texto reciente: hasta 40 entradas y 64 KB de JSON. No se importan adjuntos, registros de herramientas, tarjetas, chats privados ni memoria. Las tareas en segundo plano no usan este vínculo. Vincular no ejecuta un agente ni concede acceso a herramientas.";
+"Membership, agent configuration or chat binding changes require a new review." = "Los cambios de miembros, configuración del agente o vinculación del chat requieren una nueva revisión.";
+"This group has no shareable text yet. Future text will be included." = "Este grupo aún no tiene texto que compartir. Se incluirá el texto futuro.";
+
+"Preview of current group text. Earlier or non-text content may be omitted; later human turns read a fresh snapshot." = "Vista previa del texto actual del grupo. Puede omitirse contenido anterior o no textual; los siguientes turnos humanos leen una nueva instantánea.";

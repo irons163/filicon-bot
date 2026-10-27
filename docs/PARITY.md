@@ -2,6 +2,8 @@
 
 五項尚未完成分類的當前工作與外部驗收集中見[功能收尾清單](Parity-closeout.md)。2026-10-26 的人工訊息草稿恢復已接線；分類仍為 42 個歷史 complete／5 partial／1 NA。
 
+2026-10-28 補人工確認的持續群組文字連結：指定單一群組及其中一位成員的唯一 bound private chat，確認來源、目前文字、未來內容及接收模型後保存。每次新本機人工 Send 讀取有界最新文字；重開保留，解除或成員／代理設定／binding／visibility 變更會撤銷原生命週期。其他聊天、mailbox、外部收件及背景工作不使用此連結。這是「群組 → 成員私聊」的單向文字共享，其他方向、完整 fork 與統一 runtime 仍待，AGENT-01／02／04 維持 partial。精確驗證及首次 UI 逾時／同 source 補驗見[功能收尾清單](Parity-closeout.md)。
+
 2026-10-27 補可選的 GitHub CI 彙整路由：使用者指定儲存庫、分支與獨立唯讀 token，簽章驗證後比較兩次完整 checks／statuses 並核對 branch head；所有已回報來源結束才產生 CI 結果，不因一個 workflow 成功而提早觸發。等待、不完整、分頁與讀取失敗不回退；邏輯收據支援不同事件通知與重開去重，route／listener 撤銷擋下晚到結果。既有 route 保持原行為。這是原生已回報狀態的有界彙整，不代表 cloud relay、未來檢查、PR／required checks、GitHub Enterprise 或 live 帳號驗收已完成，AUTO-03 與整體仍 partial。驗證與限制見[功能收尾清單](Parity-closeout.md)。
 
 2026-10-27 補工作流程「先讀全文再改寫」：互動中的 direct／group／人工 mailbox 透過 ReadOwnWorkflow 讀取自身可編輯定義與 library revision，更新可帶 expected_revision，拒絕讀取後已變更的版本；完整人工核准及 commit revision 防護保留。16 次唯讀額度與四次變更分開，背景排程不取得讀取能力。八類原生狀態路由亦已定位至管理、核准及保存；其餘來源差異與共用 context 生命週期仍見[功能收尾清單](Parity-closeout.md)，AGENT-01／整體維持 partial。

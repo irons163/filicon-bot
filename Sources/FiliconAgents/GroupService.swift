@@ -289,6 +289,30 @@ public actor GroupService {
 
     public func list() -> [AgentGroup] { state.groups }
 
+    /// A fresh bounded text snapshot for an explicitly linked member's human
+    /// DM turn. It does not run, mark read or change the group.
+    public func latestTextContext(groupID: UUID, memberID: UUID) async throws -> GroupForkContext? {
+        guard let group = state.groups.first(where: { $0.id == groupID }), group.memberIDs.contains(memberID) else {
+            throw AgentPublicationError.invalid
+        }
+        var context: GroupForkContext
+        if let anchor = state.roomMessages.last(where: { $0.groupID == groupID && GroupForkContext.canCopy($0) }) {
+            context = try await forkContext(groupID: groupID, through: anchor.id)
+        } else if let inherited = group.forkContext {
+            context = try .init(sourceGroupName: group.name, entries: inherited.entries, omittedMessageCount: inherited.omittedMessageCount)
+        } else {
+            return nil
+        }
+        guard state.groups.first(where: { $0.id == groupID })?.memberIDs == group.memberIDs else { throw CancellationError() }
+        // A live link's advertised transport budget includes the group title
+        // and omission metadata, in addition to the existing entry budget.
+        while try JSONEncoder().encode(context).count > 64_000 {
+            context = try .init(sourceGroupName: context.sourceGroupName, entries: Array(context.entries.dropFirst()),
+                                omittedMessageCount: min(1_000_000, context.omittedMessageCount + 1))
+        }
+        return context
+    }
+
     /// Capture only public room text through the selected canonical message.
     /// This read has no scheduling, unread or approval effects.
     public func forkContext(groupID: UUID, through messageID: UUID) async throws -> GroupForkContext {

@@ -1,0 +1,231 @@
+import AppKit
+import SwiftUI
+import CustomDump
+import Foundation
+import Testing
+import FiliconAgents
+import FiliconAppServices
+import FiliconDomain
+import FiliconProviderKit
+@testable import Filicon
+
+private actor GroupLinkProbe {
+    var requests: [InferenceRequest] = []
+    func record(_ request: InferenceRequest) { requests.append(request) }
+}
+private actor GroupLinkGate {
+    var entered = false
+    private var opened = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    func hold() async { entered = true; if !opened { await withCheckedContinuation { continuation = $0 } } }
+    func open() { opened = true; continuation?.resume(); continuation = nil }
+}
+private struct GroupLinkProvider: InteractiveToolProvider {
+    let descriptor = ProviderDescriptor(id: "group-link-fixture", displayName: "Group link fixture", requiresAPIKey: false)
+    let probe: GroupLinkProbe
+    var gate: GroupLinkGate?
+    var heldID: UUID?
+    func models() async throws -> [AIModel] { [.init(id: "fixture")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        stream(request, executeTool: { _ in throw CancellationError() })
+    }
+    func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.record(request)
+                if request.conversationID == heldID, let gate { await gate.hold() }
+                continuation.yield(.textDelta(gate == nil ? "REPLY" : "LATE_REPLY_MUST_NOT_SAVE"))
+                continuation.yield(.completed(.stop)); continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+@MainActor @Suite("Live group context in member private chats", .serialized, .timeLimit(.minutes(1)))
+struct GroupContextLinkAppTests {
+    private struct Fixture {
+        let root: URL
+        let model: AppModel
+        let group: AgentGroup
+        let owner: AgentProfile
+        let peer: AgentProfile
+        let chatID: UUID
+        let peerChatID: UUID
+        let probe: GroupLinkProbe
+    }
+    private func fixture() async throws -> Fixture {
+        let root = FileManager.default.temporaryDirectory.appending(path: "group-link-app-\(UUID())")
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let owner = try await agents.create(name: "Engineer", instructions: "OWN_PRIVATE_PERSONA", providerID: "group-link-fixture", modelID: "fixture")
+        let peer = try await agents.create(name: "Designer", instructions: "OTHER_PRIVATE_PERSONA", providerID: "group-link-fixture", modelID: "fixture")
+        let groups = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
+        let group = try await groups.create(name: "Source group", memberIDs: [owner.id, peer.id])
+        _ = try await groups.postUserMessage("GROUP_ONE @everyone", groupID: group.id)
+        var chat = Conversation(title: "Engineer DM", providerID: owner.providerID, modelID: owner.modelID,
+            messages: [.init(role: .user, text: "OWN_PRIVATE_HISTORY")])
+        chat.agentBinding = .init(accountID: "local", agentID: owner.id)
+        var peerChat = Conversation(title: "Designer DM", providerID: peer.providerID, modelID: peer.modelID,
+            messages: [.init(role: .user, text: "OTHER_PRIVATE_HISTORY")])
+        peerChat.agentBinding = .init(accountID: "local", agentID: peer.id)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([chat, peerChat])
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false), probe = GroupLinkProbe()
+        await model.registry.register(GroupLinkProvider(probe: probe))
+        await model.bootstrap(); await model.setAutomationRuntimeActive(false)
+        model.selection = chat.id; try await model.loadAllMessages(for: chat.id); await model.refreshModels()
+        try await waitUntil { !model.isLoadingModels && model.selectedConversationConfigurationError == nil }
+        return .init(root: root, model: model, group: group, owner: owner, peer: peer, chatID: chat.id, peerChatID: peerChat.id, probe: probe)
+    }
+    private func waitUntil(sourceLocation: SourceLocation = #_sourceLocation, _ predicate: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while !(await predicate()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await predicate(), sourceLocation: sourceLocation)
+    }
+    private func send(_ text: String, model: AppModel, conversationID: UUID) async throws {
+        // This fixture tests the direct Send host. Hydrate its explicit native
+        // selection once instead of also starting the view's navigation task.
+        model.selection = conversationID; try await model.loadAllMessages(for: conversationID); await model.refreshModels()
+        try await waitUntil { !model.isLoadingModels && model.selectedConversationConfigurationError == nil }
+        model.draft = text; model.send()
+        try await waitUntil { !model.isConversationWorking(conversationID) }
+        try #require(model.conversations.first(where: { $0.id == conversationID })?.messages.contains(where: { $0.role == .user && $0.text == text }) == true,
+            "Input \(text) was not saved. Error: \(model.errorMessage ?? "none"); configuration: \(model.selectedConversationConfigurationError ?? "none")")
+    }
+    private func saveLink(_ f: Fixture) async throws -> GroupContextLink {
+        let review = try #require(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id))
+        #expect(review.context?.entries.map(\.text) == ["GROUP_ONE @everyone"])
+        try #require(f.model.saveGroupContextLink(review))
+        #expect(!f.model.saveGroupContextLink(review))
+        return review.link
+    }
+
+    @Test func confirmedLinkReadsFreshTextOnLaterHumanTurnsAndSurvivesReopeningWithoutCopyingPrivateHistory() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let groupBytes = try Data(contentsOf: f.root.appending(path: "groups.json"))
+        let link = try await saveLink(f)
+        let before = await f.probe.requests; #expect(before.isEmpty)
+        expectNoDifference(try Data(contentsOf: f.root.appending(path: "groups.json")), groupBytes)
+        try await send("PRIVATE_QUESTION_ONE", model: f.model, conversationID: f.chatID)
+        let first = try #require(await f.probe.requests.last { $0.conversationID == f.chatID })
+        #expect(first.messages.last?.text == "PRIVATE_QUESTION_ONE")
+        let snapshot = try #require(first.messages.first { $0.text.contains("User-approved linked group context follows") })
+        #expect(snapshot.role == .assistant && snapshot.text.contains("GROUP_ONE"))
+        #expect(!String(reflecting: first).contains("OTHER_PRIVATE_PERSONA"))
+        #expect(!String(reflecting: first).contains("OTHER_PRIVATE_HISTORY"))
+        #expect(first.attachmentsByMessageID.isEmpty)
+        #expect(!f.model.conversations.first(where: { $0.id == f.chatID })!.messages.contains { $0.text.contains("GROUP_ONE") })
+        await f.model.sendGroupMessage(groupID: f.group.id, text: "FRESH_GROUP_TEXT")
+        let restarted = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false), laterProbe = GroupLinkProbe()
+        await restarted.registry.register(GroupLinkProvider(probe: laterProbe)); await restarted.bootstrap()
+        await restarted.setAutomationRuntimeActive(false)
+        expectNoDifference(restarted.groupContextLink(conversationID: f.chatID), link)
+        #expect(!restarted.isConversationWorking(f.chatID))
+        try await send("PRIVATE_QUESTION_TWO", model: restarted, conversationID: f.chatID)
+        let second = try #require(await laterProbe.requests.last { $0.conversationID == f.chatID })
+        #expect(second.messages.contains { $0.text.contains("FRESH_GROUP_TEXT") })
+        #expect(second.messages.last?.text == "PRIVATE_QUESTION_TWO")
+        try await send("PEER_QUESTION", model: restarted, conversationID: f.peerChatID)
+        let other = try #require(await laterProbe.requests.last { $0.conversationID == f.peerChatID })
+        #expect(!other.messages.contains { $0.text.contains("User-approved linked group context follows") || $0.text.contains("OWN_PRIVATE_HISTORY") })
+        restarted.removeGroupContextLink(conversationID: f.chatID)
+        try await send("AFTER_UNLINK", model: restarted, conversationID: f.chatID)
+        let after = try #require(await laterProbe.requests.last { $0.conversationID == f.chatID })
+        #expect(!after.messages.contains { $0.text.contains("User-approved linked group context follows") })
+        #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().isEmpty)
+    }
+
+    @Test(arguments: ["cancel", "account-aba", "membership-aba", "persona-aba", "binding-aba", "duplicate-aba", "reasoning-aba", "archive", "busy"])
+    func staleReviewCannotSaveConsentOrRunAnAgent(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let review = try #require(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id))
+        if mode == "cancel" { f.model.endGroupContextReview(review) }
+        if mode == "account-aba" {
+            await f.model.cancelAutoReviewApprovals(nextAccountID: "other"); f.model.settings.accountScope = "other"
+            await f.model.cancelAutoReviewApprovals(nextAccountID: "local"); f.model.settings.accountScope = nil
+        }
+        try await mutate(mode, fixture: f)
+        #expect(!f.model.saveGroupContextLink(review))
+        if mode == "busy" { f.model.running.remove(f.chatID) }
+        #expect(!FileManager.default.fileExists(atPath: f.root.appending(path: "group-context-links.json").path))
+        let requests = await f.probe.requests; #expect(requests.isEmpty)
+    }
+
+    private func mutate(_ mode: String, fixture f: Fixture) async throws {
+        if mode == "membership-aba" {
+            await f.model.updateGroupMembers(groupID: f.group.id, memberIDs: [f.owner.id])
+            await f.model.updateGroupMembers(groupID: f.group.id, memberIDs: f.group.memberIDs)
+        }
+        if mode == "persona-aba" {
+            var changed = f.owner; changed.instructions = "CHANGED_PRIVATE_PERSONA"
+            #expect(await f.model.updateAgent(changed)); #expect(await f.model.updateAgent(f.owner))
+        }
+        if mode == "archive" { await f.model.archiveAgent(id: f.owner.id) }
+        if mode == "duplicate-aba" {
+            var duplicate = Conversation(providerID: f.owner.providerID, modelID: f.owner.modelID)
+            duplicate.agentBinding = .init(accountID: "local", agentID: f.owner.id)
+            f.model.conversations.append(duplicate)
+            f.model.conversations.removeAll { $0.id == duplicate.id }
+        }
+        if mode == "binding-aba" || mode == "reasoning-aba" {
+            let index = try #require(f.model.conversations.firstIndex { $0.id == f.chatID })
+            if mode == "binding-aba" {
+                let binding = f.model.conversations[index].agentBinding
+                f.model.conversations[index].agentBinding = nil; f.model.conversations[index].agentBinding = binding
+            } else {
+                f.model.conversations[index].reasoningEffort = .high; f.model.conversations[index].reasoningEffort = .disabled
+            }
+        }
+        if mode == "hide-aba" {
+            #expect(await f.model.saveBoundConversationVisibility(id: f.chatID, hidden: true))
+            #expect(await f.model.saveBoundConversationVisibility(id: f.chatID, hidden: false))
+        }
+        if mode == "busy" { f.model.running.insert(f.chatID) }
+    }
+
+    @Test(arguments: ["unlink", "membership-aba", "persona-aba", "binding-aba", "duplicate-aba", "reasoning-aba", "hide-aba"])
+    func revokingAStoredLinkCancelsItsInFlightTurnAndCannotBeRestoredByABA(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        _ = try await saveLink(f)
+        let gate = GroupLinkGate()
+        defer { f.model.cancel(); Task { await gate.open() } }
+        await f.model.registry.register(GroupLinkProvider(probe: f.probe, gate: gate, heldID: f.chatID))
+        await f.model.refreshModels()
+        try await waitUntil { !f.model.isLoadingModels && f.model.selectedConversationConfigurationError == nil }
+        f.model.draft = "HELD_PRIVATE_QUESTION"; f.model.send()
+        try await waitUntil { await gate.entered }
+        if mode == "unlink" { f.model.removeGroupContextLink(conversationID: f.chatID) }
+        else { try await mutate(mode, fixture: f) }
+        await gate.open()
+        try await waitUntil { !f.model.isConversationWorking(f.chatID) }
+        #expect(f.model.groupContextLink(conversationID: f.chatID) == nil)
+        #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().isEmpty)
+        #expect(!f.model.conversations.first(where: { $0.id == f.chatID })!.messages.contains { $0.text.contains("LATE_REPLY_MUST_NOT_SAVE") })
+    }
+
+    @Test(arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
+    func fullOngoingSharingConsentRendersInSevenLanguages(language: String) async throws {
+        let context = try GroupForkContext(sourceGroupName: "Source team",
+            entries: [.init(sourceTitle: "", role: .user, text: "CURRENT GROUP TASK"),
+                      .init(sourceTitle: "Engineer", role: .assistant, text: "CURRENT GROUP RESULT")], omittedMessageCount: 3)
+        let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
+        for dark in [false, true] {
+            try await withUIRenderTurn(language: language) {
+                let host = NSHostingView(rootView: GroupContextReviewContent(groupName: "Source team", agentName: "Engineer",
+                    provider: "fixture-provider", modelName: "fixture-model", context: context)
+                    .padding(20).frame(width: 560).background(FiliconTheme.canvas)
+                    .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light))
+                host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                host.frame = .init(x: 0, y: 0, width: 560, height: 900); host.layoutSubtreeIfNeeded()
+                #expect(host.fittingSize.height <= 900)
+                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                if let output {
+                    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                    try #require(bitmap.representation(using: .png, properties: [:])).write(to: output.appending(path:
+                        "group-context-\(language)-\(dark ? "dark" : "light").png"))
+                }
+            }
+        }
+    }
+}

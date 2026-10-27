@@ -1,5 +1,61 @@
 # 完成驗收入口（2026-09-27）
 
+## 人工確認的持續群組文字連結（2026-10-28）
+
+成員私聊的 Model settings 可選擇來源群組，預覽目前完整文字、
+來源、代理人與 provider／model，明確確認未來群組文字也會帶入。
+保存只寫 IDs、成員與設定 digest，不保存 persona 或 source history。
+每次新的本機人工 Send 才讀取最新文字；相同回合使用固定快照。
+完整 context JSON 包括 group name 與 omission metadata，上限
+64,000 bytes、40 entries。新的 assistant untrusted data 不成為
+human request、引用位址、工具或記憶權限；背景、incoming、mailbox
+及其他聊天不讀取這個連結，saved facts 同意亦不擴張。
+
+連結可重開，解除會中止正使用它的回合；pending review 與實際
+turn 皆保留原 account／persona／membership／binding。成員、
+設定、reasoning、binding、duplicate binding 或隱藏變更會撤銷，
+還原值不復活已成功移除的偏好。保存失敗保留舊偏好並顯示錯誤，
+失敗的移除在當前 App 阻止繼續讀取，仍須重試完成持久化。
+先前回覆中已分享的資訊保留。跨程序／離線編修的 ABA 未由這份
+process-local 生命週期保證；此功能不等於完整統一 runtime。
+
+新增九 methods／30 cases，包括完整保存、連續新文字、重開、
+其他私聊隔離、解除／各種變更後還原、晚到回覆拒絕、儲存失敗、
+完整 JSON 預算，以及 saved-facts false／true 的真正背景 routine。
+最後 focused-v7 的九 methods／三 suites 全部通過；七語確認表單
+14 張，繁中明色及法文暗色已抽查，真人／VoiceOver 仍待。
+
+最後相關 scope 涵蓋 379 methods／35 suites：core 142／14、
+App 180／13、agents 57／8。原生群組 unread sidebar 畫面測試
+首輪 60 秒逾時，該 command exit 1；其餘 cases 通過。同一
+當時相同的 787 份 source、不改時限／fixture／斷言，完整 GroupReadAppTests
+十 methods 補驗全過，3.755 秒，不重複加入方法總數。初次逾時
+原因尚未證實，不把重跑 green 當作產品修復或宣稱一次整批 green。
+保存首輪 427 PNG 及補驗 14 PNG。
+
+證據前綴 `.build/validation/group-context-`。最初缺少 persistence
+import 的編譯錯誤、focused-v1／v2 正常 catalog loading guard
+擋下測試送件，以及 v3 的一筆等待逾時均保留。Fixture 改為等待
+真實 UI 所需 catalog readiness、在替換 provider 後重讀目錄，
+保持八秒邊界、所有正反案例與完整資料斷言；v4／v5 通過。
+
+第一份原生 Debug 完成後，最後複查發現「空白新分支繼承的
+context」須同樣套用來源名稱與完整 JSON 預算。最終只改
+GroupService.latestTextContext 與既有兩份測試，其他 784 份輸入
+及 450 份產品輸入未變；最終 focused-v7 驗證所有新入口，未把
+前面的 379-method 回歸冒稱為最後變更後重跑。v6 的測試在切換
+peer chat 時尚未保存輸入；fixture 改為 explicit native selection
+與單次 hydration，避免同時另開 view navigation task，原 Send、
+保存與隔離斷言保留。其失敗日誌仍保存，不宣稱修復了產品導航。
+最終原生 arm64 Debug 增量、package verify／deep strict 簽章、
+四個 executable、最低 macOS 14.0 與 126 bundle files 通過；
+七語各 1894 keys、零缺漏，bundle maps 一致。最終 787 份輸入、
+451 份產品／建置輸入與固定畫面 inventory 在提交前後核對，
+另重驗現有 package 與七語目錄，沒有再改來源或重複建置。
+精確範圍亦見[收尾清單](Parity-closeout.md)。未重新取得 reconstructed source，
+沒有連線真實／付費模型；其餘共享方向、完整 session fork、
+hidden fallback 及外部驗收仍待，AGENT-01／02／04 維持 partial。
+
 ## GitHub 分支已回報 CI 狀態彙整（2026-10-27）
 
 先前 CI 條件只對每個 completed push workflow_run 分別比對。

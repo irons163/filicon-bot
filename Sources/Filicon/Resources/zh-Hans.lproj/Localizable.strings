@@ -1900,3 +1900,21 @@
 
 "Select at least one event. CI requires one exact branch and ignores allowed users. Standard routes report each completed push workflow; optional verified CI routes aggregate reported checks. Optional users: up to 50 logins, comma-separated. They filter PR owners, review actors and PR owners together, or the actor assigning an issue (not the assignee). Empty means any." = "至少选择一个事件。CI 需要一个确切分支，且不应用允许的用户列表。普通路由报告各个 push workflow 的完成结果；可选的 CI 验证路由会汇总已报告的检查。可选填最多 50 个登录名，以逗号分隔；分别筛选 PR 作者、同时筛选审查者与 PR 作者，或指派 issue 的操作者（并非被指派者）。留空表示不限。";
 "GitHub events require an existing authenticated connection. This does not install or start a webhook. Queued events may trigger after approval. An empty user list allows everyone; PR events filter authors, review events require both author and actor. CI ignores the user list and watches one branch. Standard routes report each completed push workflow; optional verified CI routes aggregate reported checks. Future runs may incur model costs." = "GitHub 事件需要现有且已验证的连接。此操作不会安装或启动 webhook；批准后，已排队的事件可能触发执行。用户列表留空代表不限；PR 事件筛选作者，审查事件同时要求作者与操作者。CI 不应用用户列表，仅监控一个分支。普通路由报告各个 push workflow 的完成结果；可选的 CI 验证路由会汇总已报告的检查。未来运行可能产生模型费用。";
+
+/* Reviewed live group context */
+"This group context link is invalid or no longer available. Review the group and agent again." = "此群组上下文链接无效或已不可用，请重新确认群组与代理。";
+"Group context links are unavailable. No group context was shared." = "无法使用群组上下文链接，未分享群组上下文。";
+"The group context link limit has been reached. Remove an existing link first." = "群组上下文链接数量已达上限，请先移除现有链接。";
+"Group context: {0}" = "群组上下文：{0}";
+"Unlink group context" = "解除群组上下文链接";
+"Group context source" = "群组上下文来源";
+"Review group context…" = "确认群组上下文…";
+"Link group context" = "链接群组上下文";
+"Source group: {0}" = "来源群组：{0}";
+"Recipient: {0} · {1} / {2}" = "接收者：{0} · {1} / {2}";
+"Each new human message in this private chat can send the group's latest text to this agent's model until you unlink. Future group text is included. Previous replies may retain shared information after unlinking." = "此私聊中每次新的人类消息，都可将群组最新文字传给此代理的模型，直到您解除链接。未来的群组文字也会带入；解除后，先前回复仍可能保留已分享的信息。";
+"Only recent text is read: up to 40 entries and 64 KB of JSON. Attachments, tool records, cards, private chats and memory are not imported. Background jobs do not use this link. Linking does not run an agent or grant tool access." = "仅读取近期文字，最多 40 条、JSON 共 64 KB。不导入附件、工具记录、卡片、私人聊天及记忆。后台任务不使用此链接；建立链接不会运行代理或授予工具权限。";
+"Membership, agent configuration or chat binding changes require a new review." = "成员、代理配置或聊天绑定变更后，必须重新确认。";
+"This group has no shareable text yet. Future text will be included." = "此群组尚无可分享的文字，未来的文字将会带入。";
+
+"Preview of current group text. Earlier or non-text content may be omitted; later human turns read a fresh snapshot." = "这是当前群组文字的预览，可能省略较早或非文字内容；之后每次人工回合会重新读取。";

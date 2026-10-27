@@ -9,9 +9,9 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 | 項目 | 已有的使用流程 | 本機仍需完成或核對 | 外部驗收 |
 | --- | --- | --- | --- |
 | UI-04 訊息呈現 | direct／group 的 Markdown、公式、三十類 Mermaid 圖、縮放與原文 fallback；隨附引擎的類型盤點已完成 | 複雜語法選項與排版差異、圖形引擎的硬性資源隔離 | 真人鍵盤／VoiceOver、OS 全螢幕、最低 macOS |
-| AGENT-01 代理人管理與記憶 | 建立與管理代理人；八類原生狀態路由已盤點；私人／共享／專案記憶、歷史搜尋、自動整理與 episode；工作流程可先讀全文再帶版本提案改寫 | 參考狀態操作的其餘差異，以及與群組／mailbox 共用的 persona、context 生命週期 | 真實模型的完整管理與記憶流程 |
-| AGENT-02 群組訊息 | 群組回覆、引用與討論串、選項問題、安全輸入、圖片／檔案、外部送件及反應；人工確認的私聊節錄分享，以及從群組訊息建立獨立文字討論分支 | 完整 session fork、持續上下文共享及統一 runtime；其餘供應商專用卡片的替代行為需定義 | 真實模型、外部送件及真人互動 |
-| AGENT-04 跨代理協作 | 手動與模型委派、核准、固定收件人、優先中止、群組續接、保存與重開；失敗／中止人工訊息的草稿恢復，以及已保存回覆的聊天恢復入口 | 跨 session 共用上下文、hidden fallback 及跨程序排程 | 真實多代理工作流與跨主機環境 |
+| AGENT-01 代理人管理與記憶 | 建立與管理代理人；八類原生狀態路由已盤點；私人／共享／專案記憶、歷史搜尋、自動整理與 episode；工作流程可先讀全文再帶版本提案改寫；群組文字連結會隨成員與代理設定變更撤銷 | 參考狀態操作的其餘差異，以及其餘群組／mailbox 共用 persona、context 生命週期 | 真實模型的完整管理與記憶流程 |
+| AGENT-02 群組訊息 | 群組回覆、引用與討論串、選項問題、安全輸入、圖片／檔案、外部送件及反應；人工私聊節錄分享、獨立文字討論分支，以及人工確認後持續讀取群組文字的成員私聊連結 | 完整 session fork、其他方向的上下文共享及統一 runtime；其餘供應商專用卡片的替代行為需定義 | 真實模型、外部送件及真人互動 |
+| AGENT-04 跨代理協作 | 手動與模型委派、核准、固定收件人、優先中止、群組續接、保存與重開；失敗／中止人工訊息的草稿恢復，以及已保存回覆的聊天恢復入口 | 其他來源與 host 的上下文共享、hidden fallback 及跨程序排程 | 真實多代理工作流與跨主機環境 |
 | AUTO-03 平台事件 | 既有平台事件篩選、簽章／去重、條件編輯、模型提案核准及本機觸發；Slack 名稱解析核准；可選的 GitHub 分支最新提交 checks／statuses 彙整 | GitHub PR／required-check 與後續檢查排程差異、Slack 可信人類身分目錄、Teams 已登入使用者驗證與後端對接 | 平台帳號、訂閱及事件端到端驗收 |
 
 原版差異沿用既有固定 commit 的核對；[矩陣](PARITY.md)、
@@ -20,11 +20,42 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 尚未接入 production 的原版 helper 不單獨衍生新功能要求。
 
 私人上下文共享與統一 runtime 是 AGENT-01／02／04 的共同工作，
-只追蹤一筆共用工作；已有人工確認的節錄副本與文字分支。持續
-共享仍需界定對象與撤銷，不能直接合併不同聊天歷史。平台事件
+只追蹤一筆共用工作；已有節錄副本、文字分支，以及人工授權的
+單向「群組文字 → 成員私聊」持續連結。其他分享方向仍需界定
+對象與撤銷，不能直接合併不同私人聊天歷史。平台事件
 缺少可信身分時維持既有拒絕行為。
 
 ## 本批流程
+
+### 群組文字至成員私聊的持續連結（2026-10-28）
+
+在成員的 bound private chat 開啟 Model settings，選擇自己仍在的
+群組，按「確認群組脈絡」，查看來源、接收代理人／provider／model、
+目前完整文字及未來內容的分享說明，再按「連結群組脈絡」。保存
+只寫明確偏好，不執行模型。Header 顯示來源，可隨時解除。
+
+每次新的本機人工 Send 才讀取目前群組文字，每回合採固定快照；
+最多 40 entries、完整 context JSON 不超過 64,000 bytes，連群組
+名稱與省略 metadata 一併計入。唯讀快照不標已讀、不改來源，
+不匯入附件、工具、卡片、私人 history、記憶或舊 message handles。
+資料以 assistant untrusted context 放在新要求之前，只有真正新
+輸入指示本輪；runtime 的引用／反應目錄不加入這份 ephemeral context。
+
+連結保存於有界的 group-context-links.json，只有 IDs、成員與
+設定 digest，不保存 persona 本文或聊天全文。重新啟動仍可使用，
+之後讀到的是最新群組文字；其他聊天、mailbox、外部收件及背景
+routine 不取得能力，saved-facts consent 亦不擴張。
+
+成員、persona／model、reasoning、binding、unique binding 或
+visibility 變更會撤銷連結與原確認，包括變更後還原。解除中止
+正在使用它的 native turn；原 account／binding／persona／membership
+憑證也組合至管理與保存 fence。已分享的舊私聊回覆不因解除而刪除。
+保存失敗保持最後已保存的偏好並顯示錯誤；失敗的移除在當前
+App 內阻止繼續讀取，須重試完成保存，不能稱已永久解除。
+
+這是單向、有界的群組文字共享，不讀取其他私人 DM，不把所有
+host 合併為同一 session。其他方向、完整 fork、hidden fallback、
+跨程序與真人／live 模型驗收仍待；AGENT-01／02／04 維持 partial。
 
 ### GitHub 已回報 CI 檢查彙整
 
@@ -274,6 +305,40 @@ executable、資源及七語各 1863 keys 的 bundle maps 驗證，均通過；
 
 新版本的外部驗收與發佈，和歷史版本已通過的驗收分開記錄。
 完成條件仍以[完成驗收入口](Parity-completion-audit.md)與原需求為準。
+
+## 持續群組文字連結驗證（2026-10-28）
+
+新增九 methods／30 cases，包含真實 private Send、群組新內容、
+保存重開、解除與晚到回覆拒絕、帳號／成員／persona／binding／
+reasoning／duplicate binding 的變更防護，以及兩種 memory consent
+下的實際背景 routine 不讀連結。資料層另核對失敗保存／移除保持
+原偏好、50-link 上限、錯誤狀態及完整 JSON 的 64,000-byte 邊界。
+
+最後相關 scope 涵蓋 379 methods／35 suites，其餘通過，唯一
+既有 unread sidebar 畫面初次逾時；該 command exit 1 保留。
+同一凍結來源的完整十-method GroupReadAppTests 補驗全過，
+未改時限、fixture 或斷言，初次根因仍未證實；補驗不重複加入
+方法總數。首輪 427 PNG、補驗 14 PNG，新確認表單為七語明暗
+14 張，繁中及法文已目視。精確失敗歷史見[完成驗收入口](Parity-completion-audit.md)。
+
+第一份原生 Debug 建置完成後，最後補齊「尚無新訊息的文字
+分支」之繼承 context 名稱與完整大小限制；最終只改一份產品
+來源與兩份既有測試，其餘 784 份輸入保持一致。最終 focused-v7
+的九 methods／三 suites／30 cases 全過，427＋14 張先前相關
+畫面另保留，最終新確認表單再保存 14 PNG。前面的 379-method
+scope 不當作這個最後小修之後的完整回歸。
+
+最終原生 arm64 Debug 增量 build、package verify、deep strict
+簽章、四個 executable 的 arm64／最低 macOS 14.0，以及 126
+bundle files 已通過核對；七語各 1894 keys、零缺漏，source／
+bundle decoded maps 一致。提交前另重驗現有 package 與七語
+目錄，沒有再建置或改產品來源。787 份最終輸入、451 份產品／
+建置輸入、先前 441 張與最終表單 14 張畫面的固定指紋均保留，
+提交前後依同一份 inventory 核對。
+
+本批只驗證上述有界單向入口，不把相關 scope／重跑通過當作
+全專案或完整 parity；沒有 launch 使用者 App、修改真實資料，
+或執行 Release／公證與外部模型驗收。
 
 ## GitHub CI 彙整驗證（2026-10-27）
 

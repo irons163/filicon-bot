@@ -172,6 +172,7 @@ struct GroupForkSheet: View {
 
 struct GroupForkContextView: View {
     let context: GroupForkContext
+    var liveLink = false
     @State var expanded = false
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
@@ -184,7 +185,9 @@ struct GroupForkContextView: View {
                     }
                 }
                 if context.omittedMessageCount > 0 {
-                    Text(l10n("Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives."))
+                    Text(l10n(liveLink
+                        ? "Preview of current group text. Earlier or non-text content may be omitted; later human turns read a fresh snapshot."
+                        : "Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives."))
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }.padding(.top, 8)

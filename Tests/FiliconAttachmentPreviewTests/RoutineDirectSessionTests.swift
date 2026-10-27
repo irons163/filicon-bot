@@ -256,7 +256,7 @@ private struct ActivitySettingsProvider: InteractiveToolProvider {
     // resumed fixture is bootstrapped again to check non-replay.
     private let acknowledgmentAt = Date(timeIntervalSince1970: 1_900_000_000)
     private func fixture(gate: RoutineDirectGate? = nil, question: Bool = false, silent: Bool = false, write: Bool = false, peer: Bool = false, activityProbe: Bool = false, reacts: Bool = false, ignoresReactionCancellation: Bool = false,
-                         addressedHistory: Bool = false,
+                         addressedHistory: Bool = false, linkedGroupContext: Bool = false,
                          root: URL? = nil, quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in }) async throws -> (URL, AppModel, Automation, UUID, RoutineDirectProbe) {
         let root = root ?? FileManager.default.temporaryDirectory.appending(path: "filicon-routine-direct-\(UUID())")
         let service = try AgentService(storeURL: root.appending(path: "agents.json"))
@@ -282,6 +282,15 @@ private struct ActivitySettingsProvider: InteractiveToolProvider {
         let unrelated = Conversation(title: "Other chat", messages: [.init(role: .user, text: "UNRELATED_PRIVATE_HISTORY", createdAt: base)])
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
         try await store.save([conversation, unrelated])
+        if linkedGroupContext {
+            let groups = try GroupService(agents: service, storeURL: root.appending(path: "groups.json"))
+            let group = try await groups.create(name: "Linked group", memberIDs: [agent.id])
+            _ = try await groups.postUserMessage("LINKED_GROUP_MUST_NOT_REACH_BACKGROUND", groupID: group.id)
+            let links = try GroupContextLinkStore(url: root.appending(path: "group-context-links.json"))
+            try links.save(.init(accountID: "local", conversationID: conversation.id, agentID: agent.id, groupID: group.id,
+                memberIDs: group.memberIDs, identityDigest: GroupContextLink.digest(profile: agent, reasoning: conversation.reasoningEffort)),
+                commit: { try $0() })
+        }
         let model: AppModel
         if write {
             let generation = UUID(), key = LocalToolRuntime.randomSessionKey()
@@ -311,6 +320,21 @@ private struct ActivitySettingsProvider: InteractiveToolProvider {
     private func approve(_ model: AppModel, automation: Automation, id: UUID, memory: Bool = false) async throws {
         let edit = try #require(model.beginRoutineDirectSessionEdit(automation))
         try #require(await model.saveRoutineDirectSession(edit, conversationID: id, memoryAccess: memory ? .savedFacts : .none))
+    }
+
+    @Test(arguments: [false, true])
+    func foregroundGroupContextConsentDoesNotGrantTheBoundBackgroundRoutineAccess(memory: Bool) async throws {
+        let (root, model, routine, id, probe) = try await fixture(linkedGroupContext: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try #require(model.groupContextLink(conversationID: id) != nil)
+        let bytes = try Data(contentsOf: root.appending(path: "group-context-links.json"))
+        try await approve(model, automation: routine, id: id, memory: memory)
+        await model.runAutomationNow(id: routine.id)
+        let requests = await probe.shared
+        try #require(requests.count == 1)
+        let wire = requests[0].messages.map(\.text).joined(separator: "\n")
+        #expect(!wire.contains("LINKED_GROUP_MUST_NOT_REACH_BACKGROUND") && !wire.contains("User-approved linked group context follows"))
+        expectNoDifference(try Data(contentsOf: root.appending(path: "group-context-links.json")), bytes)
     }
     private func eventually(_ condition: () async -> Bool) async throws {
         for _ in 0..<800 {

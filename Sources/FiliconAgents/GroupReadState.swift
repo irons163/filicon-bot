@@ -111,6 +111,12 @@ public final class GroupReadStateLease: Sendable {
 
     public func close() { scope.invalidate() }
 
+    /// Compose this original membership lifetime with an already admitted
+    /// native turn. It adds a fence and does not grant a read or tool action.
+    public func executionLease(inheriting other: AgentWorkflowExecutionScope.Lease) throws -> AgentWorkflowExecutionScope.Lease {
+        try lease.inheriting(other)
+    }
+
     /// Native read consumers may materialize an already verified local copy
     /// under this exact membership/account fence. Do not call the group actor
     /// or another lifecycle operation from the synchronous closure.

@@ -975,6 +975,7 @@ struct ChatConfigurationPopover: View {
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                GroupContextLinkControls(conversation: conversation)
             }
             Picker(l10n("Reasoning"), selection: Binding(
                 get: { conversation.reasoningEffort },
@@ -1057,6 +1058,13 @@ struct ChatDetailView: View {
             .popover(isPresented: $showingConfiguration, arrowEdge: .bottom) {
                 ChatConfigurationPopover(conversation: conversation)
                     .environmentObject(model)
+            }
+            if let link = model.groupContextLink(conversationID: conversation.id) {
+                Button { showingConfiguration = true } label: {
+                    Label(l10n("Group context: \(model.groups.first(where: { $0.id == link.groupID })?.name ?? link.groupID.uuidString)"),
+                          systemImage: "link")
+                        .font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                }.buttonStyle(.plain).padding(.horizontal, 20).padding(.vertical, 6)
             }
             if showingFind {
                 findBar

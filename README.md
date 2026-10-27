@@ -49,6 +49,33 @@ as omitted in the preview. No model runs until you send a new message. Old
 mentions, message links, reactions, media, tools and approvals do not become new
 actions; later changes in either discussion leave the other unchanged.
 
+In a member's private chat, open **Model settings**, choose a **Group context
+source**, then **Review group context…**. The review names the source group,
+recipient and configured provider/model, shows the current text, and explains
+that future group text will also be included. **Link group context** saves this
+ongoing preference without running a model. The chat header shows the link;
+**Unlink group context** removes it and cancels a turn already using it.
+
+Only new local human sends in that bound private chat read a fresh group
+snapshot. It contains at most 40 eligible text entries and 64,000 JSON bytes,
+including title and omission metadata. It is supplied as untrusted assistant
+context before the new request, with no old message addresses or interaction
+handles. Attachments, tools, cards, private histories and memory are not copied.
+Other chats, mailbox deliveries, external incoming turns and background jobs do
+not read this link; saved-facts consent does not change that restriction.
+Normal tool and memory settings still apply to the new private turn.
+
+A link survives reopening and is specific to the account, unique bound chat,
+agent configuration and source membership. Membership, persona/model, reasoning,
+binding, duplicate-binding or visibility changes revoke the native link; restoring
+the old fields does not restore a successfully removed preference. Pending
+reviews also retain their original lifetimes. Failed saves keep the last saved
+preference and report an error; a failed removal blocks further linked reads in
+the current app until retried. Older private replies may retain shared information.
+This is one-way group text context for foreground private sends, with a fixed
+snapshot during each turn. Other sharing directions, full session execution
+forks, a unified runtime and cross-process coordination remain open.
+
 Slack conditions in the manual routine creation and edit screens can look up
 names from an existing Slack connection. Choose the connection, press **Look up
 names**, filter the results, then select a name and its displayed ID. The editor

@@ -1,9 +1,95 @@
 import SwiftUI
+import FiliconAppServices
 import UniformTypeIdentifiers
 import FiliconAgents
 import FiliconDomain
 import FiliconAutomations
 import FiliconAutoReview
+
+struct GroupContextLinkControls: View {
+    @EnvironmentObject private var model: AppModel
+    let conversation: Conversation
+    @State private var groupID: UUID?
+    @State private var review: AppModel.GroupContextReview?
+    @State private var failed = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let link = model.groupContextLink(conversationID: conversation.id) {
+                Text(l10n("Group context: \(model.groups.first(where: { $0.id == link.groupID })?.name ?? link.groupID.uuidString)"))
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
+                Button(l10n("Unlink group context"), role: .destructive) {
+                    model.removeGroupContextLink(conversationID: conversation.id)
+                }
+            }
+            let sources = model.groupContextSources(conversationID: conversation.id)
+            if !sources.isEmpty {
+                Picker(l10n("Group context source"), selection: $groupID) {
+                    Text(l10n("Choose…")).tag(Optional<UUID>.none)
+                    ForEach(sources) { Text(verbatim: $0.name).tag(Optional($0.id)) }
+                }
+                Button(l10n("Review group context…")) { prepareReview() }
+                    .disabled(groupID == nil || model.isConversationWorking(conversation.id))
+            }
+            if failed { Text(l10n("This group context link is invalid or no longer available. Review the group and agent again."))
+                .font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+        }
+        .sheet(item: $review) { GroupContextLinkSheet(review: $0).environmentObject(model) }
+        .onChange(of: model.settings.accountScope) { _, _ in review?.close(); review = nil; groupID = nil }
+    }
+    private func prepareReview() {
+        guard let groupID else { return }
+        Task {
+            let value = await model.reviewGroupContextLink(conversationID: conversation.id, groupID: groupID)
+            failed = value == nil; review = value
+        }
+    }
+}
+
+struct GroupContextReviewContent: View {
+    let groupName: String
+    let agentName: String
+    let provider: String
+    let modelName: String
+    let context: GroupForkContext?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(l10n("Link group context")).font(.title2)
+            Text(l10n("Source group: \(groupName)"))
+            Text(l10n("Recipient: \(agentName) · \(provider) / \(modelName)"))
+                .fixedSize(horizontal: false, vertical: true)
+            Text(l10n("Each new human message in this private chat can send the group's latest text to this agent's model until you unlink. Future group text is included. Previous replies may retain shared information after unlinking."))
+                .fixedSize(horizontal: false, vertical: true)
+            Text(l10n("Only recent text is read: up to 40 entries and 64 KB of JSON. Attachments, tool records, cards, private chats and memory are not imported. Background jobs do not use this link. Linking does not run an agent or grant tool access."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(l10n("Membership, agent configuration or chat binding changes require a new review."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let context { GroupForkContextView(context: context, liveLink: true, expanded: true) }
+            else { Text(l10n("This group has no shareable text yet. Future text will be included."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+        }
+    }
+}
+
+private struct GroupContextLinkSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let review: AppModel.GroupContextReview
+    var body: some View {
+        VStack(spacing: 16) {
+            ScrollView { GroupContextReviewContent(groupName: review.group.name, agentName: review.agent.name,
+                provider: review.agent.providerID.rawValue, modelName: review.agent.modelID.rawValue, context: review.context)
+                .frame(maxWidth: .infinity, alignment: .leading) }
+            HStack {
+                Button(l10n("Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(l10n("Link group context")) { if model.saveGroupContextLink(review) { dismiss() } }
+                    .disabled(!model.canSaveGroupContextLink(review)).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22).frame(width: 560, height: 620).background(FiliconTheme.canvas)
+        .onDisappear { model.endGroupContextReview(review) }
+    }
+}
 
 struct GroupWorkspaceView: View {
     @EnvironmentObject private var model: AppModel
