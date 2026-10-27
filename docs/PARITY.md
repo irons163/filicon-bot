@@ -1,5 +1,7 @@
 # Filicon / Grok Bot 0.18 功能 parity matrix（current implementation）
 
+2026-10-28 新增同一本機資料目錄的跨程序代理執行互斥；同一代理人的執行與 cleanup 結束後才釋放，其他代理人可並行。跨程序 priority／公平佇列、跨主機與其他 stores 的一致性仍待，見[功能收尾清單](Parity-closeout.md)。AGENT-04 及整體維持 partial。
+
 五項尚未完成分類的當前工作與外部驗收集中見[功能收尾清單](Parity-closeout.md)。2026-10-26 的人工訊息草稿恢復已接線；分類仍為 42 個歷史 complete／5 partial／1 NA。
 
 2026-10-28 補人工確認的持續群組文字連結：指定單一群組及其中一位成員的唯一 bound private chat，確認來源、目前文字、未來內容及接收模型後保存。每次新本機人工 Send 讀取有界最新文字；重開保留，解除或成員／代理設定／binding／visibility 變更會撤銷原生命週期。其他聊天、mailbox、外部收件及背景工作不使用此連結。這是「群組 → 成員私聊」的單向文字共享，其他方向、完整 fork 與統一 runtime 仍待，AGENT-01／02／04 維持 partial。精確驗證及首次 UI 逾時／同 source 補驗見[功能收尾清單](Parity-closeout.md)。

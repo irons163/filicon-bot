@@ -1,5 +1,24 @@
 # 完成驗收入口（2026-09-27）
 
+## 本機跨程序代理執行互斥（2026-10-28）
+
+共用資料目錄的新版 App host 對代理 ID 使用同一把 advisory
+file lock，排程完成及取消清理之後才釋放；程序結束由 OS 釋放。
+新流程與限制見[功能收尾清單](Parity-closeout.md)。測試涵蓋
+真正獨立程序及兩個本機 App host、取消與本地 priority、不同
+代理人並行、程序退出、符號連結與 hard link 拒絕。相關
+80 methods／六 suites 通過；初版 test fixture 未等待第一個
+host 開始即啟動第二個，留下兩個時序斷言失敗，修正 fixture
+順序後原範圍全過。沒有以此表示跨程序 priority、資料儲存
+一致性、跨主機或 live 模型驗收已完成。
+
+原生 arm64 Debug 增量建置與原路徑 package verify、deep strict
+簽章及七語 maps 通過；保存副本的 XPC Debug 路徑限制與上一批
+bundle executable 被本次增量覆寫的事實，詳見收尾清單。本次
+重新使用 DerivedData 是錯誤，上一批原日誌與指紋保留但原
+executable 未找到。未將副本在其他路徑的 package 驗證失敗
+當作通過，也未啟動使用者的 App。
+
 ## 人工確認的持續群組文字連結（2026-10-28）
 
 成員私聊的 Model settings 可選擇來源群組，預覽目前完整文字、
@@ -52,6 +71,9 @@ peer chat 時尚未保存輸入；fixture 改為 explicit native selection
 七語各 1894 keys、零缺漏，bundle maps 一致。最終 787 份輸入、
 451 份產品／建置輸入與固定畫面 inventory 在提交前後核對，
 另重驗現有 package 與七語目錄，沒有再改來源或重複建置。
+其後跨程序互斥批次誤用同一 DerivedData，覆寫該次 bundle 中
+的 Filicon executable；本節建立時的 build log 和指紋仍保留，
+原 bundle 現在無法依原完整指紋重驗，詳見上節。
 精確範圍亦見[收尾清單](Parity-closeout.md)。未重新取得 reconstructed source，
 沒有連線真實／付費模型；其餘共享方向、完整 session fork、
 hidden fallback 及外部驗收仍待，AGENT-01／02／04 維持 partial。

@@ -41,8 +41,12 @@ public actor AgentExecutionScheduler {
     private var active: [UUID: Active] = [:]
     private var pending: [UUID: [Submission]] = [:]
     private let makeID: @Sendable () -> UUID
+    private let crossProcessDirectory: URL?
 
-    public init(makeID: @escaping @Sendable () -> UUID = { UUID() }) { self.makeID = makeID }
+    public init(crossProcessDirectory: URL? = nil, makeID: @escaping @Sendable () -> UUID = { UUID() }) {
+        self.crossProcessDirectory = crossProcessDirectory
+        self.makeID = makeID
+    }
 
     public func withExclusiveAccess<Value: Sendable>(
         agentID: UUID,
@@ -64,10 +68,13 @@ public actor AgentExecutionScheduler {
                 }
                 let submission = Submission(token: token, lane: lane, priority: priority, groupMemberAttempt: groupMemberAttempt, run: {
                     do {
-                        try Task.checkCancellation()
-                        try await groupMemberAttempt?.beginExecution()
-                        let result = try await operation()
-                        try Task.checkCancellation()
+                        let result = try await AgentExecutionProcessLock.run(directory: self.crossProcessDirectory, agentID: agentID) {
+                            try Task.checkCancellation()
+                            try await groupMemberAttempt?.beginExecution()
+                            let result = try await operation()
+                            try Task.checkCancellation()
+                            return result
+                        }
                         continuation.resume(returning: result)
                     } catch {
                         let superseded = await self.supersession(agentID: agentID, token: token)

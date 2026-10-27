@@ -1257,7 +1257,7 @@ final class AppModel: ObservableObject {
     private lazy var mcpApprovalBroker = AppMCPApprovalBroker { [weak self] requests in
         Task { @MainActor in self?.pendingMCPApprovals = requests }
     }
-    let agentExecutionScheduler = AgentExecutionScheduler()
+    let agentExecutionScheduler: AgentExecutionScheduler
     private lazy var coordinator = TurnCoordinator(registry: registry, toolCatalog: toolCatalog, agentScheduler: agentExecutionScheduler)
     private var modelRefreshGuard = ModelRefreshGuard()
     private var turnTasks: [UUID: Task<Void, Never>] = [:]
@@ -1471,6 +1471,7 @@ final class AppModel: ObservableObject {
     ) {
         let root = startupContext.root
         dataRoot = root
+        agentExecutionScheduler = AgentExecutionScheduler(crossProcessDirectory: root.appending(path: "agent-execution-locks", directoryHint: .isDirectory))
         groupContextLinkStore = try? GroupContextLinkStore(url: root.appending(path: "group-context-links.json"))
         groupContextLinks = groupContextLinkStore?.links() ?? []
         startupSettlement = startupContext.settlement

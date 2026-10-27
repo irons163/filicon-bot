@@ -74,7 +74,18 @@ preference and report an error; a failed removal blocks further linked reads in
 the current app until retried. Older private replies may retain shared information.
 This is one-way group text context for foreground private sends, with a fixed
 snapshot during each turn. Other sharing directions, full session execution
-forks, a unified runtime and cross-process coordination remain open.
+forks and a unified runtime remain open.
+
+Hosts using the same local application data root coordinate each agent's native
+execution lane with a stable per-agent file lock. A second host waits until the
+first operation and its cleanup finish; a stopped or crashed process releases
+its lock, and other agents can still run. Cancelling a local waiter does not
+start its operation. Priority and cancellation are still local to each host: a
+priority request cannot interrupt another process. All participating hosts must
+use this version and keep the lock directory and files in place while running.
+These advisory locks do not coordinate different data roots or machines, merge
+chat histories, or make the application's other stores safe for concurrent
+writers. Cross-process queue ordering and cross-host scheduling remain open.
 
 Slack conditions in the manual routine creation and edit screens can look up
 names from an existing Slack connection. Choose the connection, press **Look up
