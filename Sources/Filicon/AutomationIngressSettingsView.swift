@@ -121,12 +121,38 @@ struct SlackConversationNamePicker: View {
     }
 }
 
+struct GitHubCIVerificationFields: View {
+    @Binding var enabled: Bool
+    @Binding var repository: String
+    @Binding var branch: String
+    @Binding var token: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(l10n("Verify reported GitHub CI checks together"), isOn: $enabled)
+            if enabled {
+                TextField(l10n("Repository (owner/repository)"), text: $repository)
+                TextField(l10n("Exact CI branch"), text: $branch)
+                SecureField(l10n("GitHub read token"), text: $token)
+                Text(l10n("For github.com only. Use a token with read access to Checks, Commit statuses and Contents for this repository. It is stored in Keychain separately from the webhook signing secret."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(l10n("CI triggers after the branch head's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 struct AutomationIngressSettingsView: View {
     @Environment(\.locale) private var uiLocale
     @EnvironmentObject private var model: AppModel
     @State private var routeName = ""
     @State private var provider: AutomationIngressProvider = .generic
     @State private var secret = ""
+    @State private var verifyGitHubCI = false
+    @State private var githubRepository = ""
+    @State private var githubBranch = "main"
+    @State private var githubToken = ""
+    @State private var isSavingRoute = false
     @State private var bindMode: AutomationIngressBindMode = .loopback
     @State private var port = "0"
     @State private var localNetworkOptIn = false
@@ -169,18 +195,13 @@ struct AutomationIngressSettingsView: View {
             }
             TextField(l10n("Route name"), text: $routeName)
             SecureField(l10n("Signing secret"), text: $secret)
+            if provider == .github {
+                GitHubCIVerificationFields(enabled: $verifyGitHubCI, repository: $githubRepository, branch: $githubBranch, token: $githubToken)
+            }
             Text(FiliconLocalization.string(provider.authenticationSemantics))
                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            Button(l10n("Add signed route")) {
-                let values = (routeName, provider, secret)
-                routeName = ""
-                secret = ""
-                Task {
-                    await model.saveAutomationIngressRoute(name: values.0, provider: values.1, secret: values.2)
-                    await refreshEndpoints()
-                }
-            }
-            .disabled(routeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || secret.isEmpty)
+            Button(l10n("Add signed route")) { addRoute() }
+            .disabled(isSavingRoute || routeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || secret.isEmpty)
 
             ForEach(model.automationIngressRoutes) { route in
                 VStack(alignment: .leading, spacing: 4) {
@@ -188,6 +209,10 @@ struct AutomationIngressSettingsView: View {
                         VStack(alignment: .leading) {
                             Text(route.name)
                             Text(providerLabel(route.provider)).font(.caption).foregroundStyle(.secondary)
+                            if let configuration = route.githubCI {
+                                Text(l10n("Verified CI: \(configuration.repository) · \(configuration.branch)"))
+                                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
                         }
                         Spacer()
                         Button(l10n("Remove"), role: .destructive) {
@@ -237,6 +262,23 @@ struct AutomationIngressSettingsView: View {
             await refreshEndpoints()
         }
         .onChange(of: model.automationIngressStatus) { _, _ in Task { await refreshEndpoints() } }
+        .onChange(of: provider) { _, _ in verifyGitHubCI = false; githubToken = "" }
+    }
+
+    private func addRoute() {
+        guard !isSavingRoute else { return }
+        isSavingRoute = true
+        let values = (routeName, provider, secret, verifyGitHubCI && provider == .github, githubRepository, githubBranch, githubToken)
+        Task {
+            let saved = await model.saveAutomationIngressRoute(name: values.0, provider: values.1, secret: values.2,
+                githubRepository: values.3 ? values.4 : nil, githubBranch: values.3 ? values.5 : nil,
+                githubToken: values.3 ? values.6 : nil)
+            if saved, routeName == values.0, secret == values.2, githubToken == values.6 {
+                routeName = ""; secret = ""; githubToken = ""
+            }
+            isSavingRoute = false
+            await refreshEndpoints()
+        }
     }
 
     private var statusLabel: String {

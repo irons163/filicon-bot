@@ -566,8 +566,9 @@ missing CI branches and incompatible retained Slack filters. Limits apply before
 deduplication (14 events, 50 logins, eight emoji names); no invalid restriction is
 silently discarded. Slack channel/user names and self-only reactions are not
 supported. A Slack app mention is not a mention of the signed-in human. GitHub
-CI observes each completed push workflow separately, not aggregate checks; its
-user filter is ignored for CI. Other GitHub events filter PR owners, both review
+CI on an unconfigured route observes each completed push workflow separately.
+The optional verified CI route described below aggregates reported checks; the
+user filter is ignored for both CI modes. Other GitHub events filter PR owners, both review
 actors and PR owners, or the actor assigning an issue, not the assignee. These
 controls disclose their existing-ingress requirements and do not connect accounts.
 
@@ -584,9 +585,50 @@ time condition. Already queued events may match new conditions and incur model
 costs. A stale definition, deleted routine, cancelled editor, archived owner or
 account change blocks an uncommitted save. Failed storage keeps the draft and
 the last persisted definition. These controls have seven-language coverage;
-Full Teams runtime/identity support, identity/name lookup, aggregate GitHub checks
+Full Teams runtime/identity support, identity/name lookup and live GitHub CI
 and live platform parity remain open. Existing Slack name-based or self-only
 conditions remain read-only, not silently changed into unrestricted conditions.
+
+In **Webhook ingress**, choose GitHub and enable **Verify reported GitHub CI
+checks together** when adding a signed route. Enter an exact github.com
+`owner/repository`, branch, signing secret and separate read token. The token
+needs read access to Checks, Commit statuses and Contents for that repository;
+both secrets are stored separately in Keychain and removed with the route.
+Saving does not contact GitHub or run a routine. Existing routes stay unchanged;
+create a verified replacement and update the webhook endpoint to opt in.
+
+After verifying the webhook signature, a terminal `workflow_run`, `check_suite`,
+`check_run` or `status` notification can cause read-only API queries. The host
+checks the configured branch head, all returned suites, latest check runs and
+combined commit statuses. It reads two matching snapshots and rechecks the head.
+Any queued/in-progress check or pending status prevents a CI result, including
+when another check has already failed. Completed neutral/skipped checks count
+as passing; failure, timeout, cancellation, required action, stale and startup
+failure count as failed, including a suite that fails before creating any check.
+With no check runs, statuses or failed suites, no result is emitted. The number
+of returned runs must match each suite's declared latest-check count.
+Other GitHub event conditions retain their existing behavior.
+
+The implementation uses GitHub's [check runs](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference),
+[check suites](https://docs.github.com/en/rest/checks/suites#list-check-suites-for-a-git-reference),
+[combined statuses](https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference)
+and [exact Git reference](https://docs.github.com/en/rest/git/refs#get-a-reference)
+endpoints. Only `api.github.com` receives the token, with redirects and cached
+responses disabled. Each response is capped at 1 MiB; more than 100 entries in
+any collection, pagination, inconsistent data, errors or changing snapshots
+fail closed. Failed reads retain no delivery nonce so a sender can retry; there
+is no automatic polling. Subscribe the webhook to the relevant completion/status
+events so the last finishing source can prompt another verification.
+
+Matching snapshots use a logical receipt based on repository, branch, SHA and
+reported check/status identities. Different delivery IDs or event kinds coalesce
+while automation history is retained, including after reopening. New check or
+status identities can produce another result after a rerun. This verifies the
+reported snapshot at the current branch head; it does not predict future checks,
+evaluate required-check/branch-protection rules, or provide PR-specific CI,
+GitHub Enterprise, cross-host or live-account acceptance. Removing/disabling the
+route or stopping the listener during a read blocks its eventual result. No
+API failure falls back to an individual workflow's success/failure.
 
 Generic connector events use an exact connector UUID and case-sensitive event kind
 (1–128 characters, no control characters or surrounding whitespace). There is no

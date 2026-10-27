@@ -39,14 +39,17 @@ public struct AutomationIngressRoute: Identifiable, Codable, Hashable, Sendable 
     public var provider: AutomationIngressProvider
     public var secretReference: String
     public var enabled: Bool
+    /// Opt-in, repository-scoped read access. The access token stays in Keychain.
+    public var githubCI: GitHubCIConfiguration?
 
     public init(id: UUID = UUID(), name: String, provider: AutomationIngressProvider,
-                secretReference: String, enabled: Bool = true) {
+                secretReference: String, enabled: Bool = true, githubCI: GitHubCIConfiguration? = nil) {
         self.id = id
         self.name = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))
         self.provider = provider
         self.secretReference = secretReference
         self.enabled = enabled
+        self.githubCI = githubCI
     }
 
     public var path: String { "/hooks/\(id.uuidString.lowercased())" }

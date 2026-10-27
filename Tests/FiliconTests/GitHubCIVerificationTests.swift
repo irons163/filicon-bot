@@ -1,0 +1,305 @@
+import CryptoKit
+import CustomDump
+import Foundation
+import Testing
+@testable import FiliconAutomations
+
+private final class CIURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var respond: (@Sendable (URLRequest) async throws -> (HTTPURLResponse, Data))?
+    private var operation: Task<Void, Never>?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        operation = Task {
+            do {
+                let handler = try #require(Self.respond)
+                let (response, data) = try await handler(request)
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data); client?.urlProtocolDidFinishLoading(self)
+            } catch { client?.urlProtocol(self, didFailWithError: error) }
+        }
+    }
+    override func stopLoading() { operation?.cancel() }
+}
+
+private actor CIRequestRecorder {
+    var requests: [URLRequest] = []
+    func record(_ request: URLRequest) -> Int { requests.append(request); return requests.count }
+    func clear() { requests = [] }
+}
+private actor CIGate {
+    var entered = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    func wait() async { entered = true; await withCheckedContinuation { continuation = $0 } }
+    func release() { continuation?.resume(); continuation = nil }
+}
+private actor CISecrets: AutomationIngressSecretProvider {
+    let signing = Data("ci-signing-fixture".utf8)
+    var reads: [String] = []
+    func secret(for reference: String) async throws -> Data {
+        reads.append(reference)
+        return reference == "signing" ? signing : Data("ci-read-fixture".utf8)
+    }
+}
+private struct CIExecutor: AutomationExecutor {
+    func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
+        #expect(events.count == 1)
+        #expect(!prompt.contains("ci-read-fixture"))
+        return .init(detail: "Only a fake executor ran")
+    }
+}
+
+@Suite("Verified aggregate GitHub CI ingress", .serialized, .timeLimit(.minutes(1)))
+struct GitHubCIVerificationTests {
+    private let sha = String(repeating: "a", count: 40)
+    private let now = Date(timeIntervalSince1970: 3_000)
+    private func configuration() throws -> GitHubCIConfiguration {
+        try .init(repository: "Example/Project", branch: "feature/ci", tokenReference: "read")
+    }
+    private func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [CIURLProtocol.self]
+        return URLSession(configuration: configuration)
+    }
+    private func request(route: AutomationIngressRoute, kind: String = "workflow_run", id: String = "delivery",
+                         change: (inout [String: Any]) -> Void = { _ in }) throws -> AutomationHTTPRequest {
+        var body: [String: Any] = ["repository": ["full_name": "example/project"], "action": "completed",
+            "sender": ["login": "actor"], "state": "success", "sha": sha,
+            kind: ["event": "push", "status": "completed", "conclusion": "success", "head_sha": sha,
+                   "head_branch": "feature/ci", "head_repository": ["full_name": "example/project"]]]
+        change(&body)
+        let bytes = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        let signature = HMAC<SHA256>.authenticationCode(for: bytes, using: SymmetricKey(data: Data("ci-signing-fixture".utf8)))
+            .map { String(format: "%02x", $0) }.joined()
+        return .init(method: "POST", path: route.path,
+            headers: ["content-type": "application/json", "x-github-event": kind, "x-github-delivery": id,
+                      "x-hub-signature-256": "sha256=" + signature], body: bytes)
+    }
+    private func fields(_ event: AutomationEvent) throws -> [String: Any] {
+        try #require(JSONSerialization.jsonObject(with: event.payloadJSON) as? [String: Any])
+    }
+    private func stub(recorder: CIRequestRecorder, mode: String = "pass", gate: CIGate? = nil) {
+        let sha = sha
+        CIURLProtocol.respond = { request in
+            let index = await recorder.record(request)
+            #expect(request.httpMethod == "GET")
+            #expect(request.url?.host == "api.github.com" && request.url?.scheme == "https")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer ci-read-fixture")
+            #expect(request.value(forHTTPHeaderField: "X-GitHub-Api-Version") == "2022-11-28")
+            if index == 1, let gate { await gate.wait() }
+            let url = try #require(request.url), path = url.path
+            let suite: [String: Any] = ["id": 1, "head_sha": sha, "status": mode == "pending-suite" ? "in_progress" : "completed",
+                "conclusion": mode == "startup-failure" ? "startup_failure" : ["failed-check", "failed-pending"].contains(mode) ? "failure" : "success",
+                "latest_check_runs_count": mode == "suite-count" ? 2 : mode == "startup-failure" ? 0 : 1]
+            var check: [String: Any] = ["id": mode == "rerun" || mode == "changed" && index >= 5 ? 3 : 2, "head_sha": sha,
+                "check_suite": ["id": 1], "status": mode == "pending-check" ? "queued" : "completed",
+                "conclusion": ["failed-check", "failed-pending"].contains(mode) ? "failure" : mode == "neutral" ? "neutral" : "success"]
+            if mode == "bad-sha" { check["head_sha"] = String(repeating: "b", count: 40) }
+            if mode == "unknown" { check["conclusion"] = "unknown" }
+            var value: [String: Any]
+            if path.contains("/git/ref/") {
+                #expect(path == "/repos/example/project/git/ref/heads/feature/ci")
+                value = ["ref": "refs/heads/feature/ci", "object": ["type": "commit",
+                    "sha": mode == "old-head" || mode == "head-changed" && index > 1 ? String(repeating: "b", count: 40) : sha]]
+            } else if path.hasSuffix("/check-suites") {
+                value = ["total_count": mode == "empty" ? 0 : 1, "check_suites": mode == "empty" ? [] : [suite]]
+            } else if path.hasSuffix("/check-runs") {
+                #expect(url.query == "per_page=100&filter=latest")
+                value = ["total_count": mode == "overflow" ? 101 : mode == "truncated" ? 2 : ["empty", "startup-failure"].contains(mode) ? 0 : 1,
+                         "check_runs": ["empty", "startup-failure"].contains(mode) ? [] : [check]]
+            } else {
+                #expect(path.hasSuffix("/status"))
+                let state = ["pending-status", "failed-pending"].contains(mode) ? "pending" : mode == "failed-status" ? "failure" : "success"
+                let statuses: [[String: Any]] = ["pending-status", "failed-status", "failed-pending", "with-status", "duplicate-status"].contains(mode)
+                    ? [["id": 4, "context": "external-ci", "state": state]] : []
+                value = ["sha": sha, "repository": ["full_name": "example/project"],
+                         "state": statuses.isEmpty ? "pending" : state,
+                         "total_count": mode == "duplicate-status" ? 2 : statuses.count,
+                         "statuses": mode == "duplicate-status" ? statuses + statuses : statuses]
+            }
+            let data = mode == "oversized" ? Data(repeating: 65, count: 1_048_577) : try JSONSerialization.data(withJSONObject: value)
+            let headers = mode == "next-page" ? ["Link": "<https://evil.invalid>; rel=\"next\""] : [:]
+            let code = mode == "http-error" ? 403 : mode == "redirect" ? 302 : 200
+            return (try #require(HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)), data)
+        }
+    }
+
+    @Test(arguments: ["", "owner", "owner/repo/extra", "../repo", "owner/%repo", "owner/repo?x"])
+    func invalidRepositoryCannotDirectCredentialReads(repository: String) {
+        #expect(throws: GitHubCIVerificationError.configuration) {
+            try GitHubCIConfiguration(repository: repository, branch: "main", tokenReference: "read")
+        }
+    }
+    @Test(arguments: ["", "@", "main..next", "/main", "main/", "main.lock", ".main", "main?x", "main%2fother", "ma\nin"])
+    func invalidBranchCannotAlterAPIPath(branch: String) {
+        #expect(throws: GitHubCIVerificationError.configuration) {
+            try GitHubCIConfiguration(repository: "owner/repo", branch: branch, tokenReference: "read")
+        }
+    }
+    @Test func optInRouteRoundTripsAndLegacyRoutesRemainUnconfigured() throws {
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing", githubCI: try configuration())
+        let data = try JSONEncoder().encode(route)
+        expectNoDifference(try JSONDecoder().decode(AutomationIngressRoute.self, from: data), route)
+        var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any]); legacy.removeValue(forKey: "githubCI")
+        #expect(try JSONDecoder().decode(AutomationIngressRoute.self, from: JSONSerialization.data(withJSONObject: legacy)).githubCI == nil)
+        #expect(!String(decoding: data, as: UTF8.self).contains("ci-read-fixture"))
+    }
+    @Test(arguments: ["pass", "with-status", "neutral", "failed-check", "failed-status", "startup-failure", "pending-suite", "pending-check", "pending-status", "failed-pending", "empty", "old-head"])
+    func readsAllReportedChecksAndWaitsForEveryPendingSource(mode: String) async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: mode)
+        defer { CIURLProtocol.respond = nil }
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing")
+        let request = try request(route: route)
+        let original = try AutomationIngressEventNormalizer.event(route: route, request: request, nonce: "nonce", now: now)
+        let verified = try await GitHubCIVerifier(session: session()).verify(event: original, request: request,
+            configuration: configuration(), token: "ci-read-fixture")
+        let expected = ["pass", "with-status", "neutral"].contains(mode) ? "ci-passed"
+            : ["failed-check", "failed-status", "startup-failure"].contains(mode) ? "ci-failed" : "unknown"
+        expectNoDifference(try fields(verified)["event"] as? String, expected)
+        #expect(verified.externalEventID.hasPrefix("github-ci:") == (expected != "unknown"))
+        let requests = await recorder.requests
+        expectNoDifference(requests.count, mode == "old-head" ? 1 : mode.hasPrefix("pending-") || mode == "failed-pending" ? 4 : 8)
+    }
+    @Test(arguments: ["workflow_run", "check_suite", "check_run", "status"])
+    func terminalWebhookKindsUseTheSameLogicalReceipt(kind: String) async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder)
+        defer { CIURLProtocol.respond = nil }
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing")
+        var receipts: [String] = []
+        for (kind, id) in [(kind, "first"), ("workflow_run", "second")] {
+            let request = try request(route: route, kind: kind, id: id)
+            let event = try AutomationIngressEventNormalizer.event(route: route, request: request, nonce: "nonce", now: now)
+            let result = try await GitHubCIVerifier(session: session()).verify(event: event, request: request,
+                configuration: configuration(), token: "ci-read-fixture")
+            expectNoDifference(try fields(result)["event"] as? String, "ci-passed")
+            receipts.append(result.externalEventID)
+        }
+        expectNoDifference(receipts[0], receipts[1])
+    }
+    @Test(arguments: ["wrong-repo", "fork", "wrong-branch", "pull-request", "bad-sha", "not-terminal"])
+    func unqualifiedWebhookNeverFallsBackOrUsesTheToken(mode: String) async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder)
+        defer { CIURLProtocol.respond = nil }
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing")
+        let request = try request(route: route) { body in
+            if mode == "wrong-repo" { body["repository"] = ["full_name": "private/other"] }
+            var workflow = body["workflow_run"] as? [String: Any] ?? [:]
+            if mode == "fork" { workflow["head_repository"] = ["full_name": "fork/project"] }
+            if mode == "wrong-branch" { workflow["head_branch"] = "other" }
+            if mode == "pull-request" { workflow["event"] = "pull_request" }
+            if mode == "bad-sha" { workflow["head_sha"] = "main?token" }
+            if mode == "not-terminal" { workflow["status"] = "in_progress" }
+            body["workflow_run"] = workflow
+        }
+        let event = try AutomationIngressEventNormalizer.event(route: route, request: request, nonce: "nonce", now: now)
+        let result = try await GitHubCIVerifier(session: session()).verify(event: event, request: request,
+            configuration: configuration(), token: "ci-read-fixture")
+        expectNoDifference(try fields(result)["event"] as? String, "unknown")
+        let requests = await recorder.requests; #expect(requests.isEmpty)
+    }
+    @Test(arguments: ["http-error", "redirect", "next-page", "oversized", "truncated", "overflow", "suite-count", "bad-sha", "unknown", "duplicate-status", "changed", "head-changed"])
+    func incompleteChangingOrUntrustedReadsFailClosed(mode: String) async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: mode)
+        defer { CIURLProtocol.respond = nil }
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing")
+        let request = try request(route: route)
+        let event = try AutomationIngressEventNormalizer.event(route: route, request: request, nonce: "nonce", now: now)
+        await #expect(throws: GitHubCIVerificationError.response) {
+            try await GitHubCIVerifier(session: session()).verify(event: event, request: request,
+                configuration: configuration(), token: "ci-read-fixture")
+        }
+    }
+
+    @Test func signedIngressWaitsThenFiresOnceAcrossKindsAndReopenAndRetriesFailedReads() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let service = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let routine = try await service.save(.init(agentID: UUID(), name: "CI", prompt: "Review CI result",
+            trigger: .platform(.github(try .init(repo: "example/project", events: ["ci-passed"], ciBranch: "feature/ci")))))
+        let recorder = CIRequestRecorder(), secrets = CISecrets(), apiSession = session()
+        func controller(service: AutomationService) throws -> AutomationIngressController {
+            try .init(stateURL: root.appending(path: "routes.json"), auditURL: root.appending(path: "audit.json"),
+                secrets: secrets, now: { now }, githubCI: .init(session: apiSession)) { event in
+                    _ = await service.fire(events: [event], executor: CIExecutor(), now: now); return true
+                }
+        }
+        let host = try controller(service: service)
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        stub(recorder: recorder, mode: "pending-check")
+        let pending = await host.process(try request(route: route, id: "pending")); expectNoDifference(pending.status, 202)
+        let before = await service.history(automationID: routine.id); #expect(before.isEmpty)
+        stub(recorder: recorder, mode: "http-error")
+        let failed = await host.process(try request(route: route, id: "retry")); expectNoDifference(failed.status, 500)
+        stub(recorder: recorder)
+        let accepted = await host.process(try request(route: route, id: "retry")); expectNoDifference(accepted.status, 202)
+        let firstHistory = await service.history(automationID: routine.id); expectNoDifference(firstHistory.count, 1)
+        let reopenedService = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let reopenedHost = try controller(service: reopenedService)
+        let replay = await reopenedHost.process(try request(route: route, kind: "status", id: "different-delivery"))
+        expectNoDifference(replay.status, 202)
+        let historyEncoder = JSONEncoder(); historyEncoder.dateEncodingStrategy = .millisecondsSince1970
+        let historyDecoder = JSONDecoder(); historyDecoder.dateDecodingStrategy = .millisecondsSince1970
+        let durableHistory = try historyDecoder.decode([AutomationRun].self, from: historyEncoder.encode(firstHistory))
+        let finalHistory = await reopenedService.history(automationID: routine.id); expectNoDifference(finalHistory, durableHistory)
+        stub(recorder: recorder, mode: "rerun")
+        let rerun = await reopenedHost.process(try request(route: route, id: "rerun")); expectNoDifference(rerun.status, 202)
+        let rerunHistory = await reopenedService.history(automationID: routine.id)
+        expectNoDifference(rerunHistory.count, 2)
+        expectNoDifference(rerunHistory.first { $0.id == durableHistory.first?.id }, durableHistory.first)
+        let audits = await reopenedHost.audits()
+        #expect(audits.contains { $0.reason == GitHubCIVerificationError.response.rawValue })
+        for file in ["routes.json", "audit.json", "automations.json"] {
+            #expect(!String(decoding: try Data(contentsOf: root.appending(path: file)), as: UTF8.self).contains("ci-read-fixture"))
+        }
+    }
+
+    @Test(arguments: ["remove", "route-aba", "stop"])
+    func revocationDuringTheReadCannotQueueAnEvent(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "revoked-ci-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let gate = CIGate(), recorder = CIRequestRecorder(); stub(recorder: recorder, gate: gate)
+        let host = try AutomationIngressController(stateURL: root.appending(path: "routes.json"), auditURL: root.appending(path: "audit.json"),
+            secrets: CISecrets(), now: { now }, githubCI: .init(session: session())) { _ in Issue.record("Revoked CI reached sink"); return true }
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        let task = Task { await host.process(try request(route: route)) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !(await gate.entered), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let entered = await gate.entered
+        if !entered { await gate.release(); task.cancel() }
+        try #require(entered)
+        if mode == "remove" { try await host.removeRoute(id: route.id) }
+        if mode == "route-aba" {
+            var changed = route; changed.enabled = false; _ = try await host.saveRoute(changed); _ = try await host.saveRoute(route)
+        }
+        if mode == "stop" { try await host.stop() }
+        await gate.release()
+        let response = try await task.value
+        expectNoDifference(response.status, 404)
+    }
+
+    @Test func badSignatureAndNonCIEventsNeverReadTheAPITokenAndLegacyCIRemainsSeparate() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "ci-signature-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let recorder = CIRequestRecorder(); stub(recorder: recorder)
+        let secrets = CISecrets()
+        let host = try AutomationIngressController(stateURL: root.appending(path: "routes.json"), auditURL: root.appending(path: "audit.json"),
+            secrets: secrets, now: { now }, githubCI: .init(session: session())) { event in
+                let payload = try? fields(event)
+                #expect(["pr-opened", "ci-passed"].contains(payload?["event"] as? String ?? ""))
+                #expect(payload?["ciVerification"] == nil)
+                return true
+            }
+        let verified = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        let validRequest = try request(route: verified)
+        var badHeaders = validRequest.headers; badHeaders["x-hub-signature-256"] = "sha256=bad"
+        let rejected = await host.process(.init(method: "POST", path: verified.path, headers: badHeaders, body: validRequest.body))
+        expectNoDifference(rejected.status, 401)
+        let pr = await host.process(try request(route: verified, kind: "pull_request", id: "pr") { body in
+            body["action"] = "opened"; body["pull_request"] = ["user": ["login": "author"]]
+        })
+        expectNoDifference(pr.status, 202)
+        let legacy = try await host.saveRoute(.init(name: "Legacy CI", provider: .github, secretReference: "signing"))
+        let legacyResult = await host.process(try request(route: legacy)); expectNoDifference(legacyResult.status, 202)
+        let reads = await secrets.reads; expectNoDifference(reads, ["signing", "signing", "signing"])
+        let requests = await recorder.requests; #expect(requests.isEmpty)
+    }
+}

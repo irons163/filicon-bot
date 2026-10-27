@@ -34,6 +34,7 @@ public actor AutomationIngressController {
     private let sink: EventSink
     private let limits: AutomationIngressLimits
     private let now: @Sendable () -> Date
+    private let githubCI: GitHubCIVerifier
     private var persistent: AutomationIngressPersistentState
     private var auditEntries: [AutomationIngressAuditEntry]
     private var listener: NWListener?
@@ -47,9 +48,10 @@ public actor AutomationIngressController {
 
     public init(stateURL: URL, auditURL: URL, secrets: any AutomationIngressSecretProvider,
                 limits: AutomationIngressLimits = .init(), now: @escaping @Sendable () -> Date = { Date() },
+                githubCI: GitHubCIVerifier = .init(),
                 sink: @escaping EventSink) throws {
         self.stateURL = stateURL; self.auditURL = auditURL; self.secrets = secrets
-        self.limits = limits; self.now = now; self.sink = sink
+        self.limits = limits; self.now = now; self.sink = sink; self.githubCI = githubCI
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         if FileManager.default.fileExists(atPath: stateURL.path) {
             persistent = try decoder.decode(AutomationIngressPersistentState.self, from: Data(contentsOf: stateURL))
@@ -75,6 +77,12 @@ public actor AutomationIngressController {
     public func saveRoute(_ proposed: AutomationIngressRoute) throws -> AutomationIngressRoute {
         guard !proposed.name.isEmpty, !proposed.secretReference.isEmpty,
               proposed.secretReference.count <= 300 else { throw AutomationIngressError.invalidRoute }
+        if let configuration = proposed.githubCI {
+            guard proposed.provider == .github, configuration.tokenReference != proposed.secretReference else {
+                throw AutomationIngressError.invalidRoute
+            }
+            try configuration.validate()
+        }
         let previous = persistent.routes
         if let index = persistent.routes.firstIndex(where: { $0.id == proposed.id }) { persistent.routes[index] = proposed }
         else { persistent.routes.append(proposed) }
@@ -195,8 +203,26 @@ public actor AutomationIngressController {
             let nonceKey = "\(route.id.uuidString.lowercased()):\(auth.nonce)"
             pruneNonces(now: admissionTime)
             guard persistent.usedNonces[nonceKey] == nil else { throw AutomationIngressError.replay }
-            let event = try AutomationIngressEventNormalizer.event(route: route, request: request,
+            var event = try AutomationIngressEventNormalizer.event(route: route, request: request,
                                                                     nonce: auth.nonce, now: admissionTime)
+            if let configuration = route.githubCI,
+               ["workflow_run", "check_suite", "check_run", "status"].contains(request.headers["x-github-event"] ?? "") {
+                guard route.provider == .github else { throw AutomationIngressError.invalidRoute }
+                do {
+                    let token = try await secrets.secret(for: configuration.tokenReference)
+                    guard let text = String(data: token, encoding: .utf8) else { throw GitHubCIVerificationError.unavailable }
+                    event = try await githubCI.verify(event: event, request: request, configuration: configuration, token: text)
+                } catch {
+                    // Keep failed reads retryable, without consuming a durable nonce
+                    // or allowing the old single-workflow CI classification through.
+                    guard generation == listenerGeneration, revision == routeRevisions[route.id, default: 0],
+                          persistent.routes.contains(route) else { throw AutomationIngressError.invalidRoute }
+                    throw AutomationIngressError.network(GitHubCIVerificationError.response.rawValue)
+                }
+                guard generation == listenerGeneration, revision == routeRevisions[route.id, default: 0],
+                      persistent.routes.contains(route), !Task.isCancelled else { throw AutomationIngressError.invalidRoute }
+                guard persistent.usedNonces[nonceKey] == nil else { throw AutomationIngressError.replay }
+            }
             persistent.usedNonces[nonceKey] = admissionTime
             do { try saveState() }
             catch { persistent.usedNonces[nonceKey] = nil; throw error }

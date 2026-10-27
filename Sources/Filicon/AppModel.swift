@@ -13980,16 +13980,40 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func saveAutomationIngressRoute(name: String, provider: AutomationIngressProvider, secret: String) async {
-        guard let automationIngress else { errorMessage = l10n("Automation webhook ingress is unavailable."); return }
+    @discardableResult
+    func saveAutomationIngressRoute(name: String, provider: AutomationIngressProvider, secret: String,
+                                   githubRepository: String? = nil, githubBranch: String? = nil, githubToken: String? = nil) async -> Bool {
+        guard let automationIngress else { errorMessage = l10n("Automation webhook ingress is unavailable."); return false }
         let id = UUID(), reference = "route.\(id.uuidString.lowercased()).secret"
+        let tokenReference = "route.\(id.uuidString.lowercased()).github-read"
+        var savedReferences: [String] = []
         do {
             let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { throw AutomationIngressError.missingSecret }
+            var configuration: GitHubCIConfiguration?
+            if githubRepository != nil || githubBranch != nil || githubToken != nil {
+                guard provider == .github, let repository = githubRepository, let branch = githubBranch,
+                      let token = githubToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty,
+                      token.utf8.count <= 4_096,
+                      token.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else {
+                    throw GitHubCIVerificationError.configuration
+                }
+                configuration = try .init(repository: repository, branch: branch, tokenReference: tokenReference)
+                try await credentials.set(token, for: CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(tokenReference)")))
+                savedReferences.append(tokenReference)
+            }
             try await credentials.set(trimmed, for: CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(reference)")))
-            _ = try await automationIngress.saveRoute(.init(id: id, name: name, provider: provider, secretReference: reference))
+            savedReferences.append(reference)
+            _ = try await automationIngress.saveRoute(.init(id: id, name: name, provider: provider, secretReference: reference, githubCI: configuration))
             await reloadAutomationDetails()
-        } catch { errorMessage = error.localizedDescription }
+            return true
+        } catch {
+            for saved in savedReferences {
+                try? await credentials.remove(CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(saved)")))
+            }
+            errorMessage = error.localizedDescription
+            return false
+        }
     }
 
     func removeAutomationIngressRoute(id: UUID) async {
@@ -13997,6 +14021,9 @@ final class AppModel: ObservableObject {
         do {
             try await automationIngress.removeRoute(id: id)
             try? await credentials.remove(CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(route.secretReference)")))
+            if let configuration = route.githubCI {
+                try? await credentials.remove(CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(configuration.tokenReference)")))
+            }
             await reloadAutomationDetails()
         } catch { errorMessage = error.localizedDescription }
     }

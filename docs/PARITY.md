@@ -2,6 +2,8 @@
 
 五項尚未完成分類的當前工作與外部驗收集中見[功能收尾清單](Parity-closeout.md)。2026-10-26 的人工訊息草稿恢復已接線；分類仍為 42 個歷史 complete／5 partial／1 NA。
 
+2026-10-27 補可選的 GitHub CI 彙整路由：使用者指定儲存庫、分支與獨立唯讀 token，簽章驗證後比較兩次完整 checks／statuses 並核對 branch head；所有已回報來源結束才產生 CI 結果，不因一個 workflow 成功而提早觸發。等待、不完整、分頁與讀取失敗不回退；邏輯收據支援不同事件通知與重開去重，route／listener 撤銷擋下晚到結果。既有 route 保持原行為。這是原生已回報狀態的有界彙整，不代表 cloud relay、未來檢查、PR／required checks、GitHub Enterprise 或 live 帳號驗收已完成，AUTO-03 與整體仍 partial。驗證與限制見[功能收尾清單](Parity-closeout.md)。
+
 2026-10-27 補工作流程「先讀全文再改寫」：互動中的 direct／group／人工 mailbox 透過 ReadOwnWorkflow 讀取自身可編輯定義與 library revision，更新可帶 expected_revision，拒絕讀取後已變更的版本；完整人工核准及 commit revision 防護保留。16 次唯讀額度與四次變更分開，背景排程不取得讀取能力。八類原生狀態路由亦已定位至管理、核准及保存；其餘來源差異與共用 context 生命週期仍見[功能收尾清單](Parity-closeout.md)，AGENT-01／整體維持 partial。
 
 2026-10-27 完成隨附 Mermaid 引擎的類型盤點：40 個登記 IDs 分為 30 個圖表家族及控制／診斷入口。三十類均有真實私聊／群組代表例，新增類型亦核對 figure／viewer；修正 Architecture 巢狀向量圖示與 Treemap 文字樣式的拒絕，並補 Treemap 明暗輪廓。目錄、別名及診斷 fallback 見[圖形引擎](Offline-mermaid.md#bundled-diagram-catalog)；複雜語法選項、排版、硬性資源隔離與真人驗收仍待，UI-04 及整體 partial 不變。

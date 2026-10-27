@@ -1,0 +1,245 @@
+import CryptoKit
+import Foundation
+
+public struct GitHubCIConfiguration: Codable, Hashable, Sendable {
+    public let repository: String
+    public let branch: String
+    public let tokenReference: String
+
+    public init(repository: String, branch: String, tokenReference: String) throws {
+        self.repository = repository.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.branch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.tokenReference = tokenReference
+        try validate()
+    }
+
+    public func validate() throws {
+        let parts = repository.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty && $0.count <= 100 && $0 != "." && $0 != ".."
+            && $0.range(of: #"^[A-Za-z0-9_.-]+$"#, options: .regularExpression) != nil }),
+              !branch.isEmpty, branch != "@", branch.utf8.count <= 200,
+              !branch.hasPrefix("/"), !branch.hasSuffix("/"), !branch.hasSuffix("."),
+              !branch.contains(".."), !branch.contains("//"), !branch.contains("@{"),
+              !branch.split(separator: "/").contains(where: { $0.hasPrefix(".") || $0.hasSuffix(".lock") }),
+              branch.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)
+                .union(CharacterSet(charactersIn: "~^:?*[\\%#"))) == nil,
+              !tokenReference.isEmpty, tokenReference.utf8.count <= 300 else { throw GitHubCIVerificationError.configuration }
+    }
+}
+
+public enum GitHubCIVerificationError: String, LocalizedError, Sendable {
+    case configuration = "Enter a GitHub repository, exact branch and read token for CI verification."
+    case unavailable = "GitHub CI verification is unavailable. No CI event was emitted."
+    case response = "GitHub CI verification could not read a complete, consistent snapshot. No CI event was emitted."
+    public var errorDescription: String? { rawValue }
+}
+
+/// Reads only github.com. No webhook-supplied host, URL or repository can direct
+/// the token; a route must explicitly name the repository and branch first.
+public struct GitHubCIVerifier: Sendable {
+    private let session: URLSession
+    public init(session: URLSession? = nil) {
+        if let session { self.session = session }
+        else {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpShouldSetCookies = false
+            configuration.urlCache = nil
+            configuration.timeoutIntervalForResource = 12
+            self.session = URLSession(configuration: configuration)
+        }
+    }
+
+    public func verify(event: AutomationEvent, request: AutomationHTTPRequest,
+                       configuration: GitHubCIConfiguration, token: String) async throws -> AutomationEvent {
+        try configuration.validate()
+        guard let object = try JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+              var payload = try JSONSerialization.jsonObject(with: event.payloadJSON) as? [String: Any] else {
+            throw GitHubCIVerificationError.response
+        }
+        let kind = request.headers["x-github-event"] ?? ""
+        guard ["workflow_run", "check_suite", "check_run", "status"].contains(kind) else { return event }
+        // Configured CI never falls back to the individual workflow conclusion.
+        payload["event"] = "unknown"
+        func result(_ id: String = event.externalEventID) throws -> AutomationEvent {
+            .init(connectorID: event.connectorID, kind: event.kind, externalEventID: id,
+                  payloadJSON: try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), occurredAt: event.occurredAt)
+        }
+        guard let repository = (object["repository"] as? [String: Any])?["full_name"] as? String,
+              repository.lowercased() == configuration.repository,
+              let sha = candidate(kind: kind, object: object, configuration: configuration) else { return try result() }
+        guard !token.isEmpty, token.utf8.count <= 4_096,
+              token.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else {
+            throw GitHubCIVerificationError.unavailable
+        }
+        let api = GitHubCIReader(session: session, configuration: configuration, token: token)
+        guard try await api.head() == sha else { return try result() }
+        // Two matching bounded snapshots catch a re-run or late status observed
+        // during the read. This is not a promise that no future check can start.
+        let first = try await api.snapshot(sha: sha)
+        guard first.settled else { return try result() }
+        let second = try await api.snapshot(sha: sha)
+        guard first == second, try await api.head() == sha else { throw GitHubCIVerificationError.response }
+        guard first.count > 0 else { return try result() }
+        payload["event"] = first.failed ? "ci-failed" : "ci-passed"
+        payload["branch"] = configuration.branch
+        payload["subjectPresent"] = true
+        payload["ciVerification"] = ["headSHA": sha, "checkCount": first.count, "scope": "reported-checks"]
+        let identity = [configuration.repository, configuration.branch, sha] + first.identities
+        let encoded = try JSONEncoder().encode(identity)
+        let digest = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
+        return try result("github-ci:" + digest)
+    }
+
+    private func candidate(kind: String, object: [String: Any], configuration: GitHubCIConfiguration) -> String? {
+        let value: String?
+        if kind == "status" {
+            guard ["success", "failure", "error"].contains(object["state"] as? String ?? "") else { return nil }
+            value = object["sha"] as? String
+        } else {
+            guard object["action"] as? String == "completed", let source = object[kind] as? [String: Any],
+                  source["status"] as? String == "completed" else { return nil }
+            if kind == "workflow_run" {
+                guard source["event"] as? String == "push", source["head_branch"] as? String == configuration.branch,
+                      ((source["head_repository"] as? [String: Any])?["full_name"] as? String)?.lowercased()
+                        == configuration.repository else { return nil }
+            }
+            value = source["head_sha"] as? String
+        }
+        guard let value, value.range(of: #"^[a-fA-F0-9]{40}$"#, options: .regularExpression) != nil else { return nil }
+        return value.lowercased()
+    }
+}
+
+private struct GitHubCISnapshot: Equatable {
+    let settled: Bool
+    let failed: Bool
+    let count: Int
+    let identities: [String]
+}
+
+private struct GitHubCIReader {
+    let session: URLSession
+    let configuration: GitHubCIConfiguration
+    let token: String
+
+    func head() async throws -> String {
+        let object = try await get("git/ref/heads/" + configuration.branch)
+        guard object["ref"] as? String == "refs/heads/" + configuration.branch,
+              let commit = object["object"] as? [String: Any], commit["type"] as? String == "commit",
+              let sha = commit["sha"] as? String, sha.range(of: #"^[a-f0-9]{40}$"#, options: .regularExpression) != nil
+        else { throw GitHubCIVerificationError.response }
+        return sha
+    }
+
+    func snapshot(sha: String) async throws -> GitHubCISnapshot {
+        let prefix = "commits/" + sha
+        let suites = try list(try await get(prefix + "/check-suites", query: "per_page=100"), key: "check_suites")
+        let checks = try list(try await get(prefix + "/check-runs", query: "per_page=100&filter=latest"), key: "check_runs")
+        let combined = try await get(prefix + "/status", query: "per_page=100")
+        let statuses = try list(combined, key: "statuses")
+        guard combined["sha"] as? String == sha,
+              ((combined["repository"] as? [String: Any])?["full_name"] as? String)?.lowercased() == configuration.repository
+        else { throw GitHubCIVerificationError.response }
+        var settled = true, failed = false, identities: [String] = [], suiteIDs: Set<Int> = [], checkIDs: Set<Int> = []
+        var expectedCounts: [Int: Int] = [:], actualCounts: [Int: Int] = [:], suiteFailures: Set<Int> = []
+        let passing: Set<String> = ["success", "neutral", "skipped"]
+        let failing: Set<String> = ["failure", "timed_out", "cancelled", "action_required", "stale", "startup_failure"]
+        let running: Set<String> = ["queued", "in_progress", "waiting", "requested", "pending"]
+        for suite in suites {
+            guard let id = integer(suite["id"]), suiteIDs.insert(id).inserted, suite["head_sha"] as? String == sha,
+                  let status = suite["status"] as? String, status == "completed" || running.contains(status),
+                  let count = integer(suite["latest_check_runs_count"], minimum: 0), count <= 100
+            else { throw GitHubCIVerificationError.response }
+            expectedCounts[id] = count
+            settled = settled && status == "completed"
+            let conclusion = suite["conclusion"] as? String ?? ""
+            if status == "completed" {
+                guard passing.contains(conclusion) || failing.contains(conclusion) else { throw GitHubCIVerificationError.response }
+                if failing.contains(conclusion) { suiteFailures.insert(id); failed = true }
+            }
+            identities.append("suite:\(id):\(status):\(conclusion):\(count)")
+        }
+        for check in checks {
+            guard let id = integer(check["id"]), checkIDs.insert(id).inserted, check["head_sha"] as? String == sha,
+                  let suiteID = integer((check["check_suite"] as? [String: Any])?["id"]), suiteIDs.contains(suiteID),
+                  let status = check["status"] as? String, status == "completed" || running.contains(status)
+            else { throw GitHubCIVerificationError.response }
+            actualCounts[suiteID, default: 0] += 1
+            if status != "completed" { settled = false; identities.append("check:\(id):\(status)"); continue }
+            guard let conclusion = check["conclusion"] as? String, passing.contains(conclusion) || failing.contains(conclusion)
+            else { throw GitHubCIVerificationError.response }
+            failed = failed || failing.contains(conclusion)
+            identities.append("check:\(id):\(conclusion)")
+        }
+        guard expectedCounts.allSatisfy({ actualCounts[$0.key, default: 0] == $0.value }) else {
+            throw GitHubCIVerificationError.response
+        }
+        var contexts: Set<String> = [], anyPending = false, anyFailure = false
+        for status in statuses {
+            guard let id = integer(status["id"]), let context = status["context"] as? String,
+                  !context.isEmpty, context.utf8.count <= 1_024, contexts.insert(context.lowercased()).inserted,
+                  let state = status["state"] as? String, ["pending", "success", "error", "failure"].contains(state)
+            else { throw GitHubCIVerificationError.response }
+            anyPending = anyPending || state == "pending"; anyFailure = anyFailure || ["error", "failure"].contains(state)
+            identities.append("status:\(id):\(context):\(state)")
+        }
+        let expected = anyFailure ? "failure" : (anyPending || statuses.isEmpty ? "pending" : "success")
+        guard combined["state"] as? String == expected else { throw GitHubCIVerificationError.response }
+        settled = settled && !anyPending
+        failed = failed || anyFailure
+        // A suite can fail before creating any check run (for example startup
+        // failure). Keep that terminal failure instead of treating it as no CI.
+        let emptyFailures = suiteFailures.filter { actualCounts[$0, default: 0] == 0 }.count
+        return .init(settled: settled, failed: failed, count: checks.count + statuses.count + emptyFailures, identities: identities.sorted())
+    }
+
+    private func integer(_ value: Any?, minimum: Int = 1) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.rounded() == number.doubleValue, number.doubleValue >= Double(minimum),
+              number.doubleValue <= 9_007_199_254_740_991 else { return nil }
+        return number.intValue
+    }
+    private func list(_ object: [String: Any], key: String) throws -> [[String: Any]] {
+        guard let count = object["total_count"] as? NSNumber, CFGetTypeID(count) != CFBooleanGetTypeID(),
+              count.doubleValue >= 0, count.doubleValue <= 100, count.doubleValue.rounded() == count.doubleValue,
+              let entries = object[key] as? [[String: Any]], entries.count == count.intValue else {
+            throw GitHubCIVerificationError.response
+        }
+        return entries
+    }
+    private func get(_ path: String, query: String? = nil) async throws -> [String: Any] {
+        try Task.checkCancellation()
+        var components = URLComponents()
+        components.scheme = "https"; components.host = "api.github.com"
+        components.path = "/repos/" + configuration.repository + "/" + path
+        components.percentEncodedQuery = query
+        guard let url = components.url else { throw GitHubCIVerificationError.configuration }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        do {
+            let (bytes, response) = try await session.bytes(for: request, delegate: GitHubCINoRedirect())
+            guard let response = response as? HTTPURLResponse, response.statusCode == 200, response.url == url,
+                  response.expectedContentLength <= 1_048_576,
+                  (response.value(forHTTPHeaderField: "Link") ?? "").isEmpty else {
+                throw GitHubCIVerificationError.response
+            }
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < 1_048_576 else { throw GitHubCIVerificationError.response }
+                data.append(byte)
+            }
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw GitHubCIVerificationError.response
+            }
+            return object
+        } catch is CancellationError { throw CancellationError() }
+        catch { throw GitHubCIVerificationError.response } // Never expose a token, URL body or remote error in audit.
+    }
+}
+
+private final class GitHubCINoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+}

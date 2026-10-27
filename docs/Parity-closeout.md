@@ -12,7 +12,7 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 | AGENT-01 代理人管理與記憶 | 建立與管理代理人；八類原生狀態路由已盤點；私人／共享／專案記憶、歷史搜尋、自動整理與 episode；工作流程可先讀全文再帶版本提案改寫 | 參考狀態操作的其餘差異，以及與群組／mailbox 共用的 persona、context 生命週期 | 真實模型的完整管理與記憶流程 |
 | AGENT-02 群組訊息 | 群組回覆、引用與討論串、選項問題、安全輸入、圖片／檔案、外部送件及反應；人工確認的私聊節錄分享，以及從群組訊息建立獨立文字討論分支 | 完整 session fork、持續上下文共享及統一 runtime；其餘供應商專用卡片的替代行為需定義 | 真實模型、外部送件及真人互動 |
 | AGENT-04 跨代理協作 | 手動與模型委派、核准、固定收件人、優先中止、群組續接、保存與重開；失敗／中止人工訊息的草稿恢復，以及已保存回覆的聊天恢復入口 | 跨 session 共用上下文、hidden fallback 及跨程序排程 | 真實多代理工作流與跨主機環境 |
-| AUTO-03 平台事件 | 既有平台事件篩選、簽章／去重、條件編輯、模型提案核准及本機觸發；手動名稱選取與模型 Slack 頻道名稱解析後的 ID 核准 | GitHub CI-completed 範圍、Slack 可信人類身分目錄、Teams 已登入使用者驗證與後端對接 | 平台帳號、訂閱及事件端到端驗收 |
+| AUTO-03 平台事件 | 既有平台事件篩選、簽章／去重、條件編輯、模型提案核准及本機觸發；Slack 名稱解析核准；可選的 GitHub 分支最新提交 checks／statuses 彙整 | GitHub PR／required-check 與後續檢查排程差異、Slack 可信人類身分目錄、Teams 已登入使用者驗證與後端對接 | 平台帳號、訂閱及事件端到端驗收 |
 
 原版差異沿用既有固定 commit 的核對；[矩陣](PARITY.md)、
 [協作紀錄](Agent-collaboration-parity.md)、[圖形引擎](Offline-mermaid.md)
@@ -20,11 +20,43 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 尚未接入 production 的原版 helper 不單獨衍生新功能要求。
 
 私人上下文共享與統一 runtime 是 AGENT-01／02／04 的共同工作，
-只安排一筆工作；本批先完成使用者確認後的單段文字副本。持續
+只追蹤一筆共用工作；已有人工確認的節錄副本與文字分支。持續
 共享仍需界定對象與撤銷，不能直接合併不同聊天歷史。平台事件
 缺少可信身分時維持既有拒絕行為。
 
 ## 本批流程
+
+### GitHub 已回報 CI 檢查彙整
+
+新增 signed GitHub route 時可選擇彙整模式，指定 github.com 的
+單一儲存庫、確切分支與唯讀 token，簽章密鑰及 token 分開保存
+於 Keychain，刪除 route 一併移除。未啟用的既有 route 維持
+單一 push workflow 的原行為，不自動遷移或連線真實帳號。
+
+簽章通過後，workflow_run／check_suite／check_run 的完成事件，
+或 terminal commit status 會查詢已設定分支的 head、check suites、
+latest check runs 與 combined statuses。兩次完整狀態須一致，且
+最後仍是同一個 branch head；所有已回報來源結束後才產生
+ci-passed／ci-failed。中途有失敗但其他來源仍 pending 時亦等待。
+沒有 check run／status 或失敗 suite 不產生結果。回傳 runs 的數量
+須符合各 suite 的 latest_check_runs_count。neutral／skipped 視為通過；
+failure／timeout／cancelled／action_required／stale／startup_failure
+視為失敗，包括尚未建立 check run 就失敗的 suite。
+
+API host 固定，拒絕 redirect，每個 response 最多 1 MiB、每類
+集合最多 100 筆；分頁、不完整、資料變動或 API 錯誤拒絕，不回退
+為單一 workflow。讀取失敗不保留 nonce，可由 sender 重試；等待
+中的完整狀態則接收但不觸發，須靠最後完成來源的新通知再次查詢，
+沒有背景 polling。停止、移除或 disable／enable 後還原 route，
+會拒收舊查詢結果。
+
+同 repository／branch／SHA 與已回報 check／status IDs 的邏輯
+收據，讓不同 event kind／delivery ID 與重開後的通知不重複執行；
+保護範圍沿用 automation history 的保留期。後來新增的檢查或
+rerun 可產生新結果。這是已回報狀態的有界彙整，不等於預知未來
+檢查、分支保護／required checks、PR CI 或 cloud relay 的排程。
+官方 API 與使用方式見 [README](../README.md)。本機驗證結果見
+下節；AUTO-03 與整體仍 partial。
 
 ### 先讀工作流程再提案改寫
 
@@ -242,6 +274,31 @@ executable、資源及七語各 1863 keys 的 bundle maps 驗證，均通過；
 
 新版本的外部驗收與發佈，和歷史版本已通過的驗收分開記錄。
 完成條件仍以[完成驗收入口](Parity-completion-audit.md)與原需求為準。
+
+## GitHub CI 彙整驗證（2026-10-27）
+
+新增 13 methods／68 parameter cases，走完整 signed webhook、
+fake HTTP、排程執行與保存重開；核對等待、錯誤重試、跨事件
+去重、新 rerun IDs、缺少子檢查、startup failure、過期 head、
+route ABA／Stop、憑證分開保存與刪除。原非 CI 及未配置路由
+保留，沒有向真實 GitHub 發出請求。
+
+最後同 scope 的 related-v2 **167 methods／16 suites** 全過、零
+issues（core 124／8、automations 16／3、App 27／5），保存
+224 PNG，其中新表單 28 張。最後繁中明色、法文暗色窄版已
+抽查；七語各 1879 keys 零缺漏，bundle decoded maps 相符。
+
+同一凍結來源的一次 arm64 原生 Debug build、package verify、
+deep strict 簽章、四個 executable 的 arm64／minOS 14.0、126
+bundle files 與資源檢查均通過。784 份輸入與 450 份產品／建置
+輸入保持一致；不重建 Release／standalone package，不 launch
+使用者 App，也不把這批相關測試當成全專案／live 驗收。
+
+證據前綴 `.build/validation/github-ci-`，fixed manifests 與結果
+在提交前後核對。focused 編譯／日期 fixture 及 related 舊文案
+斷言失敗保留，修正與精確 scope 見[完成驗收入口](Parity-completion-audit.md)。
+這關閉原生可選的已回報 CI 彙整流程；其餘 GitHub／Slack／Teams
+功能與外部驗收仍按剩餘清單追蹤，AUTO-03 維持 partial。
 
 ## 工作流程檢視與版本改寫驗證（2026-10-27）
 

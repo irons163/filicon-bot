@@ -1,5 +1,49 @@
 # 完成驗收入口（2026-09-27）
 
+## GitHub 分支已回報 CI 狀態彙整（2026-10-27）
+
+先前 CI 條件只對每個 completed push workflow_run 分別比對。
+新增路由可 opt in：指定單一 github.com repository、確切 branch，
+在 Keychain 分開保存 signing secret 與 read token，刪除時清除兩者。
+模型只能核准原 routine 條件，不能藉提案建立驗證路由、提供 token
+或擴大連線權；手動編輯器與模型核准文案均揭露兩種 CI 模式。
+
+簽章驗證後才處理 terminal workflow_run／check_suite／check_run／
+status，固定 api.github.com 查 exact Git ref、suite、latest runs
+與 combined statuses。兩份一致狀態及前後相同 head 為必要條件，
+每個 suite 的 latest_check_runs_count 須與實際 runs 對應。任一
+pending 都等待；terminal 失敗與尚未建 run 的 startup failure
+保留。每份 response 最多 1 MiB、每集合最多 100 筆，不接受分頁
+或 redirect，錯誤不回退成單一 workflow 結果，也不保留該次 nonce，
+可由 sender 再送；沒有自動 polling。
+
+邏輯 event ID 綁 repository／branch／SHA 與 reported identities，
+不同 webhook kind／delivery 及重開後只執行一次；新的檢查 ID 可
+產生新結果。去重沿用 automation history 保留期，不保證永久
+收據。停止、移除、disable／enable 還原路由都會拒收原查詢。
+原未配置路由、PR 及其他非 CI 事件保持原契約。
+
+新 13 methods／68 parameter cases，涵蓋完整 signed webhook →
+fake HTTP API → matcher → executor → durable history → reopen，
+並驗證 invalid scope、pending／failed 混合、資料缺漏／變動、
+token 隔離與刪除、簽章先行、撤銷及 rerun 新 ID。最後相關
+167 methods／16 suites、零 issues，保存 224 PNG；其中新設定
+表單 28 張為七語、明暗與兩種寬度。繁中明色及法文暗色窄版
+已抽查；這不是完整頁面真人／VoiceOver 驗收。
+
+證據前綴為 `.build/validation/github-ci-`。focused v1 的新測試
+async autoclosure 編譯錯誤與 v2 的毫秒日期往返 fixture 差異保留，
+v3／v4 聚焦通過。related 初次兩個 cases 仍斷言歷史「不彙整」
+文案，因此新增兩模式與不能自行配置的完整語意斷言，原先核准、
+保存、不立即執行與重開斷言保持；同 filter 的 related-v2 全過。
+最終 784 份輸入與 450 份產品／建置輸入已凍結，原生 Debug
+建置與資源結果接續記錄於[收尾清單](Parity-closeout.md)。
+
+這是本機有界適配，沒有重新取得 reconstructed source，亦不等於
+cloud 後端完整 all-checks 排程。未來檢查、required checks／分支
+保護、PR-specific CI、GitHub Enterprise、live API／訂閱及其餘
+Slack／Teams 身分工作仍待；AUTO-03 及整體維持 partial。
+
 ## 互動式工作流程全文檢視與版本改寫（2026-10-27）
 
 模型原先只有自身可編輯工作流程的 metadata 目錄，現在可在

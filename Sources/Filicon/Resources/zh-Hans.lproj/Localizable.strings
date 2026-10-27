@@ -1885,3 +1885,18 @@
 "Workflow inspection limit reached for this session." = "此会话的工作流程查看次数已达上限。";
 
 "The workflow library changed after inspection. Read the workflow again before proposing an update." = "工作流程库在查看后已更改。请重新读取工作流程，再提出更新。";
+
+/* Verified GitHub CI ingress */
+"Enter a GitHub repository, exact branch and read token for CI verification." = "输入 GitHub 仓库、确切分支与只读令牌，以验证 CI。";
+"GitHub CI verification is unavailable. No CI event was emitted." = "无法使用 GitHub CI 验证，未产生 CI 事件。";
+"GitHub CI verification could not read a complete, consistent snapshot. No CI event was emitted." = "GitHub CI 验证无法读取完整且一致的状态，未产生 CI 事件。";
+"Verify reported GitHub CI checks together" = "汇总验证已报告的 GitHub CI 检查";
+"Repository (owner/repository)" = "仓库（所有者/仓库）";
+"Exact CI branch" = "CI 的确切分支";
+"GitHub read token" = "GitHub 只读令牌";
+"For github.com only. Use a token with read access to Checks, Commit statuses and Contents for this repository. It is stored in Keychain separately from the webhook signing secret." = "仅支持 github.com。令牌须具备此仓库 Checks、Commit statuses 及 Contents 的读取权限，会与 webhook 签名密钥分开存放在钥匙串。";
+"CI triggers after the branch head's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements." = "分支最新提交已报告的检查与状态全部结束后，才会触发 CI。尚在等待、数据不完整或读取失败时，不产生 CI 结果。后续检查与重新运行可能产生新结果；此功能不验证分支保护要求。";
+"Verified CI: {0} · {1}" = "已验证 CI：{0} · {1}";
+
+"Select at least one event. CI requires one exact branch and ignores allowed users. Standard routes report each completed push workflow; optional verified CI routes aggregate reported checks. Optional users: up to 50 logins, comma-separated. They filter PR owners, review actors and PR owners together, or the actor assigning an issue (not the assignee). Empty means any." = "至少选择一个事件。CI 需要一个确切分支，且不应用允许的用户列表。普通路由报告各个 push workflow 的完成结果；可选的 CI 验证路由会汇总已报告的检查。可选填最多 50 个登录名，以逗号分隔；分别筛选 PR 作者、同时筛选审查者与 PR 作者，或指派 issue 的操作者（并非被指派者）。留空表示不限。";
+"GitHub events require an existing authenticated connection. This does not install or start a webhook. Queued events may trigger after approval. An empty user list allows everyone; PR events filter authors, review events require both author and actor. CI ignores the user list and watches one branch. Standard routes report each completed push workflow; optional verified CI routes aggregate reported checks. Future runs may incur model costs." = "GitHub 事件需要现有且已验证的连接。此操作不会安装或启动 webhook；批准后，已排队的事件可能触发执行。用户列表留空代表不限；PR 事件筛选作者，审查事件同时要求作者与操作者。CI 不应用用户列表，仅监控一个分支。普通路由报告各个 push workflow 的完成结果；可选的 CI 验证路由会汇总已报告的检查。未来运行可能产生模型费用。";

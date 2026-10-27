@@ -1885,3 +1885,18 @@
 "Workflow inspection limit reached for this session." = "このセッションで確認できるワークフローの回数が上限に達しました。";
 
 "The workflow library changed after inspection. Read the workflow again before proposing an update." = "確認後にワークフローライブラリが変更されました。更新を提案する前にもう一度読み取ってください。";
+
+/* Verified GitHub CI ingress */
+"Enter a GitHub repository, exact branch and read token for CI verification." = "CI 検証用の GitHub リポジトリ、正確なブランチ、読み取りトークンを入力してください。";
+"GitHub CI verification is unavailable. No CI event was emitted." = "GitHub CI 検証を利用できません。CI イベントは生成されていません。";
+"GitHub CI verification could not read a complete, consistent snapshot. No CI event was emitted." = "GitHub CI 検証で完全かつ整合した状態を読み取れませんでした。CI イベントは生成されていません。";
+"Verify reported GitHub CI checks together" = "報告された GitHub CI チェックをまとめて検証";
+"Repository (owner/repository)" = "リポジトリ（所有者/リポジトリ）";
+"Exact CI branch" = "正確な CI ブランチ";
+"GitHub read token" = "GitHub 読み取りトークン";
+"For github.com only. Use a token with read access to Checks, Commit statuses and Contents for this repository. It is stored in Keychain separately from the webhook signing secret." = "github.com 専用です。このリポジトリの Checks、Commit statuses、Contents の読み取り権限を持つトークンを使用してください。webhook 署名シークレットとは別にキーチェーンへ保存します。";
+"CI triggers after the branch head's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements." = "ブランチ先頭コミットの報告済みチェックとステータスがすべて完了すると CI が起動します。保留中、不完全、読み取り失敗時は CI 結果を生成しません。後続チェックや再実行で新しい結果が出る場合があります。ブランチ保護要件は検証しません。";
+"Verified CI: {0} · {1}" = "検証済み CI：{0} · {1}";
+
+"Select at least one event. CI requires one exact branch and ignores allowed users. Standard routes report each completed push workflow; optional verified CI routes aggregate reported checks. Optional users: up to 50 logins, comma-separated. They filter PR owners, review actors and PR owners together, or the actor assigning an issue (not the assignee). Empty means any." = "イベントを1つ以上選択してください。CI は正確なブランチを1つ指定し、許可ユーザーを無視します。標準ルートは push workflow ごとの完了を報告し、任意の検証済み CI ルートは報告されたチェックを集約します。任意で最大50個のログイン名をカンマで区切り、PR 作成者、レビュー実行者と PR 作成者の両方、または issue を割り当てた人（担当者ではありません）を絞り込みます。空欄は制限なしです。";
+"GitHub events require an existing authenticated connection. This does not install or start a webhook. Queued events may trigger after approval. An empty user list allows everyone; PR events filter authors, review events require both author and actor. CI ignores the user list and watches one branch. Standard routes report each completed push workflow; optional verified CI routes aggregate reported checks. Future runs may incur model costs." = "GitHub イベントには認証済みの既存接続が必要です。webhook のインストールや起動は行いません。承認後にキュー内のイベントが実行される場合があります。ユーザー一覧が空なら制限なしです。PR は作成者、レビューは作成者と実行者の両方を絞り込みます。CI はユーザー一覧を無視し、1つのブランチを監視します。標準ルートは push workflow ごとの完了を報告し、任意の検証済み CI ルートは報告されたチェックを集約します。今後の実行でモデル料金が発生する場合があります。";
