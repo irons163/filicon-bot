@@ -17,7 +17,7 @@ struct RichMarkdownViewTests {
         expectNoDifference(RichMarkdownProjection.make(source: source).blocks, [.prose(source)])
     }
 
-    @Test(.serialized, .timeLimit(.minutes(1)), arguments: ["direct", "group"], ["flowchart", "sequence", "state", "pie", "class", "er", "gantt", "mindmap", "journey", "timeline", "quadrantChart", "requirementDiagram", "fallback"])
+    @Test(.serialized, .timeLimit(.minutes(1)), arguments: ["direct", "group"], ["flowchart", "sequence", "state", "pie", "class", "er", "gantt", "mindmap", "journey", "timeline", "quadrantChart", "requirementDiagram", "gitGraph", "xychart", "sankey", "block", "packet", "kanban", "C4Context", "fallback"])
     @MainActor func diagramExpansionIsReachableInBothActualTranscriptRoutes(route: String, kind: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mermaid-route-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -37,7 +37,7 @@ struct RichMarkdownViewTests {
         case "er": body = "erDiagram\nCUSTOMER ||--o{ ORDER : places"
         case "gantt": body = "gantt\ntitle Project\ndateFormat YYYY-MM-DD\nsection Plan\nDesign :a1, 2026-09-01, 3d"
         case "mindmap": body = "mindmap\n  root((Team))\n    Design\n    Build"
-        case "journey", "timeline", "quadrantChart", "requirementDiagram": body = try #require(mermaidGrammarFixture(kind))
+        case "journey", "timeline", "quadrantChart", "requirementDiagram", "gitGraph", "xychart", "sankey", "block", "packet", "kanban", "C4Context": body = try #require(mermaidGrammarFixture(kind))
         default: body = "flowchart LR\nA[\"<img src='https://example.invalid/image'>\"]"
         }
         let source = "```mermaid\n\(body)\n```"

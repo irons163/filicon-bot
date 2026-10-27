@@ -8,13 +8,20 @@ enum MermaidSVGWebPolicy {
     static func allowsNavigation(_ url: URL?) -> Bool { url == nil || url?.absoluteString == "about:blank" }
 
     static func document(_ svg: MermaidSVG, dark: Bool = false) -> String {
-        """
+        // The SVG gate admits only the pinned C4 person PNG. Other figures keep
+        // the no-image policy, and all external resource schemes remain denied.
+        let policy = svg.markup.contains("<image ")
+            ? contentSecurityPolicy.replacingOccurrences(of: "img-src 'none'", with: "img-src data:")
+            : contentSecurityPolicy
+        return """
         <!doctype html><html><head><meta charset="utf-8">
-        <meta http-equiv="Content-Security-Policy" content="\(contentSecurityPolicy)">
+        <meta http-equiv="Content-Security-Policy" content="\(policy)">
         <meta name="color-scheme" content="\(dark ? "dark" : "light")">
         <style>\(OfflineMathPresenter.stylesheet ?? "")
         html,body{margin:0!important;padding:0!important;width:100%!important;height:100%!important;overflow:hidden!important;color-scheme:\(dark ? "dark" : "light")!important;background:Canvas!important;color:CanvasText;font-family:-apple-system,system-ui;font-size:13px}
         #filicon-host-image{position:absolute!important;left:50%!important;top:50%!important;transform-origin:center center!important;visibility:hidden}
+        svg[aria-roledescription="c4"] text[fill="#444444"]{fill:CanvasText!important}
+        svg[aria-roledescription="c4"] line[stroke="#444444"]{stroke:CanvasText!important}
         </style></head><body><div id="filicon-host-image">\(svg.markup)</div></body></html>
         """
     }

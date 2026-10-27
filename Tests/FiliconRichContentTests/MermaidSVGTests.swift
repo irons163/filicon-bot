@@ -5,6 +5,67 @@ import CustomDump
 
 @Suite("Mermaid output SVG safety")
 struct MermaidSVGTests {
+    @Test(arguments: ["default", "preserve"])
+    func gitTextSpacingRemainsStaticAndCanonical(space: String) throws {
+        let value = try #require(MermaidSVG.validated(document("<text xml:space=\"\(space)\"><tspan xml:space=\"\(space)\">Delivery  branch</tspan></text>")))
+        #expect(value.markup.contains("xml:space=\"\(space)\""))
+        expectNoDifference(MermaidSVG.validated(value.markup), value)
+    }
+
+    @Test(arguments: ["mix-blend-mode:normal", "mix-blend-mode:multiply", "paint-order:normal", "paint-order:stroke", "paint-order:markers fill stroke"])
+    func sankeyPaintPropertiesUseOnlyStaticEnums(style: String) throws {
+        let value = try #require(MermaidSVG.validated(document("<style>#diagram .flow{\(style)}</style><path class=\"flow\" style=\"\(style)\" d=\"M0 0 L10 10\"/>")))
+        expectNoDifference(MermaidSVG.validated(value.markup), value)
+    }
+
+    @Test(arguments: [1, 64, 65])
+    func onlyPinnedC4IconsFitTheImageBudget(count: Int) throws {
+        let source = document(String(repeating: c4Image, count: count))
+        if count > 64 { #expect(MermaidSVG.validated(source) == nil); return }
+        let value = try #require(MermaidSVG.validated(source))
+        expectNoDifference(value.markup.components(separatedBy: "<image ").count - 1, count)
+        expectNoDifference(MermaidSVG.validated(value.markup), value)
+    }
+
+    @Test(arguments: ["byte", "width", "height", "mime", "two-hrefs", "style", "child", "foreign-url"])
+    func modifiedOrResourceBearingC4ImagesAreRejected(mode: String) throws {
+        var source = c4Image
+        switch mode {
+        case "byte":
+            var bytes = try #require(Data(base64Encoded: String(c4Icon.dropFirst("data:image/png;base64,".count))))
+            bytes[bytes.startIndex + 40] ^= 1
+            source = source.replacingOccurrences(of: c4Icon, with: "data:image/png;base64," + bytes.base64EncodedString())
+        case "width": source = source.replacingOccurrences(of: "width=\"48\"", with: "width=\"480\"")
+        case "height": source = source.replacingOccurrences(of: "height=\"48\"", with: "height=\"49\"")
+        case "mime": source = source.replacingOccurrences(of: "data:image/png;", with: "data:image/svg+xml;")
+        case "two-hrefs": source = source.replacingOccurrences(of: " xlink:href=", with: " href=\"\(c4Icon)\" xlink:href=")
+        case "style": source = source.replacingOccurrences(of: "<image ", with: "<image style=\"width:20000px\" ")
+        case "child": source = source.replacingOccurrences(of: "/>", with: "><rect width=\"5\" height=\"5\"/></image>")
+        default: source = source.replacingOccurrences(of: c4Icon, with: "https://example.invalid/person.png")
+        }
+        #expect(MermaidSVG.validated(document(source)) == nil)
+    }
+
+    @Test(arguments: [
+        "<rect xml:space=\"preserve\"/>", "<text xml:space=\"external\">Delivery</text>",
+        "<foreignObject><div xml:space=\"preserve\">Delivery</div></foreignObject>",
+        "<text style=\"paint-order:stroke stroke\">Delivery</text>",
+        "<text style=\"paint-order:fill stroke markers fill\">Delivery</text>",
+        "<text style=\"paint-order:url(#resource)\">Delivery</text>",
+        "<text style=\"paint-order:var(--mermaid-font-family)\">Delivery</text>",
+        "<text style=\"paint-order:inherit\">Delivery</text>",
+        "<text style=\"mix-blend-mode:url(https://example.invalid)\">Delivery</text>",
+        "<text style=\"mix-blend-mode:var(--mermaid-font-family)\">Delivery</text>",
+        "<text style=\"mix-blend-mode:multiply multiply\">Delivery</text>",
+        "<text style=\"mix-blend-mode:screen\">Delivery</text>"])
+    func newGrammarPropertiesCannotBroadenTheResourceSubset(body: String) {
+        #expect(MermaidSVG.validated(document(body)) == nil)
+    }
+
+    private var c4Image: String { "<image xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"48\" height=\"48\" xlink:href=\"\(c4Icon)\"/>" }
+    // Exact built-in asset from the verified Mermaid 11.16.0 distribution.
+    private let c4Icon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAACD0lEQVR4Xu2YoU4EMRCGT+4j8Ai8AhaH4QHgAUjQuFMECUgMIUgwJAgMhgQsAYUiJCiQIBBY+EITsjfTdme6V24v4c8vyGbb+ZjOtN0bNcvjQXmkH83WvYBWto6PLm6v7p7uH1/w2fXD+PBycX1Pv2l3IdDm/vn7x+dXQiAubRzoURa7gRZWd0iGRIiJbOnhnfYBQZNJjNbuyY2eJG8fkDE3bbG4ep6MHUAsgYxmE3nVs6VsBWJSGccsOlFPmLIViMzLOB7pCVO2AtHJMohH7Fh6zqitQK7m0rJvAVYgGcEpe//PLdDz65sM4pF9N7ICcXDKIB5Nv6j7tD0NoSdM2QrU9Gg0ewE1LqBhHR3BBdvj2vapnidjHxD/q6vd7Pvhr31AwcY8eXMTXAKECZZJFXuEq27aLgQK5uLMohCenGGuGewOxSjBvYBqeG6B+Nqiblggdjnc+ZXDy+FNFpFzw76O3UBAROuXh6FoiAcf5g9eTvUgzy0nWg6I8cXHRUpg5bOVBCo+KDpFajOf23GgPme7RSQ+lacIENUgJ6gg1k6HjgOlqnLqip4tEuhv0hNEMXUD0clyXE3p6pZA0S2nnvTlXwLJEZWlb7cTQH1+USgTN4VhAenm/wea1OCAOmqo6fE1WCb9WSKBah+rbUWPWAmE2Rvk0ApiB45eOyNAzU8xcTvj8KvkKEoOaIYeHNA3ZuygAvFMUO0AAAAASUVORK5CYII="
+
     @Test func boundedSVGPreservesShapesMarkersStylesAndPlainForeignLabels() throws {
         let input = document("""
         <defs><marker id="arrow" markerWidth="5" markerHeight="5"><path d="M0 0 L5 2.5 L0 5Z"/></marker></defs>

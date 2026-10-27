@@ -160,7 +160,7 @@ import WebKit
         }
     }
 
-    @Test(arguments: ["journey", "timeline", "quadrantChart", "requirementDiagram"])
+    @Test(arguments: ["journey", "timeline", "quadrantChart", "requirementDiagram", "gitGraph", "xychart", "sankey", "block", "packet", "kanban", "C4Context"])
     func additionalGrammarFamiliesRenderInTheNativeFigureAndViewer(kind: String) async throws {
         let original = try #require(mermaidGrammarFixture(kind))
         for dark in [false, true] {
@@ -200,6 +200,28 @@ import WebKit
                 try await verifyFittedBounds(viewerSurface)
                 let text = try await viewerSurface.callAsyncJavaScript("return document.querySelector('svg').textContent", arguments: [:], in: nil, contentWorld: .defaultClient)
                 #expect((text as? String ?? "").contains("Delivery"))
+                if kind == "C4Context" {
+                    let dimensions = try await viewerSurface.callAsyncJavaScript("""
+                    const image = document.querySelector('svg image');
+                    if (!image) return [];
+                    const probe = new Image(); probe.src = image.href.baseVal;
+                    await probe.decode();
+                    return [probe.naturalWidth, probe.naturalHeight];
+                    """, arguments: [:], in: nil, contentWorld: .defaultClient)
+                    expectNoDifference(dimensions as? [Int], [48, 48])
+                    #expect(MermaidSVGWebPolicy.document(svg).contains("img-src data:"))
+                    let contrast = try await viewerSurface.callAsyncJavaScript("""
+                    const svg = document.querySelector('svg[aria-roledescription="c4"]');
+                    return {
+                        label:getComputedStyle(svg.querySelector('text[fill="#444444"]')).fill,
+                        line:getComputedStyle(svg.querySelector('line[stroke="#444444"]')).stroke,
+                        canvasText:getComputedStyle(document.body).color
+                    };
+                    """, arguments: [:], in: nil, contentWorld: .defaultClient)
+                    let colors = try #require(contrast as? [String: String])
+                    expectNoDifference(colors["label"], colors["canvasText"])
+                    expectNoDifference(colors["line"], colors["canvasText"])
+                }
                 expectNoDifference(viewer.svg, svg)
                 expectNoDifference(viewer.source, original)
                 #expect(!viewer.hasDisplayFailure && !preview.isVisible && !window.isVisible)

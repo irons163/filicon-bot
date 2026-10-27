@@ -3,7 +3,7 @@
 Filicon bundles the clean public **Mermaid 11.16.0** IIFE distribution and its
 dependency notices. A serialized offline renderer now produces independently
 validated SVG for the actual direct and group transcripts and their native
-diagram viewer. Twelve diagram families have real UI fixtures; unsafe, invalid
+diagram viewer. Nineteen diagram families have real UI fixtures; unsafe, invalid
 or unavailable output stays readable as the original source. This is not proof
 of every Mermaid grammar or the reference's missing shipped assets.
 
@@ -24,6 +24,16 @@ The additional [journey](https://mermaid.js.org/syntax/userJourney.html),
 original labels and documented syntax as candidates. Those rolling documentation
 pages are not a pinned-version oracle: actual rendering, output validation and
 native UI tests run against the bundled 11.16.0 engine.
+
+The same fixtures now include [GitGraph](https://mermaid.js.org/syntax/gitgraph.html),
+[XY](https://mermaid.js.org/syntax/xyChart.html),
+[Sankey](https://mermaid.js.org/syntax/sankey.html),
+[block](https://mermaid.js.org/syntax/block.html),
+[packet](https://mermaid.js.org/syntax/packet.html),
+[Kanban](https://mermaid.js.org/syntax/kanban.html) and
+[C4 context](https://mermaid.js.org/syntax/c4.html). These examples also run
+against the pinned engine, using original labels and data. The rolling docs
+describe syntax candidates and do not change the bundled engine version.
 
 The imported [public archive](https://registry.npmjs.org/mermaid/-/mermaid-11.16.0.tgz)
 is verified with SHA-512 before reading entries. The engine is copied unchanged,
@@ -106,7 +116,7 @@ native gate before any consumer receives it.
 
 `MermaidSVG.validated` accepts a bounded SVG shape/style subset, plain XHTML
 labels inside `foreignObject`, and static MathML with plain TeX annotations. It
-rejects scripts, events, links, images, embedded documents, forms, editable
+rejects scripts, events, links, unapproved images, embedded documents, forms, editable
 elements, active SVG animation elements, external resources, CSS escapes/imports
 and entity declarations. Direct attribute and inline-style references must
 resolve to local IDs; resource-definition cycles are rejected. Stylesheets may
@@ -115,6 +125,17 @@ theme rules, but external references remain forbidden. The output has at most
 2 MiB, 16,384 nodes, 128 levels and 65,536 bytes per attribute. ViewBox dimensions
 must be finite, positive and no greater than 20,000; numeric geometry and shadows
 have separate bounds.
+
+GitGraph text may preserve whitespace with `xml:space="default"` or
+`"preserve"` on SVG text/tspan elements. Sankey's `mix-blend-mode` is limited to
+`normal` or `multiply`; `paint-order` accepts `normal` or a unique ordering of
+fill, stroke and markers. Resource URLs and dynamic functions in these values
+remain invalid.
+
+C4's person icon is the exact 584-byte, 48×48 PNG embedded in the verified IIFE.
+The gate checks its SHA-256 and canonical PNG data URL, requires the original
+48×48 dimensions and permits at most 64 copies. Other images, altered bytes,
+multiple href attributes, image children and arbitrary URLs remain rejected.
 
 Three inert public-engine artifacts are normalized: later duplicate ID attributes
 are removed while preserving the first target, and bare `undefined` inline CSS
@@ -149,7 +170,7 @@ deprecated process-pool setting is presented as a separate-process guarantee.
 
 Focused backend tests cover FIFO, theme/cache isolation, count and byte eviction,
 overflow, shutdown, cancellation, stale deadlines/callbacks, output rejection and
-real WebKit recovery. Twelve diagram families render with the actual public
+real WebKit recovery. Nineteen diagram families render with the actual public
 engine in both themes. These fixtures establish backend behavior, not every
 supported grammar or reference geometry. Transcript evidence is separate below.
 
@@ -165,8 +186,10 @@ preview. Closing a preview leaves the current figure available for reopening.
 
 `MermaidSVGWebView` displays only independently validated SVG in a separate
 nonpersistent static document; it does not load or run the Mermaid engine. Page
-JavaScript, scripts, images, network requests, navigation, downloads, popups and
-dialogs are disabled. The only native isolated-world operation waits for fonts
+JavaScript, scripts, external images, network requests, navigation, downloads,
+popups and dialogs are disabled. A figure containing the validated C4 icon permits
+data images in that document; other figures retain `img-src 'none'`. The only
+native isolated-world operation waits for fonts
 and applies bounded viewport geometry and appearance. A geometry ticket is
 checked again inside JavaScript after that wait, preventing a delayed older
 transform from replacing a newer one. A ten-second soft display deadline falls
@@ -182,6 +205,10 @@ logical image. Appearance updates change the static canvas background without
 reloading the SVG or discarding the chosen transform. No file, tool, account or
 integration authority is added by opening a diagram.
 
+The C4 renderer retains its fixed node colors. Its default neutral relationship
+text and lines use the native canvas text color, keeping them readable in both
+appearances while preserving explicitly different relationship colors.
+
 If the viewer's display fails, its pan/zoom input overlay is removed and zoom
 controls are disabled. The original source remains selectable and scrollable,
 instead of leaving an empty interactive diagram surface above that text.
@@ -189,7 +216,10 @@ instead of leaving an empty interactive diagram surface above that text.
 Real `TranscriptMessageView` and `GroupMessageBubble` fixtures cover flowchart,
 sequence, state, pie, class, entity relationship, Gantt, mindmap, journey,
 timeline, quadrant and requirement output, plus unsafe-source fallback in both
-routes and appearances. Unshown native windows verify figure
+routes and appearances. GitGraph, XY, Sankey, block, packet, Kanban and C4 context
+join the same real transcript checks and native figure/viewer checks. C4's
+embedded image is decoded in the static viewer in both appearances. Unshown
+native windows verify figure
 actions, viewer dimensions, fitted SVG bounds, cancellation, late callbacks,
 failure recovery and seven languages in both appearances. Actual WebKit
 snapshots are inspected alongside native controls; a host bitmap alone does not
@@ -200,7 +230,7 @@ VoiceOver, OS full-screen or minimum-macOS acceptance run.
 
 The public engine is connected to the actual transcript and viewer, but the
 bounded output gate deliberately does not accept every possible public-engine
-output. Twelve tested families do not establish the full grammar. Neither the
+output. Nineteen tested families do not establish the full grammar. Neither the
 public archive nor dependency notices establish opaque-byte or pixel-identical
 parity. `UI-04`, human/minimum-macOS checks, hard runtime resource containment and
 external/release acceptance remain partial. Final test and build evidence is

@@ -9,6 +9,13 @@ func mermaidGrammarFixture(_ kind: String) -> String? {
     case "timeline": "timeline\ntitle Delivery\n2026 : Design : Build\n2027 : Review"
     case "quadrantChart": "quadrantChart\ntitle Delivery priorities\nx-axis Low effort --> High effort\ny-axis Low value --> High value\nquadrant-1 Plan\nquadrant-2 Deliver\nquadrant-3 Ignore\nquadrant-4 Review\nDesign: [0.25, 0.75]\nBuild: [0.75, 0.75]"
     case "requirementDiagram": "requirementDiagram\nrequirement delivery {\nid: 1\ntext: Ready for delivery\nrisk: low\nverifymethod: test\n}\nelement build {\ntype: project\ndocref: Delivery\n}\nbuild - satisfies -> delivery"
+    case "gitGraph": "gitGraph\ncommit id: \"Design\"\nbranch prototype\ncommit id: \"Review\"\ncheckout main\nmerge prototype id: \"Delivery\""
+    case "xychart": "xychart-beta\ntitle \"Delivery\"\nx-axis [Plan, Build, Review]\ny-axis \"Tasks\" 0 --> 10\nbar [3, 7, 5]\nline [2, 6, 8]"
+    case "sankey": "sankey-beta\nDelivery,Build,5\nDelivery,Review,3\nBuild,Release,5\nReview,Release,3"
+    case "block": "block-beta\ncolumns 3\ndesign[\"Delivery design\"] build[\"Build\"] review[\"Review\"]\ndesign --> build\nbuild --> review"
+    case "packet": "packet-beta\n0-7: \"Delivery\"\n8-15: \"Kind\"\n16-31: \"Length\""
+    case "kanban": "kanban\n  planned[Planned]\n    design[Delivery design]\n  active[In progress]\n    build[Delivery build]\n  complete[Complete]\n    review[Delivery review]"
+    case "C4Context": "C4Context\ntitle Delivery\nPerson(reviewer, \"Reviewer\", \"Checks delivery\")\nSystem(service, \"Delivery service\", \"Queues jobs\")\nRel(reviewer, service, \"Reviews\")"
     default: nil
     }
 }

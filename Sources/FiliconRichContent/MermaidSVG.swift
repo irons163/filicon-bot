@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public struct MermaidSVG: Sendable, Equatable {
     public let markup: String
@@ -77,6 +78,7 @@ public struct MermaidSVG: Sendable, Equatable {
         var size: (Double, Double)?
         var output = ""
         var outputBytes = 0
+        var embeddedIcons = 0
 
         func reject(_ parser: XMLParser) { valid = false; parser.abortParsing() }
 
@@ -84,16 +86,30 @@ public struct MermaidSVG: Sendable, Equatable {
                     qualifiedName qName: String?, attributes values: [String: String]) {
             nodes += 1
             guard nodes <= 16_384, stack.count < 128, !name.contains(":"),
-                  stack.last?.name != "style", stack.last?.name != "annotation" else { reject(parser); return }
+                  stack.last?.name != "style", stack.last?.name != "annotation",
+                  stack.last?.name != "image" else { reject(parser); return }
             let implicitForeignLabel = values["xmlns"] == nil && stack.last?.name == "foreignObject"
                 && Self.htmlElements.contains(name)
             let namespace = implicitForeignLabel ? Self.htmlNamespace : values["xmlns"] ?? stack.last?.namespace ?? ""
             let allowed: Set<String>
             switch namespace {
             case Self.svgNamespace:
-                guard Self.svgElements.contains(name), stack.last?.namespace != Self.htmlNamespace,
+                guard (Self.svgElements.contains(name) || name == "image"), stack.last?.namespace != Self.htmlNamespace,
                       stack.last?.namespace != Self.mathNamespace, name != "svg" || !rootSeen else { reject(parser); return }
-                allowed = Self.commonAttributes.union(Self.svgAttributes)
+                if name == "image" {
+                    // The pinned C4 renderer embeds one built-in 48×48 PNG.
+                    // No arbitrary image URL, SVG data, or new asset is trusted.
+                    let sources = [values["href"], values["xlink:href"]].compactMap { $0 }
+                    embeddedIcons += 1
+                    guard embeddedIcons <= 64, sources.count == 1,
+                          Self.isC4PersonIcon(sources[0]), values["width"] == "48", values["height"] == "48" else {
+                        reject(parser); return
+                    }
+                    allowed = ["xmlns:xlink", "width", "height", "x", "y", "href", "xlink:href"]
+                } else {
+                    allowed = Self.commonAttributes.union(Self.svgAttributes)
+                        .union(["text", "tspan"].contains(name) ? ["xml:space"] : [])
+                }
             case Self.htmlNamespace:
                 guard Self.htmlElements.contains(name), stack.contains(where: { $0.name == "foreignObject" }),
                       stack.last?.name == "foreignObject" || stack.last?.namespace == Self.htmlNamespace else { reject(parser); return }
@@ -121,6 +137,7 @@ public struct MermaidSVG: Sendable, Equatable {
                 guard value.utf8.count <= 65_536, allowed.contains(key) || Self.dataAttribute(key),
                       !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.subtracting(.whitespacesAndNewlines).contains($0) }) else { reject(parser); return }
                 if key == "xmlns:xlink", value != "http://www.w3.org/1999/xlink" { reject(parser); return }
+                if key == "xml:space", !["default", "preserve"].contains(value) { reject(parser); return }
                 if key == "overflow", !["visible", "hidden", "scroll", "auto", "clip", "inherit"].contains(value) { reject(parser); return }
                 if key == "filter", !CSS.safeFilter(value) { reject(parser); return }
                 if key == "style" {
@@ -175,6 +192,16 @@ public struct MermaidSVG: Sendable, Equatable {
                 && !value.contains("<") && !value.contains(">") && !value.contains("://")
         }
 
+        private static func isC4PersonIcon(_ value: String) -> Bool {
+            let prefix = "data:image/png;base64,"
+            guard value.hasPrefix(prefix), value.utf8.count <= 1_024,
+                  let bytes = Data(base64Encoded: String(value.dropFirst(prefix.count))), bytes.count == 584,
+                  value == prefix + bytes.base64EncodedString() else { return false }
+            // Bytes extracted from the verified, unmodified Mermaid 11.16.0 IIFE.
+            return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                == "a478952c7c693ef3cdef58bcd2dfac5664701a8983aa9c935325790ec000159c"
+        }
+
         private func collectReferences(in value: String, requireTarget: Bool = true, resourceElement: String = "") -> Bool {
             guard let regex = Self.url else { return false }
             let range = NSRange(value.startIndex..<value.endIndex, in: value)
@@ -226,7 +253,7 @@ public struct MermaidSVG: Sendable, Equatable {
             "color", "cursor", "display", "dominant-baseline", "dy", "fill", "fill-opacity", "fill-rule", "filter",
             "font-family", "font-size", "font-style", "font-weight", "height", "justify-content", "line-height",
             "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "max-width", "max-height",
-            "min-width", "min-height", "opacity", "overflow", "overflow-x", "overflow-y", "padding", "padding-top",
+            "min-width", "min-height", "mix-blend-mode", "opacity", "overflow", "overflow-x", "overflow-y", "padding", "padding-top", "paint-order",
             "padding-bottom", "padding-left", "padding-right", "pointer-events", "position", "rx", "ry", "scale",
             "shape-rendering", "stroke", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin",
             "stroke-opacity", "stroke-width", "text-align", "text-anchor", "text-decoration", "transform",
@@ -253,6 +280,12 @@ public struct MermaidSVG: Sendable, Equatable {
                 if ["width", "height", "font-size", "max-width", "max-height", "min-width", "min-height"].contains(property),
                    !Validator.boundedNumbers(contents, maximum: 20_000) { return false }
                 if property == "filter", !safeFilter(contents) { return false }
+                if property == "mix-blend-mode", !["normal", "multiply"].contains(contents) { return false }
+                if property == "paint-order", contents != "normal" {
+                    let order = contents.split(whereSeparator: \.isWhitespace).map(String.init)
+                    guard (1...3).contains(order.count), Set(order).count == order.count,
+                          order.allSatisfy({ ["fill", "stroke", "markers"].contains($0) }) else { return false }
+                }
             }
             return true
         }

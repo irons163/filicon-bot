@@ -8,7 +8,7 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 
 | 項目 | 已有的使用流程 | 本機仍需完成或核對 | 外部驗收 |
 | --- | --- | --- | --- |
-| UI-04 訊息呈現 | direct／group 的 Markdown、公式、十二類 Mermaid 圖、縮放與原文 fallback | 完整圖形語法與排版差異、圖形引擎的硬性資源隔離 | 真人鍵盤／VoiceOver、OS 全螢幕、最低 macOS |
+| UI-04 訊息呈現 | direct／group 的 Markdown、公式、十九類 Mermaid 圖、縮放與原文 fallback | 其餘圖形語法與排版差異、圖形引擎的硬性資源隔離 | 真人鍵盤／VoiceOver、OS 全螢幕、最低 macOS |
 | AGENT-01 代理人管理與記憶 | 建立與管理代理人；模型提案經核准修改設定；私人／共享／專案記憶、歷史搜尋、自動整理與 episode | 其餘狀態路由的當前對照，以及與群組／mailbox 共用的 persona、context 生命週期 | 真實模型的完整管理與記憶流程 |
 | AGENT-02 群組訊息 | 群組回覆、引用與討論串、選項問題、安全輸入、圖片／檔案、外部送件及反應；人工確認的私聊節錄分享，以及從群組訊息建立獨立文字討論分支 | 完整 session fork、持續上下文共享及統一 runtime；其餘供應商專用卡片的替代行為需定義 | 真實模型、外部送件及真人互動 |
 | AGENT-04 跨代理協作 | 手動與模型委派、核准、固定收件人、優先中止、群組續接、保存與重開；失敗／中止人工訊息的草稿恢復，以及已保存回覆的聊天恢復入口 | 跨 session 共用上下文、hidden fallback 及跨程序排程 | 真實多代理工作流與跨主機環境 |
@@ -25,6 +25,20 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 缺少可信身分時維持既有拒絕行為。
 
 ## 本批流程
+
+### GitGraph Sankey C4 與其他圖表
+
+一次核對七類圖表：GitGraph、XY、Sankey、block、packet、Kanban
+及 C4 context。GitGraph、Sankey 與 C4 在原產品的兩種外觀都因
+輸出檢查而只顯示原文，本批修正後可在私聊、群組及放大預覽
+顯示；其餘四類原已能渲染，這次加入完整入口驗證。實際畫面
+驗證範圍由十二類擴為十九類。
+
+GitGraph 只增加文字的標準空白屬性，Sankey 使用有限的靜態繪圖
+樣式；C4 只接受固定雜湊的既有 48×48 人物 PNG，不接受其他圖片
+來源。暗色 C4 的預設關係文字與線條跟隨畫布文字色，節點及
+自訂關係配色保留。圖表仍透過原有獨立 SVG 檢查與離線 viewer，
+不增加網路、檔案或工具權限；詳見[圖形引擎](Offline-mermaid.md)。
 
 ### 模型 Slack 排程的名稱解析與核准
 
@@ -173,6 +187,31 @@ executable、資源及七語各 1863 keys 的 bundle maps 驗證，均通過；
 
 新版本的外部驗收與發佈，和歷史版本已通過的驗收分開記錄。
 完成條件仍以[完成驗收入口](Parity-completion-audit.md)與原需求為準。
+
+## Mermaid 圖表擴充驗證（2026-10-27）
+
+在產品仍為 `4e76407` 時，七類／明暗共 14 個 engine cases 重現
+GitGraph、Sankey、C4 的六個 unsafeOutput issues；其餘四類通過。
+474 份產品／建置輸入在 red 期間保持不變，raw SVG 亦保留。
+修正後相同案例全過，新增的靜態屬性、固定圖示與拒絕邊界共
+六 methods／44 cases，另將兩個 App methods 擴充 21 個 cases。
+
+最終相關 **161 methods／21 suites** 全過、零 issues，包含
+rich content 98／13、App 63／8；保存 263 PNG。真實 direct／group
+涵蓋十九類，新增七類亦走 figure／viewer 流程，並保留七語控制項、
+危險輸出 fallback、取消、縮放及舊 callback 的測試。目視發現
+C4 暗色預設關係標籤對比不足後補 CanvasText 適配，最後畫面及
+computed style 重驗通過；也確認既有 PNG 在 viewer 真正解碼。
+
+778 份輸入自最後 focused v3 凍結，一次 arm64 Debug 建置、
+deep strict 簽章、四個 executable、資源與七語各 1863 keys 的
+bundle maps 通過。本批沒有重建 Release 或獨立 package，沒有
+啟動使用者的 App 或操作真實帳號。
+
+證據前綴為 `.build/validation/mermaid-grammar-`，保留 red、初次
+green 與暗色對比修正前後的資料。其餘圖形語法、原版排版差異、
+硬性 CPU／記憶體隔離與真人／VoiceOver／最低 macOS 驗收仍待，
+UI-04 及整體 partial 不變。
 
 ## 模型 Slack 頻道名稱提案驗證（2026-10-27）
 

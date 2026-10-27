@@ -1,5 +1,25 @@
 # 完成驗收入口（2026-09-27）
 
+## GitGraph Sankey C4 與其他 Mermaid 圖表（2026-10-27）
+
+修正 GitGraph 文字空白、Sankey 靜態繪圖屬性與 C4 既有圖示的
+輸出拒絕，使這三類由原文 fallback 恢復為實際圖形；同批核對
+原已能渲染的 XY、block、packet、Kanban，真實聊天覆蓋從十二類
+擴為十九類，新增七類亦驗證 figure／viewer。C4 預設關係標籤及線條跟隨 CanvasText，
+其餘配色保留；圖示只接受固定雜湊的 584-byte／48×48 PNG，
+每圖最多 64 份，其他圖片及動態資源仍拒絕。
+
+產品基線 `4e76407` 的 14 個 engine cases 先重現六 issues，
+修正後相同案例通過。新增六 methods／44 cases，另擴充兩個
+App methods／21 cases；最後相關 **161 methods／21 suites**
+全過、零 issues，保存 263 PNG。暗色 C4 對比已目視及 computed
+style 檢查，靜態 viewer 的人物圖示亦確認真正解碼。
+
+相同 778 份凍結輸入的一次 arm64 Debug 建置／簽章／資源與
+七語各 1863 keys 的 bundle maps 通過，沒有重建 Release 或
+獨立 package。其餘圖形語法、版面差異、硬性資源隔離及真人
+驗收仍見[功能收尾清單](Parity-closeout.md)，UI-04 與整體維持 partial。
+
 ## 人工訊息的已保存回覆恢復（2026-10-27）
 
 Agents → Messages 新增「恢復已保存回覆」，把已結束的原人工

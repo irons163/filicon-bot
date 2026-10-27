@@ -80,6 +80,13 @@ lines still follow Markdown's single-paragraph semantics. This only changes
 native presentation, not stored message text or link/tool permissions. List and
 quote styling is a native approximation, not a pixel-identical web renderer.
 
+Mermaid diagrams render in direct and group chats and open in the native zoomable
+preview. Nineteen diagram families have actual rendering fixtures, including
+GitGraph, XY, Sankey, block, packet, Kanban and C4 context. GitGraph, Sankey and
+C4 output that previously fell back to source now renders; C4 relationship labels
+also remain readable in dark appearance. Unsupported or unsafe output stays
+available as selectable source. See [offline diagrams](docs/Offline-mermaid.md).
+
 Agent collaboration is still partial parity with the unofficial reconstruction;
 see [the itemized audit](docs/Agent-collaboration-parity.md). **Agents → Messages →
 Attach images…** sends user-selected, single-frame PNG/JPEG/GIF/WebP images to a single agent whose
