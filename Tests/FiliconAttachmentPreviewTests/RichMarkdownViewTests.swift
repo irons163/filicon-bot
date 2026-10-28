@@ -235,10 +235,10 @@ struct RichMarkdownViewTests {
     }
 
     @Test func shortTableRowsReachTheSharedTranscriptProjection() {
-        let source = "First | Second | Third\n--- | :---: | ---:\n| value | next |\n\nFollowing text"
+        let source = "First | Second | Third\n--- | :---: | ---:\n| value | next |\nsingle value\n\nFollowing text"
         let projection = RichMarkdownProjection.make(source: source)
         expectNoDifference(projection.blocks, [
-            .table(.init(headers: ["First", "Second", "Third"], rows: [["value", "next", ""]],
+            .table(.init(headers: ["First", "Second", "Third"], rows: [["value", "next", ""], ["single value", "", ""]],
                          alignments: [.unspecified, .center, .right])),
             .prose("\nFollowing text")
         ])

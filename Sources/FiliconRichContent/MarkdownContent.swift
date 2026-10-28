@@ -117,7 +117,8 @@ public struct RichMarkdownParser: Sendable {
         // Missing cells can amplify small inputs dramatically. Once this budget
         // is exhausted, leave the remaining source as prose rather than discard it.
         var remainingPadding = 16_384
-        while cursor < lines.count, containsUnescapedPipe(lines[cursor]), !startsOtherBlock(lines[cursor]) {
+        while cursor < lines.count, !lines[cursor].trimmingCharacters(in: .whitespaces).isEmpty,
+              !startsOtherBlock(lines[cursor]) {
             var row = cells(lines[cursor])
             guard row.count <= headers.count else { break }
             let missing = headers.count - row.count
@@ -143,7 +144,11 @@ public struct RichMarkdownParser: Sendable {
         if indentation.contains("\t") || indentation.count >= 4 { return true }
         let text = line.dropFirst(indentation.count)
         guard let first = text.first else { return true }
-        if first == ">" || first == "<" || text.hasPrefix("$$") || openingFence(line) != nil { return true }
+        if first == ">" || first == "<" || text.hasPrefix("$$") || text.hasPrefix("\\[") || openingFence(line) != nil { return true }
+        if ["-", "*", "_"].contains(first) {
+            let marks = text.filter { !$0.isWhitespace }
+            if marks.count >= 3 && marks.allSatisfy({ $0 == first }) { return true }
+        }
         if first == "#" {
             let marks = text.prefix { $0 == "#" }
             let rest = text.dropFirst(marks.count)

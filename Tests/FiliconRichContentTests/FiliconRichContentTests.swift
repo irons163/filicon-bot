@@ -122,7 +122,19 @@ struct MarkdownContentTests {
         #expect(parser.parse(source) == [.table(.init(headers: ["A", "B", "C"], rows: [
             ["one", "two", ""], ["three", "", ""], ["\\#literal", "value", ""], ["1.2", "price", ""]])), .prose("\nAfter")])
         let escapedOnly = "A | B\n--- | ---\nonly \\| literal"
-        #expect(parser.parse(escapedOnly) == [.table(.init(headers: ["A", "B"], rows: [])), .prose("only \\| literal")])
+        #expect(parser.parse(escapedOnly) == [.table(.init(headers: ["A", "B"], rows: [["only | literal", ""]]))])
+    }
+
+    @Test func tableAcceptsRowsWithoutPipesAndStopsAtBlankOrOtherBlocks() {
+        let source = "A | B\n--- | ---\nfirst | value\nsingle cell\nsecond\\|literal\n\nParagraph"
+        #expect(parser.parse(source) == [.table(.init(headers: ["A", "B"], rows: [
+            ["first", "value"], ["single cell", ""], ["second|literal", ""]])), .prose("\nParagraph")])
+        for tail in ["# Heading", "> Quote", "- Item", "1. Item", "[ref]: /path", "```swift", "---", "* * *", "\\[x\\]", "$$x$$"] {
+            let blocks = parser.parse("A | B\n--- | ---\nsingle cell\n" + tail)
+            guard case .table(let table) = blocks.first else { Issue.record("Expected table"); continue }
+            #expect(table.rows == [["single cell", ""]])
+            #expect(blocks.count == 2)
+        }
     }
 
     @Test func tableCellsMayStartWithLinksAndHashTags() {
