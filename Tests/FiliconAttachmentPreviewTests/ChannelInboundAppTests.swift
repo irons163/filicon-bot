@@ -4602,6 +4602,8 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         expectNoDifference(finished.status, behavior == "throw" ? .failed : .completed)
         guard requests.count == 2 else { return }
         let first = requests[0], retry = requests[1]
+        #expect(first.tools.contains { $0.name == "SendToAgent" })
+        #expect(first.tools.contains { $0.name == "local__write_file" })
         expectNoDifference(retry.conversationID, first.conversationID); expectNoDifference(retry.modelID, first.modelID)
         expectNoDifference(retry.reasoningEffort, first.reasoningEffort)
         #expect(retry.messages.contains { $0.role == .system && $0.text.contains("host-bound reply reminder for this incoming channel turn") })
