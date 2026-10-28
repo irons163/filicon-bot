@@ -657,9 +657,12 @@ The implementation uses GitHub's [check runs](https://docs.github.com/en/rest/ch
 [combined statuses](https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference)
 and [exact Git reference](https://docs.github.com/en/rest/git/refs#get-a-reference)
 endpoints. Only `api.github.com` receives the token, with redirects and cached
-responses disabled. Each response is capped at 1 MiB; more than 100 entries in
-any collection, pagination, inconsistent data, errors or changing snapshots
-fail closed. Failed reads retain no delivery nonce so a sender can retry; there
+responses disabled. Each response is capped at 1 MiB. Up to 500 entries per
+collection are read in pages of 100, with page links checked for the GitHub API
+host, endpoint shape and page numbers; requests use the configured repository
+path generated locally. Missing, duplicate, inconsistent
+or changing data, errors, and larger collections fail closed. Failed reads retain
+no delivery nonce so a sender can retry; there
 is no automatic polling. Subscribe the webhook to the relevant completion/status
 events so the last finishing source can prompt another verification.
 

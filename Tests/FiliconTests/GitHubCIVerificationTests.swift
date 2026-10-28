@@ -209,6 +209,106 @@ struct GitHubCIVerificationTests {
         }
     }
 
+    @Test(arguments: ["checks", "suites", "statuses", "maximum", "canonical-link", "pending", "pending-status", "failed", "changed-total", "changed-summary", "bad-link", "missing-link", "duplicate", "truncated", "changed-snapshot", "over-limit"])
+    func paginatedReportedChecksRemainCompleteAndStable(mode: String) async throws {
+        let recorder = CIRequestRecorder(), sha = sha
+        CIURLProtocol.respond = { request in
+            _ = await recorder.record(request)
+            let url = try #require(request.url), path = url.path
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let page = items.first(where: { $0.name == "page" })?.value.flatMap(Int.init) ?? 1
+            let requests = await recorder.requests
+            let checksSeen = requests.filter { $0.url?.path.hasSuffix("/check-runs") == true }.count
+            var object: [String: Any], count = 1, key = ""
+            if path.contains("/git/ref/") {
+                object = ["ref": "refs/heads/feature/ci", "object": ["type": "commit", "sha": sha]]
+            } else if path.hasSuffix("/check-suites") {
+                key = "check_suites"
+                count = mode == "suites" ? 101 : 1
+                let suiteIDs = count == 1 ? [1] : Array(1...101)
+                let suites: [[String: Any]] = suiteIDs.map { id in
+                    ["id": id, "head_sha": sha, "status": "completed", "conclusion": "success",
+                     "latest_check_runs_count": count == 1 && !["statuses", "pending-status", "changed-summary"].contains(mode) ? (mode == "maximum" ? 500 : 101) : 1]
+                }
+                object = [key: Array(suites.dropFirst((page - 1) * 100).prefix(100))]
+            } else if path.hasSuffix("/check-runs") {
+                key = "check_runs"
+                count = ["statuses", "pending-status", "changed-summary"].contains(mode) ? 1 : mode == "over-limit" ? 501 : mode == "maximum" ? 500 : 101
+                let runs: [[String: Any]] = (1...count).map { id in
+                    let pending = mode == "pending" && id == 101
+                    let failed = mode == "failed" && id == 101
+                    let runID = mode == "changed-snapshot" && checksSeen > 2 && id == 101 ? 1_001 : mode == "duplicate" && id == 101 ? 100 : id
+                    return ["id": runID, "head_sha": sha, "check_suite": ["id": mode == "suites" ? id : 1],
+                            "status": pending ? "queued" : "completed", "conclusion": failed ? "failure" : "success"]
+                }
+                var pageRuns = Array(runs.dropFirst((page - 1) * 100).prefix(100))
+                if mode == "truncated", page == 2 { pageRuns.removeAll() }
+                object = [key: pageRuns]
+                if mode == "changed-total", page == 2 { count = 102 }
+            } else {
+                key = "statuses"
+                count = ["statuses", "pending-status", "changed-summary"].contains(mode) ? 101 : 0
+                let statuses: [[String: Any]] = (0..<count).map { ["id": $0 + 1, "context": "ci-\($0)", "state": mode == "pending-status" && $0 == 100 ? "pending" : "success"] }
+                object = ["sha": sha, "repository": ["full_name": "example/project"],
+                          "state": count == 0 || mode == "pending-status" || mode == "changed-summary" && page == 2 ? "pending" : "success",
+                          key: Array(statuses.dropFirst((page - 1) * 100).prefix(100))]
+            }
+            if !key.isEmpty { object["total_count"] = count }
+            let pages = max(1, (count + 99) / 100)
+            var links: [String] = []
+            func link(_ number: Int, _ relation: String) -> String {
+                var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+                if mode == "canonical-link" {
+                    components.path = "/repositories/123456/" + path.replacingOccurrences(of: "/repos/example/project/", with: "")
+                }
+                var next = (components.queryItems ?? []).filter { $0.name != "page" }
+                next.append(URLQueryItem(name: "page", value: String(number)))
+                components.queryItems = next
+                return "<\(components.url!.absoluteString)>; rel=\"\(relation)\""
+            }
+            if page > 1 { links.append(link(page - 1, "prev")); links.append(link(1, "first")) }
+            if page < pages { links.append(link(page + 1, "next")); links.append(link(pages, "last")) }
+            if mode == "bad-link", path.hasSuffix("/check-runs") { links = ["<https://evil.invalid/steal>; rel=\"next\""] }
+            if mode == "missing-link", path.hasSuffix("/check-runs"), page == 1 { links = [] }
+            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                headerFields: links.isEmpty ? [:] : ["Link": links.joined(separator: ", ")]))
+            return (response, try JSONSerialization.data(withJSONObject: object))
+        }
+        defer { CIURLProtocol.respond = nil }
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing")
+        let request = try request(route: route)
+        let event = try AutomationIngressEventNormalizer.event(route: route, request: request, nonce: "nonce", now: now)
+        if ["changed-total", "changed-summary", "bad-link", "missing-link", "duplicate", "truncated", "changed-snapshot", "over-limit"].contains(mode) {
+            await #expect(throws: GitHubCIVerificationError.response) {
+                try await GitHubCIVerifier(session: session()).verify(event: event, request: request,
+                    configuration: configuration(), token: "ci-read-fixture")
+            }
+        } else {
+            let result = try await GitHubCIVerifier(session: session()).verify(event: event, request: request,
+                configuration: configuration(), token: "ci-read-fixture")
+            let expected = ["pending", "pending-status"].contains(mode) ? "unknown" : mode == "failed" ? "ci-failed" : "ci-passed"
+            expectNoDifference(try fields(result)["event"] as? String, expected)
+            if mode == "checks" {
+                let root = FileManager.default.temporaryDirectory.appending(path: "paginated-ci-\(UUID())")
+                defer { try? FileManager.default.removeItem(at: root) }
+                let service = try AutomationService(storeURL: root.appending(path: "automations.json"))
+                let routine = try await service.save(.init(agentID: UUID(), name: "CI", prompt: "Review CI result",
+                    trigger: .platform(.github(try .init(repo: "example/project", events: ["ci-passed"], ciBranch: "feature/ci")))))
+                let host = try AutomationIngressController(stateURL: root.appending(path: "routes.json"),
+                    auditURL: root.appending(path: "audit.json"), secrets: CISecrets(), now: { now },
+                    githubCI: .init(session: session())) { event in
+                        _ = await service.fire(events: [event], executor: CIExecutor(), now: now); return true
+                    }
+                let saved = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+                let accepted = await host.process(try self.request(route: saved, id: "first"))
+                let duplicate = await host.process(try self.request(route: saved, kind: "status", id: "second"))
+                expectNoDifference(accepted.status, 202); expectNoDifference(duplicate.status, 202)
+                let history = await service.history(automationID: routine.id)
+                expectNoDifference(history.count, 1)
+            }
+        }
+    }
+
     @Test func signedIngressWaitsThenFiresOnceAcrossKindsAndReopenAndRetriesFailedReads() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }

@@ -133,10 +133,9 @@ private struct GitHubCIReader {
 
     func snapshot(sha: String) async throws -> GitHubCISnapshot {
         let prefix = "commits/" + sha
-        let suites = try list(try await get(prefix + "/check-suites", query: "per_page=100"), key: "check_suites")
-        let checks = try list(try await get(prefix + "/check-runs", query: "per_page=100&filter=latest"), key: "check_runs")
-        let combined = try await get(prefix + "/status", query: "per_page=100")
-        let statuses = try list(combined, key: "statuses")
+        let (_, suites) = try await list(path: prefix + "/check-suites", key: "check_suites")
+        let (_, checks) = try await list(path: prefix + "/check-runs", key: "check_runs", filter: "latest")
+        let (combined, statuses) = try await list(path: prefix + "/status", key: "statuses", sha: sha)
         guard combined["sha"] as? String == sha,
               ((combined["repository"] as? [String: Any])?["full_name"] as? String)?.lowercased() == configuration.repository
         else { throw GitHubCIVerificationError.response }
@@ -148,7 +147,7 @@ private struct GitHubCIReader {
         for suite in suites {
             guard let id = integer(suite["id"]), suiteIDs.insert(id).inserted, suite["head_sha"] as? String == sha,
                   let status = suite["status"] as? String, status == "completed" || running.contains(status),
-                  let count = integer(suite["latest_check_runs_count"], minimum: 0), count <= 100
+                  let count = integer(suite["latest_check_runs_count"], minimum: 0), count <= 500
             else { throw GitHubCIVerificationError.response }
             expectedCounts[id] = count
             settled = settled && status == "completed"
@@ -199,15 +198,83 @@ private struct GitHubCIReader {
               number.doubleValue <= 9_007_199_254_740_991 else { return nil }
         return number.intValue
     }
-    private func list(_ object: [String: Any], key: String) throws -> [[String: Any]] {
-        guard let count = object["total_count"] as? NSNumber, CFGetTypeID(count) != CFBooleanGetTypeID(),
-              count.doubleValue >= 0, count.doubleValue <= 100, count.doubleValue.rounded() == count.doubleValue,
-              let entries = object[key] as? [[String: Any]], entries.count == count.intValue else {
+    /// Bounded pages are generated locally rather than followed from Link. A
+    /// changing total, missing page, duplicate item or changed status summary
+    /// invalidates the entire snapshot; the caller also compares two snapshots.
+    private func list(path: String, key: String, filter: String? = nil, sha: String? = nil) async throws -> ([String: Any], [[String: Any]]) {
+        var all: [[String: Any]] = [], first: [String: Any]?, total: Int?
+        for page in 1...5 {
+            var query = "per_page=100"
+            if let filter { query += "&filter=" + filter }
+            if page > 1 { query += "&page=\(page)" }
+            let (object, link) = try await getPage(path, query: query)
+            guard let count = integer(object["total_count"], minimum: 0), count <= 500,
+                  total == nil || total == count,
+                  let entries = object[key] as? [[String: Any]],
+                  entries.count == min(100, max(0, count - (page - 1) * 100)) else {
+                throw GitHubCIVerificationError.response
+            }
+            let pages = max(1, (count + 99) / 100)
+            try validateLinks(link, path: path, filter: filter, page: page, pages: pages)
+            if let sha {
+                guard object["sha"] as? String == sha,
+                      ((object["repository"] as? [String: Any])?["full_name"] as? String)?.lowercased() == configuration.repository,
+                      first == nil || object["state"] as? String == first?["state"] as? String else {
+                    throw GitHubCIVerificationError.response
+                }
+            }
+            if first == nil { first = object; total = count }
+            all.append(contentsOf: entries)
+            if page == pages { return (objectForFirst(first), all) }
+        }
+        throw GitHubCIVerificationError.response
+    }
+
+    private func objectForFirst(_ object: [String: Any]?) -> [String: Any] { object ?? [:] }
+
+    private func validateLinks(_ header: String, path: String, filter: String?, page: Int, pages: Int) throws {
+        var relations: Set<String> = []
+        if !header.isEmpty {
+            for part in header.split(separator: ",", omittingEmptySubsequences: false) {
+                let item = part.trimmingCharacters(in: .whitespaces)
+                guard let match = item.wholeMatch(of: #/<([^>]+)>;\s*rel="(next|prev|first|last)"/#),
+                      let components = URLComponents(string: String(match.1)),
+                      components.scheme == "https", components.host == "api.github.com", components.port == nil,
+                      components.user == nil, components.password == nil, components.fragment == nil,
+                      validLinkPath(components.path, path: path) else {
+                    throw GitHubCIVerificationError.response
+                }
+                let relation = String(match.2), items = components.queryItems ?? []
+                guard relations.insert(relation).inserted,
+                      items.count == (filter == nil ? 2 : 3),
+                      items.filter({ $0.name == "per_page" && $0.value == "100" }).count == 1,
+                      (filter == nil || items.filter({ $0.name == "filter" && $0.value == filter }).count == 1),
+                      let number = items.first(where: { $0.name == "page" })?.value.flatMap(Int.init),
+                      items.filter({ $0.name == "page" }).count == 1,
+                      number == (relation == "next" ? page + 1 : relation == "prev" ? page - 1 : relation == "first" ? 1 : pages),
+                      number >= 1, number <= pages else { throw GitHubCIVerificationError.response }
+            }
+        }
+        guard relations.contains("next") == (page < pages), relations.contains("prev") == (page > 1) else {
             throw GitHubCIVerificationError.response
         }
-        return entries
+    }
+
+    private func validLinkPath(_ candidate: String, path: String) -> Bool {
+        if candidate == "/repos/" + configuration.repository + "/" + path { return true }
+        // GitHub may canonicalize repository links to /repositories/<id>/... .
+        // Links are checked only; requests always use the configured repo path.
+        let prefix = "/repositories/", suffix = "/" + path
+        guard candidate.hasPrefix(prefix), candidate.hasSuffix(suffix) else { return false }
+        let id = candidate.dropFirst(prefix.count).dropLast(suffix.count)
+        return !id.isEmpty && id.count <= 20 && id.first != "0" && id.allSatisfy { $0.isASCII && $0.isNumber }
     }
     private func get(_ path: String, query: String? = nil) async throws -> [String: Any] {
+        let (object, link) = try await getPage(path, query: query)
+        guard link.isEmpty else { throw GitHubCIVerificationError.response }
+        return object
+    }
+    private func getPage(_ path: String, query: String? = nil) async throws -> ([String: Any], String) {
         try Task.checkCancellation()
         var components = URLComponents()
         components.scheme = "https"; components.host = "api.github.com"
@@ -221,8 +288,7 @@ private struct GitHubCIReader {
         do {
             let (bytes, response) = try await session.bytes(for: request, delegate: GitHubCINoRedirect())
             guard let response = response as? HTTPURLResponse, response.statusCode == 200, response.url == url,
-                  response.expectedContentLength <= 1_048_576,
-                  (response.value(forHTTPHeaderField: "Link") ?? "").isEmpty else {
+                  response.expectedContentLength <= 1_048_576 else {
                 throw GitHubCIVerificationError.response
             }
             var data = Data()
@@ -233,7 +299,7 @@ private struct GitHubCIReader {
             guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw GitHubCIVerificationError.response
             }
-            return object
+            return (object, response.value(forHTTPHeaderField: "Link") ?? "")
         } catch is CancellationError { throw CancellationError() }
         catch { throw GitHubCIVerificationError.response } // Never expose a token, URL body or remote error in audit.
     }

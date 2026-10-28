@@ -1,5 +1,20 @@
 # 完成驗收入口（2026-09-27）
 
+## GitHub CI 檢查分頁（2026-10-28）
+
+已設定的 GitHub CI 彙整支援 check suites、latest check runs 與
+combined statuses 的有界分頁，每集合最多 500 筆。每頁網址由
+host 產生，分頁連結、筆數、狀態及兩次完整快照都會核對；
+不完整、變動、超出上限或不可信連結不會產生 CI 結果。這仍是
+單一分支已回報檢查的快照，不代表 required checks、PR 或未來
+檢查，AUTO-03 維持 partial。
+
+相關 CI verifier、routine matcher、ingress 及設定畫面測試通過；
+新測試涵蓋 101／500 筆、跨頁 pending／failure、連結及快照錯誤，
+並以假 API 驗證簽章事件經排程執行及重複通知去重。最後 source
+的全新 arm64 Debug build 與 package deep strict 簽章驗證通過；
+未連線真實 GitHub 帳號，無法以此取代 live 平台驗收。
+
 ## 本機跨程序優先級讓路（2026-10-28）
 
 共用資料目錄的新版 host 可協作中止另一 host 的背景代理執行；
@@ -126,8 +141,8 @@ status，固定 api.github.com 查 exact Git ref、suite、latest runs
 與 combined statuses。兩份一致狀態及前後相同 head 為必要條件，
 每個 suite 的 latest_check_runs_count 須與實際 runs 對應。任一
 pending 都等待；terminal 失敗與尚未建 run 的 startup failure
-保留。每份 response 最多 1 MiB、每集合最多 100 筆，不接受分頁
-或 redirect，錯誤不回退成單一 workflow 結果，也不保留該次 nonce，
+保留。原批次每份 response 最多 1 MiB、每集合最多 100 筆且不接受
+分頁；後續分頁範圍見上節。仍不接受 redirect，錯誤不回退成單一 workflow 結果，也不保留該次 nonce，
 可由 sender 再送；沒有自動 polling。
 
 邏輯 event ID 綁 repository／branch／SHA 與 reported identities，

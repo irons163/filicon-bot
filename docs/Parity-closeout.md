@@ -159,7 +159,8 @@ failure／timeout／cancelled／action_required／stale／startup_failure
 視為失敗，包括尚未建立 check run 就失敗的 suite。
 
 API host 固定，拒絕 redirect，每個 response 最多 1 MiB、每類
-集合最多 100 筆；分頁、不完整、資料變動或 API 錯誤拒絕，不回退
+集合最多 500 筆，依固定 API 路徑每頁最多讀取 100 筆，並核對
+分頁連結；不完整、資料變動或 API 錯誤拒絕，不回退
 為單一 workflow。讀取失敗不保留 nonce，可由 sender 重試；等待
 中的完整狀態則接收但不觸發，須靠最後完成來源的新通知再次查詢，
 沒有背景 polling。停止、移除或 disable／enable 後還原 route，
