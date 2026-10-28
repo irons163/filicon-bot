@@ -117,14 +117,10 @@ public struct RichMarkdownParser: Sendable {
         // Missing cells can amplify small inputs dramatically. Once this budget
         // is exhausted, leave the remaining source as prose rather than discard it.
         var remainingPadding = 16_384
-        while cursor < lines.count, lines[cursor].contains("|") {
+        while cursor < lines.count, containsUnescapedPipe(lines[cursor]), !startsOtherBlock(lines[cursor]) {
             var row = cells(lines[cursor])
             guard row.count <= headers.count else { break }
             let missing = headers.count - row.count
-            // Treat a short row as a continuation only when its leading pipe
-            // makes that intent explicit. Other Markdown blocks may contain a
-            // pipe too and must not be absorbed by the newly supported case.
-            guard missing == 0 || lines[cursor].trimmingCharacters(in: .whitespaces).hasPrefix("|") else { break }
             guard missing <= remainingPadding else { break }
             remainingPadding -= missing
             row.append(contentsOf: repeatElement("", count: missing))
@@ -138,6 +134,29 @@ public struct RichMarkdownParser: Sendable {
             return .unspecified
         }
         return (MarkdownTable(headers: headers, rows: rows, alignments: alignments), cursor)
+    }
+
+    // Conservatively end the table before likely block syntax, even if the
+    // number of pipes happens to match the header. Escaped markers remain data.
+    private func startsOtherBlock(_ line: String) -> Bool {
+        let indentation = line.prefix { $0 == " " || $0 == "\t" }
+        if indentation.contains("\t") || indentation.count >= 4 { return true }
+        let text = line.dropFirst(indentation.count)
+        guard let first = text.first else { return true }
+        if ["#", ">", "<", "["].contains(first) || text.hasPrefix("$$") || openingFence(line) != nil { return true }
+        if ["-", "+", "*"].contains(first) {
+            let after = text.dropFirst()
+            if after.isEmpty || after.first?.isWhitespace == true { return true }
+        }
+        let digits = text.prefix { $0 >= "0" && $0 <= "9" }
+        if !digits.isEmpty, digits.count <= 9 {
+            let after = text.dropFirst(digits.count)
+            if let marker = after.first, marker == "." || marker == ")" {
+                let rest = after.dropFirst()
+                if rest.isEmpty || rest.first?.isWhitespace == true { return true }
+            }
+        }
+        return false
     }
 
     private func cells(_ line: String) -> [String] {

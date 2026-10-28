@@ -100,8 +100,9 @@ struct MarkdownContentTests {
         #expect(remainder == "| value |\n| value |")
     }
 
-    @Test func nonPipePrefixedShortRowsRemainOutsideTheTable() {
-        for tail in ["# Heading | note", "> Quote | note", "- Item | note", "```swift | note", "one | two"] {
+    @Test func tableStopsAtOtherMarkdownBlocksEvenWhenColumnCountMatches() {
+        for tail in ["# Heading | note", "> Quote | note", "- Item | note", "1. Item | note", "```swift | note",
+                     "# Heading | one | two", "> Quote | one | two", "- Item | one | two", "1. Item | one | two"] {
             let source = "A | B | C\n--- | --- | ---\n| first | row |\n" + tail
             let blocks = parser.parse(source)
             guard case .table(let table) = blocks.first else { Issue.record("Expected table"); continue }
@@ -114,6 +115,14 @@ struct MarkdownContentTests {
                 #expect(blocks.last == .prose(tail))
             }
         }
+    }
+
+    @Test func tablePadsUnprefixedRowsWithAnUnescapedPipe() {
+        let source = "A | B | C\n--- | --- | ---\none | two\nthree |\n\\#literal | value\n1.2 | price\n\nAfter"
+        #expect(parser.parse(source) == [.table(.init(headers: ["A", "B", "C"], rows: [
+            ["one", "two", ""], ["three", "", ""], ["\\#literal", "value", ""], ["1.2", "price", ""]])), .prose("\nAfter")])
+        let escapedOnly = "A | B\n--- | ---\nonly \\| literal"
+        #expect(parser.parse(escapedOnly) == [.table(.init(headers: ["A", "B"], rows: [])), .prose("only \\| literal")])
     }
 
     @Test func setextHeadingIsNotMistakenForTable() {
