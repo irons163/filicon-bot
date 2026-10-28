@@ -3131,6 +3131,42 @@ private actor ManagementSettingsCallGate {
         expectNoDifference(after, before)
     }
 
+    @Test(arguments: [false, true])
+    func groupInspectionDraftCanPublishWithoutRepeatingOtherTools(tryDelegation: Bool) async throws {
+        let (root, model, groupID, sender, peer) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = ManagementWakeProbe()
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            await probe.record(request)
+            if request.messages.contains(where: { $0.text.contains("host-bound reminder for the same group turn") }) {
+                expectNoDifference(request.tools.map(\.name), ["SendMessage"])
+                #expect(request.toolExchanges.contains { $0.calls.contains { $0.name == "SearchMemory" } })
+                if tryDelegation {
+                    do {
+                        _ = try await execute(.init(id: "repeat-delegation", name: "SendToAgent",
+                            argumentsJSON: JSONEncoder().encode(["recipientID": peer.id.uuidString, "message": "MUST_NOT_SEND"])))
+                        Issue.record("Reminder must not execute delegation")
+                    } catch { #expect(error as? ToolLoopError == .unknownTool("SendToAgent")) }
+                }
+                let result = try await execute(.init(id: "publish", name: "SendMessage",
+                    argumentsJSON: JSONEncoder().encode(["text": "Public inspection result"])))
+                #expect(!result.isError)
+                return "PASS"
+            }
+            let result = try await execute(.init(id: "inspect", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+            #expect(!result.isError)
+            return "PRIVATE INSPECTION DRAFT"
+        })
+        await model.sendGroupMessage(groupID: groupID, text: "Look up relevant saved information")
+        let requests = await probe.requests
+        expectNoDifference(requests.count, 2)
+        let messages = model.groupMessages[groupID] ?? []
+        #expect(messages.contains { $0.senderID == sender.id && $0.text == "Public inspection result" })
+        #expect(!messages.contains { $0.text.contains("PRIVATE INSPECTION DRAFT") })
+        expectNoDifference(model.agentMessages, [])
+        #expect(model.pendingAutoReviewApprovals.isEmpty && model.runningGroups.isEmpty)
+    }
+
     @Test func creationAndSubsequentDelegationRequireSeparateApproval() async throws {
         let (root, model, groupID, sender, _) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -177,13 +177,12 @@ See [GIF validation](docs/Static-GIF-input-validation.md) and
 [WebP validation](docs/Static-WebP-input-validation.md);
 offline contract checks do not establish live model or external-account compatibility.
 
-For a text-only human group request, a tool-capable member that finishes without
-calling tools and leaves a private draft receives one reminder to use
-its existing publication tool. The draft stays private unless the member
-chooses to publish it through the normal gates. An explicit PASS, silent turn,
-published message, reaction or any attempted tool call does not trigger the reminder. This
-may start one additional model pass, including any needed tool-loop requests,
-and incur the usual model costs.
+For a text-only human group request, a member that leaves a private draft after
+no tools or only the built-in memory and workflow inspection tools receives one
+reminder to publish it. The reminder pass has only the existing SendMessage
+tool, with its normal approval gates. The draft stays private unless the member
+chooses to publish it. PASS, silence, a publication, reaction or any other tool
+call suppresses the reminder. The extra model pass may incur costs.
 
 In **normal group chats**, `SendMessage(type:"widget", widget:...)` can now ask
 one choice question with 1–6 options, optional help/option descriptions, and an

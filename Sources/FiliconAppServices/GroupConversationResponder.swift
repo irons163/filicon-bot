@@ -199,6 +199,9 @@ public struct GroupConversationResponder: GroupAgentResponder {
         let memoryQuery = delegatedMessage?.text ?? latestUser?.text ?? ""
         let toolContext = ToolContext(conversationID: toolScopeID)
         var additionalTools = messaging?.tools(for: agent.id, groupUserMessageID: forwardingMessageID, memoryQuery: memoryQuery) ?? []
+        let safeInspectionNames = Set(additionalTools.compactMap { tool in
+            (tool is any GroupDraftSafeInspection) ? tool.descriptor.name.rawValue : nil
+        })
         let publisher: AgentUserMessageTool?
         let reply: AgentUserMessageTool.ReplyPublisher?
         if !replyHistory.isEmpty, let onPublication, let questionLifetime {
@@ -269,9 +272,9 @@ public struct GroupConversationResponder: GroupAgentResponder {
             await messaging?.prepareMemorySuggestion(profile: agent, exchangeID: latestUser.id, user: latestUser.text)
         }
         // A private draft is not a room reply. Give the same admitted member
-        // one chance to publish it using the original tools and approval gates.
-        // A turn that already attempted tools must finish without another pass:
-        // it may have queued work or produced effects even if nothing was posted.
+        // one chance to publish it using the original publisher and gates.
+        // Only trusted inspection calls may precede this extra pass; any other
+        // tool might have queued work or produced effects even without a post.
         let replyNudge: ChannelInboundReplyNudge? = supportsTools && publisher != nil && roomContext?.executionAttempt != nil
             && delegatedMessage == nil && latestUser.map { user in roomContext?.newMessageIDs.contains(user.id) == true
                 && Self.canRemindAboutText(user) } == true
@@ -288,11 +291,11 @@ public struct GroupConversationResponder: GroupAgentResponder {
                 guard let replyNudge, let publisher else { return nil }
                 try await validate()
                 let draft = await output.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !(await output.hasToolCalls), !draft.isEmpty, !["PASS", "(PASS)"].contains(draft.uppercased()),
+                guard await output.onlyUsedInspectionTools(safeInspectionNames), !draft.isEmpty, !["PASS", "(PASS)"].contains(draft.uppercased()),
                       await publisher.publishedTexts.isEmpty,
                       await reaction?.hasSuccessfulReaction != true else { return nil }
                 return try await replyNudge.request(after: request)
-            }) { event in
+            }, followUpTools: publisher.map { [$0] }) { event in
                 try await validate()
                 await replyNudge?.record(event)
                 try await output.consume(event)
@@ -388,7 +391,7 @@ public struct GroupConversationResponder: GroupAgentResponder {
 private actor GroupResponseOutput {
     private(set) var text = ""
     private var tools: [RoomToolActivity] = []
-    var hasToolCalls: Bool { !tools.isEmpty }
+    func onlyUsedInspectionTools(_ names: Set<String>) -> Bool { tools.allSatisfy { names.contains($0.name) } }
     private let supportsTools: Bool
     private let onTools: @Sendable ([RoomToolActivity]) async throws -> Void
     private var hasNewToolResult = false

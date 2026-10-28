@@ -63,6 +63,10 @@ public protocol ToolRuntimeContextProviding: Sendable {
     func runtimeContext(for context: ToolContext) async throws -> String
 }
 
+/// Host-owned inspection tools whose completed calls cannot enqueue work or
+/// change state. Never infer this from a provider-supplied name or schema.
+protocol GroupDraftSafeInspection: ToolExecutor {}
+
 public protocol ToolLoopTransactionHook: Sendable {
     func persist(step: Int, calls: [NormalizedToolCall], results: [NormalizedToolResult], context: ToolContext) async throws
 }

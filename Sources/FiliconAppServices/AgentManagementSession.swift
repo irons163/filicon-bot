@@ -1515,7 +1515,7 @@ private struct AgentChannelStatusTool: ToolExecutor {
     }
 }
 
-private struct AgentMemorySearchTool: ToolExecutor {
+private struct AgentMemorySearchTool: GroupDraftSafeInspection {
     let session: AgentManagementSession
     let senderID: UUID
     let descriptor = ToolDescriptor(name: "SearchMemory",
@@ -1527,7 +1527,7 @@ private struct AgentMemorySearchTool: ToolExecutor {
     }
 }
 
-private struct AgentWorkflowInspectionTool: ToolExecutor {
+private struct AgentWorkflowInspectionTool: GroupDraftSafeInspection {
     let session: AgentManagementSession
     let senderID: UUID
     let descriptor = ToolDescriptor(name: "ReadOwnWorkflow",
