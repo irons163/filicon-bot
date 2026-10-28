@@ -68,28 +68,40 @@ struct RichMarkdownProjection: Sendable, Equatable {
         var result: [String] = [], bytes = 0
         for block in blocks {
             guard case .prose(let prose) = block else { continue }
-            let lines = prose.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            let nonempty = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            guard !nonempty.isEmpty else { continue }
-            // Only definition-only prose blocks qualify; code, math, table,
-            // quoted and mixed-content blocks do not contribute definitions.
-            var candidates: [String] = []
-            var candidateBytes = bytes
-            for line in nonempty {
-                let indentation = line.prefix { $0 == " " }
-                guard indentation.count <= 3, !line.contains("\t"), line.dropFirst(indentation.count).hasPrefix("[") else { candidates = []; break }
-                candidateBytes += line.utf8.count + 1
-                guard result.count + candidates.count < 128, candidateBytes <= 16_384 else { return [] }
-                let marker = "FILICON_REFERENCE_VALIDATION"
-                guard let value = try? AttributedString(markdown: line + "\n\n" + marker,
-                    options: .init(interpretedSyntax: .full)), String(value.characters) == marker else { candidates = []; break }
-                candidates.append(line)
+            // Raw HTML blocks can contain blank lines; do not mine their
+            // contents as definitions without a full block parser.
+            guard !prose.split(separator: "\n", omittingEmptySubsequences: false).contains(where: {
+                $0.drop(while: { $0 == " " || $0 == "\t" }).hasPrefix("<")
+            }) else { continue }
+            var paragraph: [String] = []
+            func appendParagraph() -> Bool {
+                guard !paragraph.isEmpty else { return true }
+                var candidates: [String] = []
+                var candidateBytes = bytes
+                for line in paragraph {
+                    let indentation = line.prefix { $0 == " " }
+                    guard indentation.count <= 3, !line.contains("\t"), line.dropFirst(indentation.count).hasPrefix("[") else { return true }
+                    candidateBytes += line.utf8.count + 1
+                    guard result.count + candidates.count < 128, candidateBytes <= 16_384 else { return false }
+                    let marker = "FILICON_REFERENCE_VALIDATION"
+                    guard let value = try? AttributedString(markdown: line + "\n\n" + marker,
+                        options: .init(interpretedSyntax: .full)), String(value.characters) == marker else { return true }
+                    candidates.append(line)
+                }
+                result.append(contentsOf: candidates)
+                bytes = candidateBytes
+                return true
             }
-            for candidate in candidates {
-                bytes += candidate.utf8.count + 1
-                guard result.count < 128, bytes <= 16_384 else { return [] }
-                result.append(candidate)
+            // Only paragraphs consisting solely of definitions qualify; code,
+            // math, table, quoted and mixed-content paragraphs do not.
+            for raw in prose.split(separator: "\n", omittingEmptySubsequences: false) {
+                let line = String(raw)
+                if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    guard appendParagraph() else { return [] }
+                    paragraph.removeAll(keepingCapacity: true)
+                } else { paragraph.append(line) }
             }
+            guard appendParagraph() else { return [] }
         }
         return result
     }

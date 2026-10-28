@@ -326,6 +326,22 @@ struct RichMarkdownViewTests {
         expectNoDifference(cell.runs.compactMap(\.link).map(\.absoluteString), ["https://example.com"])
     }
 
+    @Test func tableReferenceDefinitionsInSeparateParagraphsSurviveAdjacentProse() {
+        let source = "Introduction\n\n[ref]: https://example.com\n\nNotes\n\nName | Value\n--- | ---\n[Docs][ref] | active"
+        let projection = RichMarkdownProjection.make(source: source)
+        guard case .table(let table) = projection.blocks.last else { Issue.record("Expected table"); return }
+        let cell = RichMarkdownTableCellLayout.make(table.rows[0][0], referenceDefinitions: table.referenceDefinitions)
+        expectNoDifference(String(cell.characters), "Docs")
+        expectNoDifference(cell.runs.compactMap(\.link).map(\.absoluteString), ["https://example.com"])
+    }
+
+    @Test func tableReferencesIgnoreDefinitionsInsideMultilineHTML() {
+        let source = "Name | Value\n--- | ---\n[Docs][ref] | active\n\n<!--\n\n[ref]: https://inside.example\n\n-->"
+        let projection = RichMarkdownProjection.make(source: source)
+        guard case .table(let table) = projection.blocks.first else { Issue.record("Expected table"); return }
+        expectNoDifference(table.referenceDefinitions, [])
+    }
+
     @Test func referenceDefinitionsDoNotProduceAutomaticMetadataURLs() {
         let source = "Look at https://outside.example\n\n[ref]: https://secret.example\n[a\\]b]: https://other.example"
         let urls = RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 3)
