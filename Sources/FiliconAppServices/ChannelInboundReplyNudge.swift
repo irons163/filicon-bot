@@ -6,14 +6,15 @@ import FiliconDomain
 public actor ChannelInboundReplyNudge {
     private let reminderID: UUID
     private let createdAt: Date
+    private let instructions: String
     private var text = ""
     private var calls: [NormalizedToolCall] = []
     private var results: [NormalizedToolResult] = []
     private var exchanges: [ToolExchange] = []
     private var used = false
 
-    public init(reminderID: UUID = UUID(), createdAt: Date) {
-        self.reminderID = reminderID; self.createdAt = createdAt
+    public init(reminderID: UUID = UUID(), createdAt: Date, instructions: String = ChannelInboundPrompt.replyNudgeInstructions) {
+        self.reminderID = reminderID; self.createdAt = createdAt; self.instructions = instructions
     }
 
     public func record(_ event: InferenceEvent) {
@@ -39,7 +40,7 @@ public actor ChannelInboundReplyNudge {
         let tail: [ToolExchange] = text.isEmpty ? [] : [.init(assistantText: text, calls: [], results: [])]
         return .init(conversationID: original.conversationID, modelID: original.modelID,
             messages: original.messages + [.init(id: reminderID, role: .system,
-                text: ChannelInboundPrompt.replyNudgeInstructions, createdAt: createdAt)],
+                text: instructions, createdAt: createdAt)],
             tools: original.tools, toolExchanges: original.toolExchanges + exchanges + tail,
             attachmentsByMessageID: original.attachmentsByMessageID, reasoningEffort: original.reasoningEffort)
     }

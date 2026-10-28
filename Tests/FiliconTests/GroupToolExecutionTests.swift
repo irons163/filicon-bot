@@ -2,7 +2,7 @@ import Foundation
 import Testing
 import CustomDump
 @testable import FiliconAgents
-import FiliconAppServices
+@testable import FiliconAppServices
 import FiliconDomain
 import FiliconProviderKit
 
@@ -37,6 +37,52 @@ private actor GroupToolProbe {
     func execute(_ context: ToolContext) { contexts.append(context) }
     func record(_ message: RoomMessage) { messages.append(message) }
     func didCancel() { cancelled = true }
+}
+
+private actor GroupDraftProbe {
+    var requests: [InferenceRequest] = []
+    var reminderWaiting = false
+    func record(_ request: InferenceRequest) { requests.append(request) }
+    func waitInReminder() async throws {
+        reminderWaiting = true
+        try await Task.sleep(for: .seconds(30))
+    }
+}
+
+private struct GroupDraftProvider: AIProvider {
+    let mode: String
+    let probe: GroupDraftProbe
+    var reactionAddress: String? = nil
+    let descriptor = ProviderDescriptor(id: "group-test", displayName: "Draft fixture", requiresAPIKey: false, supportsToolCalling: true)
+    func models() async throws -> [AIModel] { [.init(id: "test")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, any Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.record(request)
+                do {
+                    let reminder = request.messages.contains { $0.text.contains("host-bound reminder for the same group turn") }
+                    let published = request.toolExchanges.contains { $0.calls.contains { $0.name == "SendMessage" } }
+                    let reacted = request.toolExchanges.contains { $0.calls.contains { $0.name == "ReactToMessage" } }
+                    if reminder && mode == "cancel" { try await probe.waitInReminder() }
+                    let events: [InferenceEvent]
+                    if published { events = [.completed(.stop)] }
+                    else if mode == "reaction" && !reacted {
+                        let call = try NormalizedToolCall(id: "reaction", name: "ReactToMessage",
+                            argumentsJSON: JSONEncoder().encode(["message_address": try #require(reactionAddress), "emoji": "👍"]))
+                        events = [.toolCallStarted(id: call.id, name: call.name), .toolCallCompleted(call), .completed(.toolUse)]
+                    }
+                    else if mode == "reaction" && reacted { events = [.textDelta("PRIVATE DRAFT"), .completed(.stop)] }
+                    else if reminder || mode == "published" { events = try groupPublicationEvents("Visible answer") }
+                    else if mode == "draft" || mode == "cancel" { events = [.textDelta("PRIVATE DRAFT"), .completed(.stop)] }
+                    else if mode == "pass" { events = [.textDelta("PASS"), .completed(.stop)] }
+                    else { events = [.completed(.stop)] }
+                    for event in events { continuation.yield(event) }
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
 }
 
 private func groupCallEvents(name: ToolName = "fixture_read") throws -> [InferenceEvent] {
@@ -275,6 +321,63 @@ struct GroupToolExecutionTests {
         let group = try await service.create(name: "Team", memberIDs: [member.id])
         _ = try await service.postUserMessage("Read the fixture", groupID: group.id)
         return (root, agents, service, group)
+    }
+
+    @Test(arguments: ["draft", "pass", "silent", "published", "reaction"])
+    func privateGroupDraftGetsOneSameTurnPublicationReminder(mode: String) async throws {
+        let (root, agents, service, group) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = GroupDraftProbe(), registry = ProviderRegistry()
+        let user = try #require(await service.messages(groupID: group.id).first)
+        await registry.register(GroupDraftProvider(mode: mode, probe: probe, reactionAddress: user.shortAddress))
+        let lifetime = AgentPublicationLifetime()
+        defer { lifetime.close() }
+        let responder = GroupConversationResponder(groupID: group.id, registry: registry,
+            coordinator: .init(registry: registry, toolCatalog: ToolCatalog()), questionLifetime: lifetime)
+        let replies = try await service.run(groupID: group.id, responder: responder)
+        let requests = await probe.requests
+        let reminders = requests.filter { $0.messages.contains { $0.text.contains("host-bound reminder for the same group turn") } }
+        if mode == "draft" {
+            expectNoDifference(replies.map(\.text), ["Visible answer"])
+            #expect(!reminders.isEmpty && reminders.count <= 2)
+            #expect(reminders.first?.toolExchanges.contains { $0.assistantText == "PRIVATE DRAFT" } == true)
+        } else {
+            #expect(reminders.isEmpty)
+            expectNoDifference(replies.map(\.text), mode == "published" ? ["Visible answer"] : [])
+        }
+        let reopened = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
+        let saved = await reopened.messages(groupID: group.id)
+        #expect(!saved.contains { $0.text.contains("PRIVATE DRAFT") || $0.text.contains("host-bound reminder") })
+        if mode == "reaction" { #expect(await service.reactions(groupID: group.id).count == 1) }
+    }
+
+    @Test func stoppingDuringTheReminderCannotPublishThePrivateDraft() async throws {
+        let (root, _, service, group) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = GroupDraftProbe(), registry = ProviderRegistry()
+        await registry.register(GroupDraftProvider(mode: "cancel", probe: probe))
+        let responder = GroupConversationResponder(groupID: group.id, registry: registry,
+            coordinator: .init(registry: registry, toolCatalog: ToolCatalog()))
+        let task = Task { try await service.run(groupID: group.id, responder: responder) }
+        defer { task.cancel() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !(await probe.reminderWaiting), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(await probe.reminderWaiting)
+        await service.stop(groupID: group.id)
+        _ = try await task.value
+        let saved = await service.messages(groupID: group.id)
+        #expect(!saved.contains { $0.text.contains("PRIVATE DRAFT") || $0.text.contains("Visible answer") })
+    }
+
+    @Test func onlyTextMessagesQualifyForTheGroupDraftReminder() {
+        let groupID = UUID(), date = Date(timeIntervalSince1970: 100)
+        let image = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "image.png",
+            mimeType: "image/png", byteCount: 1, kind: .image, createdAt: date)
+        let file = AttachmentMetadata(id: String(repeating: "b", count: 64), filename: "document.txt",
+            mimeType: "text/plain", byteCount: 1, kind: .document, createdAt: date)
+        #expect(GroupConversationResponder.canRemindAboutText(.init(groupID: groupID, senderID: nil, text: "hello")))
+        #expect(!GroupConversationResponder.canRemindAboutText(.init(groupID: groupID, senderID: nil, text: "hello", images: [image])))
+        #expect(!GroupConversationResponder.canRemindAboutText(.init(groupID: groupID, senderID: nil, text: "hello", files: [file])))
     }
 
     @Test func realExecutionUsesGroupScopeAndPersistsHostStatus() async throws {

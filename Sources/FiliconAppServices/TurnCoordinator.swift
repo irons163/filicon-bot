@@ -56,6 +56,7 @@ public actor TurnCoordinator {
         let executionTimeout: Duration?
         let onStart: @Sendable () async throws -> Void
         let onEvent: @Sendable (InferenceEvent) async throws -> Void
+        let followUp: @Sendable () async throws -> InferenceRequest?
         let continuation: CheckedContinuation<Void, any Error>
     }
 
@@ -89,6 +90,7 @@ public actor TurnCoordinator {
         groupMemberAttempt: GroupMemberExecutionAttempt? = nil,
         executionTimeout: Duration? = nil,
         onStart: @escaping @Sendable () async throws -> Void = {},
+        followUp: @escaping @Sendable () async throws -> InferenceRequest? = { nil },
         onEvent: @escaping @Sendable (InferenceEvent) async throws -> Void
     ) async throws {
         guard let provider = await registry.provider(id: providerID) else {
@@ -115,6 +117,7 @@ public actor TurnCoordinator {
                     executionTimeout: executionTimeout,
                     onStart: onStart,
                     onEvent: onEvent,
+                    followUp: followUp,
                     continuation: continuation
                 )
                 enqueue(submission, conversationID: request.conversationID)
@@ -186,7 +189,7 @@ public actor TurnCoordinator {
         try await submission.onStart()
         if let timeout = submission.executionTimeout {
             try await withThrowingTaskGroup(of: Void.self) { tasks in
-                tasks.addTask { try await consume(submission, catalog: catalog) }
+                tasks.addTask { try await perform(submission, catalog: catalog) }
                 tasks.addTask {
                     try await Task.sleep(for: timeout)
                     throw AgentTurnTimeout()
@@ -194,19 +197,29 @@ public actor TurnCoordinator {
                 defer { tasks.cancelAll() }
                 _ = try await tasks.next()
             }
-        } else { try await consume(submission, catalog: catalog) }
+        } else { try await perform(submission, catalog: catalog) }
     }
 
-    private static func consume(_ submission: Submission, catalog: ToolCatalog?) async throws {
+    private static func perform(_ submission: Submission, catalog: ToolCatalog?) async throws {
+        try await consume(submission, request: submission.request, catalog: catalog)
+        try Task.checkCancellation()
+        if let request = try await submission.followUp() {
+            try Task.checkCancellation()
+            try await submission.onStart()
+            try await consume(submission, request: request, catalog: catalog)
+        }
+    }
+
+    private static func consume(_ submission: Submission, request: InferenceRequest, catalog: ToolCatalog?) async throws {
         try Task.checkCancellation()
         let stream: AsyncThrowingStream<InferenceEvent, Error>
         let toolRun: ToolLoopRun?
         if let catalog, submission.provider.descriptor.supportsToolCalling {
             let run = await ToolLoop(provider: submission.provider, catalog: catalog, additionalTools: submission.additionalTools).start(
-                submission.request, context: submission.toolContext, onEvent: submission.onEvent
+                request, context: submission.toolContext, onEvent: submission.onEvent
             )
             toolRun = run; stream = run.events
-        } else { toolRun = nil; stream = submission.provider.stream(submission.request) }
+        } else { toolRun = nil; stream = submission.provider.stream(request) }
         var completion = InferenceResponseCompletion()
         do {
             for try await event in stream {

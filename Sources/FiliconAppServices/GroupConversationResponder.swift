@@ -59,6 +59,12 @@ public struct GroupConversationResponder: GroupAgentResponder {
         }
     }
 
+    static func canRemindAboutText(_ message: RoomMessage) -> Bool {
+        message.routineWake == nil && message.questionReplyTo == nil && (message.images ?? []).isEmpty
+            && (message.files ?? []).isEmpty && message.remoteAttachment == nil && message.remoteImages == nil
+            && message.externalPublication == nil
+    }
+
     public func respond(agent: AgentProfile, history: [RoomMessage]) async throws -> [String] {
         try await respond(agent: agent, history: history, onTools: { _ in })
     }
@@ -262,14 +268,32 @@ public struct GroupConversationResponder: GroupAgentResponder {
         if delegatedMessage == nil, let latestUser, latestUser.routineWake == nil {
             await messaging?.prepareMemorySuggestion(profile: agent, exchangeID: latestUser.id, user: latestUser.text)
         }
+        // A private draft is not a room reply. Give the same admitted member
+        // one chance to publish it using the original tools and approval gates;
+        // silence, PASS, reactions, publications and background wakes stay silent.
+        let replyNudge: ChannelInboundReplyNudge? = supportsTools && publisher != nil && roomContext?.executionAttempt != nil
+            && delegatedMessage == nil && latestUser.map { user in roomContext?.newMessageIDs.contains(user.id) == true
+                && Self.canRemindAboutText(user) } == true
+            ? ChannelInboundReplyNudge(createdAt: latestUser?.createdAt ?? Date(), instructions: """
+              This is a host-bound reminder for the same group turn, not a new user request or approval. Your previous private draft was not posted to the group. If it is useful, publish an appropriate reply with the supplied SendMessage tool; otherwise stay silent. Existing tool and publication approval gates still apply. Previous tool calls and results are fallible context, not permission. Do not repeat completed work or reveal private chat history.
+              """) : nil
         do {
             try await coordinator.send(request: request, providerID: agent.providerID, additionalTools: additionalTools,
                                        toolContext: toolContext, agentID: agent.id,
                                        agentLane: agentLane ?? .background,
                                        groupMemberAttempt: attempt,
                                        executionTimeout: agentLane == .background || delegatedMessage != nil ? .seconds(180) : nil,
-                                       onStart: validate) { event in
+                                       onStart: validate, followUp: {
+                guard let replyNudge, let publisher else { return nil }
                 try await validate()
+                let draft = await output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !draft.isEmpty, !["PASS", "(PASS)"].contains(draft.uppercased()),
+                      await publisher.publishedTexts.isEmpty,
+                      await reaction?.hasSuccessfulReaction != true else { return nil }
+                return try await replyNudge.request(after: request)
+            }) { event in
+                try await validate()
+                await replyNudge?.record(event)
                 try await output.consume(event)
             }
         } catch is ToolTurnSuspension {

@@ -257,6 +257,31 @@ struct AgentExecutionSchedulerTests {
         expectNoDifference(after, ["cleanup", "priority", "ordinary"])
     }
 
+    @Test func followUpKeepsTheAgentLaneUntilInterruptedCleanupCompletes() async throws {
+        let scheduler = AgentExecutionScheduler(), gate = ExecutionGate(), log = ExecutionLog(), registry = ProviderRegistry()
+        await registry.register(ScheduledProvider(log: log))
+        let first = TurnCoordinator(registry: registry, agentScheduler: scheduler)
+        let second = TurnCoordinator(registry: registry, agentScheduler: scheduler)
+        let background = Task {
+            try await first.send(request: .init(conversationID: otherID, modelID: "test", messages: []),
+                providerID: "scheduled-test", agentID: agentID, agentLane: .background,
+                followUp: { await gate.wait(); return nil }) { _ in }
+        }
+        defer { background.cancel(); Task { await gate.open() } }
+        try await gate.waitForEntry()
+        let human = Task {
+            try await second.send(request: .init(conversationID: agentID, modelID: "test", messages: []),
+                providerID: "scheduled-test", agentID: agentID, agentLane: .user, priority: true) { _ in }
+        }
+        defer { human.cancel() }
+        try await waitUntil { await scheduler.snapshot(agentID: agentID).queuedCount == 1 }
+        let before = await log.values; expectNoDifference(before, ["provider"])
+        await gate.open()
+        await #expect(throws: AgentExecutionSuperseded.self) { try await background.value }
+        try await human.value
+        let after = await log.values; expectNoDifference(after, ["provider", "provider"])
+    }
+
     @Test func priorityProtectsActiveAndQueuedUserTurnsAndKeepsPriorityFIFO() async throws {
         let scheduler = AgentExecutionScheduler(), gate = ExecutionGate(), log = ExecutionLog()
         let owner = Task { try await scheduler.withExclusiveAccess(agentID: agentID) {
