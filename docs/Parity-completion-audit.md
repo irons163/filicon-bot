@@ -1,5 +1,30 @@
 # 完成驗收入口（2026-09-27）
 
+## 群組文字連結的本機問題續接（2026-10-28）
+
+從已連結群組的私聊提出選項問題後，使用者選擇、自訂回答或
+略過，續接回合會取得來源群組目前的有界文字快照。快照沿用
+原連結的 account、binding、persona 與 membership 生命週期，
+不存進私聊歷史，也不升格為工具權限。已解除的連結不讀取；
+等待模型期間解除或成員變更會拒絕晚到回覆，但保留已落盤的
+人工回答。外部頻道來源的 card continuation 不使用群組連結，
+其他背景或 credential 入口亦未擴權。
+
+新增三 methods／七情境，包含真正 App question／answer、更新
+後群組內容、解除、成員 ABA、晚到 provider 以及 incoming
+channel listener 卡片隔離（使用 fake connector）。最後相關 37 methods／六 suites 通過；原
+本機問題、連結、背景排程及 channel card cases 均保留。原程式
+的 red v2 確認三種本機回答缺少快照，六項斷言失敗；初版 red
+測試自身陣列越界的中止紀錄另保留。logs 前綴
+`.build/validation/group-question-link-`。完整 fork、其餘 host 與
+真人／外部模型驗收仍待，整體 partial。
+
+全新隔離 arm64 Debug build、package verify／deep strict 簽章、
+四個 executable／最低 macOS 14.0、126 bundle files 和七語
+各 1894 keys 的 source／bundle maps 通過；790 份測試與建置
+輸入、固定產物與日誌指紋於提交前後核對。未 launch 使用者
+App 或重建 Release，沒有覆蓋先前 DerivedData。
+
 ## 本機跨程序代理執行互斥（2026-10-28）
 
 共用資料目錄的新版 App host 對代理 ID 使用同一把 advisory

@@ -56,13 +56,14 @@ that future group text will also be included. **Link group context** saves this
 ongoing preference without running a model. The chat header shows the link;
 **Unlink group context** removes it and cancels a turn already using it.
 
-Only new local human sends in that bound private chat read a fresh group
-snapshot. It contains at most 40 eligible text entries and 64,000 JSON bytes,
+New local human sends and answers or dismissals of local question cards in that
+bound private chat read a fresh group snapshot. It contains at most 40 eligible text entries and 64,000 JSON bytes,
 including title and omission metadata. It is supplied as untrusted assistant
 context before the new request, with no old message addresses or interaction
 handles. Attachments, tools, cards, private histories and memory are not copied.
-Other chats, mailbox deliveries, external incoming turns and background jobs do
-not read this link; saved-facts consent does not change that restriction.
+Other chats, mailbox deliveries, external incoming turns and their card
+continuations, credential-card responses and background jobs do not read this
+link; saved-facts consent does not change that restriction.
 Normal tool and memory settings still apply to the new private turn.
 
 A link survives reopening and is specific to the account, unique bound chat,

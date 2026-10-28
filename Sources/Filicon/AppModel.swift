@@ -2786,7 +2786,7 @@ final class AppModel: ObservableObject {
             startTurn(conversationID: id, assistantID: assistant.id,
                 requestMessages: current.messages.filter { $0.id != assistant.id },
                 modelID: current.modelID, providerID: current.providerID, reasoningEffort: current.reasoningEffort,
-                cardContinuation: continuation)
+                cardContinuation: continuation, localQuestionResponse: continuation == nil)
             handedOff = true
         } catch {
             if let continuation, continuation.runID != nil,
@@ -3889,7 +3889,8 @@ final class AppModel: ObservableObject {
         routine: BackgroundDirectExecution? = nil,
         cardContinuation: DirectChannelCardContinuation? = nil,
         humanTurn: ChannelInboundHumanTurn? = nil,
-        humanInitiatedSend: Bool = false
+        humanInitiatedSend: Bool = false,
+        localQuestionResponse: Bool = false
     ) -> Task<Void, Never> {
         cardContinuation?.runID = assistantID
         humanTurn?.runID = assistantID
@@ -3952,7 +3953,7 @@ final class AppModel: ObservableObject {
                     providerID: providerID, modelID: requestModelID)
                 let linkedContext = try await prepareLinkedGroupContext(conversationID: id, turnID: assistantID,
                     accountID: accountScope, origin: originAdmissionLease,
-                    enabled: humanInitiatedSend && routine == nil && cardContinuation == nil && humanTurn == nil)
+                    enabled: (humanInitiatedSend || localQuestionResponse) && routine == nil && cardContinuation == nil && humanTurn == nil)
                 let settingsOriginLease: AgentWorkflowExecutionScope.Lease?
                 if let linked = linkedGroupTurns[id], let originAdmissionLease {
                     settingsOriginLease = try linked.membership.executionLease(inheriting: originAdmissionLease)

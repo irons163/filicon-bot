@@ -665,7 +665,7 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
                          priorityGate: AppInboundPriorityGate? = nil,
                          quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in },
                          channelDeliveryTick: @escaping @Sendable () async throws -> Void = { throw CancellationError() },
-                         root: URL? = nil, addressedHistory: Bool = false) async throws -> Fixture {
+                         root: URL? = nil, addressedHistory: Bool = false, linkedGroupText: String? = nil) async throws -> Fixture {
         let root = root ?? FileManager.default.temporaryDirectory.appending(path: "filicon-inbound-app-\(UUID())")
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await agents.create(name: "Original inbound owner", instructions: "INBOUND_OWNER_PERSONA", providerID: "app-inbound-fixture", modelID: "fixture", at: date)
@@ -673,6 +673,7 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         let fixedDate = date
         let groups = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"), activityDate: { fixedDate })
         let group = try await groups.create(name: "Do not wake this group", memberIDs: [owner.id, peer.id])
+        if let linkedGroupText { _ = try await groups.postUserMessage(linkedGroupText, groupID: group.id) }
         var chat = Conversation(id: chatID, title: "Exact own chat", providerID: owner.providerID, modelID: owner.modelID,
             messages: [.init(role: .user, text: "OWN_LOCAL_HISTORY", createdAt: date.addingTimeInterval(-1))], updatedAt: date)
         chat.agentBinding = .init(accountID: "local", agentID: owner.id)
@@ -2562,6 +2563,32 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         expectNoDifference(sqliteStoredDates(ui), canonical); expectNoDifference(f.model.selection, otherID)
         try await assertFailureDoesNotReplay(f, run: run, canonical: canonical, mode: "failure-correction", requests: requests)
     }
+    @Test func externalQuestionContinuationDoesNotReadAnExistingGroupLink() async throws {
+        let f = try await fixture(existing: true, mode: "card-question", linkedGroupText: "LINKED_TEXT_NOT_FOR_INBOUND")
+        defer { f.feed.finish(); try? FileManager.default.removeItem(at: f.root) }
+        let link = try #require(await f.model.reviewGroupContextLink(conversationID: chatID, groupID: f.group.id))
+        try #require(f.model.saveGroupContextLink(link))
+        f.feed.emit(event(f))
+        let run = try await settle(f); expectNoDifference(run.status, .completed)
+        let store = ConversationStore(fileURL: f.root.appending(path: "conversations.json"))
+        let chat = try #require(try await store.conversation(id: run.conversationID))
+        let row = try #require(chat.messages.first { $0.transcriptCards.contains { $0.directQuestion != nil } })
+        let card = try #require(row.transcriptCards.first { $0.directQuestion != nil })
+        #expect(card.directChannelInboundOrigin != nil)
+        f.model.selectRoute(.conversation(run.conversationID))
+        await f.model.directQuestionAnswered(conversationID: run.conversationID, messageID: row.id, cardID: card.id, answer: .option(0))
+        let pending = try await review(f)
+        f.model.handleTranscriptCardIntent(.approveReview(reviewID: pending.id))
+        try await eventually { !f.model.isConversationWorking(run.conversationID) }
+        let requests = await f.probe.requests
+        expectNoDifference(requests.count, 2)
+        #expect(requests.allSatisfy { request in request.messages.allSatisfy {
+            !$0.text.contains("LINKED_TEXT_NOT_FOR_INBOUND") && !$0.text.contains("User-approved linked group context follows")
+        } })
+        #expect(f.model.groupContextLink(conversationID: chatID) != nil)
+        let deliveries = await f.service.deliveries(); expectNoDifference(deliveries.count, 1)
+    }
+
     @Test(arguments: [(false, false, false), (true, false, false), (false, true, false), (true, true, false),
                       (false, false, true), (true, true, true)], ["question", "secret", "secret-dismiss"])
     func incomingNativeCardsResumeTheirOwnChatAndReviewTheOriginalThread(settings: (Bool, Bool, Bool), kind: String) async throws {

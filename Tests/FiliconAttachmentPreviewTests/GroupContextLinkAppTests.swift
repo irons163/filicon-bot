@@ -42,6 +42,37 @@ private struct GroupLinkProvider: InteractiveToolProvider {
     }
 }
 
+private struct GroupLinkedQuestionProvider: AIProvider {
+    let descriptor = ProviderDescriptor(id: "group-link-fixture", displayName: "Group link question fixture", requiresAPIKey: false)
+    let probe: GroupLinkProbe
+    let chatID: UUID
+    var answerGate: GroupLinkGate? = nil
+    func models() async throws -> [AIModel] { [.init(id: "fixture")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.record(request)
+                do {
+                    guard request.conversationID == chatID else { continuation.yield(.completed(.stop)); continuation.finish(); return }
+                    if request.messages.last(where: { $0.role == .user })?.text != "ASK_LINKED_GROUP" { await answerGate?.hold() }
+                    if request.toolExchanges.isEmpty {
+                        let asking = request.messages.last(where: { $0.role == .user })?.text == "ASK_LINKED_GROUP"
+                        let arguments: [String: Any] = asking
+                            ? ["type": "widget", "widget": ["prompt": "Which direction?", "options": [["label": "Yes", "value": "Proceed"]], "allowCustom": true]]
+                            : ["text": "ANSWER_RECEIVED"]
+                        let call = try NormalizedToolCall(id: "linked-question", name: "SendMessage",
+                            argumentsJSON: JSONSerialization.data(withJSONObject: arguments))
+                        continuation.yield(.toolCallStarted(id: call.id, name: call.name))
+                        continuation.yield(.toolCallCompleted(call)); continuation.yield(.completed(.toolUse))
+                    } else { continuation.yield(.completed(.stop)) }
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
 @MainActor @Suite("Live group context in member private chats", .serialized, .timeLimit(.minutes(1)))
 struct GroupContextLinkAppTests {
     private struct Fixture {
@@ -133,6 +164,67 @@ struct GroupContextLinkAppTests {
         let after = try #require(await laterProbe.requests.last { $0.conversationID == f.chatID })
         #expect(!after.messages.contains { $0.text.contains("User-approved linked group context follows") })
         #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().isEmpty)
+    }
+
+    @Test(arguments: ["option", "custom", "dismiss", "unlinked"])
+    func answeringLocalQuestionUsesFreshLinkedTextOnlyWhileConsentRemains(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        _ = try await saveLink(f)
+        await f.model.registry.register(GroupLinkedQuestionProvider(probe: f.probe, chatID: f.chatID))
+        try await send("ASK_LINKED_GROUP", model: f.model, conversationID: f.chatID)
+        let chat = try #require(f.model.conversations.first { $0.id == f.chatID })
+        let row = try #require(chat.messages.first { $0.transcriptCards.contains { $0.directQuestion != nil } })
+        let card = try #require(row.transcriptCards.first { $0.directQuestion != nil })
+        let question = try #require(card.directQuestion)
+        let firstRequests = await f.probe.requests.filter { $0.conversationID == f.chatID }
+        let initial = try #require(firstRequests.first)
+        #expect(initial.messages.contains { $0.text.contains("User-approved linked group context follows") && $0.text.contains("GROUP_ONE") })
+        await f.model.sendGroupMessage(groupID: f.group.id, text: "FRESH_QUESTION_GROUP_TEXT")
+        if mode == "unlinked" { f.model.removeGroupContextLink(conversationID: f.chatID) }
+        let answer: AgentQuestionAnswer = mode == "custom" ? .custom("A different choice") : mode == "dismiss" ? .dismissed : .option(0)
+        await f.model.directQuestionAnswered(conversationID: f.chatID, messageID: row.id, cardID: card.id, answer: answer)
+        try await waitUntil { !f.model.isConversationWorking(f.chatID) }
+        let requests = await f.probe.requests.filter { $0.conversationID == f.chatID }
+        let answerText = try question.question.reply(for: answer)
+        let resumed = try #require(requests.first { $0.messages.last(where: { $0.role == .user })?.text == answerText })
+        let linked = resumed.messages.filter { $0.text.contains("User-approved linked group context follows") }
+        if mode == "unlinked" { #expect(linked.isEmpty) }
+        else {
+            expectNoDifference(linked.count, 1)
+            let context = try #require(linked.first)
+            #expect(context.role == .assistant && context.text.contains("FRESH_QUESTION_GROUP_TEXT"))
+        }
+        #expect(!String(reflecting: resumed).contains("OTHER_PRIVATE_HISTORY"))
+        let durable = try #require(try await ConversationStore(fileURL: f.root.appending(path: "conversations.json")).conversation(id: f.chatID))
+        let resolved = try #require(durable.messages.first { $0.id == row.id }?.transcriptCards.first { $0.id == card.id }?.directQuestion)
+        expectNoDifference(resolved.answer, answer)
+        #expect(!durable.messages.contains { $0.text.contains("User-approved linked group context follows") })
+    }
+
+    @Test(arguments: ["unlink", "membership-aba"])
+    func revokingLinkedContextDuringQuestionContinuationCancelsLateReply(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        _ = try await saveLink(f)
+        await f.model.registry.register(GroupLinkedQuestionProvider(probe: f.probe, chatID: f.chatID))
+        try await send("ASK_LINKED_GROUP", model: f.model, conversationID: f.chatID)
+        let chat = try #require(f.model.conversations.first { $0.id == f.chatID })
+        let row = try #require(chat.messages.first { $0.transcriptCards.contains { $0.directQuestion != nil } })
+        let card = try #require(row.transcriptCards.first { $0.directQuestion != nil })
+        let gate = GroupLinkGate()
+        defer { f.model.cancel(); Task { await gate.open() } }
+        await f.model.registry.register(GroupLinkedQuestionProvider(probe: f.probe, chatID: f.chatID, answerGate: gate))
+        await f.model.directQuestionAnswered(conversationID: f.chatID, messageID: row.id, cardID: card.id, answer: .option(0))
+        try await waitUntil { await gate.entered }
+        let resumed = try #require(await f.probe.requests.last { $0.conversationID == f.chatID })
+        #expect(resumed.messages.contains { $0.text.contains("User-approved linked group context follows") })
+        if mode == "unlink" { f.model.removeGroupContextLink(conversationID: f.chatID) }
+        else { try await mutate(mode, fixture: f) }
+        await gate.open()
+        try await waitUntil { !f.model.isConversationWorking(f.chatID) }
+        #expect(f.model.groupContextLink(conversationID: f.chatID) == nil)
+        let durable = try #require(try await ConversationStore(fileURL: f.root.appending(path: "conversations.json")).conversation(id: f.chatID))
+        #expect(!durable.messages.contains { $0.text == "ANSWER_RECEIVED" })
+        expectNoDifference(durable.messages.first { $0.id == row.id }?.transcriptCards.first { $0.id == card.id }?.directQuestion?.answer, .option(0))
     }
 
     @Test(arguments: ["cancel", "account-aba", "membership-aba", "persona-aba", "binding-aba", "duplicate-aba", "reasoning-aba", "archive", "busy"])
