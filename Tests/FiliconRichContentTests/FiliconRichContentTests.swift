@@ -78,6 +78,44 @@ struct MarkdownContentTests {
         #expect(short.alignment(at: -1) == .unspecified && short.alignment(at: 2) == .unspecified)
     }
 
+    @Test func tablePadsShortPipeRowsAndPreservesExcessRowsAsProse() {
+        let source = "A | B | C\n--- | :---: | ---:\n| one | two |\n| three |\n| four | five | six |\n| too | many | columns | kept |\nAfter"
+        #expect(parser.parse(source) == [
+            .table(.init(headers: ["A", "B", "C"], rows: [["one", "two", ""], ["three", "", ""], ["four", "five", "six"]],
+                         alignments: [.unspecified, .center, .right])),
+            .prose("| too | many | columns | kept |\nAfter")
+        ])
+    }
+
+    @Test func tablePaddingIsBoundedAndRetainsRemainingInput() {
+        let headers = Array(repeating: "H", count: 1_000).joined(separator: " | ")
+        let delimiters = Array(repeating: "---", count: 1_000).joined(separator: " | ")
+        let shortRows = Array(repeating: "| value |", count: 18).joined(separator: "\n")
+        let blocks = parser.parse(headers + "\n" + delimiters + "\n" + shortRows)
+        guard case .table(let table) = blocks.first, case .prose(let remainder) = blocks.last else {
+            Issue.record("Expected a bounded table followed by the untouched remainder"); return
+        }
+        #expect(table.rows.count == 16)
+        #expect(table.rows.allSatisfy { $0.count == 1_000 && $0.first == "value" })
+        #expect(remainder == "| value |\n| value |")
+    }
+
+    @Test func nonPipePrefixedShortRowsRemainOutsideTheTable() {
+        for tail in ["# Heading | note", "> Quote | note", "- Item | note", "```swift | note", "one | two"] {
+            let source = "A | B | C\n--- | --- | ---\n| first | row |\n" + tail
+            let blocks = parser.parse(source)
+            guard case .table(let table) = blocks.first else { Issue.record("Expected table"); continue }
+            #expect(table.rows == [["first", "row", ""]])
+            #expect(blocks.count == 2)
+            if tail.hasPrefix("```") {
+                guard case .code(let language, _, let terminated) = blocks.last else { Issue.record("Expected code fence"); continue }
+                #expect(language == "swift" && !terminated)
+            } else {
+                #expect(blocks.last == .prose(tail))
+            }
+        }
+    }
+
     @Test func setextHeadingIsNotMistakenForTable() {
         #expect(parser.parse("Heading\n---") == [.prose("Heading\n---")])
     }

@@ -234,6 +234,16 @@ struct RichMarkdownViewTests {
         }
     }
 
+    @Test func shortTableRowsReachTheSharedTranscriptProjection() {
+        let source = "First | Second | Third\n--- | :---: | ---:\n| value | next |\n\nFollowing text"
+        let projection = RichMarkdownProjection.make(source: source)
+        expectNoDifference(projection.blocks, [
+            .table(.init(headers: ["First", "Second", "Third"], rows: [["value", "next", ""]],
+                         alignments: [.unspecified, .center, .right])),
+            .prose("\nFollowing text")
+        ])
+    }
+
     @Test func tableCellLinksKeepLabelsButRejectNonHTTPAndCredentialURLs() {
         let source = "[file](file:///tmp/private) [script](javascript:alert(1)) [message](sand-msg:t0u) [mail](mailto:a@example.com) [relative](../private) [credential](https://user:secret@example.com) [web](https://example.com/a)"
         let value = RichMarkdownTableCellLayout.make(source)

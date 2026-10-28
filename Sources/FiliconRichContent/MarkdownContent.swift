@@ -114,8 +114,20 @@ public struct RichMarkdownParser: Sendable {
                   return !value.isEmpty && value.allSatisfy { $0 == "-" }
               }) else { return nil }
         var rows: [[String]] = [], cursor = start + 2
+        // Missing cells can amplify small inputs dramatically. Once this budget
+        // is exhausted, leave the remaining source as prose rather than discard it.
+        var remainingPadding = 16_384
         while cursor < lines.count, lines[cursor].contains("|") {
-            let row = cells(lines[cursor]); guard row.count == headers.count else { break }
+            var row = cells(lines[cursor])
+            guard row.count <= headers.count else { break }
+            let missing = headers.count - row.count
+            // Treat a short row as a continuation only when its leading pipe
+            // makes that intent explicit. Other Markdown blocks may contain a
+            // pipe too and must not be absorbed by the newly supported case.
+            guard missing == 0 || lines[cursor].trimmingCharacters(in: .whitespaces).hasPrefix("|") else { break }
+            guard missing <= remainingPadding else { break }
+            remainingPadding -= missing
+            row.append(contentsOf: repeatElement("", count: missing))
             rows.append(row); cursor += 1
         }
         let alignments: [MarkdownTable.Alignment] = separator.map { cell in
