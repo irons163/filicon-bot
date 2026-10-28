@@ -27,6 +27,19 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 
 ## 本批流程
 
+### Markdown 表格分隔線與跳脫直線（2026-10-28）
+
+聊天表格現在接受只有一個以上連字號的分隔儲存格，並保留最後
+一格結尾以反斜線跳脫的直線；偶數個反斜線後的直線仍可作為
+表格邊界。分隔線每端最多一個對齊冒號，不合法時保留原文。
+解析參照 [GFM 表格規格](https://github.github.com/gfm/#tables-extension-)，
+此批不處理欄位對齊及其他表格差異。
+
+相關 Markdown、原生呈現與行內公式共 52 tests／4 suites 通過；
+先前短分隔線及無效冒號案例在原程式失敗；全新 arm64 Debug build、
+package verify 與 deep strict 簽章通過。完整回歸、真人操作與最低
+macOS 尚未重驗，UI-04 仍為 partial。
+
 ### 查詢頻道狀態後發布回覆（2026-10-28）
 
 群組代理使用內建 `GetChannelStatus` 後若留下私人草稿，現在也能

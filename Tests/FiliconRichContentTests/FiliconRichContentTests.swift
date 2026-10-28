@@ -51,6 +51,24 @@ struct MarkdownContentTests {
         #expect(parser.parse("| Name | Value |\n| :--- | ---: |\n| a\\|b | 2 |") == [.table(.init(headers: ["Name", "Value"], rows: [["a|b", "2"]]))])
     }
 
+    @Test func tableAcceptsShortDelimitersAndPreservesAnEscapedFinalPipe() {
+        let source = "Name | Value\n:-: | -:\nitem | ends with \\|"
+        #expect(parser.parse(source) == [.table(.init(headers: ["Name", "Value"], rows: [["item", "ends with |"]]))])
+        let unclosed = "Name | Value\n--- | ---\nitem | ends with \\|"
+        #expect(parser.parse(unclosed) == [.table(.init(headers: ["Name", "Value"], rows: [["item", "ends with |"]]))])
+        let closed = "Name | Value\n--- | ---\nitem | ends with \\| |"
+        #expect(parser.parse(closed) == [.table(.init(headers: ["Name", "Value"], rows: [["item", "ends with |"]]))])
+        let evenEscapes = "Name | Value\n--- | ---\nitem | ends with \\\\|"
+        #expect(parser.parse(evenEscapes) == [.table(.init(headers: ["Name", "Value"], rows: [["item", #"ends with \\"#]]))])
+    }
+
+    @Test func tableRejectsRepeatedAlignmentColons() {
+        for delimiter in ["::--- | ---", "---:: | ---", ":---: | ::---:"] {
+            let source = "A | B\n\(delimiter)"
+            #expect(parser.parse(source) == [.prose(source)])
+        }
+    }
+
     @Test func setextHeadingIsNotMistakenForTable() {
         #expect(parser.parse("Heading\n---") == [.prose("Heading\n---")])
     }

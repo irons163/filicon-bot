@@ -99,8 +99,10 @@ public struct RichMarkdownParser: Sendable {
         let headers = cells(lines[start]), separator = cells(lines[start + 1])
         guard headers.count > 0, headers.count == separator.count,
               separator.allSatisfy({ cell in
-                  let value = cell.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: ":"))
-                  return value.count >= 3 && value.allSatisfy { $0 == "-" }
+                  var value = cell.trimmingCharacters(in: .whitespaces)[...]
+                  if value.first == ":" { value.removeFirst() }
+                  if value.last == ":" { value.removeLast() }
+                  return !value.isEmpty && value.allSatisfy { $0 == "-" }
               }) else { return nil }
         var rows: [[String]] = [], cursor = start + 2
         while cursor < lines.count, lines[cursor].contains("|") {
@@ -112,7 +114,10 @@ public struct RichMarkdownParser: Sendable {
 
     private func cells(_ line: String) -> [String] {
         var value = line.trimmingCharacters(in: .whitespaces)
-        if value.first == "|" { value.removeFirst() }; if value.last == "|" { value.removeLast() }
+        if value.first == "|" { value.removeFirst() }
+        if value.last == "|", value.dropLast().reversed().prefix(while: { $0 == "\\" }).count.isMultiple(of: 2) {
+            value.removeLast()
+        }
         var cells: [String] = [], current = "", escaped = false
         for ch in value {
             if escaped {
