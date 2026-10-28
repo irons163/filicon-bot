@@ -244,6 +244,16 @@ struct RichMarkdownViewTests {
         ])
     }
 
+    @Test func tableLinkAtStartOfRowRemainsAnExplicitSafeLink() throws {
+        let projection = RichMarkdownProjection.make(source: "Site | Status\n--- | ---\n[Docs](https://example.com) | active\n#tag | ready")
+        guard case .table(let table) = projection.blocks.first else { Issue.record("Expected table"); return }
+        expectNoDifference(table.rows, [["[Docs](https://example.com)", "active"], ["#tag", "ready"]])
+        let cell = RichMarkdownTableCellLayout.make(try #require(table.rows.first?.first))
+        expectNoDifference(String(cell.characters), "Docs")
+        expectNoDifference(cell.runs.compactMap(\.link).map(\.absoluteString), ["https://example.com"])
+        expectNoDifference(projection.safeHTTPLinks(maximum: 3), [])
+    }
+
     @Test func tableCellLinksKeepLabelsButRejectNonHTTPAndCredentialURLs() {
         let source = "[file](file:///tmp/private) [script](javascript:alert(1)) [message](sand-msg:t0u) [mail](mailto:a@example.com) [relative](../private) [credential](https://user:secret@example.com) [web](https://example.com/a)"
         let value = RichMarkdownTableCellLayout.make(source)

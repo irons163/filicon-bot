@@ -125,6 +125,21 @@ struct MarkdownContentTests {
         #expect(parser.parse(escapedOnly) == [.table(.init(headers: ["A", "B"], rows: [])), .prose("only \\| literal")])
     }
 
+    @Test func tableCellsMayStartWithLinksAndHashTags() {
+        let source = "Name | State\n--- | ---\n[Docs](https://example.com) | active\n[link][ref] | pending\n#tag | ready\n#######seven | draft\n\n[ref]: https://example.org"
+        #expect(parser.parse(source) == [.table(.init(headers: ["Name", "State"], rows: [
+            ["[Docs](https://example.com)", "active"], ["[link][ref]", "pending"],
+            ["#tag", "ready"], ["#######seven", "draft"]
+        ])), .prose("\n[ref]: https://example.org")])
+    }
+
+    @Test func tableStopsBeforeReferenceDefinitionsAndRealHeadings() {
+        for tail in ["[ref]: https://example.com | title", "[a\\]b]: /path | title", "# Heading | note", "###### Heading | note"] {
+            let source = "A | B\n--- | ---\nfirst | row\n" + tail
+            #expect(parser.parse(source) == [.table(.init(headers: ["A", "B"], rows: [["first", "row"]])), .prose(tail)])
+        }
+    }
+
     @Test func setextHeadingIsNotMistakenForTable() {
         #expect(parser.parse("Heading\n---") == [.prose("Heading\n---")])
     }

@@ -143,7 +143,13 @@ public struct RichMarkdownParser: Sendable {
         if indentation.contains("\t") || indentation.count >= 4 { return true }
         let text = line.dropFirst(indentation.count)
         guard let first = text.first else { return true }
-        if ["#", ">", "<", "["].contains(first) || text.hasPrefix("$$") || openingFence(line) != nil { return true }
+        if first == ">" || first == "<" || text.hasPrefix("$$") || openingFence(line) != nil { return true }
+        if first == "#" {
+            let marks = text.prefix { $0 == "#" }
+            let rest = text.dropFirst(marks.count)
+            if marks.count <= 6 && (rest.isEmpty || rest.first?.isWhitespace == true) { return true }
+        }
+        if first == "[", startsReferenceDefinition(text) { return true }
         if ["-", "+", "*"].contains(first) {
             let after = text.dropFirst()
             if after.isEmpty || after.first?.isWhitespace == true { return true }
@@ -155,6 +161,22 @@ public struct RichMarkdownParser: Sendable {
                 let rest = after.dropFirst()
                 if rest.isEmpty || rest.first?.isWhitespace == true { return true }
             }
+        }
+        return false
+    }
+
+    private func startsReferenceDefinition(_ text: Substring) -> Bool {
+        var escaped = false, labelHasContent = false
+        for index in text.indices.dropFirst() {
+            let character = text[index]
+            if escaped { escaped = false; labelHasContent = true; continue }
+            if character == "\\" { escaped = true; continue }
+            if character == "]" {
+                let next = text.index(after: index)
+                return labelHasContent && next < text.endIndex && text[next] == ":"
+            }
+            if character == "[" { return false }
+            labelHasContent = true
         }
         return false
     }
