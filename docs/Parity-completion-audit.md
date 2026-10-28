@@ -1,5 +1,21 @@
 # 完成驗收入口（2026-09-27）
 
+## 延續回合的工具呼叫 ID（2026-10-29）
+
+ToolLoop 現將 request 既有 tool exchanges 的 call／result ID 納入
+去重，防止延續回合重用相同 ID 先執行工具再覆寫原工具活動。
+一般串流與互動式 callback 均在執行前拒絕；前一回合 ID 只作
+去重，不消耗新互動回合的工具數額。外部頻道重複 ID 的回合
+會失敗，保留先前失敗記錄，沒有發布或新增核准。
+
+`tool-exchange-reused-ids-red-v1.log` 在前版重現兩種供應商均已
+執行重複工具；`tool-exchange-reused-ids-related-v1.log` 共 54 tests／
+5 suites 通過。實際 App 的 `tool-exchange-reused-ids-app-v2.log` 三
+個方法通過；v1 因工作資料夾授權等待逾時，換成隔離的無效
+發布呼叫後通過，原紀錄保留。全新 arm64 Debug build、package
+verify 與 deep strict 簽章通過；完整回歸及真實模型／外部服務
+尚未重驗。
+
 ## 外部發布被拒絕後不再提醒（2026-10-29）
 
 外部頻道收件的第一回合提出 `SendMessage` 遠端發布，若核准

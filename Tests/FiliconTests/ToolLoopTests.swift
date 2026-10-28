@@ -46,6 +46,54 @@ private func toolEvents(_ call: NormalizedToolCall, text: String = "") -> [Infer
     (text.isEmpty ? [] : [.textDelta(text)]) + [.toolCallStarted(id: call.id, name: call.name), .toolCallArgumentsDelta(id: call.id, delta: String(decoding: call.argumentsJSON, as: UTF8.self)), .toolCallCompleted(call), .completed(.toolUse)]
 }
 
+private struct ReplayInteractiveProvider: InteractiveToolProvider {
+    let call: NormalizedToolCall
+    let descriptor = ProviderDescriptor(id: "replay-fixture", displayName: "Replay", requiresAPIKey: false)
+    func models() async throws -> [AIModel] { [.init(id: "scripted")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        .init { $0.finish(throwing: ProviderError.invalidResponse) }
+    }
+    func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
+        .init { continuation in
+            let task = Task {
+                do { _ = try await executeTool(call); continuation.yield(.completed(.stop)); continuation.finish() }
+                catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+@Test(arguments: [false, true])
+func priorExchangeCallIDsCannotBeReusedByEitherProvider(interactive: Bool) async throws {
+    let old = try toolCall("prior", "previous"), duplicate = try toolCall("prior", "work")
+    let probe = ToolExecutionProbe()
+    let executor = ClosureToolExecutor(descriptor: .init(name: "work")) { call, _ in
+        await probe.begin(); return .init(callID: call.id, content: [.text("executed")])
+    }
+    let provider: any AIProvider = interactive ? ReplayInteractiveProvider(call: duplicate)
+        : ScriptedToolProvider { _, _ in toolEvents(duplicate) }
+    let request = InferenceRequest(conversationID: UUID(), modelID: "scripted", messages: [],
+        toolExchanges: [.init(calls: [old], results: [.init(callID: old.id, content: [.text("prior result")])])])
+    await #expect(throws: ToolLoopError.duplicateCallID("prior")) {
+        _ = try await collectToolLoop(ToolLoop(provider: provider, catalog: ToolCatalog([executor])), request: request)
+    }
+    #expect(await probe.active == 0)
+}
+
+@Test func priorExchangeIDsDoNotConsumeTheInteractiveCallBudget() async throws {
+    let oldCalls = try (0..<7).map { try toolCall("prior-\($0)", "previous") }
+    let results = oldCalls.map { NormalizedToolResult(callID: $0.id, content: [.text("old")]) }
+    let request = InferenceRequest(conversationID: UUID(), modelID: "scripted", messages: [],
+        toolExchanges: [.init(calls: oldCalls, results: results)])
+    let call = try toolCall("fresh", "work"), probe = ToolExecutionProbe()
+    let executor = ClosureToolExecutor(descriptor: .init(name: "work")) { call, _ in
+        await probe.begin(); return .init(callID: call.id, content: [.text("executed")])
+    }
+    _ = try await collectToolLoop(ToolLoop(provider: ReplayInteractiveProvider(call: call), catalog: ToolCatalog([executor])), request: request)
+    #expect(await probe.active == 1)
+}
+
 private func collectToolLoop(_ loop: ToolLoop, request: InferenceRequest = .init(conversationID: UUID(), modelID: "scripted", messages: [])) async throws -> [InferenceEvent] {
     var output: [InferenceEvent] = []
     for try await event in await loop.run(request, context: ToolContext(conversationID: request.conversationID)) { output.append(event) }

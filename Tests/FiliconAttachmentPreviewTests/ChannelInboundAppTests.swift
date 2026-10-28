@@ -492,6 +492,10 @@ private struct AppInboundProvider: InteractiveToolProvider {
                     }
                     if mode.hasPrefix("nudge-") {
                         if !reminded {
+                            if mode == "nudge-reused-id" {
+                                await probe.result(try await executeTool(.init(id: "reused-id", name: "SendMessage",
+                                    argumentsJSON: JSONEncoder().encode(["type": "text", "content": "  "]))))
+                            }
                             if mode == "nudge-first-denied" {
                                 let args = try JSONSerialization.data(withJSONObject: ["type": "text", "content": "DENIED_PUBLICATION", "channel": "slack:C_REMOTE:T_REMOTE"], options: .sortedKeys)
                                 await probe.result(try await executeTool(.init(id: "first-denied", name: "SendMessage", argumentsJSON: args)))
@@ -504,6 +508,10 @@ private struct AppInboundProvider: InteractiveToolProvider {
                             continuation.yield(.textDelta("PRIVATE_FIRST_INBOUND_RESULT"))
                             continuation.yield(.usage(usage)); continuation.yield(.usage(usage))
                         } else {
+                            if mode == "nudge-reused-id" {
+                                _ = try await executeTool(.init(id: "reused-id", name: "SendMessage",
+                                    argumentsJSON: JSONEncoder().encode(["type": "text", "content": "MUST_NOT_PUBLISH"])))
+                            }
                             if mode == "nudge-silent" {
                                 for name: ToolName in ["SendToAgent", "local__write_file"] {
                                     do {
@@ -4593,6 +4601,25 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         let deliveries = await f.service.deliveries()
         expectNoDifference(deliveries, [])
         expectNoDifference(f.model.pendingAutoReviewApprovals, [])
+    }
+
+    @Test func reminderCannotReuseTheFirstPassToolID() async throws {
+        let f = try await fixture(mode: "nudge-reused-id")
+        defer { f.feed.finish(); try? FileManager.default.removeItem(at: f.root) }
+        f.feed.emit(event(f))
+        let finished = try await settle(f)
+        expectNoDifference(finished.status, .failed)
+        let requests = await f.probe.requests, rejections = await f.probe.protocolRejections
+        expectNoDifference(requests.count, 2)
+        expectNoDifference(rejections, [.duplicateCallID("reused-id")])
+        let deliveries = await f.service.deliveries()
+        expectNoDifference(deliveries, [])
+        #expect(f.model.pendingAutoReviewApprovals.isEmpty)
+        let chat = try #require(try await ConversationStore(fileURL: f.root.appending(path: "conversations.json")).conversation(id: chatID))
+        #expect(!chat.messages.contains { $0.text.contains("MUST_NOT_PUBLISH") })
+        let activity = try #require(chat.messages.first { $0.id == finished.id }?.toolActivities.first { $0.id == "reused-id" })
+        expectNoDifference(activity.name, "SendMessage")
+        expectNoDifference(activity.status, .failed)
     }
 
     @Test(arguments: ["reply", "local", "silent", "throw"], [false, true])

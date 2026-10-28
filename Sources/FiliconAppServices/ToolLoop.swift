@@ -119,7 +119,7 @@ public actor ToolLoop {
             return
         }
         var exchanges = initial.toolExchanges
-        var seen = Set<ToolCallID>()
+        var seen = Set(initial.toolExchanges.flatMap { $0.calls.map(\.id) + $0.results.map(\.callID) })
 
         for step in 1...Self.maximumSteps {
             try Task.checkCancellation()
@@ -180,7 +180,8 @@ public actor ToolLoop {
         let request = InferenceRequest(conversationID: initial.conversationID, modelID: initial.modelID,
             messages: messages, tools: snapshot.descriptors, toolExchanges: initial.toolExchanges,
             attachmentsByMessageID: initial.attachmentsByMessageID, reasoningEffort: initial.reasoningEffort)
-        let calls = InteractiveCallLedger()
+        let priorIDs = Set(initial.toolExchanges.flatMap { $0.calls.map(\.id) + $0.results.map(\.callID) })
+        let calls = InteractiveCallLedger(previouslySeen: priorIDs)
         var completion = InferenceResponseCompletion()
         do {
             for try await event in provider.stream(request, executeTool: { [self] call in
@@ -314,16 +315,19 @@ public actor ToolLoop {
 }
 
 private actor InteractiveCallLedger {
-    private var seen = Set<ToolCallID>()
+    private var seen: Set<ToolCallID>
+    private var claimed = 0
     private var active = 0
     private var closed = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    init(previouslySeen: Set<ToolCallID>) { seen = previouslySeen }
     func claim(_ id: ToolCallID) throws -> Int {
         guard !closed else { throw CancellationError() }
         guard seen.insert(id).inserted else { throw ToolLoopError.duplicateCallID(id) }
-        guard seen.count < ToolLoop.maximumSteps else { throw ToolLoopError.toolStepLimit(maximum: ToolLoop.maximumSteps) }
+        claimed += 1
+        guard claimed < ToolLoop.maximumSteps else { throw ToolLoopError.toolStepLimit(maximum: ToolLoop.maximumSteps) }
         active += 1
-        return seen.count
+        return claimed
     }
     func finishCall(suspend: Bool = false) {
         if suspend { closed = true }
