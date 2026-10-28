@@ -40,10 +40,19 @@ struct RichMarkdownInlineContent: Sendable, Equatable {
             guard bytes <= 2_097_152 else { return nil }
             contents.append(html); allowedLinks.formUnion(builder.allowedLinks)
         }
-        let headers = contents.prefix(table.headers.count).map { "<th>\($0)</th>" }.joined()
+        func cell(_ content: String, tag: String, column: Int) -> String {
+            let cssClass: String
+            switch table.alignment(at: column) {
+            case .center: cssClass = " class=\"align-center\""
+            case .right: cssClass = " class=\"align-right\""
+            case .left, .unspecified: cssClass = ""
+            }
+            return "<\(tag)\(cssClass)>\(content)</\(tag)>"
+        }
+        let headers = contents.prefix(table.headers.count).enumerated().map { cell($0.element, tag: "th", column: $0.offset) }.joined()
         var rows = "", offset = table.headers.count
         for row in table.rows {
-            rows += "<tr>" + contents[offset..<(offset + row.count)].map { "<td>\($0)</td>" }.joined() + "</tr>"
+            rows += "<tr>" + contents[offset..<(offset + row.count)].enumerated().map { cell($0.element, tag: "td", column: $0.offset) }.joined() + "</tr>"
             offset += row.count
         }
         let html = "<table><thead><tr>\(headers)</tr></thead><tbody>\(rows)</tbody></table>"
@@ -175,6 +184,7 @@ extension OfflineMathWebPolicy {
         code{font-family:ui-monospace,monospace;background:rgba(127,127,127,.12);border-radius:3px}
         table{border-collapse:collapse;white-space:pre-wrap;min-width:100%}
         th,td{text-align:left;padding:4px 7px;vertical-align:baseline}
+        th.align-center,td.align-center{text-align:center}th.align-right,td.align-right{text-align:right}
         th{border-bottom:1px solid rgba(127,127,127,.3)}
         </style></head><body><div id="math-content">\(content.html)</div></body></html>
         """

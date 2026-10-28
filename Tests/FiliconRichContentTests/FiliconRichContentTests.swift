@@ -48,12 +48,12 @@ struct MarkdownContentTests {
     }
 
     @Test func gfmTableAndEscapedPipe() {
-        #expect(parser.parse("| Name | Value |\n| :--- | ---: |\n| a\\|b | 2 |") == [.table(.init(headers: ["Name", "Value"], rows: [["a|b", "2"]]))])
+        #expect(parser.parse("| Name | Value |\n| :--- | ---: |\n| a\\|b | 2 |") == [.table(.init(headers: ["Name", "Value"], rows: [["a|b", "2"]], alignments: [.left, .right]))])
     }
 
     @Test func tableAcceptsShortDelimitersAndPreservesAnEscapedFinalPipe() {
         let source = "Name | Value\n:-: | -:\nitem | ends with \\|"
-        #expect(parser.parse(source) == [.table(.init(headers: ["Name", "Value"], rows: [["item", "ends with |"]]))])
+        #expect(parser.parse(source) == [.table(.init(headers: ["Name", "Value"], rows: [["item", "ends with |"]], alignments: [.center, .right]))])
         let unclosed = "Name | Value\n--- | ---\nitem | ends with \\|"
         #expect(parser.parse(unclosed) == [.table(.init(headers: ["Name", "Value"], rows: [["item", "ends with |"]]))])
         let closed = "Name | Value\n--- | ---\nitem | ends with \\| |"
@@ -67,6 +67,15 @@ struct MarkdownContentTests {
             let source = "A | B\n\(delimiter)"
             #expect(parser.parse(source) == [.prose(source)])
         }
+    }
+
+    @Test func tablePreservesEachColumnAlignment() {
+        let source = "Default | Left | Center | Right\n- | :- | :-: | -:\na | b | c | d"
+        #expect(parser.parse(source) == [.table(.init(headers: ["Default", "Left", "Center", "Right"],
+            rows: [["a", "b", "c", "d"]], alignments: [.unspecified, .left, .center, .right]))])
+        let short = MarkdownTable(headers: ["A", "B"], rows: [], alignments: [.right])
+        #expect(short.alignments == [.right, .unspecified])
+        #expect(short.alignment(at: -1) == .unspecified && short.alignment(at: 2) == .unspecified)
     }
 
     @Test func setextHeadingIsNotMistakenForTable() {

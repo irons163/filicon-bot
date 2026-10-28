@@ -205,6 +205,35 @@ struct RichMarkdownViewTests {
         #expect(inline.runs.allSatisfy { $0.presentationIntent == nil && $0.font == nil })
     }
 
+    @Test @MainActor func tableAlignmentReachesNativeTableFromMarkdown() throws {
+        let source = "Left column | Center column | Right column\n:--- | :---: | ---:\nL | C | R"
+        guard case .table(let table) = RichMarkdownProjection.make(source: source).blocks.first else {
+            Issue.record("Expected a projected table"); return
+        }
+        let view = RichMarkdownTableView(table: table, openLink: { _ in false })
+        expectNoDifference([view.anchor(for: 0), view.anchor(for: 1), view.anchor(for: 2), view.anchor(for: 99)],
+                           [.leading, .center, .trailing, .leading])
+        expectNoDifference([view.textAlignment(for: 0), view.textAlignment(for: 1), view.textAlignment(for: 2)],
+                           [.leading, .center, .trailing])
+        let host = NSHostingView(rootView: view.padding(12).frame(width: 480)
+            .environment(\.colorScheme, .light).foregroundStyle(.black).background(.white))
+        host.appearance = NSAppearance(named: .aqua)
+        host.frame = .init(origin: .zero, size: host.fittingSize)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let png = try #require(bitmap.representation(using: .png, properties: [:]))
+        #expect(!png.isEmpty)
+        if let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"] {
+            let directory = URL(fileURLWithPath: output)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try png.write(to: directory.appending(path: "markdown-table-alignment.png"))
+        }
+    }
+
     @Test func tableCellLinksKeepLabelsButRejectNonHTTPAndCredentialURLs() {
         let source = "[file](file:///tmp/private) [script](javascript:alert(1)) [message](sand-msg:t0u) [mail](mailto:a@example.com) [relative](../private) [credential](https://user:secret@example.com) [web](https://example.com/a)"
         let value = RichMarkdownTableCellLayout.make(source)

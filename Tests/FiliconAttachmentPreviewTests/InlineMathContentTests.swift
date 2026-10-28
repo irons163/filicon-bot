@@ -76,6 +76,17 @@ import FiliconRichContent
         #expect(RichMarkdownInlineContent.table(.init(headers: ["plain"], rows: [[#"`\(code\)`"#]])) == nil)
     }
 
+    @Test func formulaTableAppliesTheSameAlignmentToHeadersAndCells() throws {
+        let table = MarkdownTable(headers: ["Default", "Left", "Center", "Right"],
+            rows: [[#"\(x\)"#, "b", "c", "d"]], alignments: [.unspecified, .left, .center, .right])
+        let content = try #require(RichMarkdownInlineContent.table(table))
+        #expect(content.html.contains("<th>Default</th><th>Left</th><th class=\"align-center\">Center</th><th class=\"align-right\">Right</th>"))
+        #expect(content.html.contains("<td>b</td><td class=\"align-center\">c</td><td class=\"align-right\">d</td>"))
+        let document = OfflineMathWebPolicy.document(content: content, dark: false)
+        #expect(document.contains("th.align-center,td.align-center{text-align:center}"))
+        #expect(document.contains("th.align-right,td.align-right{text-align:right}"))
+    }
+
     @Test func metadataSkipsTeXButKeepsRealLinksOutsideCodeLookalikes() {
         let source = #"[web](https://example.com) \(\text{https://math.example}\) `https://code.example \(x\)` https://outside.example"#
         expectNoDifference(RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 3).map(\.absoluteString), ["https://example.com", "https://outside.example"])

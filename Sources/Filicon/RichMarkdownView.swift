@@ -557,20 +557,38 @@ struct RichMarkdownTableView: View {
         ScrollView(.horizontal) {
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
                 GridRow {
-                    ForEach(Array(table.headers.enumerated()), id: \.offset) { _, value in
+                    ForEach(Array(table.headers.enumerated()), id: \.offset) { index, value in
                         Text(RichMarkdownTableCellLayout.make(value)).font(.callout.bold())
+                            .multilineTextAlignment(textAlignment(for: index)).gridCellAnchor(anchor(for: index))
                     }
                 }
                 Divider().gridCellUnsizedAxes(.horizontal)
                 ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
                     GridRow {
-                        ForEach(Array(row.enumerated()), id: \.offset) { _, value in
+                        ForEach(Array(row.enumerated()), id: \.offset) { index, value in
                             Text(RichMarkdownTableCellLayout.make(value)).font(.callout)
+                                .multilineTextAlignment(textAlignment(for: index)).gridCellAnchor(anchor(for: index))
                         }
                     }
                 }
             }
             .padding(9)
+        }
+    }
+
+    func textAlignment(for column: Int) -> TextAlignment {
+        switch table.alignment(at: column) {
+        case .center: .center
+        case .right: .trailing
+        case .left, .unspecified: .leading
+        }
+    }
+
+    func anchor(for column: Int) -> UnitPoint {
+        switch table.alignment(at: column) {
+        case .center: .center
+        case .right: .trailing
+        case .left, .unspecified: .leading
         }
     }
 

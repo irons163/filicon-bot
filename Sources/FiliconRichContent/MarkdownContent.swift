@@ -3,9 +3,18 @@ import Foundation
 public enum MathMode: Sendable, Equatable { case inline, display }
 
 public struct MarkdownTable: Sendable, Equatable {
+    public enum Alignment: Sendable, Equatable { case unspecified, left, center, right }
     public let headers: [String]
     public let rows: [[String]]
-    public init(headers: [String], rows: [[String]]) { self.headers = headers; self.rows = rows }
+    public let alignments: [Alignment]
+    public init(headers: [String], rows: [[String]], alignments: [Alignment] = []) {
+        self.headers = headers; self.rows = rows
+        self.alignments = headers.indices.map { $0 < alignments.count ? alignments[$0] : .unspecified }
+    }
+    public func alignment(at column: Int) -> Alignment {
+        guard alignments.indices.contains(column) else { return .unspecified }
+        return alignments[column]
+    }
 }
 
 public enum RichMarkdownBlock: Sendable, Equatable {
@@ -109,7 +118,14 @@ public struct RichMarkdownParser: Sendable {
             let row = cells(lines[cursor]); guard row.count == headers.count else { break }
             rows.append(row); cursor += 1
         }
-        return (MarkdownTable(headers: headers, rows: rows), cursor)
+        let alignments: [MarkdownTable.Alignment] = separator.map { cell in
+            let value = cell.trimmingCharacters(in: .whitespaces)
+            if value.first == ":", value.last == ":" { return .center }
+            if value.first == ":" { return .left }
+            if value.last == ":" { return .right }
+            return .unspecified
+        }
+        return (MarkdownTable(headers: headers, rows: rows, alignments: alignments), cursor)
     }
 
     private func cells(_ line: String) -> [String] {
