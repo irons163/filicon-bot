@@ -1,5 +1,29 @@
 # 完成驗收入口（2026-09-27）
 
+## 修正後的完整離線回歸（2026-10-28）
+
+在 `f2d563e` 上完整執行 `swift test --no-parallel`，
+`consolidated-regression-after-fixes-20261028.log` 結束 exit 1。
+核心主要 runner 1,236 tests／129 suites 通過；App runner 1,041 tests／
+118 suites 的四組測試有 158 issues，其餘 runner 通過，兩項 opt-in
+live Codex 測試略過。先前群組廣播、建立後委派及收件圖片多語
+畫面均在本輪通過；整體不能稱為通過。
+
+四組失敗：direct 頻道核准卡 26 issues、群組頻道附件核准卡 44
+issues，均為長圖 OCR 未辨識到指定內容；Markdown 任務清單 84 issues，
+測試在 AppKit view tree 中找不到三個預期的 NSButton；群組工作
+資料夾四 issues，測試未能捲動至預期的歷史開頭。原範圍重跑
+`full-regression-ui-diagnostic-v1.log` 重現同樣 158 issues；抽查的
+核准卡截圖可見原本漏辨識的文字，Markdown 截圖也可見三個核取
+方塊，但這些畫面不能單獨證明完整互動或所有失敗的原因。
+截圖在 `.build/validation/full-regression-ui-diagnostic-v1/`。
+
+嘗試同一截圖分區 OCR 時，direct 與 group 的不同案例仍有漏讀，
+負面 fixture 亦未通過；`long-approval-ocr-candidate-v1.log` 與 v2
+保留。嘗試程式已撤回，不減少原斷言，不把任一未通過的測試
+稱為修復。四組 UI、完整回歸、真人／最低 macOS／外部帳號與
+模型驗收仍待；此輪未變更產品或真實資料。
+
 ## 收件圖片畫面的標題辨識與 OCR 裝置（2026-10-28）
 
 下節外部頻道英文寬版的重試逾時，經隔離截圖與辨識文字確認：
