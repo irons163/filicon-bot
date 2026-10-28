@@ -11,7 +11,9 @@
 排程與頻道回歸共 70 tests／8 suites 通過。全新 arm64 Debug 建置、
 package verify 與 deep strict 簽章通過。沒有使用真實模型，額外
 模型回合可能產生成本。其他工具後的 fallback、兩組長核准卡 OCR
-與完整回歸仍待；這批未單獨以實際 App 測試驗證工作流程查閱。
+與完整回歸仍待。另以實際 App 測試驗證讀取自身工作流程後發布，
+私人草稿及流程內容不進入群組，流程資料保持不變；紀錄為
+`group-workflow-inspection-reminder-v2.log`。
 
 ## Markdown 任務狀態原生控制項（2026-10-28）
 

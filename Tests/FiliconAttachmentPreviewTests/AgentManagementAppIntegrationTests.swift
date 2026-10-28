@@ -3167,6 +3167,39 @@ private actor ManagementSettingsCallGate {
         #expect(model.pendingAutoReviewApprovals.isEmpty && model.runningGroups.isEmpty)
     }
 
+    @Test func groupWorkflowInspectionDraftCanPublishWithoutChangingTheWorkflow() async throws {
+        let (root, model, groupID, sender, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workflow = AgentWorkflow(id: "owned", agentID: sender.id, name: "Existing workflow",
+                                     isEnabled: false, steps: [.prompt("PRIVATE WORKFLOW BODY")])
+        #expect(await model.saveWorkflow(workflow))
+        let before = try Data(contentsOf: root.appending(path: "workflows.json"))
+        let probe = ManagementWakeProbe()
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            await probe.record(request)
+            if request.messages.contains(where: { $0.text.contains("host-bound reminder for the same group turn") }) {
+                expectNoDifference(request.tools.map(\.name), ["SendMessage"])
+                #expect(request.toolExchanges.contains { $0.calls.contains { $0.name == "ReadOwnWorkflow" } })
+                let result = try await execute(.init(id: "publish", name: "SendMessage",
+                    argumentsJSON: JSONEncoder().encode(["text": "Workflow reviewed"])))
+                #expect(!result.isError)
+                return "PASS"
+            }
+            let result = try await execute(.init(id: "inspect", name: "ReadOwnWorkflow",
+                argumentsJSON: JSONEncoder().encode(["id": "owned"])))
+            #expect(!result.isError && result.wireText.contains("PRIVATE WORKFLOW BODY"))
+            return "PRIVATE WORKFLOW DRAFT"
+        })
+        await model.sendGroupMessage(groupID: groupID, text: "Review your saved workflow")
+        let requests = await probe.requests
+        expectNoDifference(requests.count, 2)
+        let messages = model.groupMessages[groupID] ?? []
+        #expect(messages.contains { $0.senderID == sender.id && $0.text == "Workflow reviewed" })
+        #expect(!String(decoding: try JSONEncoder().encode(messages), as: UTF8.self).contains("PRIVATE WORKFLOW"))
+        expectNoDifference(try Data(contentsOf: root.appending(path: "workflows.json")), before)
+        #expect(model.pendingAutoReviewApprovals.isEmpty && model.runningGroups.isEmpty)
+    }
+
     @Test func creationAndSubsequentDelegationRequireSeparateApproval() async throws {
         let (root, model, groupID, sender, _) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }

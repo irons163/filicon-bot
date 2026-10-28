@@ -40,8 +40,9 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 被拒絕；群組廣播、核准／拒絕、優先中止、停止、頻道及排程
 相關回歸共 70 tests／8 suites 通過。額外模型 pass 可能產生成本；
 全新 arm64 Debug build、package verify 與 deep strict 簽章通過。
-未使用真實模型，工作流程查閱未單獨以實際 App 測試驗證；其餘
-工具後的 fallback、長核准卡 OCR 和完整回歸仍待。
+另以實際 App 測試驗證工作流程查閱後發布及流程資料保持不變。
+未使用真實模型；其餘工具後的 fallback、長核准卡 OCR 和完整
+回歸仍待。
 
 ### Markdown 任務狀態控制項（2026-10-28）
 
