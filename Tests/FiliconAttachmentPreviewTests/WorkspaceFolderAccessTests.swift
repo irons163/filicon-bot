@@ -380,11 +380,18 @@ struct WorkspaceFolderAccessTests {
                                                requiresReauthorization: true)]
         try await Task.sleep(for: .milliseconds(300))
         host.layoutSubtreeIfNeeded()
-        // Scrolling history must not hide the action the running turn requires.
-        for scroll in descendants(of: host).compactMap({ $0 as? NSScrollView }) {
-            guard let document = scroll.documentView, document.bounds.height > host.bounds.height else { continue }
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: document.isFlipped ? 0 : document.bounds.height - scroll.contentView.bounds.height))
-            scroll.reflectScrolledClipView(scroll.contentView)
+        // Lazy history can revise its estimated height after the initial jump,
+        // moving an offscreen test window back to the bottom. Reapply the
+        // scroll while layout settles; the final OCR must still prove that the
+        // first message and both folder actions are simultaneously visible.
+        for _ in 0..<8 {
+            for scroll in descendants(of: host).compactMap({ $0 as? NSScrollView }) {
+                guard let document = scroll.documentView, document.bounds.height > host.bounds.height else { continue }
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: document.isFlipped ? 0 : document.bounds.height - scroll.contentView.bounds.height))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            host.layoutSubtreeIfNeeded()
         }
         try await Task.sleep(for: .milliseconds(100))
         host.layoutSubtreeIfNeeded()
