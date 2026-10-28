@@ -3,6 +3,7 @@ import Combine
 import AppKit
 import SwiftUI
 import CoreGraphics
+import CoreML
 import ImageIO
 import Vision
 import Testing
@@ -15,6 +16,8 @@ import FiliconDomain
 import FiliconPersistence
 import FiliconProviderKit
 @testable import Filicon
+
+private enum ImageReviewOCRError: Error { case cpuUnavailable }
 
 private final class AppInboundFeed: @unchecked Sendable {
     private let lock = NSLock()
@@ -1281,6 +1284,7 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
                 #expect(expected.redComponent - expected.greenComponent > 0.4)
                 window.contentView = host
                 var captured: NSBitmapImageRep?, imagePixels = 0, text = "", searchable = "", taskText = "", taskVisible = false
+                var headingText = "", headingVisible = false
                 for _ in 0..<200 {
                     let size = host.fittingSize
                     expectNoDifference(size.width, width)
@@ -1309,13 +1313,18 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
                             // The complete metadata must be present in one
                             // reading; never combine fragments across frames.
                             if searchable.contains("remotedesign"),
-                               language != "en" || searchable.contains(heading),
                                !channel || searchable.contains("slackcremotetremote") { break }
+                        }
+                        headingText = text
+                        headingVisible = language != "en" || searchable.contains(heading)
+                        if !headingVisible {
+                            headingText = try imageReviewRecognizedText(image, correction: false, fast: true, cropHeading: true)
+                            headingVisible = imageReviewSearchableText(headingText).contains(heading)
                         }
                         taskVisible = searchable.contains(exactText)
                         taskText = text
                         if !taskVisible, searchable.contains("remotedesign"),
-                           language != "en" || searchable.contains(heading),
+                           headingVisible,
                            !channel || searchable.contains("slackcremotetremote") {
                             // In wide layouts the localized finding label can
                             // confuse OCR of adjacent ASCII. Try a second view
@@ -1327,8 +1336,7 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
                                 if imageReviewSearchableText(cropped).contains(exactText) { taskVisible = true; break }
                             }
                         }
-                        if searchable.contains("remotedesign"), taskVisible,
-                           language != "en" || searchable.contains(heading),
+                        if searchable.contains("remotedesign"), taskVisible, headingVisible,
                            !channel || searchable.contains("slackcremotetremote") { break }
                     }
                     try await Task.sleep(for: .milliseconds(5))
@@ -1337,7 +1345,7 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
                 #expect(imagePixels > 100, "The actual magenta image, not just metadata or a spinner, must be visible")
                 let bitmap = try #require(captured)
                 if language == "en" {
-                    #expect(searchable.contains(heading), "The review heading must wrap, not truncate: \(text)")
+                    #expect(headingVisible, "The review heading must wrap, not truncate: \(headingText)")
                 }
                 #expect(searchable.contains("remotedesign"), "The reviewed filename must be visible: \(text)")
                 #expect(taskVisible, "The exact reviewed text must remain visible: \(taskText)")
@@ -1397,10 +1405,44 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         }
     }
 
-    private func imageReviewRecognizedText(_ image: CGImage, correction: Bool, fast: Bool = false, cropLabel: Bool = false) throws -> String {
+    @Test(arguments: ["Queue this message to an external channel?", "Queue this message to an external chan?",
+                      "Queue this message to an internal channel?", ""], [false, true])
+    func imageReviewOCRRequiresTheActualHeading(heading: String, dark: Bool) async throws {
+        try await withUIAsyncRenderTurn(language: "en") {
+            let host = NSHostingView(rootView: VStack(alignment: .leading) {
+                Text(heading).font(.headline)
+                Spacer()
+                Text("Unrelated content")
+            }.padding(16).frame(width: 560, height: 400).background(FiliconTheme.canvas)
+                .environment(\.colorScheme, dark ? .dark : .light))
+            host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 560, height: 400),
+                styleMask: [], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false; window.contentView = host
+            defer { window.contentView = nil; window.close() }
+            host.frame = .init(origin: .zero, size: host.fittingSize); host.layoutSubtreeIfNeeded()
+            let image = try #require(captureImageReview(host).cgImage)
+            let text = try imageReviewRecognizedText(image, correction: false, fast: true, cropHeading: true)
+            let matches = imageReviewSearchableText(text).contains("queuethismessagetoanexternalchannel")
+            expectNoDifference(matches, heading == "Queue this message to an external channel?")
+            #expect(!window.isVisible)
+        }
+    }
+
+    private func imageReviewRecognizedText(_ image: CGImage, correction: Bool, fast: Bool = false,
+                                           cropLabel: Bool = false, cropHeading: Bool = false) throws -> String {
         let recognition = VNRecognizeTextRequest(); recognition.recognitionLevel = fast ? .fast : .accurate
         if fast { recognition.recognitionLanguages = ["en-US"] }
         if cropLabel { recognition.regionOfInterest = CGRect(x: 0.13, y: 0, width: 0.87, height: 1) }
+        if cropHeading { recognition.regionOfInterest = CGRect(x: 0, y: 0.75, width: 1, height: 0.25) }
+        // Explicit CPU devices avoid the accelerator wait observed in these
+        // tests. If a stage has no CPU device, fail rather than skip OCR.
+        for (stage, devices) in try recognition.supportedComputeStageDevices {
+            guard let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) else {
+                throw ImageReviewOCRError.cpuUnavailable
+            }
+            recognition.setComputeDevice(cpu, for: stage)
+        }
         // Language correction can drop an ASCII letter beside CJK labels;
         // raw recognition can instead use lookalike non-ASCII letters. Keep
         // both readings literal, with no custom words or substitutions.
