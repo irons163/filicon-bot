@@ -35,7 +35,7 @@ struct RichMarkdownInlineContent: Sendable, Equatable {
         for (index, cell) in cells.enumerated() {
             let plan = protected[index]
             var builder = Builder(formulas: plan?.formulas ?? [])
-            let html = builder.html(RichMarkdownTableCellLayout.make(plan?.markdown ?? cell))
+            let html = builder.html(RichMarkdownTableCellLayout.make(plan?.markdown ?? cell, referenceDefinitions: table.referenceDefinitions))
             bytes += html.utf8.count
             guard bytes <= 2_097_152 else { return nil }
             contents.append(html); allowedLinks.formUnion(builder.allowedLinks)

@@ -17,15 +17,81 @@ struct RichMarkdownProjection: Sendable, Equatable {
 
     static func make(source: String) -> Self {
         let presenter = OfflineMathPresenter()
-        return .init(blocks: RichMarkdownParser().parse(source).map { block in
+        let parsed = RichMarkdownParser().parse(source)
+        let definitions = tableReferenceDefinitions(in: parsed, sourceBytes: source.utf8.count)
+        return .init(blocks: parsed.map { block in
             switch block {
             case .prose(let value): .prose(value)
             case .code(let language, let source, let terminated): .code(language: language, source: source, isTerminated: terminated)
-            case .table(let table): .table(table)
+            case .table(let table): .table(.init(headers: table.headers, rows: table.rows,
+                                                  alignments: table.alignments,
+                                                  referenceDefinitions: permitsReferenceResolution(table) ? definitions : []))
             case .math(let source, let mode): .math(source: source, mode: mode, presentation: presenter.presentation(for: source, mode: mode))
             case .mermaid(let source, let presentation): .mermaid(source: source, presentation: presentation)
             }
         })
+    }
+
+    private static func permitsReferenceResolution(_ table: MarkdownTable) -> Bool {
+        var candidateCells = 0
+        for row in [table.headers] + table.rows {
+            for cell in row where cell.contains("[") {
+                candidateCells += 1
+                if candidateCells > 128 { return false }
+            }
+        }
+        return true
+    }
+
+    private static func startsReferenceDefinition(_ line: Substring) -> Bool {
+        let indentation = line.prefix { $0 == " " }
+        guard indentation.count <= 3 else { return false }
+        let text = line.dropFirst(indentation.count)
+        guard text.first == "[" else { return false }
+        var escaped = false, hasContent = false
+        for index in text.indices.dropFirst() {
+            let character = text[index]
+            if escaped { escaped = false; hasContent = true; continue }
+            if character == "\\" { escaped = true; continue }
+            if character == "]" {
+                let next = text.index(after: index)
+                return hasContent && next < text.endIndex && text[next] == ":"
+            }
+            if character == "[" { return false }
+            hasContent = true
+        }
+        return false
+    }
+
+    private static func tableReferenceDefinitions(in blocks: [RichMarkdownBlock], sourceBytes: Int) -> [String] {
+        guard sourceBytes <= 262_144, blocks.contains(where: { if case .table = $0 { true } else { false } }) else { return [] }
+        var result: [String] = [], bytes = 0
+        for block in blocks {
+            guard case .prose(let prose) = block else { continue }
+            let lines = prose.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let nonempty = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            guard !nonempty.isEmpty else { continue }
+            // Only definition-only prose blocks qualify; code, math, table,
+            // quoted and mixed-content blocks do not contribute definitions.
+            var candidates: [String] = []
+            var candidateBytes = bytes
+            for line in nonempty {
+                let indentation = line.prefix { $0 == " " }
+                guard indentation.count <= 3, !line.contains("\t"), line.dropFirst(indentation.count).hasPrefix("[") else { candidates = []; break }
+                candidateBytes += line.utf8.count + 1
+                guard result.count + candidates.count < 128, candidateBytes <= 16_384 else { return [] }
+                let marker = "FILICON_REFERENCE_VALIDATION"
+                guard let value = try? AttributedString(markdown: line + "\n\n" + marker,
+                    options: .init(interpretedSyntax: .full)), String(value.characters) == marker else { candidates = []; break }
+                candidates.append(line)
+            }
+            for candidate in candidates {
+                bytes += candidate.utf8.count + 1
+                guard result.count < 128, bytes <= 16_384 else { return [] }
+                result.append(candidate)
+            }
+        }
+        return result
     }
 
     func safeHTTPLinks(maximum: Int) -> [URL] {
@@ -48,7 +114,8 @@ struct RichMarkdownProjection: Sendable, Equatable {
             // Foundation's Markdown parser intentionally leaves autolink-like bare URLs as
             // plain text. Detect those only inside prose blocks (never code/math/diagrams).
             if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
-                let scanSource = source.replacingOccurrences(
+                let scanSource = source.split(separator: "\n", omittingEmptySubsequences: false)
+                    .map { Self.startsReferenceDefinition($0) ? "" : String($0) }.joined(separator: "\n").replacingOccurrences(
                     of: #"`+[^`\n]*`+"#, with: " ", options: .regularExpression
                 )
                 let range = NSRange(scanSource.startIndex..<scanSource.endIndex, in: scanSource)
@@ -262,15 +329,27 @@ enum RichMarkdownProseLayout {
 /// Table cells are inline Markdown, never a second block parser or a resource loader.
 /// No transcript navigation capability is inherited by a table cell.
 enum RichMarkdownTableCellLayout {
-    static func make(_ source: String) -> AttributedString {
+    static func make(_ source: String, referenceDefinitions: [String] = []) -> AttributedString {
         let protected: MarkdownInlineMath?
         switch MarkdownInlineMath.prepare(source) {
         case .plain: protected = nil
         case .protected(let value): protected = value
         case .rejected: return AttributedString(source)
         }
-        guard var value = try? AttributedString(markdown: protected?.markdown ?? source,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return AttributedString(source) }
+        let markdown = protected?.markdown ?? source
+        var value: AttributedString
+        if !referenceDefinitions.isEmpty, markdown.contains("["), !markdown.contains("\n"), markdown.utf8.count <= 4_096 {
+            let prefix = "FILICON_CELL_PREFIX "
+            let document = prefix + markdown + "\n\n" + referenceDefinitions.joined(separator: "\n")
+            guard var parsed = try? AttributedString(markdown: document, options: .init(interpretedSyntax: .full)),
+                  String(parsed.characters).hasPrefix(prefix) else { return AttributedString(source) }
+            parsed.removeSubrange(parsed.startIndex..<parsed.characters.index(parsed.startIndex, offsetBy: prefix.count))
+            value = parsed
+        } else {
+            guard let parsed = try? AttributedString(markdown: markdown,
+                options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return AttributedString(source) }
+            value = parsed
+        }
         let blocked = value.runs.compactMap { run -> Range<AttributedString.Index>? in
             guard let url = run.link else { return nil }
             guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
@@ -558,7 +637,7 @@ struct RichMarkdownTableView: View {
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
                 GridRow {
                     ForEach(Array(table.headers.enumerated()), id: \.offset) { index, value in
-                        Text(RichMarkdownTableCellLayout.make(value)).font(.callout.bold())
+                        Text(RichMarkdownTableCellLayout.make(value, referenceDefinitions: table.referenceDefinitions)).font(.callout.bold())
                             .multilineTextAlignment(textAlignment(for: index)).gridCellAnchor(anchor(for: index))
                     }
                 }
@@ -566,7 +645,7 @@ struct RichMarkdownTableView: View {
                 ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
                     GridRow {
                         ForEach(Array(row.enumerated()), id: \.offset) { index, value in
-                            Text(RichMarkdownTableCellLayout.make(value)).font(.callout)
+                            Text(RichMarkdownTableCellLayout.make(value, referenceDefinitions: table.referenceDefinitions)).font(.callout)
                                 .multilineTextAlignment(textAlignment(for: index)).gridCellAnchor(anchor(for: index))
                         }
                     }

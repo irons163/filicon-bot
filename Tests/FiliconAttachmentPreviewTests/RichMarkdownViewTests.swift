@@ -254,6 +254,84 @@ struct RichMarkdownViewTests {
         expectNoDifference(projection.safeHTTPLinks(maximum: 3), [])
     }
 
+    @Test func tableReferenceLinksUseOnlyStandaloneSafeDefinitions() throws {
+        let source = """
+        Name | Value
+        --- | ---
+        **[Docs][ref]** | [bad][bad]
+        `[ref]` | [unknown][missing]
+
+        [ref]: https://example.com/first
+        [ref]: https://example.com/second
+        [bad]: file:///private
+        """
+        let projection = RichMarkdownProjection.make(source: source)
+        guard case .table(let table) = projection.blocks.first else { Issue.record("Expected table"); return }
+        let first = RichMarkdownTableCellLayout.make(table.rows[0][0], referenceDefinitions: table.referenceDefinitions)
+        expectNoDifference(String(first.characters), "Docs")
+        expectNoDifference(first.runs.compactMap(\.link).map(\.absoluteString), ["https://example.com/first"])
+        #expect(first.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
+        let bad = RichMarkdownTableCellLayout.make(table.rows[0][1], referenceDefinitions: table.referenceDefinitions)
+        expectNoDifference(String(bad.characters), "bad")
+        #expect(bad.runs.allSatisfy { $0.link == nil })
+        let code = RichMarkdownTableCellLayout.make(table.rows[1][0], referenceDefinitions: table.referenceDefinitions)
+        expectNoDifference(String(code.characters), "[ref]")
+        #expect(code.runs.allSatisfy { $0.link == nil })
+        let missing = RichMarkdownTableCellLayout.make(table.rows[1][1], referenceDefinitions: table.referenceDefinitions)
+        expectNoDifference(String(missing.characters), "[unknown][missing]")
+        expectNoDifference(projection.safeHTTPLinks(maximum: 3), [])
+    }
+
+    @Test func tableReferencesIgnoreDefinitionsInsideCodeAndMixedProse() throws {
+        let source = """
+        Name | Value
+        --- | ---
+        [Docs][ref] | data
+
+        ```
+        [ref]: https://code.example
+        ```
+
+        ordinary text
+        [ref]: https://mixed.example
+        """
+        let projection = RichMarkdownProjection.make(source: source)
+        guard case .table(let table) = projection.blocks.first else { Issue.record("Expected table"); return }
+        expectNoDifference(table.referenceDefinitions, [])
+        let cell = RichMarkdownTableCellLayout.make(table.rows[0][0], referenceDefinitions: table.referenceDefinitions)
+        expectNoDifference(String(cell.characters), "[Docs][ref]")
+        #expect(cell.runs.allSatisfy { $0.link == nil })
+    }
+
+    @Test func tableReferenceLimitsFailClosedWithoutLosingSource() {
+        let row = "[Docs][ref] | x"
+        let table = "Name | Value\n--- | ---\n" + Array(repeating: row, count: 129).joined(separator: "\n")
+        let projection = RichMarkdownProjection.make(source: table + "\n\n[ref]: https://example.com")
+        guard case .table(let value) = projection.blocks.first else { Issue.record("Expected table"); return }
+        expectNoDifference(value.rows.count, 129)
+        expectNoDifference(value.referenceDefinitions, [])
+        expectNoDifference(String(RichMarkdownTableCellLayout.make(value.rows[0][0]).characters), "[Docs][ref]")
+        let definitions = (0..<129).map { "[ref\($0)]: https://example.com/\($0)" }.joined(separator: "\n")
+        let many = RichMarkdownProjection.make(source: "Name | Value\n--- | ---\n[Docs][ref0] | x\n\n" + definitions)
+        guard case .table(let limited) = many.blocks.first else { Issue.record("Expected table"); return }
+        expectNoDifference(limited.referenceDefinitions, [])
+    }
+
+    @Test func tableReferencesCanPrecedeTheTable() {
+        let source = "[REF]: https://example.com\n\nName | Value\n--- | ---\n[Docs][ref] | active"
+        let projection = RichMarkdownProjection.make(source: source)
+        guard case .table(let table) = projection.blocks.last else { Issue.record("Expected table"); return }
+        let cell = RichMarkdownTableCellLayout.make(table.rows[0][0], referenceDefinitions: table.referenceDefinitions)
+        expectNoDifference(String(cell.characters), "Docs")
+        expectNoDifference(cell.runs.compactMap(\.link).map(\.absoluteString), ["https://example.com"])
+    }
+
+    @Test func referenceDefinitionsDoNotProduceAutomaticMetadataURLs() {
+        let source = "Look at https://outside.example\n\n[ref]: https://secret.example\n[a\\]b]: https://other.example"
+        let urls = RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 3)
+        expectNoDifference(urls.map(\.absoluteString), ["https://outside.example"])
+    }
+
     @Test func tableCellLinksKeepLabelsButRejectNonHTTPAndCredentialURLs() {
         let source = "[file](file:///tmp/private) [script](javascript:alert(1)) [message](sand-msg:t0u) [mail](mailto:a@example.com) [relative](../private) [credential](https://user:secret@example.com) [web](https://example.com/a)"
         let value = RichMarkdownTableCellLayout.make(source)

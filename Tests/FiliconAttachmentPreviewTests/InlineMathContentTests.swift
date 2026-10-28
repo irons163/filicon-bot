@@ -87,6 +87,17 @@ import FiliconRichContent
         #expect(document.contains("th.align-right,td.align-right{text-align:right}"))
     }
 
+    @Test func formulaTableResolvesStandaloneReferenceWithExistingLinkPolicy() throws {
+        let source = "Name | Formula\n--- | ---\n[Docs][ref] | \\(x\\)\n\n[ref]: https://example.com"
+        guard case .table(let table) = RichMarkdownProjection.make(source: source).blocks.first else {
+            Issue.record("Expected table"); return
+        }
+        let content = try #require(RichMarkdownInlineContent.table(table))
+        #expect(content.html.contains("<a href=\"https://example.com\">Docs</a>"))
+        #expect(content.html.contains("class=\"inline-math\""))
+        expectNoDifference(content.allowedLinks.map(\.absoluteString), ["https://example.com"])
+    }
+
     @Test func metadataSkipsTeXButKeepsRealLinksOutsideCodeLookalikes() {
         let source = #"[web](https://example.com) \(\text{https://math.example}\) `https://code.example \(x\)` https://outside.example"#
         expectNoDifference(RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 3).map(\.absoluteString), ["https://example.com", "https://outside.example"])

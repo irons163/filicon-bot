@@ -7,9 +7,11 @@ public struct MarkdownTable: Sendable, Equatable {
     public let headers: [String]
     public let rows: [[String]]
     public let alignments: [Alignment]
-    public init(headers: [String], rows: [[String]], alignments: [Alignment] = []) {
+    public let referenceDefinitions: [String]
+    public init(headers: [String], rows: [[String]], alignments: [Alignment] = [], referenceDefinitions: [String] = []) {
         self.headers = headers; self.rows = rows
         self.alignments = headers.indices.map { $0 < alignments.count ? alignments[$0] : .unspecified }
+        self.referenceDefinitions = referenceDefinitions
     }
     public func alignment(at column: Int) -> Alignment {
         guard alignments.indices.contains(column) else { return .unspecified }
