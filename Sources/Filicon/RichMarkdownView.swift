@@ -483,11 +483,32 @@ struct RichMarkdownTaskStatus: View {
     var statusLabel: String { isChecked ? l10n("Completed") : l10n("Not completed") }
 
     var body: some View {
-        Toggle(l10n("Task status"), isOn: .constant(isChecked))
-            .toggleStyle(.checkbox).labelsHidden().disabled(true)
-            .fixedSize()
-            .accessibilityValue(statusLabel)
-            .help(l10n("Status from the message; this checkbox cannot be changed."))
+        RichMarkdownTaskCheckbox(isChecked: isChecked, label: l10n("Task status"),
+            value: statusLabel, help: l10n("Status from the message; this checkbox cannot be changed."))
+            .disabled(true).fixedSize()
+    }
+}
+
+final class RichMarkdownNativeTaskCheckbox: NSButton {}
+
+private struct RichMarkdownTaskCheckbox: NSViewRepresentable {
+    let isChecked: Bool
+    let label: String
+    let value: String
+    let help: String
+
+    func makeNSView(context: Context) -> RichMarkdownNativeTaskCheckbox {
+        let checkbox = RichMarkdownNativeTaskCheckbox(checkboxWithTitle: "", target: nil, action: nil)
+        checkbox.isEnabled = false
+        return checkbox
+    }
+
+    func updateNSView(_ checkbox: RichMarkdownNativeTaskCheckbox, context: Context) {
+        checkbox.state = isChecked ? .on : .off
+        checkbox.setAccessibilityLabel(label)
+        checkbox.setAccessibilityValue(value)
+        checkbox.setAccessibilityHelp(help)
+        checkbox.toolTip = help
     }
 }
 

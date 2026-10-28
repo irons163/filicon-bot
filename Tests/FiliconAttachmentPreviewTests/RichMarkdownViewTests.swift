@@ -312,9 +312,15 @@ struct RichMarkdownViewTests {
                     // Offscreen NSHostingView exposes an empty accessibility tree.
                     // Inspect its real disabled native controls; localized status copy
                     // is tested separately. This is not a live VoiceOver assertion.
-                    let checkboxes = descendants(in: host).compactMap { $0 as? NSButton }.filter { !$0.isEnabled }
+                    let checkboxes = descendants(in: host).compactMap { $0 as? RichMarkdownNativeTaskCheckbox }
                     expectNoDifference(checkboxes.count, 3)
+                    #expect(checkboxes.allSatisfy { !$0.isEnabled })
                     expectNoDifference(checkboxes.map(\.state), [.off, .on, .on])
+                    expectNoDifference(checkboxes.map { $0.accessibilityLabel() }, Array(repeating: l10n("Task status"), count: 3))
+                    expectNoDifference(checkboxes.map { $0.accessibilityValue() as? String },
+                        [l10n("Not completed"), l10n("Completed"), l10n("Completed")])
+                    expectNoDifference(checkboxes.map { $0.accessibilityHelp() },
+                        Array(repeating: l10n("Status from the message; this checkbox cannot be changed."), count: 3))
                     for checkbox in checkboxes { checkbox.performClick(nil) }
                     expectNoDifference(checkboxes.map(\.state), [.off, .on, .on])
                     if language == "en" {

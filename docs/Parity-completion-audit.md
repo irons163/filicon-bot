@@ -1,5 +1,21 @@
 # 完成驗收入口（2026-09-27）
 
+## Markdown 任務狀態原生控制項（2026-10-28）
+
+`6d44284` 記錄的任務清單測試在當前系統無法從 SwiftUI 離屏
+view tree 找到 NSButton，雖然截圖中可見狀態。改以停用的原生
+核取方塊呈現，提供在地化 label／value／help；兩種聊天路徑、
+七語明暗各自檢查狀態、停用、點擊不改變及輔助使用屬性。檢查
+的是離屏原生控制項，不代替真人 VoiceOver。抽查英文暗色畫面，
+版面及勾選外觀與原圖一致。
+
+`markdown-native-checkbox-test-v1.log` 的第一版有 56 issues：只在
+AppKit 設停用會被 SwiftUI 環境覆蓋；補上 SwiftUI `.disabled(true)`
+後通過。最後 `markdown-native-checkbox-related-v1.log` 共 34 tests／
+3 suites 通過，含任務解析、格式化、行內公式及群組回覆；全新
+arm64 Debug build／package verify／deep strict 簽章通過。長核准卡
+OCR、完整回歸、真人 VoiceOver 與最低 macOS 仍未重驗。
+
 ## 群組歷史與資料夾提示的畫面測試（2026-10-28）
 
 下節完整回歸中，資料夾提示測試的四個案例未能在畫面辨識出
