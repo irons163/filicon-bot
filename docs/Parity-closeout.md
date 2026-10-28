@@ -27,6 +27,15 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 
 ## 本批流程
 
+### Markdown 近期變更整合驗證（2026-10-29）
+
+表格資料列、對齊和參考連結的近期變更合併驗證：Markdown 解析、
+行內公式、原生畫面及 WebKit 相關測試共 82 tests／5 suites 通過；
+全新 arm64 Debug build、package verify 與 deep strict 簽章通過。
+受限沙箱首次無法啟動 Xcode workspace，且 WebKit 無法寫入測試
+快取，該測試中止；使用系統服務重跑後通過。完整專案回歸、
+真人操作、最低 macOS 與真實外部帳號仍未驗收。
+
 ### 表格參考定義與相鄰段落（2026-10-29）
 
 同一文字區塊內若有一般說明和獨立成段的單行參考定義，表格

@@ -1,5 +1,19 @@
 # 完成驗收入口（2026-09-27）
 
+## Markdown 近期變更整合驗證（2026-10-29）
+
+在 `be2c1fa` 重新執行 `MarkdownContentTests`、`MarkdownInlineMathTests`、
+`RichMarkdownViewTests` 與 `InlineMathContentTests`：
+`markdown-consolidated-20261029-v2.log` 共 82 tests／5 suites 通過，
+包括直接／群組呈現、表格、參考連結及行內公式。全新 arm64
+Debug build、package verify、deep strict 簽章通過，紀錄為
+`markdown-consolidated-native-20261029-v2.log` 與 verify v2。
+
+首次受限環境 Xcode 無法讀取 workspace；同一環境 WebKit 無法
+寫入測試快取，該測試中止，不算通過。改用 macOS 系統服務後
+重跑成功。完整專案回歸、先前兩組長核准卡 OCR、真人操作及
+最低 macOS 尚未重驗；這批僅驗證、不新增產品功能。
+
 ## 表格參考定義與相鄰段落（2026-10-29）
 
 表格參考定義的收集改以空行分隔的段落為單位，因此獨立定義
