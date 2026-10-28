@@ -17,6 +17,11 @@ struct RichMarkdownViewTests {
         expectNoDifference(RichMarkdownProjection.make(source: source).blocks, [.prose(source)])
     }
 
+    @Test(.serialized, .timeLimit(.minutes(1)), arguments: ["direct", "group"])
+    @MainActor func multilineDiagramRendersInBothTranscriptRoutes(route: String) async throws {
+        try await diagramExpansionIsReachableInBothActualTranscriptRoutes(route: route, kind: "flowchart-unicode")
+    }
+
     @Test(.serialized, .timeLimit(.minutes(1)), arguments: ["direct", "group"], ["flowchart", "sequence", "state", "pie", "class", "er", "gantt", "mindmap", "journey", "timeline", "quadrantChart", "requirementDiagram", "gitGraph", "xychart", "sankey", "block", "packet", "kanban", "C4Context", "architecture", "radar", "treemap", "venn", "cynefin", "swimlane", "treeView", "ishikawa", "wardley", "eventmodeling", "railroad", "railroadEbnf", "railroadAbnf", "railroadPeg", "flowchart-elk", "info", "fallback"])
     @MainActor func diagramExpansionIsReachableInBothActualTranscriptRoutes(route: String, kind: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mermaid-route-\(UUID())")
@@ -30,6 +35,7 @@ struct RichMarkdownViewTests {
         let body: String
         switch kind {
         case "flowchart": body = "flowchart LR\nA[Design] --> B[Build]"
+        case "flowchart-unicode": body = "flowchart LR\nA[\"交付<br/>Line two\"] -->|\"Ready / 完成\"| B[\"部署 ✓\"]"
         case "sequence": body = "sequenceDiagram\nDesign->>Build: Review\nBuild-->>Design: Ready"
         case "state": body = "stateDiagram-v2\nDraft --> Ready"
         case "pie": body = "pie title Tasks\n\"Done\" : 7\n\"Waiting\" : 3"
@@ -80,6 +86,16 @@ struct RichMarkdownViewTests {
                     expectNoDifference(values["engines"] as? String, "undefined")
                     expectNoDifference(values["links"] as? Int, 0)
                     #expect(!(values["text"] as? String ?? "").isEmpty)
+                    if kind == "flowchart-unicode" {
+                        let labels = try await webView.callAsyncJavaScript("""
+                        const labels = Array.from(document.querySelectorAll('foreignObject p'));
+                        const label = labels.find(item => item.textContent.includes('交付'));
+                        return {text: label?.textContent, breaks: label?.querySelectorAll('br').length};
+                        """, arguments: [:], in: nil, contentWorld: .defaultClient)
+                        let value = try #require(labels as? [String: Any])
+                        expectNoDifference(value["text"] as? String, "交付Line two")
+                        expectNoDifference(value["breaks"] as? Int, 1)
+                    }
                     if kind == "journey" {
                         let labels = try await webView.callAsyncJavaScript("""
                         const labels = Array.from(document.querySelectorAll('foreignObject div'));

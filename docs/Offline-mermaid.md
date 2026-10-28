@@ -144,7 +144,7 @@ The gate checks its SHA-256 and canonical PNG data URL, requires the original
 48×48 dimensions and permits at most 64 copies. Other images, altered bytes,
 multiple href attributes, image children and arbitrary URLs remain rejected.
 
-Three inert public-engine artifacts are normalized: later duplicate ID attributes
+Several inert public-engine artifacts are normalized: later duplicate ID attributes
 are removed while preserving the first target, and bare `undefined` inline CSS
 statements are dropped; plain `foreignObject` labels that omit their XHTML
 namespace receive it explicitly. Namespace overrides, HTML outside those labels
@@ -154,6 +154,12 @@ Timeline brightness is a single finite filter from 0–2 or 0–200%, not a reso
 or a filter chain. SVG filter attributes and CSS declarations share the same
 validation. A filter value beginning with a local URL must consist of that
 single reference to a bounded definition.
+
+HTML labels containing a line break can be emitted with a bare `<br>` by the
+bundled engine. When the original XML fails validation, only that exact void tag
+is normalized to XML form and the entire output is validated again. Accepted
+breaks are serialized as empty elements, so the HTML viewer displays one line
+break; nested content, script, resource and namespace restrictions still apply.
 No network, file, script or tool permission is added. Validated serialization is
 idempotent. Unsupported or unsafe output yields a typed fallback, not raw engine
 SVG or raw engine error text. Source CSS

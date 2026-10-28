@@ -1,5 +1,15 @@
 # 完成驗收入口（2026-09-27）
 
+## Mermaid 多行標籤（2026-10-28）
+
+引擎輸出的 HTML 換行經限定正規化後重新完整驗證，避免流程圖
+因 `<br>` 退回原文；輸出以單一空元素呈現，原安全邊界保留。
+前版在明／暗各重現一次失敗；最終圖表引擎、安全、實際私聊／
+群組與 viewer 相關回歸通過，並抽查兩種外觀的 WebKit 畫面。
+全新 arm64 Debug build 與 package deep strict 簽章驗證通過；
+真人／VoiceOver、最低 macOS、Release 及完整語法仍待，UI-04
+維持 partial。詳見[功能收尾清單](Parity-closeout.md)。
+
 ## GitHub CI 檢查分頁（2026-10-28）
 
 已設定的 GitHub CI 彙整支援 check suites、latest check runs 與

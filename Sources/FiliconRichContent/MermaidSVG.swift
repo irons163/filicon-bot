@@ -11,6 +11,17 @@ public struct MermaidSVG: Sendable, Equatable {
     public static func validated(_ source: String) -> Self? {
         guard source.utf8.count <= maximumBytes, !source.contains("<!"),
               !source.contains("<?"), !source.contains("\u{0000}") else { return nil }
+        if let result = validateXML(source) { return result }
+        // Mermaid's HTML labels serialize the void element as <br>, which is
+        // not well-formed XML. Normalize only that exact inert tag, then run
+        // the complete XML, namespace, resource and output validation again.
+        guard source.contains("<br>") else { return nil }
+        let normalized = source.replacingOccurrences(of: "<br>", with: "<br/>")
+        guard normalized.utf8.count <= maximumBytes else { return nil }
+        return validateXML(normalized)
+    }
+
+    private static func validateXML(_ source: String) -> Self? {
         let validator = Validator()
         let parser = XMLParser(data: Data(source.utf8))
         parser.shouldResolveExternalEntities = false
@@ -88,7 +99,7 @@ public struct MermaidSVG: Sendable, Equatable {
             nodes += 1
             guard nodes <= 16_384, stack.count < 128, !name.contains(":"),
                   stack.last?.name != "style", stack.last?.name != "annotation",
-                  stack.last?.name != "image" else { reject(parser); return }
+                  stack.last?.name != "image", stack.last?.name != "br" else { reject(parser); return }
             let implicitForeignLabel = values["xmlns"] == nil && stack.last?.name == "foreignObject"
                 && Self.htmlElements.contains(name)
             let namespace = implicitForeignLabel ? Self.htmlNamespace : values["xmlns"] ?? stack.last?.namespace ?? ""
@@ -166,7 +177,8 @@ public struct MermaidSVG: Sendable, Equatable {
                 if ["width", "height", "font-size"].contains(key), !Self.boundedNumbers(value, maximum: 20_000) { reject(parser); return }
             }
             stack.append(.init(name: name, namespace: namespace))
-            append("<" + name + normalized.keys.sorted().map { " \($0)=\"\(MermaidSVG.escape(normalized[$0]!))\"" }.joined() + ">", parser: parser)
+            let voidBreak = namespace == Self.htmlNamespace && name == "br"
+            append("<" + name + normalized.keys.sorted().map { " \($0)=\"\(MermaidSVG.escape(normalized[$0]!))\"" }.joined() + (voidBreak ? "/>" : ">"), parser: parser)
         }
 
         func parser(_ parser: XMLParser, foundCharacters string: String) {
@@ -174,6 +186,7 @@ public struct MermaidSVG: Sendable, Equatable {
                 if !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { reject(parser) }
                 return
             }
+            if stack.last?.name == "br" { reject(parser); return }
             if stack.last?.name == "style" { stack[stack.count - 1].text += string }
             else { append(MermaidSVG.escape(string), parser: parser) }
         }
@@ -184,7 +197,7 @@ public struct MermaidSVG: Sendable, Equatable {
                 guard CSS.stylesheet(element.text), collectReferences(in: element.text, requireTarget: false) else { reject(parser); return }
                 append(element.text.replacingOccurrences(of: "&", with: "&amp;"), parser: parser)
             }
-            append("</\(name)>", parser: parser)
+            if !(name == "br" && element.namespace == Self.htmlNamespace) { append("</\(name)>", parser: parser) }
         }
 
         func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) { reject(parser) }

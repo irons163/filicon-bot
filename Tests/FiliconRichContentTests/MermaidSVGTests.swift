@@ -122,6 +122,26 @@ struct MermaidSVGTests {
         expectNoDifference(MermaidSVG.validated(svg.markup), svg)
     }
 
+    @Test func htmlLineBreaksAreCanonicalAndRemainInsideLabels() throws {
+        let source = document("<foreignObject><div xmlns=\"http://www.w3.org/1999/xhtml\"><p>交付<br>Ready<br/>Done</p></div></foreignObject>")
+        let svg = try #require(MermaidSVG.validated(source))
+        #expect(svg.markup.contains("交付<br/>Ready<br/>Done"))
+        #expect(!svg.markup.contains("</br>"))
+        expectNoDifference(MermaidSVG.validated(svg.markup), svg)
+        let closed = try #require(MermaidSVG.validated(document("<foreignObject><div><br></br></div></foreignObject>")))
+        #expect(closed.markup.contains("<br/>"))
+    }
+
+    @Test(arguments: [
+        "<br><script>alert(1)</script>", "<br><img src=\"https://example.invalid/x\"/>",
+        "<br><a href=\"https://example.invalid\">link</a>", "<br><iframe/>",
+        "<br onload=\"alert(1)\">", "<br><span onclick=\"alert(1)\">x</span>",
+        "<br>one</br>", "<br><b>x</b></br>"])
+    func lineBreakNormalizationDoesNotAllowActiveOrNestedContent(body: String) {
+        #expect(MermaidSVG.validated(document("<foreignObject><div xmlns=\"http://www.w3.org/1999/xhtml\">\(body)</div></foreignObject>")) == nil)
+        #expect(MermaidSVG.validated(document("<br>")) == nil)
+    }
+
     @Test func mathMLAnnotationsRemainPlainTextWithoutAnnotationXML() throws {
         let svg = try #require(MermaidSVG.validated(document("""
         <foreignObject><div xmlns="http://www.w3.org/1999/xhtml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>x</mi><mn>2</mn></msup><annotation encoding="application/x-tex">x^2 &lt; y</annotation></semantics></math></div></foreignObject>
