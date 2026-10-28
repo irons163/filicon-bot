@@ -1504,7 +1504,7 @@ private extension JSONEncoder {
     }
 }
 
-private struct AgentChannelStatusTool: ToolExecutor {
+private struct AgentChannelStatusTool: GroupDraftSafeInspection {
     let session: AgentManagementSession
     let senderID: UUID
     let descriptor = ToolDescriptor(name: "GetChannelStatus",

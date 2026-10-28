@@ -178,8 +178,10 @@ See [GIF validation](docs/Static-GIF-input-validation.md) and
 offline contract checks do not establish live model or external-account compatibility.
 
 For a text-only human group request, a member that leaves a private draft after
-no tools or only the built-in memory and workflow inspection tools receives one
-reminder to publish it. The reminder pass has only the existing SendMessage
+no tools or only the built-in memory, workflow or channel-status inspection
+tools receives one reminder to publish it. A channel-status check may contact
+the configured service; the reminder does not repeat that check. The reminder
+pass has only the existing SendMessage
 tool, with its normal approval gates. The draft stays private unless the member
 chooses to publish it. PASS, silence, a publication, reaction or any other tool
 call suppresses the reminder. The extra model pass may incur costs.

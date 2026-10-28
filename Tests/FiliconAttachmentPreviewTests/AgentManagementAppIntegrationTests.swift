@@ -3200,6 +3200,34 @@ private actor ManagementSettingsCallGate {
         #expect(model.pendingAutoReviewApprovals.isEmpty && model.runningGroups.isEmpty)
     }
 
+    @Test func groupChannelStatusDraftCanPublishWithoutRepeatingTheCheck() async throws {
+        let (root, model, groupID, sender, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = ManagementWakeProbe()
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            await probe.record(request)
+            if request.messages.contains(where: { $0.text.contains("host-bound reminder for the same group turn") }) {
+                expectNoDifference(request.tools.map(\.name), ["SendMessage"])
+                #expect(request.toolExchanges.contains { $0.calls.contains { $0.name == "GetChannelStatus" } })
+                let result = try await execute(.init(id: "publish", name: "SendMessage",
+                    argumentsJSON: JSONEncoder().encode(["text": "Slack is not configured"])))
+                #expect(!result.isError)
+                return "PASS"
+            }
+            let result = try await execute(.init(id: "status", name: "GetChannelStatus",
+                argumentsJSON: JSONEncoder().encode(["platform": "slack"])))
+            #expect(!result.isError && result.wireText.contains("not_configured"))
+            return "PRIVATE STATUS DRAFT"
+        })
+        await model.sendGroupMessage(groupID: groupID, text: "Check your Slack connection")
+        let requests = await probe.requests
+        expectNoDifference(requests.count, 2)
+        let messages = model.groupMessages[groupID] ?? []
+        #expect(messages.contains { $0.senderID == sender.id && $0.text == "Slack is not configured" })
+        #expect(!messages.contains { $0.text.contains("PRIVATE STATUS DRAFT") })
+        #expect(model.pendingAutoReviewApprovals.isEmpty && model.runningGroups.isEmpty)
+    }
+
     @Test func creationAndSubsequentDelegationRequireSeparateApproval() async throws {
         let (root, model, groupID, sender, _) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }
