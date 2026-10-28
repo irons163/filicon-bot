@@ -12,6 +12,7 @@ public actor ChannelInboundReplyNudge {
     private var results: [NormalizedToolResult] = []
     private var exchanges: [ToolExchange] = []
     private var used = false
+    private(set) public var publicationDenied = false
 
     public init(reminderID: UUID = UUID(), createdAt: Date, instructions: String = ChannelInboundPrompt.replyNudgeInstructions) {
         self.reminderID = reminderID; self.createdAt = createdAt; self.instructions = instructions
@@ -31,6 +32,9 @@ public actor ChannelInboundReplyNudge {
         default: break
         }
     }
+
+    /// Explicit human refusal is distinct from a malformed or failed tool call.
+    public func recordPublicationDenial() { publicationDenied = true }
 
     /// The caller must first prove successful completion, no publication, and
     /// the still-live original native scope. This object conveys no authority.

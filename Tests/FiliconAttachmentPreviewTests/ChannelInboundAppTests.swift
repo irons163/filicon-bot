@@ -492,6 +492,10 @@ private struct AppInboundProvider: InteractiveToolProvider {
                     }
                     if mode.hasPrefix("nudge-") {
                         if !reminded {
+                            if mode == "nudge-first-denied" {
+                                let args = try JSONSerialization.data(withJSONObject: ["type": "text", "content": "DENIED_PUBLICATION", "channel": "slack:C_REMOTE:T_REMOTE"], options: .sortedKeys)
+                                await probe.result(try await executeTool(.init(id: "first-denied", name: "SendMessage", argumentsJSON: args)))
+                            }
                             if mode.hasSuffix("-rejected") {
                                 await probe.result(try await executeTool(.init(id: "incoming-nudge-rejected", name: "SendMessage",
                                     argumentsJSON: JSONSerialization.data(withJSONObject: ["type": "text", "content": "  "], options: .sortedKeys))))
@@ -4571,6 +4575,24 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         let chat = try #require(try await ConversationStore(fileURL: f.root.appending(path: "conversations.json")).conversation(id: chatID))
         #expect(!chat.messages.contains { $0.text.contains("PRIVATE_INCOMING_DRAFT") })
         try await assertUnrelatedUntouched(f)
+    }
+
+    @Test func explicitlyDeniedIncomingPublicationDoesNotStartAReminder() async throws {
+        let f = try await fixture(mode: "nudge-first-denied")
+        defer { f.feed.finish(); try? FileManager.default.removeItem(at: f.root) }
+        f.feed.emit(event(f))
+        let pending = try await review(f)
+        expectNoDifference(pending.action.context.toolCallID, "first-denied")
+        f.model.selectRoute(.conversation(chatID))
+        f.model.handleTranscriptCardIntent(.rejectReview(reviewID: pending.id))
+        let finished = try await settle(f)
+        expectNoDifference(finished.status, .completed)
+        let requests = await f.probe.requests, results = await f.probe.results
+        expectNoDifference(requests.count, 1)
+        #expect(results.contains { $0.callID == "first-denied" && $0.isError })
+        let deliveries = await f.service.deliveries()
+        expectNoDifference(deliveries, [])
+        expectNoDifference(f.model.pendingAutoReviewApprovals, [])
     }
 
     @Test(arguments: ["reply", "local", "silent", "throw"], [false, true])

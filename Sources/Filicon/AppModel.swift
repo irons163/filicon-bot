@@ -4027,6 +4027,8 @@ final class AppModel: ObservableObject {
                     reasoningEffort: reasoningEffort
                 )
                 let provider = await registry.provider(id: providerID)
+                let replyNudge = routine?.channelInbound == nil ? nil
+                    : ChannelInboundReplyNudge(createdAt: request.messages.last?.createdAt ?? Date())
                 guard routine == nil || provider?.descriptor.supportsToolCalling == true else {
                     // A background grant must not silently downgrade to visible
                     // plain assistant text when the reviewed tool runner is absent.
@@ -4091,7 +4093,8 @@ final class AppModel: ObservableObject {
                             assistantID: assistantID, identity: agentIdentity, binding: agentBinding,
                             providerID: providerID, modelID: requestModelID, account: accountScope,
                             generation: publicationGeneration, lifetime: publicationLifetime, execution: routine,
-                            cardContinuation: cardContinuation)
+                            cardContinuation: cardContinuation,
+                            onDenied: { await replyNudge?.recordPublicationDenial() })
                     } else { channelPublication = nil }
                     publisher = AgentUserMessageTool(conversationID: id, availableImages: images, imageStore: nil,
                         hostImageValidator: { [weak self] images in
@@ -4283,8 +4286,6 @@ final class AppModel: ObservableObject {
                     tools += session.tools(for: agentIdentity.agentID,
                         memoryQuery: requestMessages.last(where: { $0.role == .user })?.text ?? "")
                 }
-                let replyNudge = routine?.channelInbound == nil ? nil
-                    : ChannelInboundReplyNudge(createdAt: request.messages.last?.createdAt ?? Date())
                 var passRequest = request
                 for pass in 0...1 {
                     let trace = pass == 0 ? replyNudge : nil
@@ -4323,7 +4324,7 @@ final class AppModel: ObservableObject {
                         await self?.consume(event, conversationID: id, assistantID: assistantID)
                     }
                     guard pass == 0, let replyNudge, let publisher, let routine,
-                          await publisher.publishedTexts.isEmpty else { break }
+                          await publisher.publishedTexts.isEmpty, await !replyNudge.publicationDenied else { break }
                     try Task.checkCancellation()
                     try await validateBackgroundDirectExecution(routine)
                     passRequest = try await replyNudge.request(after: request)
@@ -8457,7 +8458,8 @@ final class AppModel: ObservableObject {
         identity: DirectAgentExecutionIdentity, binding: DirectConversationAgentBinding,
         providerID: ProviderID, modelID: ModelID, account: String, generation: UInt64,
         lifetime: ChannelPublicationLifetime, execution: BackgroundDirectExecution? = nil,
-        cardContinuation: DirectChannelCardContinuation? = nil) async throws -> AgentChannelPublicationTransaction? {
+        cardContinuation: DirectChannelCardContinuation? = nil,
+        onDenied: @escaping @Sendable () async -> Void = {}) async throws -> AgentChannelPublicationTransaction? {
         guard channelService != nil else { return nil }
         let validate: @Sendable () async throws -> Void = { [weak self] in
             try lifetime.check()
@@ -8494,6 +8496,7 @@ final class AppModel: ObservableObject {
             senderName: sender.name, route: .directConversation, account: account, generation: generation, lifetime: lifetime,
             inboundReplyAddress: execution?.channelInbound?.admission.envelope.address ?? cardContinuation?.envelope?.address,
             availableHostImages: capturedImages.map(\.metadata), prepareHostImage: prepareHostImage,
+            onDenied: onDenied,
             validateScope: validate, publishTranscript: { [weak self] publication in
                 try await validate()
                 guard let self else { throw CancellationError() }
@@ -8552,6 +8555,7 @@ final class AppModel: ObservableObject {
         inboundReplyAddress: ChannelAddress? = nil,
         availableHostImages: [AttachmentMetadata] = [],
         prepareHostImage: AgentChannelAttachmentSource.PrepareHostImage? = nil,
+        onDenied: @escaping @Sendable () async -> Void = {},
         validateScope: @escaping @Sendable () async throws -> Void,
         publishTranscript: @escaping AgentChannelPublicationTransaction.PublishTranscript,
         prepareLocal: @escaping AgentChannelAttachmentSource.PrepareLocal) -> AgentChannelPublicationTransaction? {
@@ -8588,9 +8592,14 @@ final class AppModel: ObservableObject {
             accountID: account, channels: channelService, lifetime: lifetime, validateScope: check,
             authorize: { [weak self] review, call, context in
                 guard let self else { throw CancellationError() }
-                try await self.authorizeChannelPublication(review, conversationID: id, senderID: senderID,
-                    agentID: agentID, senderName: senderName, call: call, context: context, account: account,
-                    generation: generation, lifetime: lifetime, validateScope: check)
+                do {
+                    try await self.authorizeChannelPublication(review, conversationID: id, senderID: senderID,
+                        agentID: agentID, senderName: senderName, call: call, context: context, account: account,
+                        generation: generation, lifetime: lifetime, validateScope: check)
+                } catch let error as PendingApprovalError {
+                    if case .denied = error { await onDenied() }
+                    throw error
+                }
             }, prepare: prepare, install: install, supportsRemoteSources: attachmentsAvailable,
             availableHostImages: prepareHostImage == nil ? [] : availableHostImages,
             transcriptSource: .init(route: route, senderName: senderName, destination: transcriptDestination,
