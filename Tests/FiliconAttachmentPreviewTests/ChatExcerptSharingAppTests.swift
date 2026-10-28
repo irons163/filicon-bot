@@ -114,6 +114,39 @@ private struct ExcerptProvider: AIProvider {
         #expect(later[1].attachmentsByMessageID.isEmpty)
     }
 
+    @Test func editedExcerptSharesOnlyReviewedTextAndRetainsItsEditedLabelAfterReopening() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let source = try #require(f.model.conversations.first { $0.id == f.conversation.id })
+        let snapshot = try #require(f.model.chatExcerpt(conversationID: source.id, messageID: f.target.id))
+        let review = try #require(await f.model.reviewChatExcerpt(snapshot, groupID: f.group.id))
+        #expect(await f.model.shareChatExcerpt(review, request: "@Engineer review", excerptText: "Reviewed safe portion"))
+        let message = try #require(f.model.groupMessages[f.group.id]?.first { $0.sharedExcerpt != nil })
+        let excerpt = try #require(message.sharedExcerpt)
+        expectNoDifference(excerpt.text, "Reviewed safe portion")
+        #expect(excerpt.editedByUser)
+        let requests = await f.probe.requests
+        let sent = String(reflecting: requests)
+        #expect(sent.contains("Reviewed safe portion") && sent.contains("editedByUser"))
+        for secret in ["SELECTED_TEXT", "PRIVATE_OLDER_HISTORY", "PRIVATE_LATER_HISTORY", "PRIVATE_REASONING_NOT_SHARED"] {
+            #expect(!sent.contains(secret))
+        }
+        expectNoDifference(f.model.conversations.first { $0.id == source.id }, source)
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.reloadWorkspaceData()
+        expectNoDifference(reopened.groupMessages[f.group.id]?.first { $0.id == message.id }?.sharedExcerpt, excerpt)
+    }
+
+    @Test(arguments: ["", " \n", String(repeating: "a", count: 4_001), String(repeating: "👨‍👩‍👧‍👦", count: 650)])
+    func invalidEditedTextDoesNotPostOrConsumeReview(text: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let snapshot = try #require(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id))
+        let review = try #require(await f.model.reviewChatExcerpt(snapshot, groupID: f.group.id))
+        #expect(!(await f.model.shareChatExcerpt(review, request: "Discuss", excerptText: text)))
+        #expect(review.isActive && f.model.groupMessages[f.group.id, default: []].isEmpty)
+        let requests = await f.probe.requests; #expect(requests.isEmpty)
+        review.close()
+    }
+
     @Test(arguments: ["cancel", "account", "membership-aba", "persona-aba", "archived-member", "busy", "invalid-request"])
     func changedAudienceAndCancelledPreviewsNeverPostOrStartModels(mode: String) async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
@@ -136,7 +169,7 @@ private struct ExcerptProvider: AIProvider {
         if mode == "archived-member" { await f.model.archiveAgent(id: f.members[1].id) }
         if mode == "busy" { f.model.runningGroups.insert(f.group.id) }
         let bytes = try Data(contentsOf: f.root.appending(path: "groups.json"))
-        #expect(!(await f.model.shareChatExcerpt(review, request: mode == "invalid-request" ? "" : "Discuss")))
+        #expect(!(await f.model.shareChatExcerpt(review, request: mode == "invalid-request" ? "" : "Discuss", excerptText: "Edited reviewed text")))
         if mode == "busy" { f.model.runningGroups.remove(f.group.id) }
         expectNoDifference(try Data(contentsOf: f.root.appending(path: "groups.json")), bytes)
         #expect(f.model.groupMessages[f.group.id, default: []].isEmpty)
@@ -173,7 +206,7 @@ private struct ExcerptProvider: AIProvider {
         for dark in [false, true] {
             try await withUIRenderTurn(language: language) {
                 let host = NSHostingView(rootView: ChatExcerptReviewContent(excerpt: excerpt, members: members,
-                    request: .constant(FiliconLocalization.string("Discuss this excerpt.")))
+                    request: .constant(FiliconLocalization.string("Discuss this excerpt.")), editedText: .constant("EDITED TEXT"))
                     .padding(20).frame(width: 520).background(FiliconTheme.canvas)
                     .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light))
                 host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)

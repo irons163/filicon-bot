@@ -8,6 +8,7 @@ struct ChatExcerptShareView: View {
     @State private var groupID: UUID?
     @State private var review: AppModel.ChatExcerptReview?
     @State private var request = ""
+    @State private var excerptText = ""
     @State private var loading = false
     @State private var sending = false
     @State private var failure: String?
@@ -21,7 +22,7 @@ struct ChatExcerptShareView: View {
             }
             if loading { ProgressView().controlSize(.small) }
             ScrollView {
-                ChatExcerptReviewContent(excerpt: excerpt.content, members: review?.members ?? [], request: $request)
+                ChatExcerptReviewContent(excerpt: excerpt.content, members: review?.members ?? [], request: $request, editedText: $excerptText)
             }
             .frame(maxHeight: 520)
             if let failure { Text(failure).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
@@ -40,7 +41,7 @@ struct ChatExcerptShareView: View {
         .padding(24)
         .frame(width: 560)
         .disabled(sending)
-        .task { request = l10n("Discuss this excerpt.") }
+        .task { request = l10n("Discuss this excerpt."); excerptText = excerpt.content.text }
         .task(id: groupID) {
             review?.close(); review = nil; failure = nil
             guard let selected = groupID else { return }
@@ -58,14 +59,16 @@ struct ChatExcerptShareView: View {
     private var canSend: Bool {
         !loading && !sending && !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && request.count <= 2_000 && request.utf8.count <= 8_000
+            && (try? GroupChatExcerpt(sourceTitle: excerpt.content.sourceTitle, role: excerpt.content.role, text: excerptText)) != nil
             && review.map(model.canShareChatExcerpt) == true
     }
 
     private func share() {
         guard canSend, let review else { return }
+        let selected = excerptText, currentRequest = request
         sending = true
         Task {
-            let saved = await model.shareChatExcerpt(review, request: request) { dismiss() }
+            let saved = await model.shareChatExcerpt(review, request: currentRequest, excerptText: selected) { dismiss() }
             sending = false
             if !saved {
                 failure = l10n("The group or account changed. Choose the group again to review the current audience.")
@@ -79,12 +82,23 @@ struct ChatExcerptReviewContent: View {
     let excerpt: GroupChatExcerpt
     let members: [AgentProfile]
     @Binding var request: String
+    var editedText: Binding<String>? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(l10n("Only this text is shared. Attachments, reasoning, tool approvals and private memory are excluded."))
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
-            SharedChatExcerptView(excerpt: excerpt)
+            if let editedText {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(l10n("Edit the text to share")).font(.headline)
+                    Text(verbatim: excerpt.sourceTitle).font(.caption).foregroundStyle(.secondary)
+                    Text(l10n(excerpt.role == .user ? "You" : "Assistant")).font(.caption.bold())
+                    TextEditor(text: editedText).frame(height: 150).border(.separator)
+                        .accessibilityLabel(Text(l10n("Edit the text to share")))
+                    Text(l10n("Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            } else { SharedChatExcerptView(excerpt: excerpt) }
             Text(l10n("Group members and models")).font(.headline)
             ForEach(members) { member in
                 HStack(alignment: .firstTextBaseline) {
@@ -110,6 +124,10 @@ struct SharedChatExcerptView: View {
             Label(l10n("Shared chat excerpt"), systemImage: "text.quote").font(.caption.bold())
             Text(verbatim: excerpt.sourceTitle).font(.caption).foregroundStyle(.secondary)
             Text(l10n(excerpt.role == .user ? "You" : "Assistant")).font(.caption.bold())
+            if excerpt.editedByUser {
+                Text(l10n("Edited by the user before sharing; this may not match the original."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             ScrollView { Text(verbatim: excerpt.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                 .frame(maxHeight: 180)
         }

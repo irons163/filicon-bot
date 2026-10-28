@@ -7,24 +7,35 @@ public struct GroupChatExcerpt: Codable, Hashable, Sendable {
     public let sourceTitle: String
     public let role: MessageRole
     public let text: String
+    /// The human changed the quoted text before sharing; it must not be
+    /// represented as a verbatim statement by the original speaker.
+    public let editedByUser: Bool
 
-    public init(sourceTitle: String, role: MessageRole, text: String) throws {
+    public init(sourceTitle: String, role: MessageRole, text: String, editedByUser: Bool = false) throws {
         guard [.user, .assistant].contains(role), sourceTitle.utf8.count <= 1_024,
               text.count <= 4_000, text.utf8.count <= 16_000,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !sourceTitle.contains("\0"), !text.contains("\0") else { throw AgentPublicationError.invalid }
-        self.sourceTitle = sourceTitle; self.role = role; self.text = text
+        self.sourceTitle = sourceTitle; self.role = role; self.text = text; self.editedByUser = editedByUser
     }
 
-    private enum CodingKeys: String, CodingKey { case sourceTitle, role, text }
+    private enum CodingKeys: String, CodingKey { case sourceTitle, role, text, editedByUser }
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         do {
             try self.init(sourceTitle: values.decode(String.self, forKey: .sourceTitle),
-                role: values.decode(MessageRole.self, forKey: .role), text: values.decode(String.self, forKey: .text))
+                role: values.decode(MessageRole.self, forKey: .role), text: values.decode(String.self, forKey: .text),
+                editedByUser: values.decodeIfPresent(Bool.self, forKey: .editedByUser) ?? false)
         } catch {
             throw DecodingError.dataCorruptedError(forKey: .text, in: values, debugDescription: "Invalid shared chat excerpt")
         }
+    }
+    public func encode(to encoder: any Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(sourceTitle, forKey: .sourceTitle)
+        try values.encode(role, forKey: .role)
+        try values.encode(text, forKey: .text)
+        if editedByUser { try values.encode(true, forKey: .editedByUser) }
     }
 }
 

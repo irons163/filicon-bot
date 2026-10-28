@@ -11020,17 +11020,24 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func shareChatExcerpt(_ review: ChatExcerptReview, request: String,
+    func shareChatExcerpt(_ review: ChatExcerptReview, request: String, excerptText: String? = nil,
                           onPosted: @MainActor () -> Void = {}) async -> Bool {
         let request = request.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !request.isEmpty, request.count <= 2_000, request.utf8.count <= 8_000 else {
             errorMessage = l10n("Enter a request of up to 2,000 characters.")
             return false
         }
+        let original = review.excerpt.content
+        let selected = excerptText ?? original.text
+        guard let content = try? GroupChatExcerpt(sourceTitle: original.sourceTitle, role: original.role,
+            text: selected, editedByUser: !selected.utf8.elementsEqual(original.text.utf8)) else {
+            errorMessage = l10n("Enter shared text of up to 4,000 characters and 16,000 bytes.")
+            return false
+        }
         guard canShareChatExcerpt(review), review.begin() else { return false }
         defer { review.close() }
         var posted = false
-        await sendGroupMessage(groupID: review.group.id, text: request, sharedExcerpt: review.excerpt.content,
+        await sendGroupMessage(groupID: review.group.id, text: request, sharedExcerpt: content,
             excerptReview: review) {
                 posted = true
                 self.selectGroup(id: review.group.id)

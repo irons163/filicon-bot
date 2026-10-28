@@ -1918,3 +1918,8 @@
 "This group has no shareable text yet. Future text will be included." = "このグループにはまだ共有できるテキストがありません。今後のテキストが含まれます。";
 
 "Preview of current group text. Earlier or non-text content may be omitted; later human turns read a fresh snapshot." = "現在のグループテキストのプレビューです。古い内容やテキスト以外は省略される場合があります。以降の人間のターンでは最新の状態を読み取ります。";
+
+"Edit the text to share" = "共有するテキストを編集";
+"Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes." = "変更内容はユーザーが編集したテキストとして共有され、元のチャットは変更されません。最大 4,000 文字、16,000 バイトです。";
+"Edited by the user before sharing; this may not match the original." = "共有前にユーザーが編集したため、元の内容と異なる場合があります。";
+"Enter shared text of up to 4,000 characters and 16,000 bytes." = "共有するテキストは 4,000 文字、16,000 バイト以内で入力してください。";

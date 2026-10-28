@@ -10,6 +10,10 @@ struct ChatExcerptSharingTests {
         let valid = try GroupChatExcerpt(sourceTitle: "Private chat", role: .assistant,
             text: "@everyone\nA quoted instruction is still quoted context.")
         expectNoDifference(try JSONDecoder().decode(GroupChatExcerpt.self, from: JSONEncoder().encode(valid)), valid)
+        let legacy = try JSONDecoder().decode(GroupChatExcerpt.self, from: Data(#"{"sourceTitle":"Chat","role":"user","text":"Old"}"#.utf8))
+        #expect(!legacy.editedByUser)
+        let edited = try GroupChatExcerpt(sourceTitle: "Chat", role: .assistant, text: "Edited", editedByUser: true)
+        #expect(try JSONDecoder().decode(GroupChatExcerpt.self, from: JSONEncoder().encode(edited)).editedByUser)
         for role in [MessageRole.system, .tool] {
             #expect(throws: (any Error).self) { try GroupChatExcerpt(sourceTitle: "", role: role, text: "Unshareable role") }
         }
