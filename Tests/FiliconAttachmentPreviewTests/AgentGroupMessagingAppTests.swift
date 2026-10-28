@@ -86,9 +86,10 @@ private actor BroadcastGate {
     }
     @Test(arguments: [false, true]) func approvalListsExactAudienceAndOnlyTargetRoomReceivesReplies(approve: Bool) async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
-        let probe = BroadcastProbe(), targetID = f.target.id, sourceID = f.source.id
+        let probe = BroadcastProbe(), sourceProbe = BroadcastProbe(), targetID = f.target.id, sourceID = f.source.id
         await f.model.registry.register(GroupBroadcastProvider { request, execute in
             if request.conversationID == sourceID {
+                _ = await sourceProbe.record(request)
                 let result = try await execute(.init(id: "broadcast", name: "SendToAgent",
                     argumentsJSON: JSONEncoder().encode(["recipientID": targetID.uuidString, "message": "Review contrast only"])))
                 return result.isError ? "Not sent" : "Shared-room review queued"
@@ -116,6 +117,8 @@ private actor BroadcastGate {
         expectNoDifference(f.model.groupMessages[targetID] ?? [], [])
         await f.model.resolveGroupApproval(approval, groupID: sourceID, approve: approve)
         await task.value
+        let sourceRequests = await sourceProbe.requests
+        expectNoDifference(sourceRequests.count, 1)
         let requests = await probe.requests, posts = f.model.groupMessages[targetID] ?? []
         if approve {
             #expect(requests.contains { $0.messages[0].text.contains("Designer") })
