@@ -1,5 +1,21 @@
 # 完成驗收入口（2026-09-27）
 
+## 外部頻道回覆提醒的工具限制（2026-10-29）
+
+收到外部頻道訊息後，若第一回合沒有發布，原本的提醒回合仍能
+使用 15 項來源工具，包括委派及本機檔案／程序工具，可能再次
+執行副作用。現在第二回合僅使用原本的 `SendMessage` executor，
+原有發布核准與生命週期檢查不變；第一回合工具不變。提醒並非
+自動公開私人草稿，額外模型回合仍可能產生成本。
+
+`inbound-reminder-tools-red-v1.log` 的八情境在舊程式重現額外
+工具；`inbound-reminder-tools-related-v1.log` 頻道、群組、排程及
+提醒共 50 tests／5 suites 通過。`inbound-reminder-tools-focused-v3.log`
+八情境確認原有核准與重複委派／寫檔拒絕；v2 因測試 ID 型別
+編譯失敗，已修正並保留記錄。全新 arm64 Debug build、package
+verify 與 deep strict 簽章通過。未使用真實模型或外部帳號；完整
+回歸、真人操作和外部端到端仍待。
+
 ## Markdown 近期變更整合驗證（2026-10-29）
 
 在 `be2c1fa` 重新執行 `MarkdownContentTests`、`MarkdownInlineMathTests`、

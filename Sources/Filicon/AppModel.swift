@@ -4288,7 +4288,8 @@ final class AppModel: ObservableObject {
                 var passRequest = request
                 for pass in 0...1 {
                     let trace = pass == 0 ? replyNudge : nil
-                    try await coordinator.send(request: passRequest, providerID: providerID, additionalTools: tools,
+                    try await coordinator.send(request: passRequest, providerID: providerID,
+                        additionalTools: pass == 0 ? tools : publisher.map { [$0] } ?? [], excludeCatalogTools: pass != 0,
                         toolContext: reactionContext,
                         agentID: agentIdentity?.agentID,
                         agentLane: routine?.isManual == true || routine == nil ? .user : .background,

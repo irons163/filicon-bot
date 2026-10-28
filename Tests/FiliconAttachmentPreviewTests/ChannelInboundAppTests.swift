@@ -500,6 +500,14 @@ private struct AppInboundProvider: InteractiveToolProvider {
                             continuation.yield(.textDelta("PRIVATE_FIRST_INBOUND_RESULT"))
                             continuation.yield(.usage(usage)); continuation.yield(.usage(usage))
                         } else {
+                            if mode == "nudge-silent" {
+                                for name: ToolName in ["SendToAgent", "local__write_file"] {
+                                    do {
+                                        _ = try await executeTool(.init(id: .init(rawValue: "blocked-\(name.rawValue)"), name: name, argumentsJSON: Data("{}".utf8)))
+                                        Issue.record("Reminder must not execute \(name.rawValue)")
+                                    } catch { #expect(error as? ToolLoopError == .unknownTool(name)) }
+                                }
+                            }
                             let usage = Usage(inputTokens: 9, outputTokens: 5, cacheReadTokens: 1, cacheWriteTokens: 3, costMicros: 20)
                             continuation.yield(.usage(usage)); continuation.yield(.usage(usage))
                             if mode.hasPrefix("nudge-throw") { throw ProviderError.transport("Offline hidden reply reminder failed") }
@@ -4600,7 +4608,7 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         #expect(retry.messages.contains { $0.text.contains("INBOUND_OWNER_PERSONA") })
         #expect(!retry.messages.contains { $0.text.contains("NEVER_LEAK_UNRELATED_HISTORY") })
         expectNoDifference(retry.attachmentsByMessageID, [:])
-        #expect(!retry.tools.contains { $0.name == "SearchMemory" })
+        expectNoDifference(retry.tools.map(\.name), ["SendMessage"])
         let expectedExchanges: [ToolExchange]
         if rejectedFirstSend {
             let failed = try #require(results.first)

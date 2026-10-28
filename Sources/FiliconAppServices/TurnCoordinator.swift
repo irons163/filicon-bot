@@ -48,6 +48,7 @@ public actor TurnCoordinator {
         let request: InferenceRequest
         let provider: any AIProvider
         let additionalTools: [any ToolExecutor]
+        let excludeCatalogTools: Bool
         let toolContext: ToolContext
         let agentID: UUID?
         let agentLane: AgentExecutionLane
@@ -84,6 +85,7 @@ public actor TurnCoordinator {
         request: InferenceRequest,
         providerID: ProviderID,
         additionalTools: [any ToolExecutor] = [],
+        excludeCatalogTools: Bool = false,
         toolContext: ToolContext? = nil,
         agentID: UUID? = nil,
         agentLane: AgentExecutionLane = .user,
@@ -111,6 +113,7 @@ public actor TurnCoordinator {
                     request: request,
                     provider: provider,
                     additionalTools: additionalTools,
+                    excludeCatalogTools: excludeCatalogTools,
                     toolContext: toolContext ?? ToolContext(conversationID: request.conversationID),
                     agentID: agentID,
                     agentLane: agentLane,
@@ -204,7 +207,8 @@ public actor TurnCoordinator {
     }
 
     private static func perform(_ submission: Submission, catalog: ToolCatalog?) async throws {
-        try await consume(submission, request: submission.request, catalog: catalog)
+        try await consume(submission, request: submission.request,
+                          catalog: submission.excludeCatalogTools && catalog != nil ? ToolCatalog() : catalog)
         try Task.checkCancellation()
         if let request = try await submission.followUp() {
             try Task.checkCancellation()
