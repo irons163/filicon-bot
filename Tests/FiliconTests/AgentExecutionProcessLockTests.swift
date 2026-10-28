@@ -168,6 +168,32 @@ struct AgentExecutionProcessLockTests {
         let after = await probe.entries; expectNoDifference(after, ["held", "priority"])
     }
 
+    @Test func locallyQueuedPriorityWorkDoesNotInterruptAnOlderPriority() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "agent-priority-fifo-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scheduler = AgentExecutionScheduler(crossProcessDirectory: root.appending(path: "locks"))
+        let user = ProcessLockProbe(), first = ProcessLockProbe(), log = ProcessLockProbe()
+        let current = Task { try await scheduler.withExclusiveAccess(agentID: agentID, lane: .user) { await user.hold() } }
+        defer { current.cancel(); Task { await user.release(); await first.release() } }
+        try await waitUntil { await user.entries.contains("held") }
+        let older = Task { try await scheduler.withExclusiveAccess(agentID: agentID, lane: .background, priority: true) {
+            await first.hold(); await log.record("older")
+        } }
+        defer { older.cancel() }
+        try await waitUntil { await scheduler.snapshot(agentID: agentID).queuedCount == 1 }
+        let newer = Task { try await scheduler.withExclusiveAccess(agentID: agentID, lane: .background, priority: true) {
+            await log.record("newer")
+        } }
+        defer { newer.cancel() }
+        try await waitUntil { await scheduler.snapshot(agentID: agentID).queuedCount == 2 }
+        await user.release(); try await current.value
+        try await waitUntil { await first.entries.contains("held") }
+        try await Task.sleep(for: .milliseconds(200))
+        await first.release()
+        try await older.value; try await newer.value
+        let values = await log.entries; expectNoDifference(values, ["older", "newer"])
+    }
+
     @Test func remotePriorityInterruptsOnlyBackgroundAndCrashClearsItsSignal() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "agent-priority-process-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

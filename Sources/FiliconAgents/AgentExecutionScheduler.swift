@@ -40,7 +40,6 @@ public actor AgentExecutionScheduler {
     }
     private var active: [UUID: Active] = [:]
     private var pending: [UUID: [Submission]] = [:]
-    private var priorityRegistrations: [UUID: Task<AgentExecutionProcessLock.PriorityLease?, any Error>] = [:]
     private let makeID: @Sendable () -> UUID
     private let crossProcessDirectory: URL?
 
@@ -61,23 +60,6 @@ public actor AgentExecutionScheduler {
             try await groupMemberAttempt.validate()
         }
         let token = makeID()
-        var priorityLease: AgentExecutionProcessLock.PriorityLease?
-        if priority, let directory = crossProcessDirectory {
-            let registration = Task { try await AgentExecutionProcessLock.advertisePriority(directory: directory, agentID: agentID) }
-            priorityRegistrations[token] = registration
-            do {
-                priorityLease = try await withTaskCancellationHandler { try await registration.value } onCancel: { registration.cancel() }
-                guard priorityRegistrations.removeValue(forKey: token) != nil else {
-                    priorityLease?.release()
-                    throw CancellationError()
-                }
-            } catch {
-                priorityRegistrations[token] = nil
-                throw error
-            }
-        }
-        defer { priorityLease?.release() }
-        let lease = priorityLease
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard !Task.isCancelled else {
@@ -86,6 +68,11 @@ public actor AgentExecutionScheduler {
                 }
                 let submission = Submission(token: token, lane: lane, priority: priority, groupMemberAttempt: groupMemberAttempt, run: {
                     do {
+                        // Advertise only once this submission reaches the local
+                        // lane. A queued local priority must not interrupt an
+                        // earlier priority when it starts running.
+                        let lease = priority ? try await AgentExecutionProcessLock.advertisePriority(directory: self.crossProcessDirectory, agentID: agentID) : nil
+                        defer { lease?.release() }
                         let result = try await AgentExecutionProcessLock.run(directory: self.crossProcessDirectory, agentID: agentID,
                             lane: lane, priority: priority, priorityLease: lease,
                             supersede: { await self.supersedeBackground(agentID: agentID, token: token) },
@@ -125,9 +112,6 @@ public actor AgentExecutionScheduler {
     /// Account transitions cancel queued and active work, but do not unlock an
     /// active operation early. A new account must wait for that work to stop.
     public func cancelAll() {
-        let registrations = Array(priorityRegistrations.values)
-        priorityRegistrations.removeAll()
-        for registration in registrations { registration.cancel() }
         let queued = pending.values.flatMap { $0 }
         pending.removeAll()
         for submission in queued { submission.reject() }

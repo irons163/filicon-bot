@@ -85,8 +85,9 @@ Hosts using the same local application data root coordinate each agent's native
 execution lane with a stable per-agent file lock. A second host waits until the
 first operation and its cleanup finish; a stopped or crashed process releases
 its lock, and other agents can still run. Cancelling a local waiter does not
-start its operation. A priority submission also advertises itself to other
-participating hosts using the same data root. An active background execution
+start its operation. When a priority submission reaches its local execution
+lane, it advertises itself to other participating hosts using the same data
+root. Priorities queued behind local work wait for that work first. An active background execution
 cooperatively cancels and keeps its lane until cleanup finishes; user execution
 is not interrupted. Ordinary background work waits while a priority submission
 is advertised. Interruption is cooperative and does not undo effects already
