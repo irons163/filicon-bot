@@ -436,12 +436,18 @@ struct AgentExecutionSchedulerTests {
         expectNoDifference(entries.filter { $0 != "transport cancelled" }, ["tool cleanup finished", "next provider"])
     }
 
-    @Test(arguments: [false, true]) func humanPriorityPreemptsGroupMemberOnlyAfterHostToolCleanup(delegated: Bool) async throws {
-        let scheduler = AgentExecutionScheduler(), gate = ExecutionGate(), log = ExecutionLog()
+    @Test(arguments: [false, true], [false, true]) func humanPriorityPreemptsGroupMemberOnlyAfterHostToolCleanup(delegated: Bool, independentHost: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "group-priority-host-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = independentHost ? root.appending(path: "locks") : nil
+        let scheduler = AgentExecutionScheduler(crossProcessDirectory: directory), gate = ExecutionGate(), log = ExecutionLog()
+        let otherScheduler = independentHost ? AgentExecutionScheduler(crossProcessDirectory: directory) : scheduler
         let registry = ProviderRegistry()
         await registry.register(CleanupProvider(log: log, heldConversationID: otherID))
         let coordinator = TurnCoordinator(registry: registry,
             toolCatalog: ToolCatalog([SlowCleanupTool(gate: gate, log: log)]), agentScheduler: scheduler)
+        let humanCoordinator = independentHost ? TurnCoordinator(registry: registry,
+            toolCatalog: ToolCatalog([SlowCleanupTool(gate: gate, log: log)]), agentScheduler: otherScheduler) : coordinator
         let profile = AgentProfile(id: agentID, name: "Worker", providerID: "cleanup-test", modelID: "test",
             createdAt: Date(timeIntervalSince1970: 100))
         let user = RoomMessage(id: UUID(uuidString: "33333333-3333-3333-3333-333333333333")!,
@@ -461,14 +467,17 @@ struct AgentExecutionSchedulerTests {
         do {
             try await waitUntil { await gate.isWaiting }
             human = Task {
-                try await coordinator.send(request: .init(conversationID: agentID, modelID: "test",
+                try await humanCoordinator.send(request: .init(conversationID: agentID, modelID: "test",
                     messages: [.init(role: .user, text: "human request")]), providerID: "cleanup-test",
                     agentID: agentID, agentLane: .user, priority: true) { _ in }
             }
-            try await waitUntil { await scheduler.snapshot(agentID: agentID).queuedCount == 1 }
+            try await waitUntil {
+                let snapshot = await otherScheduler.snapshot(agentID: agentID)
+                return independentHost ? snapshot.isActive : snapshot.queuedCount == 1
+            }
             try await waitUntil { await log.values.contains("transport cancelled") }
             let blocked = await scheduler.snapshot(agentID: agentID)
-            expectNoDifference(ExecutionLaneState(blocked), .init(isActive: true, queuedCount: 1))
+            expectNoDifference(ExecutionLaneState(blocked), .init(isActive: true, queuedCount: independentHost ? 0 : 1))
             let beforeCleanup = await log.values
             expectNoDifference(beforeCleanup, ["transport cancelled"])
             await gate.open()

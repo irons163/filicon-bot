@@ -40,6 +40,7 @@ public actor AgentExecutionScheduler {
     }
     private var active: [UUID: Active] = [:]
     private var pending: [UUID: [Submission]] = [:]
+    private var priorityRegistrations: [UUID: Task<AgentExecutionProcessLock.PriorityLease?, any Error>] = [:]
     private let makeID: @Sendable () -> UUID
     private let crossProcessDirectory: URL?
 
@@ -60,6 +61,23 @@ public actor AgentExecutionScheduler {
             try await groupMemberAttempt.validate()
         }
         let token = makeID()
+        var priorityLease: AgentExecutionProcessLock.PriorityLease?
+        if priority, let directory = crossProcessDirectory {
+            let registration = Task { try await AgentExecutionProcessLock.advertisePriority(directory: directory, agentID: agentID) }
+            priorityRegistrations[token] = registration
+            do {
+                priorityLease = try await withTaskCancellationHandler { try await registration.value } onCancel: { registration.cancel() }
+                guard priorityRegistrations.removeValue(forKey: token) != nil else {
+                    priorityLease?.release()
+                    throw CancellationError()
+                }
+            } catch {
+                priorityRegistrations[token] = nil
+                throw error
+            }
+        }
+        defer { priorityLease?.release() }
+        let lease = priorityLease
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard !Task.isCancelled else {
@@ -68,13 +86,17 @@ public actor AgentExecutionScheduler {
                 }
                 let submission = Submission(token: token, lane: lane, priority: priority, groupMemberAttempt: groupMemberAttempt, run: {
                     do {
-                        let result = try await AgentExecutionProcessLock.run(directory: self.crossProcessDirectory, agentID: agentID) {
+                        let result = try await AgentExecutionProcessLock.run(directory: self.crossProcessDirectory, agentID: agentID,
+                            lane: lane, priority: priority, priorityLease: lease,
+                            supersede: { await self.supersedeBackground(agentID: agentID, token: token) },
+                            abort: { await self.cancel(agentID: agentID, token: token) }) {
                             try Task.checkCancellation()
                             try await groupMemberAttempt?.beginExecution()
                             let result = try await operation()
                             try Task.checkCancellation()
                             return result
                         }
+                        try Task.checkCancellation()
                         continuation.resume(returning: result)
                     } catch {
                         let superseded = await self.supersession(agentID: agentID, token: token)
@@ -87,11 +109,7 @@ public actor AgentExecutionScheduler {
                     // messages. Only ordinary background entries are bypassed.
                     let index = pending[agentID]?.lastIndex(where: { $0.lane == .user || $0.priority }).map { $0 + 1 } ?? 0
                     pending[agentID, default: []].insert(submission, at: index)
-                    if active[agentID]?.lane == .background, active[agentID]?.task.isCancelled == false {
-                        active[agentID]?.superseded = true
-                        active[agentID]?.groupMemberAttempt?.close()
-                        active[agentID]?.task.cancel()
-                    }
+                    if let current = active[agentID] { supersedeBackground(agentID: agentID, token: current.token) }
                 } else { pending[agentID, default: []].append(submission) }
                 startNext(agentID: agentID)
             }
@@ -107,6 +125,9 @@ public actor AgentExecutionScheduler {
     /// Account transitions cancel queued and active work, but do not unlock an
     /// active operation early. A new account must wait for that work to stop.
     public func cancelAll() {
+        let registrations = Array(priorityRegistrations.values)
+        priorityRegistrations.removeAll()
+        for registration in registrations { registration.cancel() }
         let queued = pending.values.flatMap { $0 }
         pending.removeAll()
         for submission in queued { submission.reject() }
@@ -132,6 +153,14 @@ public actor AgentExecutionScheduler {
     private func supersession(agentID: UUID, token: UUID) -> AgentExecutionSuperseded? {
         guard let current = active[agentID], current.token == token, current.superseded else { return nil }
         return .init(groupMemberAttempt: current.groupMemberAttempt)
+    }
+
+    private func supersedeBackground(agentID: UUID, token: UUID) {
+        guard let current = active[agentID], current.token == token,
+              current.lane == .background, !current.task.isCancelled else { return }
+        active[agentID]?.superseded = true
+        current.groupMemberAttempt?.close()
+        current.task.cancel()
     }
 
     private func finish(agentID: UUID, token: UUID) {
