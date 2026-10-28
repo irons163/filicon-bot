@@ -10924,8 +10924,13 @@ final class AppModel: ObservableObject {
     }
 
     struct ChatExcerpt: Identifiable, Sendable {
+        struct Source: Sendable {
+            let sourceTitle: String
+            let role: MessageRole
+            let text: String
+        }
         let id = UUID()
-        let content: GroupChatExcerpt
+        let content: Source
         fileprivate let accountID: String
         fileprivate let generation: UInt64
         fileprivate let lease: AgentWorkflowExecutionScope.Lease
@@ -10981,8 +10986,11 @@ final class AppModel: ObservableObject {
               let message = conversation.messages.first(where: { $0.id == messageID }),
               message.deliveryStatus == .succeeded, message.transcriptCards.isEmpty,
               !message.isAutomationActivityCardBody,
-              let content = try? GroupChatExcerpt(sourceTitle: conversation.title, role: message.role, text: message.text),
+              [.user, .assistant].contains(message.role), conversation.title.utf8.count <= 1_024,
+              !conversation.title.contains("\0"), message.text.utf8.count <= 262_144,
+              !message.text.contains("\0"), !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let lease = try? workflowExecutionScope.capture() else { return nil }
+        let content = ChatExcerpt.Source(sourceTitle: conversation.title, role: message.role, text: message.text)
         return .init(content: content, accountID: settings.accountScope ?? "local",
                      generation: autoReviewAccountGeneration, lease: lease)
     }

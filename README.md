@@ -35,7 +35,9 @@ Completed text messages in a private chat have a **Share to group…** action.
 Choose an existing group, edit the excerpt if needed, review the text and the
 members' configured models, then enter a request and press **Share and discuss**.
 Edited text is marked as user-edited in the group and model context; the original
-chat is not changed. The copy contains
+chat is not changed. A source message up to 262,144 UTF-8 bytes can be opened
+in the editor; text over the sharing limit must be shortened before sending.
+The copy contains
 only that message's text and source title, with a 4,000-character limit. It is
 saved in group history for current and future members; later edits to the
 original do not update it. Attachments, reasoning, tool approvals and private

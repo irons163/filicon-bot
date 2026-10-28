@@ -1923,3 +1923,4 @@
 "Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes." = "修改后的文字会标记为用户编辑，不会更改原聊天。最多 4,000 个字符和 16,000 字节。";
 "Edited by the user before sharing; this may not match the original." = "分享前已由用户编辑，可能与原文不同。";
 "Enter shared text of up to 4,000 characters and 16,000 bytes." = "请输入要分享的文字，最多 4,000 个字符和 16,000 字节。";
+"This text is too long to share. Remove text until it fits the limit." = "这段文字太长，无法分享。请删减至限制以内。";

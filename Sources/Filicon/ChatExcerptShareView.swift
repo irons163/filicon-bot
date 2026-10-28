@@ -1,5 +1,6 @@
 import SwiftUI
 import FiliconAgents
+import FiliconDomain
 
 struct ChatExcerptShareView: View {
     @EnvironmentObject private var model: AppModel
@@ -22,7 +23,8 @@ struct ChatExcerptShareView: View {
             }
             if loading { ProgressView().controlSize(.small) }
             ScrollView {
-                ChatExcerptReviewContent(excerpt: excerpt.content, members: review?.members ?? [], request: $request, editedText: $excerptText)
+                ChatExcerptReviewContent(sourceTitle: excerpt.content.sourceTitle, role: excerpt.content.role,
+                                         members: review?.members ?? [], request: $request, editedText: $excerptText)
             }
             .frame(maxHeight: 520)
             if let failure { Text(failure).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
@@ -79,26 +81,29 @@ struct ChatExcerptShareView: View {
 }
 
 struct ChatExcerptReviewContent: View {
-    let excerpt: GroupChatExcerpt
+    let sourceTitle: String
+    let role: MessageRole
     let members: [AgentProfile]
     @Binding var request: String
-    var editedText: Binding<String>? = nil
+    @Binding var editedText: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(l10n("Only this text is shared. Attachments, reasoning, tool approvals and private memory are excluded."))
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
-            if let editedText {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(l10n("Edit the text to share")).font(.headline)
-                    Text(verbatim: excerpt.sourceTitle).font(.caption).foregroundStyle(.secondary)
-                    Text(l10n(excerpt.role == .user ? "You" : "Assistant")).font(.caption.bold())
-                    TextEditor(text: editedText).frame(height: 150).border(.separator)
-                        .accessibilityLabel(Text(l10n("Edit the text to share")))
-                    Text(l10n("Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes."))
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n("Edit the text to share")).font(.headline)
+                Text(verbatim: sourceTitle).font(.caption).foregroundStyle(.secondary)
+                Text(l10n(role == .user ? "You" : "Assistant")).font(.caption.bold())
+                TextEditor(text: $editedText).frame(height: 150).border(.separator)
+                    .accessibilityLabel(Text(l10n("Edit the text to share")))
+                Text(l10n("Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if editedText.count > 4_000 || editedText.utf8.count > 16_000 {
+                    Text(l10n("This text is too long to share. Remove text until it fits the limit."))
+                        .font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                 }
-            } else { SharedChatExcerptView(excerpt: excerpt) }
+            }
             Text(l10n("Group members and models")).font(.headline)
             ForEach(members) { member in
                 HStack(alignment: .firstTextBaseline) {

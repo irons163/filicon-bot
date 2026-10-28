@@ -83,7 +83,8 @@ private struct ExcerptProvider: AIProvider {
         #expect(posted == 1 && !review.isActive && f.model.runningGroups.isEmpty)
         let history = f.model.groupMessages[f.group.id, default: []]
         let shared = try #require(history.first { $0.senderID == nil })
-        expectNoDifference(shared.text, request); expectNoDifference(shared.sharedExcerpt, snapshot.content)
+        let originalExcerpt = try GroupChatExcerpt(sourceTitle: snapshot.content.sourceTitle, role: snapshot.content.role, text: snapshot.content.text)
+        expectNoDifference(shared.text, request); expectNoDifference(shared.sharedExcerpt, originalExcerpt)
         #expect(shared.images == nil && shared.files == nil && shared.toolActivities.isEmpty && shared.question == nil)
         #expect(!(await f.model.shareChatExcerpt(review, request: request)))
         let requests = await f.probe.requests
@@ -102,7 +103,7 @@ private struct ExcerptProvider: AIProvider {
         let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
         await reopened.reloadWorkspaceData()
         let restored = reopened.groupMessages[f.group.id, default: []]
-        expectNoDifference(restored.first { $0.id == shared.id }?.sharedExcerpt, snapshot.content)
+        expectNoDifference(restored.first { $0.id == shared.id }?.sharedExcerpt, originalExcerpt)
         expectNoDifference(restored.filter { $0.sharedExcerpt != nil }.count, 1)
         #expect(reopened.runningGroups.isEmpty && reopened.pendingAutoReviewApprovals.isEmpty)
         await reopened.registry.register(ExcerptProvider(probe: f.probe))
@@ -145,6 +146,40 @@ private struct ExcerptProvider: AIProvider {
         #expect(review.isActive && f.model.groupMessages[f.group.id, default: []].isEmpty)
         let requests = await f.probe.requests; #expect(requests.isEmpty)
         review.close()
+    }
+
+    @Test(arguments: ["characters", "bytes", "leading-spaces"])
+    func longMessageCanBeReviewedAndReducedBeforeSharing(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let ci = try #require(f.model.conversations.firstIndex { $0.id == f.conversation.id })
+        let mi = try #require(f.model.conversations[ci].messages.firstIndex { $0.id == f.target.id })
+        let original = mode == "characters" ? String(repeating: "PRIVATE_", count: 600) + "SAFE_END"
+            : mode == "bytes" ? String(repeating: "👨‍👩‍👧‍👦", count: 650) + "SAFE_END"
+            : String(repeating: " ", count: 4_100) + "SAFE_END"
+        f.model.conversations[ci].messages[mi].text = original
+        let snapshot = try #require(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id))
+        expectNoDifference(snapshot.content.text, original)
+        let review = try #require(await f.model.reviewChatExcerpt(snapshot, groupID: f.group.id))
+        #expect(!(await f.model.shareChatExcerpt(review, request: "Discuss")))
+        #expect(review.isActive && f.model.groupMessages[f.group.id, default: []].isEmpty)
+        #expect(await f.model.shareChatExcerpt(review, request: "@Engineer review", excerptText: "SAFE_END"))
+        let saved = try #require(f.model.groupMessages[f.group.id]?.first { $0.sharedExcerpt != nil }?.sharedExcerpt)
+        expectNoDifference(saved.text, "SAFE_END"); #expect(saved.editedByUser)
+        expectNoDifference(f.model.conversations[ci].messages[mi].text, original)
+        let requests = await f.probe.requests
+        let sent = String(reflecting: requests)
+        #expect(sent.contains("SAFE_END") && !sent.contains("PRIVATE_PRIVATE_"))
+        #expect(!sent.contains(String(repeating: "👨‍👩‍👧‍👦", count: 10)))
+    }
+
+    @Test func sourceSnapshotHasAnExplicitByteLimit() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let ci = try #require(f.model.conversations.firstIndex { $0.id == f.conversation.id })
+        let mi = try #require(f.model.conversations[ci].messages.firstIndex { $0.id == f.target.id })
+        f.model.conversations[ci].messages[mi].text = String(repeating: "x", count: 262_144)
+        #expect(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id) != nil)
+        f.model.conversations[ci].messages[mi].text += "x"
+        #expect(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id) == nil)
     }
 
     @Test(arguments: ["cancel", "account", "membership-aba", "persona-aba", "archived-member", "busy", "invalid-request"])
@@ -205,7 +240,7 @@ private struct ExcerptProvider: AIProvider {
         let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
         for dark in [false, true] {
             try await withUIRenderTurn(language: language) {
-                let host = NSHostingView(rootView: ChatExcerptReviewContent(excerpt: excerpt, members: members,
+                let host = NSHostingView(rootView: ChatExcerptReviewContent(sourceTitle: excerpt.sourceTitle, role: excerpt.role, members: members,
                     request: .constant(FiliconLocalization.string("Discuss this excerpt.")), editedText: .constant("EDITED TEXT"))
                     .padding(20).frame(width: 520).background(FiliconTheme.canvas)
                     .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light))
@@ -218,6 +253,29 @@ private struct ExcerptProvider: AIProvider {
                     try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
                     let png = try #require(bitmap.representation(using: .png, properties: [:]))
                     try png.write(to: output.appending(path: "chat-excerpt-\(language)-\(dark ? "dark" : "light").png"))
+                }
+            }
+        }
+    }
+
+    @Test(arguments: ["en", "zh-Hant"])
+    func longMessageShowsEditingGuidance(language: String) async throws {
+        let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
+        for dark in [false, true] {
+            try await withUIRenderTurn(language: language) {
+                let host = NSHostingView(rootView: ChatExcerptReviewContent(sourceTitle: "Long message", role: .assistant,
+                    members: [], request: .constant("Discuss"), editedText: .constant(String(repeating: "x", count: 4_001)))
+                    .padding(20).frame(width: 520).background(FiliconTheme.canvas)
+                    .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light))
+                host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                host.frame = .init(x: 0, y: 0, width: 520, height: 700); host.layoutSubtreeIfNeeded()
+                #expect(host.fittingSize.height <= 700)
+                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                if let output {
+                    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                    let png = try #require(bitmap.representation(using: .png, properties: [:]))
+                    try png.write(to: output.appending(path: "long-excerpt-\(language)-\(dark ? "dark" : "light").png"))
                 }
             }
         }

@@ -1923,3 +1923,4 @@
 "Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes." = "Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes.";
 "Edited by the user before sharing; this may not match the original." = "Edited by the user before sharing; this may not match the original.";
 "Enter shared text of up to 4,000 characters and 16,000 bytes." = "Enter shared text of up to 4,000 characters and 16,000 bytes.";
+"This text is too long to share. Remove text until it fits the limit." = "This text is too long to share. Remove text until it fits the limit.";

@@ -1923,3 +1923,4 @@
 "Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes." = "変更内容はユーザーが編集したテキストとして共有され、元のチャットは変更されません。最大 4,000 文字、16,000 バイトです。";
 "Edited by the user before sharing; this may not match the original." = "共有前にユーザーが編集したため、元の内容と異なる場合があります。";
 "Enter shared text of up to 4,000 characters and 16,000 bytes." = "共有するテキストは 4,000 文字、16,000 バイト以内で入力してください。";
+"This text is too long to share. Remove text until it fits the limit." = "このテキストは長すぎて共有できません。上限内に収まるように削除してください。";
