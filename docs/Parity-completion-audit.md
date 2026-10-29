@@ -1,5 +1,22 @@
 # 完成驗收入口（2026-09-27）
 
+## 核准卡 OCR 重驗診斷（2026-10-29）
+
+在 `70bb76c` 重跑 direct 與 group 核准卡兩組原測試：
+`approval-recheck-20261029-v1.log` 共 70 issues，原測試未通過。
+抽查保存的實際畫面，可見漏辨識的文字。關閉語言修正、PNG
+重新解碼及指定 CPU 的嘗試均未解除失敗，紀錄分別保留於
+`approval-ocr-no-correction-v1.log`、`approval-ocr-png-roundtrip-v1.log`
+及 `approval-ocr-cpu-v1.log`。
+
+試驗對同一截圖以完整圖、重疊二分與四分區重試，不使用預期詞
+或模糊比對，每個標記必須在單次結果完整出現。缺字、錯字、
+截斷及完整標記負面／正面夾具通過，但測試程序仍有 10 issues
+（`approval-ocr-overlap-v2.log`）；獨立程序對同次保存的 112 張
+截圖使用同樣方法則全部通過（`approval-ocr-coverage-v2.log`）。
+程序間差異的原因尚未確定，不能以後者取代原測試。試驗性測試
+修改已撤回，未減少斷言；產品未變，完整回歸仍未通過。
+
 ## 延續回合的工具呼叫 ID（2026-10-29）
 
 ToolLoop 現將 request 既有 tool exchanges 的 call／result ID 納入
