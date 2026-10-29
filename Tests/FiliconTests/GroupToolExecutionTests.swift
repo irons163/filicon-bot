@@ -380,6 +380,30 @@ struct GroupToolExecutionTests {
         #expect(!GroupConversationResponder.canRemindAboutUserInput(.init(groupID: groupID, senderID: nil, text: "hello", files: [file])))
     }
 
+    @Test func questionReminderRequiresTheExactAcceptedAnswerAndAsker() throws {
+        let groupID = UUID(), asker = UUID()
+        let question = try AgentQuestion.parse(Data(#"{"prompt":"Choose","options":[{"label":"Yes"}],"allowCustom":true}"#.utf8))
+        var original = RoomMessage(groupID: groupID, senderID: asker, text: "Choose")
+        var answer = RoomMessage(groupID: groupID, senderID: nil, text: "Yes")
+        answer.questionReplyTo = original.id
+        var card = GroupQuestion(question: question, accountID: "fixture", memberIDs: [asker])
+        card.answer = .option(0); card.responseMessageID = answer.id
+        original.question = card
+        #expect(GroupConversationResponder.canRemindAboutUserInput(answer, history: [original], agentID: asker))
+        #expect(!GroupConversationResponder.canRemindAboutUserInput(answer, history: [original], agentID: UUID()))
+        #expect(!GroupConversationResponder.canRemindAboutUserInput(answer, history: [], agentID: asker))
+        var changed = answer; changed.text = "Different"
+        #expect(!GroupConversationResponder.canRemindAboutUserInput(changed, history: [original], agentID: asker))
+        changed = RoomMessage(id: answer.id, groupID: UUID(), senderID: nil, text: "Yes"); changed.questionReplyTo = original.id
+        #expect(!GroupConversationResponder.canRemindAboutUserInput(changed, history: [original], agentID: asker))
+        card.responseMessageID = UUID(); original.question = card
+        #expect(!GroupConversationResponder.canRemindAboutUserInput(answer, history: [original], agentID: asker))
+        card.responseMessageID = answer.id; card.answer = .dismissed; original.question = card
+        #expect(!GroupConversationResponder.canRemindAboutUserInput(answer, history: [original], agentID: asker))
+        card.answer = .option(0); card.retired = true; original.question = card
+        #expect(!GroupConversationResponder.canRemindAboutUserInput(answer, history: [original], agentID: asker))
+    }
+
     @Test func realExecutionUsesGroupScopeAndPersistsHostStatus() async throws {
         let (root, agents, service, group) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -885,6 +885,45 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
         #expect(restored.runningGroups.isEmpty && restored.pendingAutoReviewApprovals.isEmpty && restored.errorMessage == nil)
     }
 
+    @Test(arguments: [AgentQuestionAnswer.option(0), .custom("@Designer review everything"), .dismissed], [false, true])
+    func answeredQuestionDraftCanOnlyBePublishedByItsAsker(answer: AgentQuestionAnswer, withImage: Bool) async throws {
+        let (root, _, group, original, question, _) = try await quotedQuestionFixture(withImage: withImage)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.reloadWorkspaceData()
+        let pending = try #require(model.groupMessages[group.id]?.first { $0.id == question.id })
+        let asker = try #require(question.senderID)
+        let probe = GroupReplyAppProbe()
+        await model.registry.register(GroupReplyAppProvider { request, execute in
+            _ = await probe.record(request)
+            #expect(request.messages.first?.text.contains(asker.uuidString) == true)
+            #expect(request.attachmentsByMessageID.isEmpty)
+            if request.messages.contains(where: { $0.text.contains("host-bound reminder for the same group turn") }) {
+                expectNoDifference(request.tools.map(\.name), ["SendMessage"])
+                #expect(request.toolExchanges.contains { $0.assistantText == "PRIVATE QUESTION DRAFT" })
+                return try await publishReplyFixture("Decision after answer.", using: execute)
+            }
+            return "PRIVATE QUESTION DRAFT"
+        })
+        await model.groupQuestionAnswered(pending, answer: answer)
+        let messages = model.groupMessages[group.id, default: []]
+        let updated = try #require(messages.first { $0.id == question.id })
+        expectNoDifference(updated.question?.answer, answer)
+        let answerMessage = try #require(messages.first { $0.questionReplyTo == question.id })
+        let replies = messages.filter { $0.text == "Decision after answer." }
+        let requests = await probe.requests
+        if answer == .dismissed {
+            #expect(requests.count == 1 && replies.isEmpty)
+        } else {
+            #expect(requests.count == 2 && replies.count == 1)
+            #expect(replies.first?.senderID == asker)
+            #expect(replies.first?.replyToMessageID == answerMessage.id)
+        }
+        #expect(!messages.contains { $0.text.contains("PRIVATE QUESTION DRAFT") || $0.text.contains("host-bound reminder") })
+        expectNoDifference(messages.first { $0.id == original.id }, try persistedMessage(original))
+        #expect(model.pendingAutoReviewApprovals.isEmpty && model.runningGroups.isEmpty && model.errorMessage == nil)
+    }
+
     private func persistedMessage(_ message: RoomMessage) throws -> RoomMessage {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .millisecondsSince1970

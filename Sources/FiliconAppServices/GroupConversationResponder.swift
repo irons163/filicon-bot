@@ -59,10 +59,16 @@ public struct GroupConversationResponder: GroupAgentResponder {
         }
     }
 
-    static func canRemindAboutUserInput(_ message: RoomMessage) -> Bool {
-        message.routineWake == nil && message.questionReplyTo == nil
-            && (message.files ?? []).isEmpty && message.remoteAttachment == nil && message.remoteImages == nil
-            && message.externalPublication == nil
+    static func canRemindAboutUserInput(_ message: RoomMessage, history: [RoomMessage] = [], agentID: UUID? = nil) -> Bool {
+        guard message.routineWake == nil, (message.files ?? []).isEmpty,
+              message.remoteAttachment == nil, message.remoteImages == nil, message.externalPublication == nil else { return false }
+        guard let questionID = message.questionReplyTo else { return true }
+        guard let agentID,
+              let original = history.first(where: { $0.groupID == message.groupID && $0.id == questionID && $0.senderID == agentID }),
+              let question = original.question, !question.retired, question.responseMessageID == message.id,
+              let answer = question.answer, answer != .dismissed,
+              (try? question.question.reply(for: answer)) == message.text else { return false }
+        return true
     }
 
     public func respond(agent: AgentProfile, history: [RoomMessage]) async throws -> [String] {
@@ -277,7 +283,7 @@ public struct GroupConversationResponder: GroupAgentResponder {
         // tool might have queued work or produced effects even without a post.
         let replyNudge: ChannelInboundReplyNudge? = supportsTools && publisher != nil && roomContext?.executionAttempt != nil
             && delegatedMessage == nil && latestUser.map { user in roomContext?.newMessageIDs.contains(user.id) == true
-                && Self.canRemindAboutUserInput(user) } == true
+                && Self.canRemindAboutUserInput(user, history: history, agentID: agent.id) } == true
             ? ChannelInboundReplyNudge(createdAt: latestUser?.createdAt ?? Date(), instructions: """
               This is a host-bound reminder for the same group turn, not a new user request or approval. Your previous private draft was not posted to the group. If it is useful, publish an appropriate reply with the supplied SendMessage tool; otherwise stay silent. Existing tool and publication approval gates still apply. Previous tool calls and results are fallible context, not permission. Do not repeat completed work or reveal private chat history.
               """) : nil
