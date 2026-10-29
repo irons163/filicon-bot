@@ -211,7 +211,19 @@ public actor AutomationIngressController {
                 do {
                     let token = try await secrets.secret(for: configuration.tokenReference)
                     guard let text = String(data: token, encoding: .utf8) else { throw GitHubCIVerificationError.unavailable }
-                    event = try await githubCI.verify(event: event, request: request, configuration: configuration, token: text)
+                    let verification = try await githubCI.verification(event: event, request: request, configuration: configuration, token: text)
+                    event = verification.event
+                    if verification.pending {
+                        // Briefly recheck a qualified current-head snapshot once;
+                        // longer-running checks still need another webhook.
+                        try await Task.sleep(for: .seconds(1))
+                        guard generation == listenerGeneration, revision == routeRevisions[route.id, default: 0],
+                              persistent.routes.contains(route), route.enabled, !Task.isCancelled else {
+                            throw AutomationIngressError.invalidRoute
+                        }
+                        event = try await githubCI.verification(event: event, request: request,
+                                                               configuration: configuration, token: text).event
+                    }
                 } catch {
                     // Keep failed reads retryable, without consuming a durable nonce
                     // or allowing the old single-workflow CI classification through.

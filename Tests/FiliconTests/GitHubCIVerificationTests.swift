@@ -91,7 +91,7 @@ struct GitHubCIVerificationTests {
                 "conclusion": mode == "startup-failure" ? "startup_failure" : ["failed-check", "failed-pending"].contains(mode) ? "failure" : "success",
                 "latest_check_runs_count": mode == "suite-count" ? 2 : mode == "startup-failure" ? 0 : 1]
             var check: [String: Any] = ["id": mode == "rerun" || mode == "changed" && index >= 5 ? 3 : 2, "head_sha": sha,
-                "check_suite": ["id": 1], "status": mode == "pending-check" ? "queued" : "completed",
+                "check_suite": ["id": 1], "status": mode == "pending-check" || ["pending-once", "pending-head", "pending-error"].contains(mode) && index < 5 ? "queued" : "completed",
                 "conclusion": ["failed-check", "failed-pending"].contains(mode) ? "failure" : mode == "neutral" ? "neutral" : "success"]
             if mode == "bad-sha" { check["head_sha"] = String(repeating: "b", count: 40) }
             if mode == "unknown" { check["conclusion"] = "unknown" }
@@ -99,7 +99,7 @@ struct GitHubCIVerificationTests {
             if path.contains("/git/ref/") {
                 #expect(path == "/repos/example/project/git/ref/heads/feature/ci")
                 value = ["ref": "refs/heads/feature/ci", "object": ["type": "commit",
-                    "sha": mode == "old-head" || mode == "head-changed" && index > 1 ? String(repeating: "b", count: 40) : sha]]
+                    "sha": mode == "old-head" || ["head-changed", "pending-head"].contains(mode) && index > 1 ? String(repeating: "b", count: 40) : sha]]
             } else if path.hasSuffix("/check-suites") {
                 value = ["total_count": mode == "empty" ? 0 : 1, "check_suites": mode == "empty" ? [] : [suite]]
             } else if path.hasSuffix("/check-runs") {
@@ -118,7 +118,7 @@ struct GitHubCIVerificationTests {
             }
             let data = mode == "oversized" ? Data(repeating: 65, count: 1_048_577) : try JSONSerialization.data(withJSONObject: value)
             let headers = mode == "next-page" ? ["Link": "<https://evil.invalid>; rel=\"next\""] : [:]
-            let code = mode == "http-error" ? 403 : mode == "redirect" ? 302 : 200
+            let code = mode == "http-error" || mode == "pending-error" && index >= 5 ? 403 : mode == "redirect" ? 302 : 200
             return (try #require(HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)), data)
         }
     }
@@ -350,6 +350,105 @@ struct GitHubCIVerificationTests {
         for file in ["routes.json", "audit.json", "automations.json"] {
             #expect(!String(decoding: try Data(contentsOf: root.appending(path: file)), as: UTF8.self).contains("ci-read-fixture"))
         }
+    }
+
+    @Test func brieflyPendingChecksAreRecheckedOnceBeforeAcceptingTheDelivery() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-short-retry-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let service = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let routine = try await service.save(.init(agentID: UUID(), name: "CI", prompt: "Review CI result",
+            trigger: .platform(.github(try .init(repo: "example/project", events: ["ci-passed"], ciBranch: "feature/ci")))))
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: "pending-once")
+        let host = try AutomationIngressController(stateURL: root.appending(path: "routes.json"),
+            auditURL: root.appending(path: "audit.json"), secrets: CISecrets(), now: { now },
+            githubCI: .init(session: session())) { event in
+                _ = await service.fire(events: [event], executor: CIExecutor(), now: now); return true
+            }
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        let response = await host.process(try request(route: route)); expectNoDifference(response.status, 202)
+        let history = await service.history(automationID: routine.id)
+        expectNoDifference(history.count, 1)
+        let requests = await recorder.requests
+        expectNoDifference(requests.count, 12)
+    }
+
+    @Test(arguments: ["pending-check", "pending-head", "pending-error"])
+    func pendingRecheckIsBoundedAndNeverEmitsAnUnverifiedResult(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-short-bound-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: mode)
+        let host = try AutomationIngressController(stateURL: root.appending(path: "routes.json"),
+            auditURL: root.appending(path: "audit.json"), secrets: CISecrets(), now: { now },
+            githubCI: .init(session: session())) { event in
+                let kind = try? fields(event)["event"] as? String
+                #expect(kind == "unknown" || mode == "pending-error" && kind == "ci-passed")
+                return true
+            }
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        let response = await host.process(try request(route: route))
+        expectNoDifference(response.status, mode == "pending-error" ? 500 : 202)
+        let requests = await recorder.requests
+        expectNoDifference(requests.count, mode == "pending-check" ? 8 : 5)
+        if mode == "pending-error" {
+            stub(recorder: recorder)
+            // A failed recheck does not consume the signed delivery's nonce.
+            let retried = await host.process(try request(route: route))
+            expectNoDifference(retried.status, 202)
+        }
+    }
+
+    @Test(arguments: ["remove", "route-aba", "stop"])
+    func revocationWhileWaitingForPendingRecheckPreventsFurtherReads(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-short-revoked-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: "pending-check")
+        let host = try AutomationIngressController(stateURL: root.appending(path: "routes.json"),
+            auditURL: root.appending(path: "audit.json"), secrets: CISecrets(), now: { now },
+            githubCI: .init(session: session())) { _ in Issue.record("Revoked CI reached sink"); return true }
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        let pending = Task { await host.process(try request(route: route)) }
+        defer { pending.cancel() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while await recorder.requests.count < 4, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let count = await recorder.requests.count
+        try #require(count == 4)
+        if mode == "remove" { try await host.removeRoute(id: route.id) }
+        if mode == "route-aba" {
+            var changed = route; changed.enabled = false; _ = try await host.saveRoute(changed); _ = try await host.saveRoute(route)
+        }
+        if mode == "stop" { try await host.stop() }
+        let result = try await pending.value
+        expectNoDifference(result.status, 404)
+        let requests = await recorder.requests
+        expectNoDifference(requests.count, 4)
+    }
+
+    @Test func duplicateDeliveryDuringPendingWaitCannotTriggerTwice() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-short-replay-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let service = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let routine = try await service.save(.init(agentID: UUID(), name: "CI", prompt: "Review CI result",
+            trigger: .platform(.github(try .init(repo: "example/project", events: ["ci-passed"], ciBranch: "feature/ci")))))
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: "pending-once")
+        let host = try AutomationIngressController(stateURL: root.appending(path: "routes.json"),
+            auditURL: root.appending(path: "audit.json"), secrets: CISecrets(), now: { now },
+            githubCI: .init(session: session())) { event in
+                _ = await service.fire(events: [event], executor: CIExecutor(), now: now); return true
+            }
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        let delivery = try request(route: route)
+        let first = Task { await host.process(delivery) }
+        defer { first.cancel() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while await recorder.requests.count < 4, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let count = await recorder.requests.count
+        try #require(count == 4)
+        let duplicate = await host.process(delivery)
+        expectNoDifference(duplicate.status, 202)
+        let delayed = await first.value
+        expectNoDifference(delayed.status, 401)
+        let history = await service.history(automationID: routine.id)
+        expectNoDifference(history.count, 1)
     }
 
     @Test(arguments: ["remove", "route-aba", "stop"])

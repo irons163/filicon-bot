@@ -1,5 +1,21 @@
 # 完成驗收入口（2026-09-27）
 
+## GitHub CI 短暫等待後重查（2026-10-29）
+
+已啟用彙整的簽章 webhook，當最新設定分支有已回報檢查待完成，
+在同一請求等待一秒後重查一次；成功結果仍須同 SHA、完整雙
+快照與最後 head 驗證。持續 pending 不觸發，沒有背景輪詢或
+重啟後補查；會增加 API 請求及 webhook 回應時間。路由停用、
+移除、停止或 ABA 在等待期間撤銷重查；重查讀取失敗保留重試
+能力，不消耗 nonce。
+
+`github-ci-brief-pending-red-20261029.log` 重現短暫 pending 後
+沒有觸發；`github-ci-brief-pending-related-20261029-v2.log` 的
+37 tests／4 suites 通過，含持續 pending、head 改變、錯誤後
+重送、等待中重複送達及撤銷。全新 arm64 Debug App 建置、套件
+及 deep strict 簽章驗證通過；均為假服務，未連接真實 GitHub。
+完整回歸、PR／必要檢查及外部端到端驗收仍待，AUTO-03 維持 partial。
+
 ## 已開始的優先工作不被後到優先工作中斷（2026-10-29）
 
 同一代理人已取得執行權的優先背景工作，現在不因本機或另一
