@@ -1924,3 +1924,5 @@
 "Edited by the user before sharing; this may not match the original." = "Modifié par l’utilisateur avant le partage ; ce texte peut différer de l’original.";
 "Enter shared text of up to 4,000 characters and 16,000 bytes." = "Saisissez un texte à partager de 4 000 caractères et 16 000 octets maximum.";
 "This text is too long to share. Remove text until it fits the limit." = "Ce texte est trop long pour être partagé. Réduisez-le pour respecter la limite.";
+
+"Pending CI is rechecked up to six times, about 10 seconds apart, while Filicon runs. Rechecks are limited and stop when the listener stops or restarts." = "Pendant que Filicon fonctionne, les CI en attente sont revérifiées au maximum six fois, à environ 10 secondes d’intervalle. Leur nombre est limité et les vérifications s’arrêtent si le service de réception s’arrête ou redémarre.";

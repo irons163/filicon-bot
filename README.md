@@ -676,9 +676,14 @@ collection are read in pages of 100, with page links checked for the GitHub API
 host, endpoint shape and page numbers; requests use the configured repository
 path generated locally. Missing, duplicate, inconsistent
 or changing data, errors, and larger collections fail closed. Failed reads retain
-no delivery nonce so a sender can retry; there
-is no automatic polling. Subscribe the webhook to the relevant completion/status
-events so the last finishing source can prompt another verification.
+no delivery nonce so a sender can retry. A verified current-head notification
+whose checks are still pending is checked once after one second and, if still
+pending, up to six more times at approximately ten-second intervals. At most
+16 distinct route-and-commit follow-ups run at once; duplicates share a follow-up.
+These follow-ups stay in memory, end when the listener is stopped, restarted or
+reconfigured, and are not resumed after an app restart. If capacity is exhausted
+or checks finish later, another notification is needed. Subscribe the webhook to
+the relevant completion/status events so later changes can prompt verification.
 
 Matching snapshots use a logical receipt based on repository, branch, SHA and
 reported check/status identities. Different delivery IDs or event kinds coalesce

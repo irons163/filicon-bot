@@ -1924,3 +1924,5 @@
 "Edited by the user before sharing; this may not match the original." = "分享前已由使用者編輯，可能與原文不同。";
 "Enter shared text of up to 4,000 characters and 16,000 bytes." = "請輸入要分享的文字，最多 4,000 字元及 16,000 位元組。";
 "This text is too long to share. Remove text until it fits the limit." = "這段文字太長，無法分享。請刪減至限制以內。";
+
+"Pending CI is rechecked up to six times, about 10 seconds apart, while Filicon runs. Rechecks are limited and stop when the listener stops or restarts." = "Filicon 執行期間，等待中的 CI 最多重查六次，每次間隔約 10 秒。重查數量有限；接收服務停止或重新啟動時會取消。";

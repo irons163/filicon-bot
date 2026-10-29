@@ -1924,3 +1924,5 @@
 "Edited by the user before sharing; this may not match the original." = "공유 전에 사용자가 편집했으므로 원본과 다를 수 있습니다.";
 "Enter shared text of up to 4,000 characters and 16,000 bytes." = "공유할 텍스트를 4,000자 및 16,000바이트 이내로 입력하세요.";
 "This text is too long to share. Remove text until it fits the limit." = "공유하기에 텍스트가 너무 깁니다. 제한에 맞게 텍스트를 줄이세요.";
+
+"Pending CI is rechecked up to six times, about 10 seconds apart, while Filicon runs. Rechecks are limited and stop when the listener stops or restarts." = "Filicon이 실행 중인 동안 대기 중인 CI를 약 10초 간격으로 최대 6회 다시 확인합니다. 재확인 수에는 제한이 있으며 리스너를 중지하거나 다시 시작하면 취소됩니다.";

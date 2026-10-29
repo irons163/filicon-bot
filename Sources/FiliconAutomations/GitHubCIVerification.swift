@@ -37,6 +37,8 @@ public enum GitHubCIVerificationError: String, LocalizedError, Sendable {
 struct GitHubCIVerificationResult: Sendable {
     let event: AutomationEvent
     let pending: Bool
+    let pendingSHA: String?
+    let verified: Bool
 }
 
 /// Reads only github.com. No webhook-supplied host, URL or repository can direct
@@ -67,12 +69,13 @@ public struct GitHubCIVerifier: Sendable {
             throw GitHubCIVerificationError.response
         }
         let kind = request.headers["x-github-event"] ?? ""
-        guard ["workflow_run", "check_suite", "check_run", "status"].contains(kind) else { return .init(event: event, pending: false) }
+        guard ["workflow_run", "check_suite", "check_run", "status"].contains(kind) else { return .init(event: event, pending: false, pendingSHA: nil, verified: false) }
         // Configured CI never falls back to the individual workflow conclusion.
         payload["event"] = "unknown"
-        func result(_ id: String = event.externalEventID, pending: Bool = false) throws -> GitHubCIVerificationResult {
+        func result(_ id: String = event.externalEventID, pendingSHA: String? = nil, verified: Bool = false) throws -> GitHubCIVerificationResult {
             .init(event: .init(connectorID: event.connectorID, kind: event.kind, externalEventID: id,
-                  payloadJSON: try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), occurredAt: event.occurredAt), pending: pending)
+                  payloadJSON: try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), occurredAt: event.occurredAt),
+                  pending: pendingSHA != nil, pendingSHA: pendingSHA, verified: verified)
         }
         guard let repository = (object["repository"] as? [String: Any])?["full_name"] as? String,
               repository.lowercased() == configuration.repository,
@@ -86,7 +89,7 @@ public struct GitHubCIVerifier: Sendable {
         // Two matching bounded snapshots catch a re-run or late status observed
         // during the read. This is not a promise that no future check can start.
         let first = try await api.snapshot(sha: sha)
-        guard first.settled else { return try result(pending: true) }
+        guard first.settled else { return try result(pendingSHA: sha) }
         let second = try await api.snapshot(sha: sha)
         guard first == second, try await api.head() == sha else { throw GitHubCIVerificationError.response }
         guard first.count > 0 else { return try result() }
@@ -97,7 +100,7 @@ public struct GitHubCIVerifier: Sendable {
         let identity = [configuration.repository, configuration.branch, sha] + first.identities
         let encoded = try JSONEncoder().encode(identity)
         let digest = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
-        return try result("github-ci:" + digest)
+        return try result("github-ci:" + digest, verified: true)
     }
 
     private func candidate(kind: String, object: [String: Any], configuration: GitHubCIConfiguration) -> String? {

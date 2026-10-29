@@ -44,6 +44,12 @@ public actor AutomationIngressController {
     private var routeRevisions: [UUID: UInt64] = [:]
     private var listenerGeneration: UInt64 = 0
     private var pendingNonces: Set<String> = []
+    private struct CIFollowUpKey: Hashable { let routeID: UUID; let sha: String }
+    private struct CIFollowUp { let id: UUID; let task: Task<Void, Never> }
+    private var ciFollowUps: [CIFollowUpKey: CIFollowUp] = [:]
+    private var ciFollowUpDelay: Duration = .seconds(10)
+    private static let maximumCIFollowUps = 16
+    private static let maximumCIFollowUpAttempts = 6
     private let queue = DispatchQueue(label: "com.filicon.automations.ingress", qos: .utility)
 
     public init(stateURL: URL, auditURL: URL, secrets: any AutomationIngressSecretProvider,
@@ -64,7 +70,10 @@ public actor AutomationIngressController {
         persistent.usedNonces = persistent.usedNonces.filter { timestamp.timeIntervalSince($0.value) <= limits.replayWindow }
     }
 
-    deinit { listener?.cancel() }
+    deinit { listener?.cancel(); ciFollowUps.values.forEach { $0.task.cancel() } }
+
+    // Tests can exercise delayed work without waiting for real CI intervals.
+    func setCIFollowUpDelayForTesting(_ delay: Duration) { ciFollowUpDelay = delay }
 
     public func routes() -> [AutomationIngressRoute] { persistent.routes }
     public func audits(limit: Int = 100) -> [AutomationIngressAuditEntry] {
@@ -89,6 +98,7 @@ public actor AutomationIngressController {
         do { try saveState() }
         catch { persistent.routes = previous; throw error }
         routeRevisions[proposed.id, default: 0] &+= 1
+        cancelCIFollowUps(routeID: proposed.id)
         return proposed
     }
 
@@ -98,6 +108,7 @@ public actor AutomationIngressController {
         do { try saveState() }
         catch { persistent.routes = previous; throw error }
         routeRevisions[id, default: 0] &+= 1
+        cancelCIFollowUps(routeID: id)
         rateBuckets[id] = nil
     }
 
@@ -105,6 +116,7 @@ public actor AutomationIngressController {
                       localNetworkOptIn: Bool = false) throws {
         if bindMode == .localNetwork, !localNetworkOptIn { throw AutomationIngressError.localNetworkRequiresOptIn }
         listenerGeneration &+= 1
+        cancelCIFollowUps()
         let generation = listenerGeneration
         listener?.cancel(); listener = nil
         runtime = .init(state: .starting, bindMode: bindMode)
@@ -135,6 +147,7 @@ public actor AutomationIngressController {
 
     public func stop() throws {
         listenerGeneration &+= 1
+        cancelCIFollowUps()
         listener?.cancel(); listener = nil
         runtime = .init(state: .stopped, bindMode: persistent.bindMode)
         persistent.shouldRun = false
@@ -164,7 +177,10 @@ public actor AutomationIngressController {
         guard generation == listenerGeneration else { return }
         switch state {
         case .ready: runtime = .init(state: .running, bindMode: persistent.bindMode, port: port)
-        case .failed(let error): runtime = .init(state: .failed, bindMode: persistent.bindMode, error: error.localizedDescription); listener = nil
+        case .failed(let error):
+            listenerGeneration &+= 1
+            cancelCIFollowUps()
+            runtime = .init(state: .failed, bindMode: persistent.bindMode, error: error.localizedDescription); listener = nil
         case .cancelled where persistent.shouldRun == false: runtime = .init(state: .stopped, bindMode: persistent.bindMode)
         default: break
         }
@@ -205,6 +221,7 @@ public actor AutomationIngressController {
             guard persistent.usedNonces[nonceKey] == nil else { throw AutomationIngressError.replay }
             var event = try AutomationIngressEventNormalizer.event(route: route, request: request,
                                                                     nonce: auth.nonce, now: admissionTime)
+            var pendingCI: (configuration: GitHubCIConfiguration, sha: String)?
             if let configuration = route.githubCI,
                ["workflow_run", "check_suite", "check_run", "status"].contains(request.headers["x-github-event"] ?? "") {
                 guard route.provider == .github else { throw AutomationIngressError.invalidRoute }
@@ -221,8 +238,10 @@ public actor AutomationIngressController {
                               persistent.routes.contains(route), route.enabled, !Task.isCancelled else {
                             throw AutomationIngressError.invalidRoute
                         }
-                        event = try await githubCI.verification(event: event, request: request,
-                                                               configuration: configuration, token: text).event
+                        let recheck = try await githubCI.verification(event: event, request: request,
+                                                                      configuration: configuration, token: text)
+                        event = recheck.event
+                        if let sha = recheck.pendingSHA { pendingCI = (configuration, sha) }
                     }
                 } catch {
                     // Keep failed reads retryable, without consuming a durable nonce
@@ -251,6 +270,10 @@ public actor AutomationIngressController {
             }
             persistent.usedNonces[nonceKey] = max(admissionTime, self.now())
             try saveState()
+            if let pendingCI, let revision {
+                scheduleCIFollowUp(request: request, event: event, route: route, configuration: pendingCI.configuration,
+                                   sha: pendingCI.sha, generation: generation, revision: revision)
+            }
             try record(.init(routeID: route.id, provider: route.provider, receivedAt: now,
                              disposition: .accepted, reason: "queued", externalEventID: event.externalEventID))
             return route.provider == .linear
@@ -265,6 +288,72 @@ public actor AutomationIngressController {
                               disposition: .rejected, reason: "invalid JSON payload"))
             return .init(400, "Bad Request", json: #"{"accepted":false,"error":"invalid_request"}"#)
         }
+    }
+
+    private func cancelCIFollowUps(routeID: UUID? = nil) {
+        let keys = ciFollowUps.keys.filter { routeID == nil || $0.routeID == routeID }
+        for key in keys { ciFollowUps.removeValue(forKey: key)?.task.cancel() }
+    }
+
+    private func scheduleCIFollowUp(request: AutomationHTTPRequest, event: AutomationEvent, route: AutomationIngressRoute,
+                                    configuration: GitHubCIConfiguration, sha: String, generation: UInt64, revision: UInt64) {
+        let key = CIFollowUpKey(routeID: route.id, sha: sha)
+        guard generation == listenerGeneration, revision == routeRevisions[route.id, default: 0],
+              route.enabled, persistent.routes.contains(route), ciFollowUps[key] == nil else { return }
+        guard ciFollowUps.count < Self.maximumCIFollowUps else {
+            try? record(.init(routeID: route.id, provider: route.provider, receivedAt: now(),
+                              disposition: .rejected, reason: "CI follow-up capacity reached"))
+            return
+        }
+        let id = UUID(), delay = ciFollowUpDelay
+        let task = Task { [weak self] in
+            var exhausted = true
+            for _ in 0..<Self.maximumCIFollowUpAttempts {
+                do { try await Task.sleep(for: delay) } catch { exhausted = false; break }
+                guard !Task.isCancelled else { exhausted = false; break }
+                let again = await self?.checkCIFollowUp(key: key, id: id, request: request, event: event,
+                                                       route: route, configuration: configuration,
+                                                       generation: generation, revision: revision) ?? false
+                if !again { exhausted = false; break }
+            }
+            await self?.finishCIFollowUp(key: key, id: id, route: route, exhausted: exhausted)
+        }
+        ciFollowUps[key] = .init(id: id, task: task)
+    }
+
+    private func finishCIFollowUp(key: CIFollowUpKey, id: UUID, route: AutomationIngressRoute, exhausted: Bool) {
+        guard ciFollowUps[key]?.id == id else { return }
+        ciFollowUps.removeValue(forKey: key)
+        if exhausted {
+            try? record(.init(routeID: route.id, provider: route.provider, receivedAt: now(),
+                              disposition: .rejected, reason: "CI follow-up expired without a verified result"))
+        }
+    }
+
+    private func checkCIFollowUp(key: CIFollowUpKey, id: UUID, request: AutomationHTTPRequest, event: AutomationEvent,
+                                 route: AutomationIngressRoute, configuration: GitHubCIConfiguration,
+                                 generation: UInt64, revision: UInt64) async -> Bool {
+        func current() -> Bool {
+            !Task.isCancelled && ciFollowUps[key]?.id == id && generation == listenerGeneration
+                && revision == routeRevisions[route.id, default: 0] && route.enabled && persistent.routes.contains(route)
+        }
+        guard current() else { return false }
+        do {
+            let token = try await secrets.secret(for: configuration.tokenReference)
+            guard current() else { return false }
+            guard let text = String(data: token, encoding: .utf8) else { return true }
+            let result = try await githubCI.verification(event: event, request: request, configuration: configuration, token: text)
+            guard current() else { return false }
+            if result.pending { return true }
+            // A changed branch head or an empty snapshot is not a CI result.
+            guard result.verified else { return false }
+            let retained = await sink(result.event)
+            if retained {
+                try? record(.init(routeID: route.id, provider: route.provider, receivedAt: now(),
+                                  disposition: .accepted, reason: "queued CI follow-up", externalEventID: result.event.externalEventID))
+            }
+            return !retained && current()
+        } catch { return current() }
     }
 
     private func allowRate(_ id: UUID, now: Date) -> Bool {
