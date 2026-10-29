@@ -12,6 +12,7 @@ import FiliconRichContent
 
 @Suite("Rich Markdown view projection")
 struct RichMarkdownViewTests {
+    private static let visionOCR = BoundedVisionOCR()
     @Test func inlineParagraphProjectionKeepsSurroundingMarkdownInOneBlock() {
         let source = #"Read **before \(x_1\) after**, then \(y\)."#
         expectNoDifference(RichMarkdownProjection.make(source: source).blocks, [.prose(source)])
@@ -106,12 +107,12 @@ struct RichMarkdownViewTests {
                     _ = try await captureMermaidSVG(webView, name: "mermaid-route-\(route)-\(kind)-\(dark ? "dark" : "light")")
                 } else {
                     let limit = ContinuousClock.now.advanced(by: .seconds(4))
-                    while try !recognizedText(in: host).contains("Diagram shown as source"), ContinuousClock.now < limit {
+                    while try await !recognizedText(in: host).contains("Diagram shown as source"), ContinuousClock.now < limit {
                         try await Task.sleep(for: .milliseconds(25))
                         window.setContentSize(host.fittingSize)
                         host.layoutSubtreeIfNeeded()
                     }
-                    let fallbackText = try recognizedText(in: host)
+                    let fallbackText = try await recognizedText(in: host)
                     #expect(fallbackText.contains("Diagram shown as source"), "Missing source fallback: \(fallbackText)")
                     #expect(mermaidDescendants(in: host).allSatisfy { !($0 is MermaidSVGNativeView) })
                 }
@@ -121,7 +122,7 @@ struct RichMarkdownViewTests {
                 expectNoDifference(buttons.count, !renders ? 0 : 1)
                 #expect(buttons.allSatisfy { $0.isEnabled && $0.keyEquivalent.isEmpty })
                 expectNoDifference(buttons.map(\.title), !renders ? [] : ["Open diagram full screen"])
-                let text = try recognizedText(in: host)
+                let text = try await recognizedText(in: host)
                 expectNoDifference(text.contains("Open diagram full screen"), renders)
                 #expect(!window.isVisible)
             }
@@ -130,14 +131,10 @@ struct RichMarkdownViewTests {
         expectNoDifference(group.text, source)
     }
 
-    @MainActor private func recognizedText(in host: NSView) throws -> String {
+    @MainActor private func recognizedText(in host: NSView) async throws -> String {
         let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        let recognition = VNRecognizeTextRequest()
-        recognition.recognitionLevel = .accurate
-        recognition.recognitionLanguages = ["en-US"]
-        try VNImageRequestHandler(cgImage: #require(bitmap.cgImage)).perform([recognition])
-        return (recognition.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+        return try await Self.visionOCR.recognize(try #require(bitmap.cgImage))
     }
 
     @Test(arguments: ["\n", "\r\n"])
