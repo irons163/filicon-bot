@@ -617,15 +617,8 @@ private struct AttachmentFixtureProvider: AIProvider {
                 colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
             bitmap.size = host.bounds.size
             host.appearance?.performAsCurrentDrawingAppearance { host.cacheDisplay(in: host.bounds, to: bitmap) }
-            let recognition = VNRecognizeTextRequest()
-            recognition.recognitionLevel = .accurate
-            recognition.recognitionLanguages = ["en-US"]
-            try VNImageRequestHandler(cgImage: try #require(bitmap.cgImage)).perform([recognition])
-            let visible = (recognition.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
-            // Compare across wrap boundaries; source identity must not vanish
-            // merely because a narrow translated card splits a URL.
-            let compact = visible.filter { !$0.isWhitespace }
-            for marker in markers { #expect(compact.contains(marker.filter { !$0.isWhitespace })) }
+            let missing = try ApprovalCardOCR.missingMarkers(in: try #require(bitmap.cgImage), markers: markers)
+            #expect(missing.isEmpty, Comment(rawValue: "Review markers must remain visible: \(missing.sorted())"))
             if let path = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"] {
                 let directory = URL(fileURLWithPath: path)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

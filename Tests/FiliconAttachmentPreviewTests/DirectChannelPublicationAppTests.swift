@@ -707,13 +707,8 @@ private struct DirectChannelProvider: AIProvider {
             host.layoutSubtreeIfNeeded()
             let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)
-            let recognition = VNRecognizeTextRequest()
-            recognition.recognitionLevel = .accurate
-            recognition.recognitionLanguages = ["en-US"]
-            try VNImageRequestHandler(cgImage: try #require(bitmap.cgImage)).perform([recognition])
-            let visible = (recognition.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
-            let compact = visible.filter { !$0.isWhitespace }
-            for marker in markers { #expect(compact.contains(marker.filter { !$0.isWhitespace })) }
+            let missing = try ApprovalCardOCR.missingMarkers(in: try #require(bitmap.cgImage), markers: markers)
+            #expect(missing.isEmpty, Comment(rawValue: "Review markers must remain visible: \(missing.sorted())"))
             if let path = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"] {
                 let directory = URL(fileURLWithPath: path)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
