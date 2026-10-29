@@ -49,6 +49,11 @@ public enum GroupContextLinkError: String, LocalizedError, Sendable {
 /// its original consent/binding/membership fence through the atomic write.
 public final class GroupContextLinkStore: @unchecked Sendable {
     private struct State: Codable { let schemaVersion: Int; var links: [GroupContextLink] }
+    private struct DurableAgents: Decodable {
+        let agents: [AgentProfile]?
+        let sidebarVisibility: [AgentSidebarVisibility]?
+    }
+    private struct DurableGroups: Decodable { let groups: [AgentGroup]? }
     private let url: URL
     private let lock = NSLock()
     private var state: State
@@ -74,6 +79,24 @@ public final class GroupContextLinkStore: @unchecked Sendable {
     /// replacement yields either the old or new complete snapshot.
     public func currentlyContains(_ link: GroupContextLink) throws -> Bool {
         try lock.withLock { try Self.read(url).links.contains(link) }
+    }
+    /// Read the durable identity and audience without creating service actors,
+    /// which can perform startup recovery writes. This is a point-in-time check;
+    /// unrelated history, memories and tool records are not decoded.
+    public func currentlyMatchesAuthority(_ link: GroupContextLink, reasoning: ReasoningEffort) throws -> Bool {
+        let root = url.deletingLastPathComponent()
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+        let agents = try decoder.decode(DurableAgents.self, from: Data(contentsOf: root.appending(path: "agents.json")))
+        let groups = try decoder.decode(DurableGroups.self, from: Data(contentsOf: root.appending(path: "groups.json")))
+        let profiles = (agents.agents ?? []).filter { $0.id == link.agentID }
+        let matches = (groups.groups ?? []).filter { $0.id == link.groupID }
+        let visibility = (agents.sidebarVisibility ?? []).filter {
+            $0.accountID == link.accountID && $0.agentID == link.agentID && $0.conversationID == link.conversationID
+        }
+        guard profiles.count == 1, let profile = profiles.first, profile.archivedAt == nil,
+              matches.count == 1, matches.first?.memberIDs == link.memberIDs,
+              visibility.count <= 1, visibility.first?.hidden != true else { return false }
+        return try GroupContextLink.digest(profile: profile, reasoning: reasoning) == link.identityDigest
     }
     public func save(_ link: GroupContextLink, commit: ConversationCommitGuard) throws {
         try link.validate()

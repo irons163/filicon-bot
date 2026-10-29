@@ -329,6 +329,97 @@ struct GroupContextLinkAppTests {
         #expect(requests.isEmpty)
     }
 
+    @Test(arguments: ["membership", "persona", "archived", "hidden"])
+    func anotherHostChangingDurableAuthorityCannotUseAnUnseenOldLink(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await other.registry.register(GroupLinkProvider(probe: GroupLinkProbe())); await other.bootstrap()
+        await other.setAutomationRuntimeActive(false)
+        #expect(other.groupContextLink(conversationID: f.chatID) == nil)
+        _ = try await saveLink(f)
+        if mode == "membership" { await other.updateGroupMembers(groupID: f.group.id, memberIDs: [f.owner.id]) }
+        if mode == "persona" {
+            var changed = f.owner; changed.instructions = "CHANGED_IN_OTHER_HOST"
+            #expect(await other.updateAgent(changed))
+        }
+        if mode == "archived" { await other.archiveAgent(id: f.owner.id) }
+        if mode == "hidden" { #expect(await other.saveBoundConversationVisibility(id: f.chatID, hidden: true)) }
+        // The other host was opened before the link existed; its cached list
+        // did not remove the durable consent during its own mutation.
+        #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().count == 1)
+        try await send("AFTER_OTHER_HOST_CHANGE", model: f.model, conversationID: f.chatID)
+        let requests = await f.probe.requests
+        #expect(requests.isEmpty)
+        #expect(f.model.groupContextLink(conversationID: f.chatID) == nil)
+    }
+
+    @Test(arguments: ["other-agent", "group-text"])
+    func unrelatedDurableChangesDoNotRevokeTheReviewedLink(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false), otherProbe = GroupLinkProbe()
+        await other.registry.register(GroupLinkProvider(probe: otherProbe)); await other.bootstrap()
+        await other.setAutomationRuntimeActive(false)
+        let link = try await saveLink(f)
+        if mode == "other-agent" {
+            var changed = f.peer; changed.instructions = "OTHER_AGENT_UPDATED"
+            #expect(await other.updateAgent(changed))
+        } else { await other.sendGroupMessage(groupID: f.group.id, text: "OTHER_HOST_GROUP_TEXT") }
+        try await send("VALID_LINKED_REQUEST", model: f.model, conversationID: f.chatID)
+        let request = try #require(await f.probe.requests.last { $0.conversationID == f.chatID })
+        #expect(request.messages.contains { $0.text.contains("User-approved linked group context follows") })
+        expectNoDifference(f.model.groupContextLink(conversationID: f.chatID), link)
+    }
+
+    @Test(arguments: ["agents.json", "groups.json"])
+    func unreadableDurableAuthorityNeverFallsBackToTheCachedState(file: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        _ = try await saveLink(f)
+        try Data("invalid JSON".utf8).write(to: f.root.appending(path: file), options: .atomic)
+        try await send("AFTER_INVALID_AUTHORITY", model: f.model, conversationID: f.chatID)
+        let requests = await f.probe.requests
+        #expect(requests.isEmpty)
+    }
+
+    @Test func reviewDoesNotOfferAStaleGroupAudienceFromAnotherHost() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await other.registry.register(GroupLinkProvider(probe: GroupLinkProbe())); await other.bootstrap()
+        await other.setAutomationRuntimeActive(false)
+        await other.updateGroupMembers(groupID: f.group.id, memberIDs: [f.owner.id])
+        #expect(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id) == nil)
+        #expect(f.model.groupContextLink(conversationID: f.chatID) == nil)
+        #expect(!FileManager.default.fileExists(atPath: f.root.appending(path: "group-context-links.json").path))
+        let requests = await f.probe.requests; #expect(requests.isEmpty)
+    }
+
+    @Test(arguments: ["membership", "persona"])
+    func authorityIsRecheckedAfterTheLinkedTurnWaitsForItsAgentLane(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await other.registry.register(GroupLinkProvider(probe: GroupLinkProbe())); await other.bootstrap()
+        await other.setAutomationRuntimeActive(false)
+        _ = try await saveLink(f)
+        let gate = GroupLinkGate()
+        let blocker = Task { try await f.model.agentExecutionScheduler.withExclusiveAccess(agentID: f.owner.id, lane: .user) {
+            await gate.hold()
+        } }
+        defer { blocker.cancel(); f.model.cancel(); Task { await gate.open() } }
+        try await waitUntil { await gate.entered }
+        f.model.draft = "WAITING_LINKED_REQUEST"; f.model.send()
+        try await waitUntil { await f.model.agentExecutionScheduler.snapshot(agentID: f.owner.id).queuedCount == 1 }
+        if mode == "membership" { await other.updateGroupMembers(groupID: f.group.id, memberIDs: [f.owner.id]) }
+        else {
+            var changed = f.owner; changed.instructions = "CHANGED_WHILE_QUEUED"
+            #expect(await other.updateAgent(changed))
+        }
+        #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().count == 1)
+        await gate.open(); try await blocker.value
+        try await waitUntil { !f.model.isConversationWorking(f.chatID) }
+        let requests = await f.probe.requests
+        #expect(requests.isEmpty)
+        #expect(f.model.groupContextLink(conversationID: f.chatID) == nil)
+    }
+
     @Test(arguments: ["option", "custom", "dismiss", "unlinked"])
     func answeringLocalQuestionUsesFreshLinkedTextOnlyWhileConsentRemains(mode: String) async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }

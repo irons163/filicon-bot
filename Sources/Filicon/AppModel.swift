@@ -3856,6 +3856,11 @@ final class AppModel: ObservableObject {
     ) async throws -> DirectAgentExecutionIdentity? {
         try Task.checkCancellation()
         try checkLinkedGroupTurn(conversationID: conversationID)
+        if let linked = linkedGroupTurns[conversationID], let chat = conversations.first(where: { $0.id == conversationID }) {
+            let valid = try await durableGroupContextAuthorityMatches(linked.link, reasoning: chat.reasoningEffort)
+            try checkLinkedGroupTurn(conversationID: conversationID)
+            guard valid else { revokeGroupContextLink(linked.link); throw GroupContextLinkError.invalid }
+        }
         let humanTurn = channelInboundHumanTurns[conversationID]
         if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
         if let routine = backgroundDirectExecutions[conversationID] { try await validateBackgroundDirectExecution(routine) }
@@ -11150,6 +11155,8 @@ final class AppModel: ObservableObject {
             defer { if !delivered { membership.close() } }
             let binding = try await store.leaseUniqueBinding(accountID: owner.accountID, agentID: owner.agentID, conversationID: conversationID)
             defer { if !delivered { binding.close() } }
+            guard binding.legacyHiddenAt == nil,
+                  try await durableGroupContextAuthorityMatches(link, reasoning: chat.reasoningEffort) else { return nil }
             let context = try await groupService.latestTextContext(groupID: groupID, memberID: owner.agentID)
             let review = GroupContextReview(link: link, group: group, agent: identity.profile, context: context,
                 generation: generation, membership: membership, binding: binding)
@@ -11246,6 +11253,15 @@ final class AppModel: ObservableObject {
         try turn.membership.withValidMembership {}; try turn.binding.withValidBinding {}
     }
 
+    private func durableGroupContextAuthorityMatches(_ link: GroupContextLink, reasoning: ReasoningEffort) async throws -> Bool {
+        guard let groupContextLinkStore else { throw GroupContextLinkError.unavailable }
+        let valid = try await Task.detached {
+            try groupContextLinkStore.currentlyMatchesAuthority(link, reasoning: reasoning)
+        }.value
+        try Task.checkCancellation()
+        return valid
+    }
+
     private func prepareLinkedGroupContext(conversationID: UUID, turnID: UUID, accountID: String,
                                           origin: AgentWorkflowExecutionScope.Lease?, enabled: Bool) async throws -> ChatMessage? {
         guard enabled, let link = groupContextLink(conversationID: conversationID) else { return nil }
@@ -11263,9 +11279,13 @@ final class AppModel: ObservableObject {
               try GroupContextLink.digest(profile: identity.profile, reasoning: chat.reasoningEffort) == link.identityDigest else {
             throw GroupContextLinkError.invalid
         }
+        let authorityIsCurrent = try await durableGroupContextAuthorityMatches(link, reasoning: chat.reasoningEffort)
+        guard authorityIsCurrent else { revokeGroupContextLink(link); throw GroupContextLinkError.invalid }
+        guard matchesGroupContextLink(link), groupContextLinks.contains(link),
+              try groupContextLinkStore.currentlyContains(link) else { throw CancellationError() }
         let membership = try await groupService.leaseReadState(groupID: link.groupID, inheriting: origin.inheriting(identity.lease))
         let binding = try await store.leaseUniqueBinding(accountID: accountID, agentID: link.agentID, conversationID: conversationID)
-        guard membership.memberIDs == link.memberIDs, matchesGroupContextLink(link), groupContextLinks.contains(link),
+        guard binding.legacyHiddenAt == nil, membership.memberIDs == link.memberIDs, matchesGroupContextLink(link), groupContextLinks.contains(link),
               !blockedGroupContextLinkIDs.contains(link.id) else { membership.close(); binding.close(); throw CancellationError() }
         linkedGroupTurns[conversationID] = .init(link: link, turnID: turnID, membership: membership, binding: binding)
         let context = try await groupService.latestTextContext(groupID: link.groupID, memberID: link.agentID)
