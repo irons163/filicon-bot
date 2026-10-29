@@ -1,5 +1,22 @@
 # 完成驗收入口（2026-09-27）
 
+## 本輪完整回歸的 Vision 執行錯誤（2026-10-29）
+
+`full-regression-bounded-vision-20261029.log` 在 `977e949` 不排除
+測試啟動，核心 1,239 tests／129 suites 通過。App 的兩個側欄
+測試各 28 個情境，以及直接頻道核准卡 14 個情境，均回報
+Vision `e5rt_execution_stream_operation_create_precompiled_compute_operation_with_options`
+錯誤 13；重複錯誤跨兩個測試群組後中止整批（exit 130）。
+`vision-e5rt-isolated-20261029.log` 在新測試程序獨立重跑其中
+側欄及直接頻道核准卡仍有同一錯誤，共 42 issues。
+
+`vision-e5rt-probe-20261029.log` 的預設模式等待後中止；獨立
+`vision-e5rt-cpu-probe-20261029.log` 的 CPU-only accurate 模式
+約二十多秒後對一張截圖回傳 15 個結果，但此設定已淘汰，未
+用作全套替代。當時 `df` 顯示資料卷約 10 GiB 可用、使用率 98%；
+尚無證據將磁碟狀態與 Vision 錯誤相連。未刪除資料或改系統；
+完整回歸與真人／外部服務驗收仍待。
+
 ## 圖表測試的 Vision 等待上限（2026-10-29）
 
 上節完整回歸卡在 `RichMarkdownViewTests.recognizedText` 的 Vision
