@@ -369,7 +369,8 @@ public enum PlatformAutomationTrigger: Codable, Hashable, Sendable {
             }
         case .github(let trigger):
             guard event.kind == "github", (payload["repo"] as? String)?.caseInsensitiveCompare(trigger.repo) == .orderedSame,
-                  let kind = payload["event"] as? String, trigger.events.contains(kind) else { return false }
+                  let kind = payload["event"] as? String, GitHubAutomationTrigger.knownEvents.contains(kind),
+                  trigger.events.contains(kind) else { return false }
             if kind == "ci-passed" || kind == "ci-failed" {
                 guard let branch = trigger.ciBranch, payload["branch"] as? String == branch else { return false }
                 // CI is branch-scoped, never user-gated in the reference.

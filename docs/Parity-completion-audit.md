@@ -1,5 +1,28 @@
 # 完成驗收入口（2026-09-27）
 
+## GitHub 簽章內容的防重送（2026-10-30）
+
+簽章驗證後同時保留原有 delivery ID 與路由範圍的內容 SHA-256，
+在有限視窗防止同一簽章內容透過改變標頭重送；佇列明確拒絕時
+兩項記錄均可釋放。GitHub 分類只識別支援的 event/action，並
+確認 PR／issue 物件類型。不同路由及不同內容仍分開處理。
+舊資料中未支援的 GitHub 事件名稱不再觸發。
+相同合法內容在視窗內亦會被合併；升級前記錄無摘要，不能追溯
+補防護。簽章不涵蓋標頭或可信送達時間，無法驗證首次標頭或
+提供永久防重送。[GitHub 官方簽章說明](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)。
+
+`github-signed-body-red-20261030.log` 重現換標頭重送與任意標頭
+拼成支援事件；未使用實際 GitHub 帳號。AUTO-03 維持 partial。
+
+`github-signed-body-related-20261030-v3.log` 的 42 tests／4 suites
+通過，包含重開後與同時重送、既有 delivery ID、拒收後重試、
+事件形狀、舊資料及 CI。`github-signed-body-localized-test-20261030.log`
+驗證七語提示載入，七語各 1,901 keys 無缺漏。上輪完整離線回歸
+在此變更之前；本次沒有重跑整批。
+arm64 Debug App 最後版本建置、套件及 deep strict 簽章驗證通過，
+記錄於 `github-signed-body-native-20261030-final.log` 與
+`github-signed-body-verify-20261030-final.log`。
+
 ## GitHub CI 等待中的有界重查（2026-10-30）
 
 已驗證的簽章通知若兩次即時核對後仍 pending，接收成功後在

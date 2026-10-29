@@ -117,6 +117,17 @@ struct LocalizationTests {
         }
     }
 
+    @Test func githubAuthenticationAndReplayDisclosureIsLocalized() {
+        let key = AutomationIngressProvider.github.authenticationSemantics
+        for language in ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"] {
+            let text = FiliconLocalization.string(key, language: language)
+            expectNoDifference(text == key, language == "en")
+            for token in ["x-hub-signature-256", "sha256=HMAC(rawBody)", "x-github-delivery"] {
+                #expect(text.contains(token))
+            }
+        }
+    }
+
     @Test(arguments: [
         ("en-US", "en"), ("zh-TW", "zh-Hant"), ("zh-HK", "zh-Hant"),
         ("zh-MO", "zh-Hant"), ("zh_Hant_US", "zh-Hant"),

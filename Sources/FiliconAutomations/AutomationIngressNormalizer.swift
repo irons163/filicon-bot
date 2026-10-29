@@ -249,25 +249,25 @@ public enum AutomationIngressEventNormalizer {
 
     private static func githubEvent(_ event: String, action: String?, object: [String: Any]) -> String {
         return switch (event, action) {
-        case ("pull_request", "opened"): "pr-opened"
-        case ("pull_request", "synchronize"): "pr-pushed"
-        case ("pull_request", "review_requested"): "review-requested"
+        case ("pull_request", "opened") where object["pull_request"] is [String: Any]: "pr-opened"
+        case ("pull_request", "synchronize") where object["pull_request"] is [String: Any]: "pr-pushed"
+        case ("pull_request", "review_requested") where object["pull_request"] is [String: Any]: "review-requested"
         case ("pull_request", "closed") where (object["pull_request"] as? [String: Any])?["merged"] as? Bool == true: "pr-merged"
-        case ("pull_request_review", "submitted"):
+        case ("pull_request_review", "submitted") where object["pull_request"] is [String: Any]:
             switch ((object["review"] as? [String: Any])?["state"] as? String)?.lowercased() {
             case "approved": "review-approved"
             case "changes_requested": "review-changes-requested"
             case "commented": "review-commented"
             default: "unknown"
             }
-        case ("issue_comment", "created") where (object["issue"] as? [String: Any])?["pull_request"] != nil: "pr-comment"
-        case ("pull_request_review_comment", "created"): "inline-review-comment"
-        case ("pull_request_review_thread", "resolved"): "review-thread-resolved"
-        case ("pull_request_review_thread", "unresolved"): "review-thread-unresolved"
-        case ("issues", "assigned"): "issue-assigned"
+        case ("issue_comment", "created") where (object["issue"] as? [String: Any])?["pull_request"] is [String: Any]: "pr-comment"
+        case ("pull_request_review_comment", "created") where object["pull_request"] is [String: Any]: "inline-review-comment"
+        case ("pull_request_review_thread", "resolved") where object["pull_request"] is [String: Any]: "review-thread-resolved"
+        case ("pull_request_review_thread", "unresolved") where object["pull_request"] is [String: Any]: "review-thread-unresolved"
+        case ("issues", "assigned") where object["issue"] is [String: Any]: "issue-assigned"
         case ("workflow_run", "completed"):
             githubWorkflowConclusion(object)
-        default: "\(event)-\(action ?? "event")"
+        default: "unknown"
         }
     }
     private static func githubPROwner(_ object: [String: Any]) -> String? {

@@ -1926,3 +1926,5 @@
 "This text is too long to share. Remove text until it fits the limit." = "このテキストは長すぎて共有できません。上限内に収まるように削除してください。";
 
 "Pending CI is rechecked up to six times, about 10 seconds apart, while Filicon runs. Rechecks are limited and stop when the listener stops or restarts." = "Filicon の実行中、待機中の CI を約 10 秒間隔で最大 6 回再確認します。再確認数には上限があり、リスナーの停止または再起動時に中止されます。";
+
+"x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery is required. The delivery and event headers are unsigned. The replay window also suppresses identical signed bodies, even if deliveries differ." = "x-hub-signature-256: sha256=HMAC(rawBody)。x-github-delivery は必須です。delivery と event ヘッダーには署名がありません。リプレイ防止期間内は、配信 ID が異なっても同一の署名済み本文は一度だけ処理されます。";

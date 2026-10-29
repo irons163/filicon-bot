@@ -920,7 +920,16 @@ replaced or disable/re-enabled routes cannot admit an older waiting request;
 stopped/rebound listeners also reject buffered requests from their old connections.
 Failed route saves leave the previous runtime definition intact.
 
-A replay nonce is persisted before queue handoff and remains reserved while the
+GitHub signs the request body, not its delivery or event headers. Its bounded
+replay cache retains both the delivery ID and a SHA-256 digest of the signed
+body per route. Changing the headers therefore cannot replay an already
+accepted body within the replay window, but two legitimate byte-identical
+payloads in that window also collapse into one. Old receipts accepted before
+this digest was stored are not retroactively protected. The signature itself
+does not authenticate the event header or establish delivery freshness; the
+normalizer recognizes only its explicit supported event/action combinations.
+
+A replay marker is persisted before queue handoff and remains reserved while the
 handoff is pending. A confirmed full-queue rejection returns HTTP 503 and releases
 the nonce for a still-valid signed retry. If releasing that marker cannot be
 persisted, the request instead returns 500 and retains bounded replay protection.

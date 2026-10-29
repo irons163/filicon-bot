@@ -17,6 +17,23 @@ private struct GitHubFixtureSecrets: AutomationIngressSecretProvider {
     func secret(for reference: String) async throws -> Data { value }
 }
 
+private actor GitHubIngressProbe {
+    var events: [AutomationEvent] = []
+    func append(_ event: AutomationEvent) -> Bool { events.append(event); return true }
+}
+
+private actor GitHubRetryProbe {
+    var calls = 0
+    func accept(_ event: AutomationEvent) -> Bool { calls += 1; return calls > 1 }
+}
+
+private actor GitHubIngressGate {
+    var entered = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    func wait() async { entered = true; await withCheckedContinuation { continuation = $0 } }
+    func release() { continuation?.resume(); continuation = nil }
+}
+
 @Suite("GitHub routine event boundaries", .timeLimit(.minutes(1)))
 struct GitHubRoutineEventTests {
     private let now = Date(timeIntervalSince1970: 3_000)
@@ -181,5 +198,103 @@ struct GitHubRoutineEventTests {
         _ = await controller.process(.init(method: "POST", path: route.path, headers: headers, body: body))
         let history = await service.history(automationID: routine.id)
         expectNoDifference(history.count, 1); expectNoDifference(history.first?.status, .ok)
+    }
+
+    @Test func changedDeliveryOrEventHeadersCannotReplayTheSameSignedBodyAfterRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "github-body-replay-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secret = Data("fixture-not-a-real-key".utf8), probe = GitHubIngressProbe()
+        let state = root.appending(path: "routes.json"), audit = root.appending(path: "audit.json")
+        let controller = try AutomationIngressController(stateURL: state, auditURL: audit,
+            secrets: GitHubFixtureSecrets(value: secret), now: { now }) { await probe.append($0) }
+        let route = try await controller.saveRoute(.init(name: "Fixture", provider: .github, secretReference: "fixture"))
+        let body = Data(#"{"action":"opened","repository":{"full_name":"example/project"},"pull_request":{"user":{"login":"author"}}}"#.utf8)
+        let signature = HMAC<SHA256>.authenticationCode(for: body, using: SymmetricKey(data: secret)).map { String(format: "%02x", $0) }.joined()
+        var headers = ["content-type": "application/json", "x-github-event": "pull_request", "x-github-delivery": "first", "x-hub-signature-256": "sha256=" + signature]
+        #expect(await controller.process(.init(method: "POST", path: route.path, headers: headers, body: body)).status == 202)
+        let otherBody = Data(#"{"action":"opened","repository":{"full_name":"example/project"},"pull_request":{"user":{"login":"other"}}}"#.utf8)
+        let otherSignature = HMAC<SHA256>.authenticationCode(for: otherBody, using: SymmetricKey(data: secret)).map { String(format: "%02x", $0) }.joined()
+        var reusedDelivery = headers; reusedDelivery["x-hub-signature-256"] = "sha256=" + otherSignature
+        #expect(await controller.process(.init(method: "POST", path: route.path, headers: reusedDelivery, body: otherBody)).status == 401)
+        headers["x-github-delivery"] = "changed"
+        headers["x-github-event"] = "pr"
+        #expect(await controller.process(.init(method: "POST", path: route.path, headers: headers, body: body)).status == 401)
+        let reopened = try AutomationIngressController(stateURL: state, auditURL: audit,
+            secrets: GitHubFixtureSecrets(value: secret), now: { now }) { await probe.append($0) }
+        headers["x-github-delivery"] = "after-restart"
+        #expect(await reopened.process(.init(method: "POST", path: route.path, headers: headers, body: body)).status == 401)
+        headers["x-github-event"] = "pull_request"; headers["x-github-delivery"] = "new-event"
+        headers["x-hub-signature-256"] = "sha256=" + otherSignature
+        #expect(await reopened.process(.init(method: "POST", path: route.path, headers: headers, body: otherBody)).status == 202)
+        #expect(await probe.events.count == 2)
+        #expect(!String(decoding: try Data(contentsOf: state), as: UTF8.self).contains(signature))
+    }
+
+    @Test func arbitraryEventHeadersCannotConstructKnownTriggerNames() throws {
+        let cases = [("pr", "opened", "pr-opened"), ("review", "approved", "review-approved"),
+                     ("ci", "passed", "ci-passed"), ("issue", "assigned", "issue-assigned")]
+        for (header, action, claimed) in cases {
+            let normalized = try webhook(header, action: action, extra: ["pull_request": ["user": ["login": "author"]]])
+            let payload = try #require(JSONSerialization.jsonObject(with: normalized.payloadJSON) as? [String: Any])
+            #expect(payload["event"] as? String != claimed)
+        }
+        // Legacy decoded data must not turn the normalizer's unknown result
+        // into an executable GitHub condition.
+        let legacy = Data(#"{"repo":"example/project","events":["unknown"],"userAllowlist":[]}"#.utf8)
+        let trigger = try JSONDecoder().decode(GitHubAutomationTrigger.self, from: legacy)
+        let unknown = try event(["repo": "example/project", "event": "unknown", "subjectPresent": true])
+        #expect(!PlatformAutomationTrigger.github(trigger).matches(unknown))
+        for (header, action, extra, claimed) in [
+            ("issues", "assigned", ["pull_request": [:]] as [String: Any], "issue-assigned"),
+            ("pull_request", "opened", ["issue": [:]], "pr-opened"),
+            ("pull_request_review_comment", "created", ["issue": [:]], "inline-review-comment"),
+            ("issue_comment", "created", ["issue": ["pull_request": NSNull()]], "pr-comment")
+        ] {
+            let normalized = try webhook(header, action: action, extra: extra)
+            let payload = try #require(JSONSerialization.jsonObject(with: normalized.payloadJSON) as? [String: Any])
+            #expect(payload["event"] as? String != claimed)
+        }
+    }
+
+    @Test func rejectedQueueReleasesBothReplayMarkersForRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "github-body-retry-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secret = Data("fixture-not-a-real-key".utf8), probe = GitHubRetryProbe()
+        let controller = try AutomationIngressController(stateURL: root.appending(path: "routes.json"),
+            auditURL: root.appending(path: "audit.json"), secrets: GitHubFixtureSecrets(value: secret), now: { now }) { await probe.accept($0) }
+        let route = try await controller.saveRoute(.init(name: "Fixture", provider: .github, secretReference: "fixture"))
+        let body = Data(#"{"action":"opened","repository":{"full_name":"example/project"},"pull_request":{}}"#.utf8)
+        let signature = HMAC<SHA256>.authenticationCode(for: body, using: SymmetricKey(data: secret)).map { String(format: "%02x", $0) }.joined()
+        let headers = ["content-type": "application/json", "x-github-event": "pull_request", "x-github-delivery": "first", "x-hub-signature-256": "sha256=" + signature]
+        let request = AutomationHTTPRequest(method: "POST", path: route.path, headers: headers, body: body)
+        #expect(await controller.process(request).status == 503)
+        #expect(await controller.process(request).status == 202)
+        #expect(await controller.process(request).status == 401)
+        #expect(await probe.calls == 2)
+    }
+
+    @Test func identicalBodiesWithDifferentDeliveryHeadersCannotRaceThroughTheSink() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "github-body-race-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secret = Data("fixture-not-a-real-key".utf8), gate = GitHubIngressGate()
+        let controller = try AutomationIngressController(stateURL: root.appending(path: "routes.json"),
+            auditURL: root.appending(path: "audit.json"), secrets: GitHubFixtureSecrets(value: secret), now: { now }) { _ in
+                await gate.wait(); return true
+            }
+        let route = try await controller.saveRoute(.init(name: "Fixture", provider: .github, secretReference: "fixture"))
+        let body = Data(#"{"action":"opened","repository":{"full_name":"example/project"},"pull_request":{}}"#.utf8)
+        let signature = HMAC<SHA256>.authenticationCode(for: body, using: SymmetricKey(data: secret)).map { String(format: "%02x", $0) }.joined()
+        var headers = ["content-type": "application/json", "x-github-event": "pull_request", "x-github-delivery": "first", "x-hub-signature-256": "sha256=" + signature]
+        let first = AutomationHTTPRequest(method: "POST", path: route.path, headers: headers, body: body)
+        let task = Task { await controller.process(first) }
+        defer { task.cancel(); Task { await gate.release() } }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !(await gate.entered), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await gate.entered)
+        headers["x-github-delivery"] = "second"
+        let duplicate = await controller.process(.init(method: "POST", path: route.path, headers: headers, body: body))
+        expectNoDifference(duplicate.status, 401)
+        await gate.release()
+        let result = await task.value; expectNoDifference(result.status, 202)
     }
 }

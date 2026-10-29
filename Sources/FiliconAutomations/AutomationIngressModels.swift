@@ -22,7 +22,7 @@ public enum AutomationIngressProvider: String, Codable, CaseIterable, Identifiab
         case .slack:
             "x-slack-signature: v0=HMAC('v0:' + x-slack-request-timestamp + ':' + rawBody); timestamp is required"
         case .github:
-            "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery is required"
+            "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery is required. The delivery and event headers are unsigned. The replay window also suppresses identical signed bodies, even if deliveries differ."
         case .linear:
             "linear-signature: HMAC(rawBody); signed payload webhookTimestamp (Unix milliseconds) is required; body digest prevents replay; linear-delivery identifies deliveries, never webhookId"
         case .sentry:

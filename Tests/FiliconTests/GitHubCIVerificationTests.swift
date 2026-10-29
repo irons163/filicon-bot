@@ -63,7 +63,7 @@ struct GitHubCIVerificationTests {
     private func request(route: AutomationIngressRoute, kind: String = "workflow_run", id: String = "delivery",
                          change: (inout [String: Any]) -> Void = { _ in }) throws -> AutomationHTTPRequest {
         var body: [String: Any] = ["repository": ["full_name": "example/project"], "action": "completed",
-            "sender": ["login": "actor"], "state": "success", "sha": sha,
+            "sender": ["login": "actor"], "fixtureDelivery": id, "state": "success", "sha": sha,
             kind: ["event": "push", "status": "completed", "conclusion": "success", "head_sha": sha,
                    "head_branch": "feature/ci", "head_repository": ["full_name": "example/project"]]]
         change(&body)

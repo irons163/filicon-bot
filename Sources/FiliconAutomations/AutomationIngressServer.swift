@@ -217,8 +217,10 @@ public actor AutomationIngressController {
                                                                       secret: secret, now: admissionTime,
                                                                       replayWindow: limits.replayWindow)
             let nonceKey = "\(route.id.uuidString.lowercased()):\(auth.nonce)"
+            let bodyKey = auth.bodyReplayDigest.map { "github-body-v1:\(route.id.uuidString.lowercased()):\($0)" }
+            let nonceKeys = [nonceKey] + (bodyKey.map { [$0] } ?? [])
             pruneNonces(now: admissionTime)
-            guard persistent.usedNonces[nonceKey] == nil else { throw AutomationIngressError.replay }
+            guard nonceKeys.allSatisfy({ persistent.usedNonces[$0] == nil }) else { throw AutomationIngressError.replay }
             var event = try AutomationIngressEventNormalizer.event(route: route, request: request,
                                                                     nonce: auth.nonce, now: admissionTime)
             var pendingCI: (configuration: GitHubCIConfiguration, sha: String)?
@@ -252,23 +254,23 @@ public actor AutomationIngressController {
                 }
                 guard generation == listenerGeneration, revision == routeRevisions[route.id, default: 0],
                       persistent.routes.contains(route), !Task.isCancelled else { throw AutomationIngressError.invalidRoute }
-                guard persistent.usedNonces[nonceKey] == nil else { throw AutomationIngressError.replay }
+                guard nonceKeys.allSatisfy({ persistent.usedNonces[$0] == nil }) else { throw AutomationIngressError.replay }
             }
-            persistent.usedNonces[nonceKey] = admissionTime
+            for key in nonceKeys { persistent.usedNonces[key] = admissionTime }
             do { try saveState() }
-            catch { persistent.usedNonces[nonceKey] = nil; throw error }
-            pendingNonces.insert(nonceKey)
-            defer { pendingNonces.remove(nonceKey) }
+            catch { for key in nonceKeys { persistent.usedNonces[key] = nil }; throw error }
+            pendingNonces.formUnion(nonceKeys)
+            defer { pendingNonces.subtract(nonceKeys) }
             let queued = await sink(event)
             if !queued {
                 // Only a confirmed rejection is safe to release. Unknown outcomes or
                 // failures after acceptance must retain their durable replay marker.
-                persistent.usedNonces[nonceKey] = nil
+                for key in nonceKeys { persistent.usedNonces[key] = nil }
                 do { try saveState() }
-                catch { persistent.usedNonces[nonceKey] = admissionTime; throw error }
+                catch { for key in nonceKeys { persistent.usedNonces[key] = admissionTime }; throw error }
                 throw AutomationIngressError.busy
             }
-            persistent.usedNonces[nonceKey] = max(admissionTime, self.now())
+            for key in nonceKeys { persistent.usedNonces[key] = max(admissionTime, self.now()) }
             try saveState()
             if let pendingCI, let revision {
                 scheduleCIFollowUp(request: request, event: event, route: route, configuration: pendingCI.configuration,

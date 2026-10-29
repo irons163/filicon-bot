@@ -1926,3 +1926,5 @@
 "This text is too long to share. Remove text until it fits the limit." = "El texto es demasiado largo para compartirlo. Redúcelo hasta el límite permitido.";
 
 "Pending CI is rechecked up to six times, about 10 seconds apart, while Filicon runs. Rechecks are limited and stop when the listener stops or restarts." = "Mientras Filicon está activo, las CI pendientes se vuelven a comprobar hasta seis veces, con unos 10 segundos entre cada comprobación. El número es limitado y las comprobaciones se cancelan si el receptor se detiene o reinicia.";
+
+"x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery is required. The delivery and event headers are unsigned. The replay window also suppresses identical signed bodies, even if deliveries differ." = "x-hub-signature-256: sha256=HMAC(rawBody); se requiere x-github-delivery. Las cabeceras delivery y event no están firmadas. Durante el periodo de protección contra repeticiones, los cuerpos firmados idénticos se procesan una sola vez, aunque las entregas sean distintas.";

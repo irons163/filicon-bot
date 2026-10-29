@@ -51,7 +51,11 @@ public enum AutomationHTTPRequestParser {
 public struct AutomationIngressAuthentication: Sendable {
     public let nonce: String
     public let timestamp: Date?
-    public init(nonce: String, timestamp: Date?) { self.nonce = nonce; self.timestamp = timestamp }
+    /// Present when the authenticated body also needs an independent replay key.
+    public let bodyReplayDigest: String?
+    public init(nonce: String, timestamp: Date?, bodyReplayDigest: String? = nil) {
+        self.nonce = nonce; self.timestamp = timestamp; self.bodyReplayDigest = bodyReplayDigest
+    }
 }
 
 public enum AutomationIngressSignatureVerifier {
@@ -68,8 +72,11 @@ public enum AutomationIngressSignatureVerifier {
         case .github:
             let supplied = try required("x-hub-signature-256", request)
             guard constantTimeEqual(supplied, "sha256=" + hmacHex(secret: secret, data: request.body)) else { throw AutomationIngressError.unauthorized }
+            // GitHub signs only the body. Preserve the delivery-ID check, but
+            // do not let a changed unsigned header replay the same payload.
             return .init(nonce: boundedNonce(try required("x-github-delivery", request)),
-                         timestamp: try optionalCheckedTimestamp(request, now: now, window: replayWindow))
+                         timestamp: try optionalCheckedTimestamp(request, now: now, window: replayWindow),
+                         bodyReplayDigest: bodyDigest(request.body))
         case .linear:
             let supplied = try required("linear-signature", request)
             guard constantTimeEqual(supplied, hmacHex(secret: secret, data: request.body)) else { throw AutomationIngressError.unauthorized }
