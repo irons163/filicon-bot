@@ -194,6 +194,96 @@ struct AgentExecutionProcessLockTests {
         let values = await log.entries; expectNoDifference(values, ["older", "newer"])
     }
 
+    @Test func laterLocalPriorityDoesNotInterruptAnAlreadyRunningPriority() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "agent-priority-running-local-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scheduler = AgentExecutionScheduler(crossProcessDirectory: root.appending(path: "locks"))
+        let first = ProcessLockProbe(), log = ProcessLockProbe()
+        let older = Task { try await scheduler.withExclusiveAccess(agentID: agentID, lane: .background, priority: true) {
+            await first.hold(); await log.record("older")
+        } }
+        defer { older.cancel(); Task { await first.release() } }
+        try await waitUntil { await first.entries.contains("held") }
+        let newer = Task { try await scheduler.withExclusiveAccess(agentID: agentID, lane: .user, priority: true) {
+            await log.record("newer")
+        } }
+        defer { newer.cancel() }
+        try await waitUntil { await scheduler.snapshot(agentID: agentID).queuedCount == 1 }
+        await first.release()
+        try await older.value; try await newer.value
+        let entries = await log.entries
+        expectNoDifference(entries, ["older", "newer"])
+    }
+
+    @Test func remotePriorityDoesNotInterruptAnAlreadyRunningPriority() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "agent-priority-running-remote-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appending(path: "locks")
+        let scheduler = AgentExecutionScheduler(crossProcessDirectory: directory), first = ProcessLockProbe()
+        let older = Task { try await scheduler.withExclusiveAccess(agentID: agentID, lane: .background, priority: true) {
+            await first.hold()
+        } }
+        defer { older.cancel(); Task { await first.release() } }
+        try await waitUntil { await first.entries.contains("held") }
+        let remote = try PriorityProcess(directory: directory, agentID: agentID)
+        defer { remote.finish() }
+        try await waitUntil { FileManager.default.fileExists(atPath: remote.marker.path) }
+        try await Task.sleep(for: .milliseconds(200))
+        await first.release()
+        try await older.value
+    }
+
+    @Test func independentHostsRunAnAdmittedPriorityBeforeTheNextOne() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "agent-priority-running-hosts-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appending(path: "locks")
+        let firstHost = AgentExecutionScheduler(crossProcessDirectory: directory)
+        let secondHost = AgentExecutionScheduler(crossProcessDirectory: directory)
+        let first = ProcessLockProbe(), log = ProcessLockProbe()
+        let older = Task { try await firstHost.withExclusiveAccess(agentID: agentID, lane: .background, priority: true) {
+            await first.hold(); await log.record("older")
+        } }
+        defer { older.cancel(); Task { await first.release() } }
+        try await waitUntil { await first.entries.contains("held") }
+        let newer = Task { try await secondHost.withExclusiveAccess(agentID: agentID, lane: .background, priority: true) {
+            await log.record("newer")
+        } }
+        defer { newer.cancel() }
+        let path = directory.appending(path: agentID.uuidString.lowercased() + ".priority").path
+        try await waitUntil {
+            let fd = Darwin.open(path, O_RDWR | O_CLOEXEC)
+            guard fd >= 0 else { return false }
+            defer { Darwin.close(fd) }
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { flock(fd, LOCK_UN); return false }
+            return errno == EWOULDBLOCK || errno == EAGAIN
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        await first.release()
+        try await older.value; try await newer.value
+        let entries = await log.entries
+        expectNoDifference(entries, ["older", "newer"])
+    }
+
+    @Test(arguments: [false, true])
+    func admittedPriorityStillRespectsCancellationAndReleasesItsLane(cancelAll: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "agent-priority-running-cancel-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scheduler = AgentExecutionScheduler(crossProcessDirectory: root.appending(path: "locks"))
+        let first = ProcessLockProbe(), log = ProcessLockProbe()
+        let older = Task { try await scheduler.withExclusiveAccess(agentID: agentID, lane: .background, priority: true) {
+            await withTaskCancellationHandler { await first.hold() } onCancel: { Task { await log.record("cancelled") } }
+        } }
+        defer { older.cancel(); Task { await first.release() } }
+        try await waitUntil { await first.entries.contains("held") }
+        if cancelAll { await scheduler.cancelAll() } else { older.cancel() }
+        try await waitUntil { await log.entries.contains("cancelled") }
+        await first.release()
+        await #expect(throws: CancellationError.self) { try await older.value }
+        try await scheduler.withExclusiveAccess(agentID: agentID, lane: .background, priority: true) { await log.record("fresh") }
+        let entries = await log.entries
+        expectNoDifference(entries, ["cancelled", "fresh"])
+    }
+
     @Test func remotePriorityInterruptsOnlyBackgroundAndCrashClearsItsSignal() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "agent-priority-process-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

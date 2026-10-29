@@ -99,7 +99,9 @@ enum AgentExecutionProcessLock {
         defer { flock(fd, LOCK_UN) }
         priorityLease?.release()
         try Task.checkCancellation()
-        let monitor: Task<Void, Never>? = lane == .background ? Task {
+        // Once admitted, priority work must finish before a later priority
+        // submission, even when its execution lane is background.
+        let monitor: Task<Void, Never>? = lane == .background && !priority ? Task {
             while !Task.isCancelled {
                 do {
                     if try hasPriorityWaiter(fd: observer) == true { await supersede(); return }

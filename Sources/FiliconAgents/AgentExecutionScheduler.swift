@@ -35,6 +35,7 @@ public actor AgentExecutionScheduler {
         let token: UUID
         let task: Task<Void, Never>
         let lane: AgentExecutionLane
+        let priority: Bool
         let groupMemberAttempt: GroupMemberExecutionAttempt?
         var superseded = false
     }
@@ -130,7 +131,7 @@ public actor AgentExecutionScheduler {
             await submission.run()
             finish(agentID: agentID, token: submission.token)
         }
-        active[agentID] = .init(token: submission.token, task: task, lane: submission.lane,
+        active[agentID] = .init(token: submission.token, task: task, lane: submission.lane, priority: submission.priority,
             groupMemberAttempt: submission.groupMemberAttempt)
     }
 
@@ -141,7 +142,7 @@ public actor AgentExecutionScheduler {
 
     private func supersedeBackground(agentID: UUID, token: UUID) {
         guard let current = active[agentID], current.token == token,
-              current.lane == .background, !current.task.isCancelled else { return }
+              current.lane == .background, !current.priority, !current.task.isCancelled else { return }
         active[agentID]?.superseded = true
         current.groupMemberAttempt?.close()
         current.task.cancel()
