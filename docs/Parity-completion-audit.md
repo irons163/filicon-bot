@@ -1,5 +1,17 @@
 # 完成驗收入口（2026-09-27）
 
+## 完整離線回歸重驗（2026-10-29）
+
+產品 commit `7c34bb3` 以 `swift test --no-parallel` 不排除測試
+執行全專案，正常結束且無失敗：核心 1,239 tests／129 suites、
+App 1,069 tests／120 suites 及其餘 Swift Testing 組通過，另
+135 XCTest 通過。兩項需要本機 Codex 的外部 live 測試跳過。
+先前 Vision 出錯的側欄及直接頻道核准卡在本輪通過，先前的
+錯誤原因仍未確定。日誌為 `full-regression-recheck-20261029.log`；
+獨立核准卡重測另見 `vision-recheck-20261029.log`。本批未改
+產品程式、未使用真實模型或外部帳號；真人操作、最低 macOS
+實機及五項 partial 的其餘差異仍待。
+
 ## 收件匣問題回答的發布提醒（2026-10-29）
 
 已由本機 fresh host 接收的收件匣問題選項／自訂回答，若原
