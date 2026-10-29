@@ -295,15 +295,25 @@ public actor GroupService {
         guard let group = state.groups.first(where: { $0.id == groupID }), group.memberIDs.contains(memberID) else {
             throw AgentPublicationError.invalid
         }
+        let room = state.roomMessages.filter { $0.groupID == groupID }
+        let anchorIndex = room.lastIndex(where: GroupForkContext.canCopy)
         var context: GroupForkContext
-        if let anchor = state.roomMessages.last(where: { $0.groupID == groupID && GroupForkContext.canCopy($0) }) {
-            context = try await forkContext(groupID: groupID, through: anchor.id)
+        if let anchorIndex {
+            context = try await forkContext(groupID: groupID, through: room[anchorIndex].id)
         } else if let inherited = group.forkContext {
             context = try .init(sourceGroupName: group.name, entries: inherited.entries, omittedMessageCount: inherited.omittedMessageCount)
         } else {
             return nil
         }
         guard state.groups.first(where: { $0.id == groupID })?.memberIDs == group.memberIDs else { throw CancellationError() }
+        // forkContext is intentionally bounded by its anchor. For a live
+        // snapshot, count the later non-shareable messages as omitted too.
+        let tailCount = anchorIndex.map { room.count - $0 - 1 } ?? room.count
+        if tailCount > 0 {
+            let additional = min(tailCount, 1_000_000 - context.omittedMessageCount)
+            context = try .init(sourceGroupName: context.sourceGroupName, entries: context.entries,
+                                omittedMessageCount: context.omittedMessageCount + additional)
+        }
         // A live link's advertised transport budget includes the group title
         // and omission metadata, in addition to the existing entry budget.
         while try JSONEncoder().encode(context).count > 64_000 {

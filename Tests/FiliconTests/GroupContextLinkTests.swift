@@ -116,4 +116,40 @@ struct GroupContextLinkTests {
         expectNoDifference(inherited.entries, Array(original.entries.suffix(15)))
         expectNoDifference(try Data(contentsOf: file), branchBytes)
     }
+
+    @Test(arguments: ["plain", "inherited", "saturated"])
+    func latestSnapshotCountsExcludedMessagesAfterItsLastShareableText(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "group-link-tail-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let member = try await agents.create(name: "Member")
+        let file = root.appending(path: "groups.json"), groups = try GroupService(agents: agents, storeURL: file)
+        let source = try await groups.create(name: "Source", memberIDs: [member.id])
+        let anchor = try await groups.postUserMessage("VISIBLE_TEXT", groupID: source.id)
+        let group: AgentGroup
+        if mode != "plain" {
+            var original = try await groups.forkContext(groupID: source.id, through: anchor.id)
+            if mode == "saturated" {
+                original = try .init(sourceGroupName: original.sourceGroupName, entries: original.entries, omittedMessageCount: 999_999)
+            }
+            group = try await groups.fork(source: source, name: "Branch", context: original, commit: { try $0() })
+        } else { group = source }
+        let privateExcerpt = try GroupChatExcerpt(sourceTitle: "Private chat", role: .user, text: "PRIVATE_EXCERPT")
+        for _ in 0..<2 {
+            _ = try await groups.postUserMessage("EXCLUDED_REQUEST", groupID: group.id, sharedExcerpt: privateExcerpt)
+        }
+        let before = try Data(contentsOf: file)
+        let context = try #require(try await groups.latestTextContext(groupID: group.id, memberID: member.id))
+        expectNoDifference(context.entries.map(\.text), ["VISIBLE_TEXT"])
+        expectNoDifference(context.omittedMessageCount, mode == "saturated" ? 1_000_000 : 2)
+        #expect(!String(reflecting: context).contains("PRIVATE_EXCERPT"))
+        expectNoDifference(try Data(contentsOf: file), before)
+        let reopened = try GroupService(agents: agents, storeURL: file)
+        let reloaded = try #require(try await reopened.latestTextContext(groupID: group.id, memberID: member.id))
+        expectNoDifference(reloaded, context)
+        _ = try await groups.postUserMessage("NEW_VISIBLE_TEXT", groupID: group.id)
+        let later = try #require(try await groups.latestTextContext(groupID: group.id, memberID: member.id))
+        expectNoDifference(later.entries.map(\.text), ["VISIBLE_TEXT", "NEW_VISIBLE_TEXT"])
+        expectNoDifference(later.omittedMessageCount, mode == "saturated" ? 1_000_000 : 2)
+    }
 }

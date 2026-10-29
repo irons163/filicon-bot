@@ -1917,7 +1917,7 @@
 "Membership, agent configuration or chat binding changes require a new review." = "Tout changement de membres, de configuration de l’agent ou d’association du chat exige une nouvelle vérification.";
 "This group has no shareable text yet. Future text will be included." = "Ce groupe n’a pas encore de texte partageable. Les futurs textes seront inclus.";
 
-"Preview of current group text. Earlier or non-text content may be omitted; later human turns read a fresh snapshot." = "Aperçu du texte actuel du groupe. Le contenu ancien ou non textuel peut être omis ; les prochains échanges humains liront un nouvel état.";
+"Preview of current group text. Some messages or non-text content are omitted; later human turns read a fresh snapshot." = "Aperçu du texte actuel du groupe. Certains messages ou contenus non textuels sont omis ; les prochains échanges humains liront un nouvel état.";
 
 "Edit the text to share" = "Modifier le texte à partager";
 "Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes." = "Les modifications sont signalées comme texte modifié par l’utilisateur et ne changent pas la conversation d’origine. Maximum : 4 000 caractères et 16 000 octets.";

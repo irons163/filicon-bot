@@ -85,7 +85,7 @@ struct GroupContextLinkAppTests {
         let peerChatID: UUID
         let probe: GroupLinkProbe
     }
-    private func fixture() async throws -> Fixture {
+    private func fixture(withExcludedTail: Bool = false) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appending(path: "group-link-app-\(UUID())")
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await agents.create(name: "Engineer", instructions: "OWN_PRIVATE_PERSONA", providerID: "group-link-fixture", modelID: "fixture")
@@ -93,6 +93,10 @@ struct GroupContextLinkAppTests {
         let groups = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
         let group = try await groups.create(name: "Source group", memberIDs: [owner.id, peer.id])
         _ = try await groups.postUserMessage("GROUP_ONE @everyone", groupID: group.id)
+        if withExcludedTail {
+            let excerpt = try GroupChatExcerpt(sourceTitle: "Private chat", role: .user, text: "PRIVATE_EXCLUDED_TEXT")
+            _ = try await groups.postUserMessage("EXCLUDED_SHARED_REQUEST", groupID: group.id, sharedExcerpt: excerpt)
+        }
         var chat = Conversation(title: "Engineer DM", providerID: owner.providerID, modelID: owner.modelID,
             messages: [.init(role: .user, text: "OWN_PRIVATE_HISTORY")])
         chat.agentBinding = .init(accountID: "local", agentID: owner.id)
@@ -129,6 +133,20 @@ struct GroupContextLinkAppTests {
         try #require(f.model.saveGroupContextLink(review))
         #expect(!f.model.saveGroupContextLink(review))
         return review.link
+    }
+
+    @Test func reviewAndHumanTurnReportExcludedLatestGroupMessagesWithoutSharingThem() async throws {
+        let f = try await fixture(withExcludedTail: true); defer { try? FileManager.default.removeItem(at: f.root) }
+        let review = try #require(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id))
+        let context = try #require(review.context)
+        expectNoDifference(context.entries.map(\.text), ["GROUP_ONE @everyone"])
+        expectNoDifference(context.omittedMessageCount, 1)
+        try #require(f.model.saveGroupContextLink(review))
+        try await send("PRIVATE_REQUEST", model: f.model, conversationID: f.chatID)
+        let request = try #require(await f.probe.requests.last { $0.conversationID == f.chatID })
+        let linked = try #require(request.messages.first { $0.text.contains("User-approved linked group context follows") })
+        #expect(linked.text.contains("\"omittedMessageCount\":1"))
+        #expect(!linked.text.contains("PRIVATE_EXCLUDED_TEXT") && !linked.text.contains("EXCLUDED_SHARED_REQUEST"))
     }
 
     @Test func confirmedLinkReadsFreshTextOnLaterHumanTurnsAndSurvivesReopeningWithoutCopyingPrivateHistory() async throws {

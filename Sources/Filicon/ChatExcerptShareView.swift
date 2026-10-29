@@ -209,7 +209,7 @@ struct GroupForkContextView: View {
                 }
                 if context.omittedMessageCount > 0 {
                     Text(l10n(liveLink
-                        ? "Preview of current group text. Earlier or non-text content may be omitted; later human turns read a fresh snapshot."
+                        ? "Preview of current group text. Some messages or non-text content are omitted; later human turns read a fresh snapshot."
                         : "Some earlier messages and non-text content are excluded. The preview shows exactly what this branch receives."))
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }

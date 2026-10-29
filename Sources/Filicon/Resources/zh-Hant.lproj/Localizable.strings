@@ -1917,7 +1917,7 @@
 "Membership, agent configuration or chat binding changes require a new review." = "成員、代理設定或聊天綁定變更後，必須重新確認。";
 "This group has no shareable text yet. Future text will be included." = "此群組尚無可分享的文字，未來的文字將會帶入。";
 
-"Preview of current group text. Earlier or non-text content may be omitted; later human turns read a fresh snapshot." = "這是目前群組文字的預覽，可能省略較早或非文字內容；之後每次人工回合會重新讀取。";
+"Preview of current group text. Some messages or non-text content are omitted; later human turns read a fresh snapshot." = "這是目前群組文字的預覽；部分訊息或非文字內容已省略，之後每次人工回合會重新讀取。";
 
 "Edit the text to share" = "編輯要分享的文字";
 "Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes." = "修改後的文字會標示為使用者編輯，不會改動原聊天。最多 4,000 字元及 16,000 位元組。";

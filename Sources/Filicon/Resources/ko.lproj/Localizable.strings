@@ -1917,7 +1917,7 @@
 "Membership, agent configuration or chat binding changes require a new review." = "멤버, 에이전트 설정 또는 채팅 연결이 변경되면 다시 검토해야 합니다.";
 "This group has no shareable text yet. Future text will be included." = "이 그룹에는 아직 공유할 텍스트가 없습니다. 이후 텍스트가 포함됩니다.";
 
-"Preview of current group text. Earlier or non-text content may be omitted; later human turns read a fresh snapshot." = "현재 그룹 텍스트의 미리 보기입니다. 이전 내용이나 텍스트 외 콘텐츠는 생략될 수 있으며, 이후 사람의 턴에서는 새 스냅샷을 읽습니다.";
+"Preview of current group text. Some messages or non-text content are omitted; later human turns read a fresh snapshot." = "현재 그룹 텍스트의 미리 보기입니다. 일부 메시지 또는 텍스트 외 콘텐츠는 생략되며, 이후 사람의 턴에서는 새 스냅샷을 읽습니다.";
 
 "Edit the text to share" = "공유할 텍스트 편집";
 "Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes." = "변경 내용은 사용자가 편집한 텍스트로 공유되며 원래 채팅은 변경되지 않습니다. 최대 4,000자 및 16,000바이트입니다.";

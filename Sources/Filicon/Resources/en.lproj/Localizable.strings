@@ -1917,7 +1917,7 @@
 "Membership, agent configuration or chat binding changes require a new review." = "Membership, agent configuration or chat binding changes require a new review.";
 "This group has no shareable text yet. Future text will be included." = "This group has no shareable text yet. Future text will be included.";
 
-"Preview of current group text. Earlier or non-text content may be omitted; later human turns read a fresh snapshot." = "Preview of current group text. Earlier or non-text content may be omitted; later human turns read a fresh snapshot.";
+"Preview of current group text. Some messages or non-text content are omitted; later human turns read a fresh snapshot." = "Preview of current group text. Some messages or non-text content are omitted; later human turns read a fresh snapshot.";
 
 "Edit the text to share" = "Edit the text to share";
 "Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes." = "Changes are shared as user-edited text and do not change the original chat. Up to 4,000 characters and 16,000 bytes.";
