@@ -369,15 +369,15 @@ struct GroupToolExecutionTests {
         #expect(!saved.contains { $0.text.contains("PRIVATE DRAFT") || $0.text.contains("Visible answer") })
     }
 
-    @Test func onlyTextMessagesQualifyForTheGroupDraftReminder() {
+    @Test func textAndCurrentImagesQualifyForTheGroupDraftReminder() {
         let groupID = UUID(), date = Date(timeIntervalSince1970: 100)
         let image = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "image.png",
             mimeType: "image/png", byteCount: 1, kind: .image, createdAt: date)
         let file = AttachmentMetadata(id: String(repeating: "b", count: 64), filename: "document.txt",
             mimeType: "text/plain", byteCount: 1, kind: .document, createdAt: date)
-        #expect(GroupConversationResponder.canRemindAboutText(.init(groupID: groupID, senderID: nil, text: "hello")))
-        #expect(!GroupConversationResponder.canRemindAboutText(.init(groupID: groupID, senderID: nil, text: "hello", images: [image])))
-        #expect(!GroupConversationResponder.canRemindAboutText(.init(groupID: groupID, senderID: nil, text: "hello", files: [file])))
+        #expect(GroupConversationResponder.canRemindAboutUserInput(.init(groupID: groupID, senderID: nil, text: "hello")))
+        #expect(GroupConversationResponder.canRemindAboutUserInput(.init(groupID: groupID, senderID: nil, text: "hello", images: [image])))
+        #expect(!GroupConversationResponder.canRemindAboutUserInput(.init(groupID: groupID, senderID: nil, text: "hello", files: [file])))
     }
 
     @Test func realExecutionUsesGroupScopeAndPersistsHostStatus() async throws {

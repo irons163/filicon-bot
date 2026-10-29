@@ -45,6 +45,39 @@ private struct GroupImageProvider: AIProvider {
     }
 }
 
+private struct GroupImageDraftProvider: AIProvider {
+    let descriptor = ProviderDescriptor(id: "group-image-fixture", displayName: "Group image draft", requiresAPIKey: false, supportsToolCalling: true)
+    let probe: GroupImageProbe
+    var reminderGate: GroupImageGate? = nil
+    var draft: String = "PRIVATE IMAGE DRAFT"
+    func models() async throws -> [AIModel] { [.init(id: "vision", capabilities: .init(inputModalities: [.text, .image]))] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.record(request)
+                do {
+                    let reminded = request.messages.contains { $0.text.contains("host-bound reminder for the same group turn") }
+                    if reminded { await reminderGate?.wait() }
+                    if request.toolExchanges.contains(where: { $0.calls.contains { $0.name == "SendMessage" } }) {
+                        continuation.yield(.completed(.stop))
+                    } else if reminded {
+                        let call = try NormalizedToolCall(id: "image-reply", name: "SendMessage",
+                            argumentsJSON: JSONEncoder().encode(["text": "Visible image response"]))
+                        continuation.yield(.toolCallStarted(id: call.id, name: call.name))
+                        continuation.yield(.toolCallCompleted(call))
+                        continuation.yield(.completed(.toolUse))
+                    } else {
+                        continuation.yield(.textDelta(draft))
+                        continuation.yield(.completed(.stop))
+                    }
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
 @Suite("Group image composer and delivery", .timeLimit(.minutes(1)))
 @MainActor struct GroupImageAppTests {
     private struct Fixture {
@@ -57,12 +90,12 @@ private struct GroupImageProvider: AIProvider {
         let bytes: Data
         let probe: GroupImageProbe
     }
-    private func fixture(textOnlyDesigner: Bool = false, gate: GroupImageGate? = nil, gif: Bool = false, webP: Bool = false) async throws -> Fixture {
+    private func fixture(textOnlyDesigner: Bool = false, gate: GroupImageGate? = nil, gif: Bool = false, webP: Bool = false, singleMember: Bool = false) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-group-image-\(UUID())")
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let engineer = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "", providerID: "group-image-fixture", modelID: "vision"))
         let designer = try #require(await model.createAgent(name: "Designer", summary: "", instructions: "", providerID: "group-image-fixture", modelID: textOnlyDesigner ? "text" : "vision"))
-        #expect(await model.createGroup(name: "Image review", summary: "", memberIDs: [engineer.id, designer.id]))
+        #expect(await model.createGroup(name: "Image review", summary: "", memberIDs: singleMember ? [engineer.id] : [engineer.id, designer.id]))
         let group = try #require(model.groups.first)
         let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 24, pixelsHigh: 12,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -77,6 +110,65 @@ private struct GroupImageProvider: AIProvider {
         let probe = GroupImageProbe()
         await model.registry.register(GroupImageProvider(gate: gate, probe: probe))
         return .init(root: root, model: model, group: group, engineer: engineer, designer: designer, images: images, bytes: bytes, probe: probe)
+    }
+
+    @Test(arguments: ["", "@Engineer review this"], ["png", "gif", "webp"])
+    func imageDraftGetsBoundPublicationReminder(text: String, format: String) async throws {
+        let f = try await fixture(gif: format == "gif", webP: format == "webp", singleMember: true)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        await f.model.registry.register(GroupImageDraftProvider(probe: f.probe))
+        await f.model.sendGroupMessage(groupID: f.group.id, text: text, images: f.images)
+        let history = try #require(f.model.groupMessages[f.group.id])
+        let user = try #require(history.first { $0.senderID == nil })
+        let requests = await f.probe.requests
+        let initial = requests.filter { !$0.messages.contains { $0.text.contains("host-bound reminder for the same group turn") } }
+        let reminders = requests.filter { $0.messages.contains { $0.text.contains("host-bound reminder for the same group turn") } }
+        #expect(initial.count == 1)
+        #expect(reminders.count == 2)
+        for request in requests {
+            expectNoDifference(request.attachmentsByMessageID[user.id]?.map(\.data), [f.bytes])
+            expectNoDifference(request.attachmentsByMessageID[user.id]?.map(\.metadata), f.images)
+        }
+        for request in reminders { expectNoDifference(request.tools.map(\.name), ["SendMessage"]) }
+        #expect(reminders.first?.toolExchanges.contains { $0.assistantText == "PRIVATE IMAGE DRAFT" } == true)
+        expectNoDifference(history.filter { $0.senderID == f.engineer.id && !$0.text.isEmpty }.map(\.text), ["Visible image response"])
+        #expect(!history.contains { $0.text.contains("PRIVATE IMAGE DRAFT") || $0.text.contains("host-bound reminder") })
+        let restored = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await restored.reloadWorkspaceData()
+        #expect(!(restored.groupMessages[f.group.id] ?? []).contains { $0.text.contains("PRIVATE IMAGE DRAFT") || $0.text.contains("host-bound reminder") })
+        await f.model.registry.register(GroupImageProvider(probe: f.probe))
+        await f.model.sendGroupMessage(groupID: f.group.id, text: "@Engineer summarize")
+        let next = try #require(await f.probe.requests.last)
+        #expect(next.attachmentsByMessageID.isEmpty)
+        #expect(next.messages.allSatisfy { $0.attachments.isEmpty })
+    }
+
+    @Test func imagePassDoesNotTriggerPublicationReminder() async throws {
+        let f = try await fixture(singleMember: true)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        await f.model.registry.register(GroupImageDraftProvider(probe: f.probe, draft: "PASS"))
+        await f.model.sendGroupMessage(groupID: f.group.id, text: "@Engineer review", images: f.images)
+        let requests = await f.probe.requests
+        #expect(requests.count == 1)
+        #expect(!requests.contains { $0.messages.contains { $0.text.contains("host-bound reminder for the same group turn") } })
+        #expect(!(f.model.groupMessages[f.group.id] ?? []).contains { $0.senderID == f.engineer.id && !$0.text.isEmpty })
+    }
+
+    @Test func stoppingImageDraftReminderCannotPublish() async throws {
+        let f = try await fixture(singleMember: true)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let gate = GroupImageGate()
+        await f.model.registry.register(GroupImageDraftProvider(probe: f.probe, reminderGate: gate))
+        let send = Task { await f.model.sendGroupMessage(groupID: f.group.id, text: "@Engineer review", images: f.images) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !(await gate.entered), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let entered = await gate.entered
+        await f.model.stopGroup(id: f.group.id)
+        await gate.release()
+        await send.value
+        #expect(entered)
+        let history = f.model.groupMessages[f.group.id] ?? []
+        #expect(!history.contains { $0.text.contains("PRIVATE IMAGE DRAFT") || $0.text.contains("Visible image response") })
     }
 
     @Test(arguments: ["", "Review this layout", "@Engineer review", "@everyone review"], ["png", "gif", "webp"])
