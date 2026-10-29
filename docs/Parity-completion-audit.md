@@ -1,5 +1,23 @@
 # 完成驗收入口（2026-09-27）
 
+## 全專案回歸與群組問題測試（2026-10-29）
+
+`full-regression-after-ocr-20261029.log` 在 `f001c5b` 不排除任何
+測試啟動；核心 1,239 tests／129 suites、先前兩組核准卡、外部
+圖片及群組反應均通過。群組問題的有效回答現有受限提醒，舊
+測試固定預期兩次模型呼叫而有兩個方法、五個 issues。更新
+`GroupQuestionAppTests` 後，明確檢查原提問者、提醒只有
+SendMessage、草稿與 dismiss 路徑；
+`group-question-reminder-full-followup-20261029.log` 的 50 tests／
+5 suites 通過。
+
+全套另在圖表 fallback 記錄一筆尚未輸出完整內容的問題後停住；
+`full-regression-vision-sample-20261029.txt` 顯示測試呼叫堆疊等待
+Vision 文字辨識，超過三分鐘未返回，因此中止該次 run（exit 130）。
+`mermaid-route-regression-followup-20261029.log` 獨立重跑同一方法
+72 情境全部通過，不能證明卡住原因或取代整批回歸。產品來源
+未變，全專案回歸、真人與外部服務驗收仍待。
+
 ## 核准卡 OCR 回歸修正（2026-10-29）
 
 `approval-ocr-saved-in-test-20261029.log` 對先前保存的 112 張圖

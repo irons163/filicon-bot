@@ -152,11 +152,18 @@ private struct AppQuestionProvider: InteractiveToolProvider {
         await model.groupQuestionAnswered(question, answer: answer)
         await model.groupQuestionAnswered(question, answer: answer)
         let requests = await probe.requests
-        expectNoDifference(requests.count, 2)
-        try #require(requests.count == 2)
+        let expectedRequests = answer == .dismissed ? 2 : 3
+        expectNoDifference(requests.count, expectedRequests)
+        try #require(requests.count == expectedRequests)
         #expect(requests[1].messages.first?.text.contains(group.memberIDs[0].uuidString) == true)
         #expect(requests[1].messages.contains { $0.role == .system && $0.text.contains("not a tool approval") })
         expectNoDifference(requests[1].messages.last(where: { $0.role == .user })?.text, try question.question?.question.reply(for: answer))
+        if answer != .dismissed {
+            #expect(requests[2].messages.first?.text.contains(group.memberIDs[0].uuidString) == true)
+            #expect(requests[2].messages.contains { $0.text.contains("host-bound reminder for the same group turn") })
+            #expect(requests[2].toolExchanges.contains { $0.assistantText == "The answer was received." })
+            expectNoDifference(requests[2].tools.map(\.name), ["SendMessage"])
+        }
         let messages = model.groupMessages[group.id, default: []]
         expectNoDifference(messages.filter { $0.questionReplyTo == question.id }.count, 1)
         expectNoDifference(messages.first(where: { $0.id == question.id })?.question?.answer, answer)
@@ -186,7 +193,12 @@ private struct AppQuestionProvider: InteractiveToolProvider {
         _ = await (first, second)
         expectNoDifference(restored.groupMessages[group.id, default: []].filter { $0.questionReplyTo == question.id }.count, 1)
         let requests = await probe.requests
-        expectNoDifference(requests.count, 2)
+        expectNoDifference(requests.count, 3)
+        if requests.count == 3 {
+            #expect(requests[2].messages.first?.text.contains(group.memberIDs[0].uuidString) == true)
+            #expect(requests[2].messages.contains { $0.text.contains("host-bound reminder for the same group turn") })
+            expectNoDifference(requests[2].tools.map(\.name), ["SendMessage"])
+        }
     }
 
     @Test(arguments: ["account", "members", "archive"])
