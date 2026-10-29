@@ -135,6 +135,78 @@ struct GroupContextLinkAppTests {
         return review.link
     }
 
+    @Test func latePreparationIsDiscardedWithoutOverwritingTheNewSelection() async throws {
+        let preparation = GroupContextReviewPreparation<String>()
+        let oldGate = GroupLinkGate(), newGate = GroupLinkGate()
+        defer { preparation.cancel(); Task { await oldGate.open(); await newGate.open() } }
+        var accepted: [String] = [], discarded: [String] = []
+        let oldStarted = preparation.start(load: { await oldGate.hold(); return "old" },
+            accept: { accepted.append($0 ?? "failure") }, discard: { discarded.append($0) })
+        #expect(oldStarted)
+        try await waitUntil { await oldGate.entered }
+        let duplicateStarted = preparation.start(load: { "duplicate" },
+            accept: { accepted.append($0 ?? "failure") }, discard: { discarded.append($0) })
+        #expect(!duplicateStarted && preparation.isPreparing)
+        preparation.cancel()
+        let newStarted = preparation.start(load: { await newGate.hold(); return "new" },
+            accept: { accepted.append($0 ?? "failure") }, discard: { discarded.append($0) })
+        #expect(newStarted)
+        try await waitUntil { await newGate.entered }
+        await oldGate.open()
+        try await waitUntil { discarded == ["old"] }
+        #expect(preparation.isPreparing && accepted.isEmpty)
+        await newGate.open()
+        try await waitUntil { accepted == ["new"] }
+        #expect(!preparation.isPreparing)
+        expectNoDifference(discarded, ["old"])
+    }
+
+    @Test func disappearingPreparationDiscardsAResultThatArrivesAfterItsOwnerIsReleased() async throws {
+        let gate = GroupLinkGate()
+        defer { Task { await gate.open() } }
+        var accepted: [String] = [], discarded: [String] = []
+        var preparation: GroupContextReviewPreparation<String>? = .init()
+        weak var weakPreparation = preparation
+        let started = try #require(preparation).start(load: { await gate.hold(); return "late" },
+            accept: { accepted.append($0 ?? "failure") }, discard: { discarded.append($0) })
+        #expect(started)
+        try await waitUntil { await gate.entered }
+        preparation?.cancel(); preparation = nil
+        #expect(weakPreparation == nil)
+        await gate.open()
+        try await waitUntil { discarded == ["late"] }
+        #expect(accepted.isEmpty)
+    }
+
+    @Test func lateRealReviewCannotCloseOrReplaceTheNewConfirmation() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let preparation = GroupContextReviewPreparation<AppModel.GroupContextReview>()
+        let oldGate = GroupLinkGate(), newGate = GroupLinkGate()
+        defer { preparation.cancel(); Task { await oldGate.open(); await newGate.open() } }
+        var old: AppModel.GroupContextReview?, fresh: AppModel.GroupContextReview?, accepted: AppModel.GroupContextReview?
+        var discarded = 0
+        preparation.start(load: {
+            let review = await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id)
+            old = review; await oldGate.hold(); return review
+        }, accept: { accepted = $0 }, discard: { f.model.endGroupContextReview($0); discarded += 1 })
+        try await waitUntil { await oldGate.entered }
+        try #require(old != nil)
+        preparation.cancel()
+        preparation.start(load: {
+            let review = await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id)
+            fresh = review; await newGate.hold(); return review
+        }, accept: { accepted = $0 }, discard: { f.model.endGroupContextReview($0); discarded += 1 })
+        try await waitUntil { await newGate.entered }
+        let latest = try #require(fresh)
+        await oldGate.open()
+        try await waitUntil { discarded == 1 }
+        #expect(preparation.isPreparing && accepted == nil && f.model.canSaveGroupContextLink(latest))
+        await newGate.open()
+        try await waitUntil { accepted != nil }
+        #expect(accepted === latest && f.model.saveGroupContextLink(latest))
+        let requests = await f.probe.requests; #expect(requests.isEmpty)
+    }
+
     @Test func reviewAndHumanTurnReportExcludedLatestGroupMessagesWithoutSharingThem() async throws {
         let f = try await fixture(withExcludedTail: true); defer { try? FileManager.default.removeItem(at: f.root) }
         let review = try #require(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id))
