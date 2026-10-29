@@ -367,7 +367,21 @@ struct GroupContextLinkAppTests {
         try await send("VALID_LINKED_REQUEST", model: f.model, conversationID: f.chatID)
         let request = try #require(await f.probe.requests.last { $0.conversationID == f.chatID })
         #expect(request.messages.contains { $0.text.contains("User-approved linked group context follows") })
+        if mode == "group-text" {
+            #expect(request.messages.contains { $0.text.contains("OTHER_HOST_GROUP_TEXT") })
+        }
         expectNoDifference(f.model.groupContextLink(conversationID: f.chatID), link)
+    }
+
+    @Test func reviewIncludesTheLatestGroupTextSavedByAnotherHost() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await other.registry.register(GroupLinkProvider(probe: GroupLinkProbe())); await other.bootstrap()
+        await other.setAutomationRuntimeActive(false)
+        await other.sendGroupMessage(groupID: f.group.id, text: "LATEST_REVIEW_TEXT")
+        let review = try #require(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id))
+        defer { f.model.endGroupContextReview(review) }
+        #expect(review.context?.entries.contains { $0.text == "LATEST_REVIEW_TEXT" } == true)
     }
 
     @Test(arguments: ["agents.json", "groups.json"])

@@ -11157,7 +11157,8 @@ final class AppModel: ObservableObject {
             defer { if !delivered { binding.close() } }
             guard binding.legacyHiddenAt == nil,
                   try await durableGroupContextAuthorityMatches(link, reasoning: chat.reasoningEffort) else { return nil }
-            let context = try await groupService.latestTextContext(groupID: groupID, memberID: owner.agentID)
+            let context = try await groupService.latestDurableTextContext(groupID: groupID, memberID: owner.agentID, expectedMemberIDs: link.memberIDs)
+            guard try await durableGroupContextAuthorityMatches(link, reasoning: chat.reasoningEffort) else { return nil }
             let review = GroupContextReview(link: link, group: group, agent: identity.profile, context: context,
                 generation: generation, membership: membership, binding: binding)
             guard canSaveGroupContextLink(review) else { review.close(); return nil }
@@ -11288,7 +11289,8 @@ final class AppModel: ObservableObject {
         guard binding.legacyHiddenAt == nil, membership.memberIDs == link.memberIDs, matchesGroupContextLink(link), groupContextLinks.contains(link),
               !blockedGroupContextLinkIDs.contains(link.id) else { membership.close(); binding.close(); throw CancellationError() }
         linkedGroupTurns[conversationID] = .init(link: link, turnID: turnID, membership: membership, binding: binding)
-        let context = try await groupService.latestTextContext(groupID: link.groupID, memberID: link.agentID)
+        let context = try await groupService.latestDurableTextContext(groupID: link.groupID, memberID: link.agentID, expectedMemberIDs: link.memberIDs)
+        guard try await durableGroupContextAuthorityMatches(link, reasoning: chat.reasoningEffort) else { throw GroupContextLinkError.invalid }
         try checkLinkedGroupTurn(conversationID: conversationID)
         guard let context else { return nil }
         let data = try JSONEncoder().encode(context)

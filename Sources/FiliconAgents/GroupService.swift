@@ -289,23 +289,56 @@ public actor GroupService {
 
     public func list() -> [AgentGroup] { state.groups }
 
+    private struct DurableRoomSnapshot: Decodable, Sendable {
+        let groups: [AgentGroup]
+        let roomMessages: [RoomMessage]?
+    }
+
+    /// Read the saved room rather than this actor's potentially older cache.
+    /// No service is constructed and this read never performs recovery writes.
+    public func latestDurableTextContext(groupID: UUID, memberID: UUID, expectedMemberIDs: [UUID]) async throws -> GroupForkContext? {
+        guard state.groups.first(where: { $0.id == groupID })?.memberIDs == expectedMemberIDs,
+              expectedMemberIDs.contains(memberID) else { throw AgentPublicationError.invalid }
+        let members = await resolveMembers(expectedMemberIDs)
+        let url = storeURL
+        let context = try await Task.detached {
+            let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+            let snapshot = try decoder.decode(DurableRoomSnapshot.self, from: Data(contentsOf: url))
+            let matches = snapshot.groups.filter { $0.id == groupID }
+            guard matches.count == 1, let group = matches.first, group.memberIDs == expectedMemberIDs else {
+                throw AgentPublicationError.invalid
+            }
+            return try Self.textContext(group: group, roomMessages: snapshot.roomMessages ?? [], members: members)
+        }.value
+        try Task.checkCancellation()
+        guard state.groups.first(where: { $0.id == groupID })?.memberIDs == expectedMemberIDs else { throw CancellationError() }
+        return context
+    }
+
     /// A fresh bounded text snapshot for an explicitly linked member's human
     /// DM turn. It does not run, mark read or change the group.
     public func latestTextContext(groupID: UUID, memberID: UUID) async throws -> GroupForkContext? {
         guard let group = state.groups.first(where: { $0.id == groupID }), group.memberIDs.contains(memberID) else {
             throw AgentPublicationError.invalid
         }
-        let room = state.roomMessages.filter { $0.groupID == groupID }
+        let members = await resolveMembers(group.memberIDs)
+        guard state.groups.first(where: { $0.id == groupID }) == group else { throw CancellationError() }
+        return try Self.textContext(group: group, roomMessages: state.roomMessages, members: members)
+    }
+
+    private static func textContext(group: AgentGroup, roomMessages: [RoomMessage], members: [AgentProfile]) throws -> GroupForkContext? {
+        let room = roomMessages.filter { $0.groupID == group.id }
         let anchorIndex = room.lastIndex(where: GroupForkContext.canCopy)
         var context: GroupForkContext
         if let anchorIndex {
-            context = try await forkContext(groupID: groupID, through: room[anchorIndex].id)
+            let anchorID = room[anchorIndex].id
+            guard roomMessages.filter({ $0.id == anchorID }).count == 1 else { throw AgentPublicationError.invalid }
+            context = try forkContext(group: group, source: Array(room[...anchorIndex]), roomMessages: roomMessages, members: members)
         } else if let inherited = group.forkContext {
             context = try .init(sourceGroupName: group.name, entries: inherited.entries, omittedMessageCount: inherited.omittedMessageCount)
         } else {
             return nil
         }
-        guard state.groups.first(where: { $0.id == groupID })?.memberIDs == group.memberIDs else { throw CancellationError() }
         // forkContext is intentionally bounded by its anchor. For a live
         // snapshot, count the later non-shareable messages as omitted too.
         let tailCount = anchorIndex.map { room.count - $0 - 1 } ?? room.count
@@ -331,9 +364,13 @@ public actor GroupService {
               state.roomMessages.filter({ $0.id == messageID }).count == 1,
               GroupForkContext.canCopy(state.roomMessages[index]) else { throw AgentPublicationError.invalid }
         let source = state.roomMessages[...index].filter { $0.groupID == groupID }
-        let counts = Dictionary(grouping: state.roomMessages, by: \.id).mapValues(\.count)
         let members = await resolveMembers(group.memberIDs)
         guard state.groups.first(where: { $0.id == groupID }) == group else { throw CancellationError() }
+        return try Self.forkContext(group: group, source: source, roomMessages: state.roomMessages, members: members)
+    }
+
+    private static func forkContext(group: AgentGroup, source: [RoomMessage], roomMessages: [RoomMessage], members: [AgentProfile]) throws -> GroupForkContext {
+        let counts = Dictionary(grouping: roomMessages, by: \.id).mapValues(\.count)
         var entries = group.forkContext?.entries ?? []
         var omitted = group.forkContext?.omittedMessageCount ?? 0
         for message in source {

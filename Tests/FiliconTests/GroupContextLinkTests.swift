@@ -140,6 +140,8 @@ sys.stdin.buffer.read(1)
         for index in 0..<45 { _ = try await groups.postUserMessage("TEXT_\(index)", groupID: group.id) }
         let before = try Data(contentsOf: file), read = try await groups.unreadState(groupID: group.id)
         let first = try #require(try await groups.latestTextContext(groupID: group.id, memberID: member.id))
+        let durable = try await groups.latestDurableTextContext(groupID: group.id, memberID: member.id, expectedMemberIDs: [member.id])
+        expectNoDifference(durable, first)
         expectNoDifference(first.entries.map(\.text), (5..<45).map { "TEXT_\($0)" })
         expectNoDifference(first.omittedMessageCount, 5)
         expectNoDifference(try Data(contentsOf: file), before)
@@ -172,6 +174,8 @@ sys.stdin.buffer.read(1)
         try #require(try JSONEncoder().encode(original).count > 64_000)
         let bytes = try Data(contentsOf: file)
         let bounded = try #require(try await groups.latestTextContext(groupID: group.id, memberID: member.id))
+        let durable = try await groups.latestDurableTextContext(groupID: group.id, memberID: member.id, expectedMemberIDs: [member.id])
+        expectNoDifference(durable, bounded)
         #expect(try JSONEncoder().encode(bounded).count <= 64_000)
         expectNoDifference(bounded.entries, Array(original.entries.suffix(15)))
         expectNoDifference(bounded.omittedMessageCount, original.omittedMessageCount + 1)
@@ -209,6 +213,8 @@ sys.stdin.buffer.read(1)
         }
         let before = try Data(contentsOf: file)
         let context = try #require(try await groups.latestTextContext(groupID: group.id, memberID: member.id))
+        let durable = try await groups.latestDurableTextContext(groupID: group.id, memberID: member.id, expectedMemberIDs: [member.id])
+        expectNoDifference(durable, context)
         expectNoDifference(context.entries.map(\.text), ["VISIBLE_TEXT"])
         expectNoDifference(context.omittedMessageCount, mode == "saturated" ? 1_000_000 : 2)
         #expect(!String(reflecting: context).contains("PRIVATE_EXCERPT"))
@@ -220,5 +226,28 @@ sys.stdin.buffer.read(1)
         let later = try #require(try await groups.latestTextContext(groupID: group.id, memberID: member.id))
         expectNoDifference(later.entries.map(\.text), ["VISIBLE_TEXT", "NEW_VISIBLE_TEXT"])
         expectNoDifference(later.omittedMessageCount, mode == "saturated" ? 1_000_000 : 2)
+    }
+
+    @Test func durableSnapshotRejectsChangedAudienceAndDoesNotWriteTheRoom() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "group-link-durable-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let member = try await agents.create(name: "Member"), peer = try await agents.create(name: "Peer")
+        let file = root.appending(path: "groups.json"), first = try GroupService(agents: agents, storeURL: file)
+        let group = try await first.create(name: "Source", memberIDs: [member.id, peer.id])
+        let second = try GroupService(agents: agents, storeURL: file)
+        _ = try await second.postUserMessage("FRESH_DURABLE_TEXT", groupID: group.id)
+        let bytes = try Data(contentsOf: file)
+        let context = try #require(try await first.latestDurableTextContext(groupID: group.id, memberID: member.id, expectedMemberIDs: group.memberIDs))
+        expectNoDifference(context.entries.map(\.text), ["FRESH_DURABLE_TEXT"])
+        expectNoDifference(try Data(contentsOf: file), bytes)
+        try await second.updateMembers(groupID: group.id, memberIDs: [member.id])
+        await #expect(throws: (any Error).self) {
+            try await first.latestDurableTextContext(groupID: group.id, memberID: member.id, expectedMemberIDs: group.memberIDs)
+        }
+        try Data("invalid".utf8).write(to: file, options: .atomic)
+        await #expect(throws: (any Error).self) {
+            try await first.latestDurableTextContext(groupID: group.id, memberID: member.id, expectedMemberIDs: group.memberIDs)
+        }
     }
 }
