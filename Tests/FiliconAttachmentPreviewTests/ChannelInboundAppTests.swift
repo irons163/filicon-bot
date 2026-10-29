@@ -590,13 +590,20 @@ private struct AppInboundProvider: InteractiveToolProvider {
                         return
                     }
                     if mode == "image-channel" {
+                        // Only the explicit cross-envelope fixture retries the
+                        // guessed image on a reminder. Other cases stop after
+                        // the first reviewed publication attempt.
+                        if reminded && requestedImageIDs == nil {
+                            continuation.yield(.completed(.stop)); continuation.finish()
+                            return
+                        }
                         let imageIDs = requestedImageIDs ?? request.attachmentsByMessageID.values.flatMap { $0.map(\.metadata.id) }.sorted()
                         if !imageIDs.isEmpty {
                             let images: [Any] = imageIDs.map { id in
                                 if let requestedImageAlt { return ["image_id": id, "alt": requestedImageAlt] }
                                 return id
                             }
-                            await probe.result(try await executeTool(.init(id: "incoming-image-channel-reply", name: "SendMessage",
+                            await probe.result(try await executeTool(.init(id: reminded ? "incoming-image-channel-reminder" : "incoming-image-channel-reply", name: "SendMessage",
                                 argumentsJSON: JSONSerialization.data(withJSONObject: ["type": "text",
                                     "content": "EXACT_CURRENT_IMAGE_CHANNEL_REPLY", "channel": "slack:C_REMOTE:T_REMOTE",
                                     "images": images], options: .sortedKeys))))
@@ -916,6 +923,7 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         }
         let results = await f.probe.results, deliveries = await f.service.deliveries(), sent = await f.probe.sent
         #expect(try #require(results.last { $0.callID == "incoming-image-channel-reply" }).isError)
+        #expect(try #require(results.last { $0.callID == "incoming-image-channel-reminder" }).isError)
         expectNoDifference(deliveries, original); expectNoDifference(sent, [])
         expectNoDifference(f.model.pendingAutoReviewApprovals, []); expectNoDifference(gate.reads, [image.metadata])
         try await assertUnrelatedUntouched(f)

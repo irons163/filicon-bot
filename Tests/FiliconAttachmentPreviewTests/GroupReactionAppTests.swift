@@ -148,8 +148,17 @@ private struct AppReactionProvider: InteractiveToolProvider {
         #expect(!history.contains { $0.senderID == f.member.id && $0.memberOutcome != nil })
         #expect(history.flatMap(\.toolActivities).contains { $0.name == "ReactToMessage" && $0.status == .succeeded })
         let requests = await f.probe.requests
-        for request in requests {
+        let initialRequests = requests.filter { !$0.messages.contains { $0.text.contains("host-bound reminder for the same group turn") } }
+        let reminderRequests = requests.filter { $0.messages.contains { $0.text.contains("host-bound reminder for the same group turn") } }
+        #expect(!initialRequests.isEmpty)
+        #expect(!reminderRequests.isEmpty)
+        for request in initialRequests {
             #expect(request.tools.contains { $0.name == "ReactToMessage" })
+        }
+        for request in reminderRequests {
+            expectNoDifference(request.tools.map(\.name), ["SendMessage"])
+        }
+        for request in requests {
             #expect(!request.messages.contains { $0.text.contains("PRIVATE_FOREIGN_ROOM") || $0.text.contains("PRIVATE_DM_HISTORY") })
         }
         let savedPrivateHistory = try await privateStore.load()
