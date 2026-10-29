@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import FiliconAgents
 import FiliconDomain
@@ -53,6 +54,10 @@ public final class GroupContextLinkStore: @unchecked Sendable {
     private var state: State
     public init(url: URL) throws {
         self.url = url
+        state = try Self.read(url)
+    }
+    private static func read(_ url: URL) throws -> State {
+        let state: State
         if FileManager.default.fileExists(atPath: url.path) {
             let bytes = try Data(contentsOf: url)
             guard bytes.count <= 262_144 else { throw GroupContextLinkError.invalid }
@@ -62,24 +67,55 @@ public final class GroupContextLinkStore: @unchecked Sendable {
               Set(state.links.map(\.conversationID)).count == state.links.count,
               Set(state.links.map(\.id)).count == state.links.count else { throw GroupContextLinkError.invalid }
         try state.links.forEach { try $0.validate() }
+        return state
     }
     public func links() -> [GroupContextLink] { lock.withLock { state.links } }
+    /// Re-read the durable preference before using a cached grant. Atomic
+    /// replacement yields either the old or new complete snapshot.
+    public func currentlyContains(_ link: GroupContextLink) throws -> Bool {
+        try lock.withLock { try Self.read(url).links.contains(link) }
+    }
     public func save(_ link: GroupContextLink, commit: ConversationCommitGuard) throws {
         try link.validate()
         try lock.withLock {
-            var next = state
-            next.links.removeAll { $0.conversationID == link.conversationID }
-            guard next.links.count < 50, !next.links.contains(where: { $0.id == link.id }) else { throw GroupContextLinkError.full }
-            next.links.append(link)
-            try commit { try write(next) }
+            try withFileLock {
+                var next = try Self.read(url)
+                next.links.removeAll { $0.conversationID == link.conversationID }
+                guard next.links.count < 50, !next.links.contains(where: { $0.id == link.id }) else { throw GroupContextLinkError.full }
+                next.links.append(link)
+                try commit { try write(next) }
+            }
         }
     }
     public func remove(_ link: GroupContextLink) throws {
         try lock.withLock {
-            guard state.links.contains(link) else { return }
-            var next = state; next.links.removeAll { $0 == link }
-            try write(next)
+            try withFileLock {
+                var next = try Self.read(url)
+                guard next.links.contains(link) else { state = next; return }
+                next.links.removeAll { $0 == link }
+                try write(next)
+            }
         }
+    }
+
+    /// A stable lock coordinates participating local hosts. Never wait on the
+    /// main thread for another process that may be suspended or crashed.
+    private func withFileLock<Value>(_ operation: () throws -> Value) throws -> Value {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let parent = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parent >= 0 else { throw GroupContextLinkError.unavailable }
+        defer { Darwin.close(parent) }
+        let fd = openat(parent, url.lastPathComponent + ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+        guard fd >= 0 else { throw GroupContextLinkError.unavailable }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 else {
+            throw GroupContextLinkError.unavailable
+        }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw GroupContextLinkError.unavailable }
+        defer { flock(fd, LOCK_UN) }
+        return try operation()
     }
     private func write(_ next: State) throws {
         let data = try JSONEncoder().encode(next)

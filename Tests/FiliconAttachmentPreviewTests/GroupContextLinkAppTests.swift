@@ -282,6 +282,53 @@ struct GroupContextLinkAppTests {
         #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().isEmpty)
     }
 
+    @Test func anotherHostUnlinkPreventsTheNextPrivateTurnFromReadingGroupText() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let link = try await saveLink(f)
+        let second = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false), probe = GroupLinkProbe()
+        await second.registry.register(GroupLinkProvider(probe: probe)); await second.bootstrap()
+        await second.setAutomationRuntimeActive(false)
+        expectNoDifference(second.groupContextLink(conversationID: f.chatID), link)
+        try await send("BEFORE_REMOTE_UNLINK", model: second, conversationID: f.chatID)
+        let first = try #require(await probe.requests.last { $0.conversationID == f.chatID })
+        #expect(first.messages.contains { $0.text.contains("User-approved linked group context follows") })
+        f.model.removeGroupContextLink(conversationID: f.chatID)
+        try await send("AFTER_REMOTE_UNLINK", model: second, conversationID: f.chatID)
+        let requests = await probe.requests.filter { $0.conversationID == f.chatID }
+        let after = try #require(requests.first { $0.messages.last(where: { $0.role == .user })?.text == "AFTER_REMOTE_UNLINK" })
+        #expect(!after.messages.contains { $0.text.contains("User-approved linked group context follows") || $0.text.contains("GROUP_ONE") })
+        #expect(second.groupContextLink(conversationID: f.chatID) == nil)
+    }
+
+    @Test func anotherHostUnlinkDiscardsALateReplyFromAnAlreadyStartedTurn() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        _ = try await saveLink(f)
+        let second = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false), probe = GroupLinkProbe(), gate = GroupLinkGate()
+        defer { second.cancel(); Task { await gate.open() } }
+        await second.registry.register(GroupLinkProvider(probe: probe, gate: gate, heldID: f.chatID)); await second.bootstrap()
+        await second.setAutomationRuntimeActive(false)
+        second.selection = f.chatID; try await second.loadAllMessages(for: f.chatID); await second.refreshModels()
+        try await waitUntil { !second.isLoadingModels && second.selectedConversationConfigurationError == nil }
+        second.draft = "ALREADY_STARTED"; second.send()
+        try await waitUntil { await gate.entered }
+        let sent = try #require(await probe.requests.last { $0.conversationID == f.chatID })
+        #expect(sent.messages.contains { $0.text.contains("User-approved linked group context follows") })
+        f.model.removeGroupContextLink(conversationID: f.chatID)
+        await gate.open()
+        try await waitUntil { !second.isConversationWorking(f.chatID) }
+        let durable = try #require(try await ConversationStore(fileURL: f.root.appending(path: "conversations.json")).conversation(id: f.chatID))
+        #expect(!durable.messages.contains { $0.text == "LATE_REPLY_MUST_NOT_SAVE" })
+    }
+
+    @Test func unreadableDurableLinkNeverFallsBackToTheCachedPermission() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        _ = try await saveLink(f)
+        try Data("invalid JSON".utf8).write(to: f.root.appending(path: "group-context-links.json"), options: .atomic)
+        try await send("AFTER_INVALID_LINK", model: f.model, conversationID: f.chatID)
+        let requests = await f.probe.requests
+        #expect(requests.isEmpty)
+    }
+
     @Test(arguments: ["option", "custom", "dismiss", "unlinked"])
     func answeringLocalQuestionUsesFreshLinkedTextOnlyWhileConsentRemains(mode: String) async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }

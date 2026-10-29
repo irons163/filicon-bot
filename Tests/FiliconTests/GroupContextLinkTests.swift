@@ -60,6 +60,75 @@ struct GroupContextLinkTests {
         #expect(throws: GroupContextLinkError.invalid) { try GroupContextLinkStore(url: file) }
     }
 
+    @Test func independentStoresDoNotRestoreARevokedLinkOrLoseOtherLinks() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "group-link-independent-stores-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "links.json")
+        let first = try GroupContextLinkStore(url: file), second = try GroupContextLinkStore(url: file)
+        let agent = AgentProfile(name: "Member"), a = try link(agent: agent), b = try link(agent: agent)
+        try first.save(a, commit: { try $0() })
+        try second.save(b, commit: { try $0() })
+        expectNoDifference(Set(try GroupContextLinkStore(url: file).links()), Set([a, b]))
+        try first.remove(a)
+        let c = try link(agent: agent)
+        try second.save(c, commit: { try $0() })
+        expectNoDifference(Set(try GroupContextLinkStore(url: file).links()), Set([b, c]))
+        let replacement = try link(agent: agent, conversation: b.conversationID)
+        try first.save(replacement, commit: { try $0() })
+        try second.remove(b)
+        expectNoDifference(Set(try GroupContextLinkStore(url: file).links()), Set([replacement, c]))
+    }
+
+    @Test func anotherProcessHoldingThePreferenceLockFailsWithoutChangingConsent() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "group-link-held-lock-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "links.json"), store = try GroupContextLinkStore(url: file)
+        let agent = AgentProfile(name: "Member"), original = try link(agent: agent)
+        try store.save(original, commit: { try $0() })
+        let before = try Data(contentsOf: file), marker = root.appending(path: "ready")
+        let process = Process(), input = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = ["-c", """
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+fcntl.flock(fd, fcntl.LOCK_EX)
+with open(sys.argv[2], 'w') as marker: marker.write('ready')
+sys.stdin.buffer.read(1)
+""", file.path + ".lock", marker.path]
+        process.environment = ["PATH": "/usr/bin:/bin", "LANG": "C"]
+        process.standardInput = input; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
+        try process.run()
+        defer { try? input.fileHandleForWriting.close(); if process.isRunning { process.terminate() } }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !FileManager.default.fileExists(atPath: marker.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(FileManager.default.fileExists(atPath: marker.path))
+        let next = try link(agent: agent)
+        #expect(throws: GroupContextLinkError.unavailable) { try store.save(next, commit: { try $0() }) }
+        #expect(throws: GroupContextLinkError.unavailable) { try store.remove(original) }
+        expectNoDifference(try Data(contentsOf: file), before)
+        expectNoDifference(store.links(), [original])
+        process.terminate()
+        while process.isRunning, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(!process.isRunning)
+        try store.save(next, commit: { try $0() })
+        expectNoDifference(Set(try GroupContextLinkStore(url: file).links()), Set([original, next]))
+    }
+
+    @Test func unsafePreferenceLockDoesNotTouchItsTarget() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "group-link-unsafe-lock-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appending(path: "links.json"), target = root.appending(path: "private")
+        let privateBytes = Data("PRIVATE".utf8); try privateBytes.write(to: target)
+        try FileManager.default.createSymbolicLink(atPath: file.path + ".lock", withDestinationPath: target.path)
+        let store = try GroupContextLinkStore(url: file), agent = AgentProfile(name: "Member")
+        #expect(throws: GroupContextLinkError.unavailable) { try store.save(link(agent: agent), commit: { try $0() }) }
+        expectNoDifference(try Data(contentsOf: target), privateBytes)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
     @Test func latestTextIsFreshBoundedAndReadOnlyAndRequiresCurrentMembership() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "group-link-snapshot-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

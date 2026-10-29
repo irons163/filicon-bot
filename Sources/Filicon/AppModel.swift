@@ -11242,12 +11242,21 @@ final class AppModel: ObservableObject {
         guard let turn = linkedGroupTurns[conversationID] else { return }
         guard !blockedGroupContextLinkIDs.contains(turn.link.id), groupContextLinks.contains(turn.link),
               matchesGroupContextLink(turn.link) else { throw CancellationError() }
+        guard let groupContextLinkStore, try groupContextLinkStore.currentlyContains(turn.link) else { throw CancellationError() }
         try turn.membership.withValidMembership {}; try turn.binding.withValidBinding {}
     }
 
     private func prepareLinkedGroupContext(conversationID: UUID, turnID: UUID, accountID: String,
                                           origin: AgentWorkflowExecutionScope.Lease?, enabled: Bool) async throws -> ChatMessage? {
         guard enabled, let link = groupContextLink(conversationID: conversationID) else { return nil }
+        guard let groupContextLinkStore else { throw GroupContextLinkError.unavailable }
+        if try !groupContextLinkStore.currentlyContains(link) {
+            // Another local host revoked or replaced this exact grant. Do not
+            // silently adopt a different link or restore the stale preference.
+            groupContextLinks.removeAll { $0 == link }
+            blockedGroupContextLinkIDs.remove(link.id)
+            return nil
+        }
         guard let origin, let groupService, let agentService, !blockedGroupContextLinkIDs.contains(link.id),
               matchesGroupContextLink(link), let identity = try await agentService.captureDirectTurnIdentity(agentID: link.agentID),
               let chat = conversations.first(where: { $0.id == conversationID }),
