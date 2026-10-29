@@ -345,6 +345,80 @@ struct RichMarkdownViewTests {
         expectNoDifference(urls.map(\.absoluteString), ["https://outside.example"])
     }
 
+    @Test func multilineTableReferencesResolveWithoutLoadingDefinitionURLs() {
+        let source = """
+        Name | Value
+        --- | ---
+        [First][first] | [Second][second]
+
+        [first]:
+          https://first.example/path
+          "Title"
+        [second]: https://second.example/path
+          'Another title'
+
+        Visit https://visible.example
+        """
+        let projection = RichMarkdownProjection.make(source: source)
+        guard case .table(let table) = projection.blocks.first else { Issue.record("Expected table"); return }
+        for (cell, expected) in zip(table.rows[0], ["https://first.example/path", "https://second.example/path"]) {
+            let rendered = RichMarkdownTableCellLayout.make(cell, referenceDefinitions: table.referenceDefinitions)
+            expectNoDifference(rendered.runs.compactMap(\.link).map(\.absoluteString), [expected])
+        }
+        expectNoDifference(projection.safeHTTPLinks(maximum: 5).map(\.absoluteString), ["https://visible.example"])
+    }
+
+    @Test func multilineReferenceDestinationsNeverCreateAutomaticMetadata() {
+        let source = "[ref]:\n  https://secret.example/path\n\nVisit https://visible.example"
+        expectNoDifference(RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 5).map(\.absoluteString),
+                           ["https://visible.example"])
+    }
+
+    @Test func multilineReferencesKeepSafetyAndFirstDefinitionRules() {
+        let source = """
+        Name | Value
+        --- | ---
+        [Docs][ref] | [Private][bad]
+
+        [ref]:
+          https://first.example
+        [ref]:
+          https://second.example
+        [bad]:
+          file:///private/secret
+        """
+        let projection = RichMarkdownProjection.make(source: source)
+        guard case .table(let table) = projection.blocks.first else { Issue.record("Expected table"); return }
+        let safe = RichMarkdownTableCellLayout.make(table.rows[0][0], referenceDefinitions: table.referenceDefinitions)
+        expectNoDifference(safe.runs.compactMap(\.link).map(\.absoluteString), ["https://first.example"])
+        let blocked = RichMarkdownTableCellLayout.make(table.rows[0][1], referenceDefinitions: table.referenceDefinitions)
+        expectNoDifference(String(blocked.characters), "Private")
+        #expect(blocked.runs.allSatisfy { $0.link == nil })
+        expectNoDifference(projection.safeHTTPLinks(maximum: 5), [])
+    }
+
+    @Test func multilineReferenceTitlesAndMixedProseKeepMetadataBoundaries() {
+        let source = """
+        [ref]: https://definition.example
+          "Title mentions https://title.example
+          and https://continuation.example"
+        Visible https://visible.example
+        """
+        expectNoDifference(RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 5).map(\.absoluteString),
+                           ["https://visible.example"])
+        let mixed = "Name | Value\n--- | ---\n[Docs][ref] | x\n\n[ref]:\n  https://example.com\nordinary prose"
+        guard case .table(let table) = RichMarkdownProjection.make(source: mixed).blocks.first else {
+            Issue.record("Expected table"); return
+        }
+        expectNoDifference(table.referenceDefinitions, [])
+    }
+
+    @Test func escapedTitleQuoteDoesNotExposeTheNextLineToMetadata() {
+        let source = "[ref]: https://definition.example\n  \"escaped \\\"\n  https://hidden.example\"\nVisible https://visible.example"
+        expectNoDifference(RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 5).map(\.absoluteString),
+                           ["https://visible.example"])
+    }
+
     @Test func tableCellLinksKeepLabelsButRejectNonHTTPAndCredentialURLs() {
         let source = "[file](file:///tmp/private) [script](javascript:alert(1)) [message](sand-msg:t0u) [mail](mailto:a@example.com) [relative](../private) [credential](https://user:secret@example.com) [web](https://example.com/a)"
         let value = RichMarkdownTableCellLayout.make(source)

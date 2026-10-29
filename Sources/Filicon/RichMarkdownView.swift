@@ -44,10 +44,14 @@ struct RichMarkdownProjection: Sendable, Equatable {
     }
 
     private static func startsReferenceDefinition(_ line: Substring) -> Bool {
+        referenceDefinitionRemainder(line) != nil
+    }
+
+    private static func referenceDefinitionRemainder(_ line: Substring) -> Substring? {
         let indentation = line.prefix { $0 == " " }
-        guard indentation.count <= 3 else { return false }
+        guard indentation.count <= 3 else { return nil }
         let text = line.dropFirst(indentation.count)
-        guard text.first == "[" else { return false }
+        guard text.first == "[" else { return nil }
         var escaped = false, hasContent = false
         for index in text.indices.dropFirst() {
             let character = text[index]
@@ -55,17 +59,18 @@ struct RichMarkdownProjection: Sendable, Equatable {
             if character == "\\" { escaped = true; continue }
             if character == "]" {
                 let next = text.index(after: index)
-                return hasContent && next < text.endIndex && text[next] == ":"
+                guard hasContent, next < text.endIndex, text[next] == ":" else { return nil }
+                return text[text.index(after: next)...]
             }
-            if character == "[" { return false }
+            if character == "[" { return nil }
             hasContent = true
         }
-        return false
+        return nil
     }
 
     private static func tableReferenceDefinitions(in blocks: [RichMarkdownBlock], sourceBytes: Int) -> [String] {
         guard sourceBytes <= 262_144, blocks.contains(where: { if case .table = $0 { true } else { false } }) else { return [] }
-        var result: [String] = [], bytes = 0
+        var result: [String] = [], bytes = 0, definitionCount = 0
         for block in blocks {
             guard case .prose(let prose) = block else { continue }
             // Raw HTML blocks can contain blank lines; do not mine their
@@ -76,19 +81,21 @@ struct RichMarkdownProjection: Sendable, Equatable {
             var paragraph: [String] = []
             func appendParagraph() -> Bool {
                 guard !paragraph.isEmpty else { return true }
-                var candidates: [String] = []
-                var candidateBytes = bytes
+                guard let first = paragraph.first, startsReferenceDefinition(first[...]) else { return true }
+                var candidateBytes = bytes, candidateCount = 0
                 for line in paragraph {
                     let indentation = line.prefix { $0 == " " }
-                    guard indentation.count <= 3, !line.contains("\t"), line.dropFirst(indentation.count).hasPrefix("[") else { return true }
+                    guard indentation.count <= 3, !line.contains("\t") else { return true }
                     candidateBytes += line.utf8.count + 1
-                    guard result.count + candidates.count < 128, candidateBytes <= 16_384 else { return false }
-                    let marker = "FILICON_REFERENCE_VALIDATION"
-                    guard let value = try? AttributedString(markdown: line + "\n\n" + marker,
-                        options: .init(interpretedSyntax: .full)), String(value.characters) == marker else { return true }
-                    candidates.append(line)
+                    if startsReferenceDefinition(line[...]) { candidateCount += 1 }
+                    guard definitionCount + candidateCount <= 128, candidateBytes <= 16_384 else { return false }
                 }
-                result.append(contentsOf: candidates)
+                let candidate = paragraph.joined(separator: "\n")
+                let marker = "FILICON_REFERENCE_VALIDATION"
+                guard let value = try? AttributedString(markdown: candidate + "\n\n" + marker,
+                    options: .init(interpretedSyntax: .full)), String(value.characters) == marker else { return true }
+                result.append(candidate)
+                definitionCount += candidateCount
                 bytes = candidateBytes
                 return true
             }
@@ -126,8 +133,7 @@ struct RichMarkdownProjection: Sendable, Equatable {
             // Foundation's Markdown parser intentionally leaves autolink-like bare URLs as
             // plain text. Detect those only inside prose blocks (never code/math/diagrams).
             if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
-                let scanSource = source.split(separator: "\n", omittingEmptySubsequences: false)
-                    .map { Self.startsReferenceDefinition($0) ? "" : String($0) }.joined(separator: "\n").replacingOccurrences(
+                let scanSource = Self.metadataScanSource(source).replacingOccurrences(
                     of: #"`+[^`\n]*`+"#, with: " ", options: .regularExpression
                 )
                 let range = NSRange(scanSource.startIndex..<scanSource.endIndex, in: scanSource)
@@ -142,6 +148,42 @@ struct RichMarkdownProjection: Sendable, Equatable {
             }
         }
         return result
+    }
+
+    private static func metadataScanSource(_ source: String) -> String {
+        var awaitingDestination = false, awaitingTitle = false
+        var titleTerminator: Character?
+        func closesTitle(_ text: String, with terminator: Character) -> Bool {
+            text.last == terminator && text.dropLast().reversed().prefix(while: { $0 == "\\" }).count.isMultiple(of: 2)
+        }
+        return source.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                awaitingDestination = false; awaitingTitle = false; titleTerminator = nil
+                return ""
+            }
+            if let terminator = titleTerminator {
+                if closesTitle(trimmed, with: terminator) { titleTerminator = nil; awaitingTitle = false }
+                return ""
+            }
+            if let remainder = referenceDefinitionRemainder(line) {
+                awaitingDestination = remainder.trimmingCharacters(in: .whitespaces).isEmpty
+                awaitingTitle = !awaitingDestination
+                return ""
+            }
+            if awaitingDestination {
+                awaitingDestination = false; awaitingTitle = true
+                return ""
+            }
+            if awaitingTitle, let first = trimmed.first, ["\"", "'", "("].contains(first) {
+                let terminator: Character = first == "(" ? ")" : first
+                if trimmed.count < 2 || !closesTitle(trimmed, with: terminator) { titleTerminator = terminator }
+                awaitingTitle = false
+                return ""
+            }
+            awaitingTitle = false
+            return String(line)
+        }.joined(separator: "\n")
     }
 }
 
