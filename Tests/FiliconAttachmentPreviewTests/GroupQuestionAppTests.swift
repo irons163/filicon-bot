@@ -15,10 +15,25 @@ private actor AppQuestionProbe {
     func record(_ request: InferenceRequest) { requests.append(request) }
 }
 
+private actor MailboxAnswerReminderGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+    private(set) var entered = false
+    func wait() async {
+        guard !released else { return }
+        entered = true
+        await withCheckedContinuation { continuation = $0 }
+    }
+    func release() { released = true; continuation?.resume(); continuation = nil }
+}
+
 private struct AppQuestionProvider: InteractiveToolProvider {
     let descriptor = ProviderDescriptor(id: "question-fixture", displayName: "Questions", requiresAPIKey: false)
     let probe: AppQuestionProbe
     var swallowSuspension = false
+    var publishMailboxReminder = false
+    var mailboxAnswerMode = "draft"
+    var reminderGate: MailboxAnswerReminderGate? = nil
     func models() async throws -> [AIModel] { [.init(id: "test")] }
     func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
         AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
@@ -29,7 +44,27 @@ private struct AppQuestionProvider: InteractiveToolProvider {
                 await probe.record(request)
                 do {
                     if request.messages.contains(where: { $0.role == .system && ($0.text.contains("answers or dismisses your saved question") || $0.text.contains("answers or dismisses your saved mailbox question")) }) {
-                        continuation.yield(.textDelta("The answer was received."))
+                        let reminder = request.messages.contains { $0.text.contains("host-bound mailbox answer reminder") }
+                        if publishMailboxReminder && reminder {
+                            await reminderGate?.wait()
+                            let result = try await executeTool(.init(id: "mailbox-answer-report", name: "SendMessage",
+                                argumentsJSON: Data(#"{"text":"Decision after mailbox answer."}"#.utf8)))
+                            #expect(!result.isError)
+                        }
+                        if !reminder && mailboxAnswerMode == "invalid-publication" {
+                            let result = try await executeTool(.init(id: "invalid-mailbox-answer", name: "SendMessage", argumentsJSON: Data(#"{"text":"  "}"#.utf8)))
+                            #expect(result.isError)
+                        }
+                        if !reminder && mailboxAnswerMode == "invalid-delegation" {
+                            let result = try await executeTool(.init(id: "invalid-mailbox-delegation", name: "SendToAgent",
+                                argumentsJSON: Data(#"{"recipientID":"00000000-0000-0000-0000-000000000099","message":"Do not delegate"}"#.utf8)))
+                            #expect(result.isError)
+                        }
+                        if !reminder && mailboxAnswerMode == "initial-publication" {
+                            let result = try await executeTool(.init(id: "initial-mailbox-answer", name: "SendMessage", argumentsJSON: Data(#"{"text":"Already published."}"#.utf8)))
+                            #expect(!result.isError)
+                        }
+                        continuation.yield(.textDelta(mailboxAnswerMode == "pass" ? "PASS" : "The answer was received."))
                         continuation.yield(.completed(.stop)); continuation.finish()
                         return
                     }
@@ -51,6 +86,95 @@ private struct AppQuestionProvider: InteractiveToolProvider {
 
 @Suite("Mailbox question app integration", .timeLimit(.minutes(1)))
 @MainActor struct MailboxQuestionAppTests {
+    @Test func stoppingMailboxAnswerReminderRejectsLatePublication() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mailbox-answer-stop-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        let sender = try #require(await model.createAgent(name: "Sender", summary: "", instructions: "", providerID: "question-fixture", modelID: "test"))
+        let asker = try #require(await model.createAgent(name: "Asker", summary: "", instructions: "", providerID: "question-fixture", modelID: "test"))
+        let probe = AppQuestionProbe(), gate = MailboxAnswerReminderGate()
+        await model.registry.register(AppQuestionProvider(probe: probe, publishMailboxReminder: true, reminderGate: gate))
+        #expect(await model.sendAgentMessage(senderID: sender.id, recipientID: asker.id, text: "Discuss layout"))
+        try await waitForMailbox(model)
+        let original = try #require(model.agentMessages.first), question = try #require(original.delivery?.publications?.first)
+        let scope = try #require(original.delivery?.originConversationID)
+        await model.answerMailboxQuestion(incomingID: original.id, publicationID: question.id, answer: .option(0))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !(await gate.entered), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let entered = await gate.entered
+        await model.stopAgentMessages(scopeID: scope)
+        await gate.release()
+        try await waitForMailbox(model)
+        #expect(entered)
+        let response = try #require(model.agentMessages.last)
+        #expect(response.delivery?.state == .cancelled)
+        #expect((response.delivery?.publications ?? []).isEmpty)
+        expectNoDifference(model.agentMessages.first?.delivery?.publications?.first?.question?.answer, .option(0))
+        #expect(model.pendingAutoReviewApprovals.isEmpty)
+    }
+
+    @Test(arguments: ["pass", "invalid-publication", "invalid-delegation", "initial-publication"])
+    func mailboxAnswerDoesNotRepeatOtherActionsOrCompletedReports(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mailbox-answer-boundary-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        let sender = try #require(await model.createAgent(name: "Sender", summary: "", instructions: "", providerID: "question-fixture", modelID: "test"))
+        let asker = try #require(await model.createAgent(name: "Asker", summary: "", instructions: "", providerID: "question-fixture", modelID: "test"))
+        let probe = AppQuestionProbe()
+        await model.registry.register(AppQuestionProvider(probe: probe, mailboxAnswerMode: mode))
+        #expect(await model.sendAgentMessage(senderID: sender.id, recipientID: asker.id, text: "Discuss layout"))
+        try await waitForMailbox(model)
+        let original = try #require(model.agentMessages.first), question = try #require(original.delivery?.publications?.first)
+        await model.answerMailboxQuestion(incomingID: original.id, publicationID: question.id, answer: .option(0))
+        try await waitForMailbox(model)
+        let requests = await probe.requests
+        #expect(requests.count == 2)
+        #expect(!requests.contains { $0.messages.contains { $0.text.contains("host-bound mailbox answer reminder") } })
+        let publications = model.agentMessages.last?.delivery?.publications ?? []
+        expectNoDifference(publications.map(\.text), mode == "initial-publication" ? ["Already published."] : [])
+        #expect(model.pendingAutoReviewApprovals.isEmpty)
+    }
+
+    @Test(arguments: [AgentQuestionAnswer.option(0), .custom("@Stranger continue"), .dismissed])
+    func answeredMailboxQuestionCanPublishItsPrivateDraft(answer: AgentQuestionAnswer) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mailbox-answer-draft-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        let sender = try #require(await model.createAgent(name: "Sender", summary: "", instructions: "", providerID: "question-fixture", modelID: "test"))
+        let asker = try #require(await model.createAgent(name: "Asker", summary: "", instructions: "", providerID: "question-fixture", modelID: "test"))
+        let probe = AppQuestionProbe()
+        await model.registry.register(AppQuestionProvider(probe: probe, publishMailboxReminder: true))
+        #expect(await model.sendAgentMessage(senderID: sender.id, recipientID: asker.id, text: "Discuss layout"))
+        try await waitForMailbox(model)
+        let original = try #require(model.agentMessages.first)
+        let question = try #require(original.delivery?.publications?.first)
+        await model.answerMailboxQuestion(incomingID: original.id, publicationID: question.id, answer: answer)
+        try await waitForMailbox(model)
+        let reply = try #require(model.agentMessages.last)
+        let requests = await probe.requests
+        let reminders = requests.filter { $0.messages.contains { $0.text.contains("host-bound mailbox answer reminder") } }
+        let publications = reply.delivery?.publications ?? []
+        if answer == .dismissed {
+            #expect(reminders.isEmpty && publications.isEmpty)
+        } else {
+            #expect(reminders.count == 1)
+            if let request = reminders.first {
+                #expect(request.messages.first?.text.contains(asker.id.uuidString) == true)
+                expectNoDifference(request.tools.map(\.name), ["SendMessage"])
+                #expect(request.toolExchanges.contains { $0.assistantText == "The answer was received." })
+            }
+            expectNoDifference(publications.map(\.text), ["Decision after mailbox answer."])
+            expectNoDifference(publications.first?.senderID, asker.id)
+        }
+        expectNoDifference(reply.recipientID, asker.id)
+        #expect(reply.delivery?.state == .completed)
+        #expect(!publications.contains { $0.text.contains("The answer was received.") || $0.text.contains("host-bound mailbox answer reminder") })
+        #expect(model.pendingAutoReviewApprovals.isEmpty)
+        let reopened = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await reopened.reloadWorkspaceData()
+        expectNoDifference(reopened.agentMessages.last?.delivery?.publications?.map(\.text) ?? [], publications.map(\.text))
+    }
+
     @Test(arguments: ["answer", "account", "archived"])
     func mailboxCardResumesOnlyItsAskerWithFreshApprovals(mode: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mailbox-question-app-\(UUID())")
@@ -72,12 +196,16 @@ private struct AppQuestionProvider: InteractiveToolProvider {
         try await waitForMailbox(model)
         await model.answerMailboxQuestion(incomingID: incoming.id, publicationID: publication.id, answer: .option(0))
         try await waitForMailbox(model)
-        let requestCount = await probe.requests.count
-        expectNoDifference(requestCount, mode == "answer" ? 2 : 1)
+        let requests = await probe.requests
+        expectNoDifference(requests.count, mode == "answer" ? 3 : 1)
         expectNoDifference(model.agentMessages.count, mode == "answer" ? 2 : 1)
         let afterPermissions = await model.localToolPermissionPolicy.effectivePermission(for: .writeFile)
         expectNoDifference(afterPermissions, permissions)
         if mode == "answer" {
+            if requests.count == 3 {
+                #expect(requests[2].messages.contains { $0.text.contains("host-bound mailbox answer reminder") })
+                expectNoDifference(requests[2].tools.map(\.name), ["SendMessage"])
+            }
             expectNoDifference(model.agentMessages.last?.recipientID, asker.id)
             expectNoDifference(model.agentMessages.last?.delivery?.state, .completed)
             expectNoDifference(model.agentMessages.first?.delivery?.publications?.first?.question?.answer, .option(0))
