@@ -11139,15 +11139,22 @@ final class AppModel: ObservableObject {
             groupContextReviewAdmissions = groupContextReviewAdmissions.filter { $0.value.link.conversationID != conversationID }
             let preparation = AgentWorkflowExecutionScope()
             groupContextReviewAdmissions[link.id] = (link, preparation)
+            var delivered = false
+            defer {
+                if !delivered { groupContextReviewAdmissions.removeValue(forKey: link.id)?.scope.invalidate() }
+            }
             let account = try workflowExecutionScope.capture(inheriting: preparation.capture())
             guard let identity = try await agentService.captureDirectTurnIdentity(agentID: owner.agentID) else { return nil }
             guard try GroupContextLink.digest(profile: identity.profile, reasoning: chat.reasoningEffort) == link.identityDigest else { return nil }
             let membership = try await groupService.leaseReadState(groupID: groupID, inheriting: account.inheriting(identity.lease))
+            defer { if !delivered { membership.close() } }
             let binding = try await store.leaseUniqueBinding(accountID: owner.accountID, agentID: owner.agentID, conversationID: conversationID)
+            defer { if !delivered { binding.close() } }
             let context = try await groupService.latestTextContext(groupID: groupID, memberID: owner.agentID)
             let review = GroupContextReview(link: link, group: group, agent: identity.profile, context: context,
                 generation: generation, membership: membership, binding: binding)
             guard canSaveGroupContextLink(review) else { review.close(); return nil }
+            delivered = true
             return review
         } catch { return nil }
     }

@@ -149,6 +149,32 @@ struct GroupContextLinkAppTests {
         #expect(!linked.text.contains("PRIVATE_EXCLUDED_TEXT") && !linked.text.contains("EXCLUDED_SHARED_REQUEST"))
     }
 
+    @Test func replacingAReviewInvalidatesOnlyTheOldConfirmation() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let old = try #require(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id))
+        let fresh = try #require(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id))
+        #expect(!f.model.canSaveGroupContextLink(old))
+        f.model.endGroupContextReview(old)
+        #expect(f.model.canSaveGroupContextLink(fresh))
+        #expect(f.model.saveGroupContextLink(fresh))
+        expectNoDifference(f.model.groupContextLink(conversationID: f.chatID), fresh.link)
+        let requests = await f.probe.requests; #expect(requests.isEmpty)
+    }
+
+    @Test func failedDurableReviewCanBeRetriedAfterTheChatReturns() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let current = f.model.conversations
+        let store = ConversationStore(fileURL: f.root.appending(path: "conversations.json"))
+        try await store.delete(id: f.chatID)
+        #expect(f.model.groupContextSources(conversationID: f.chatID).contains { $0.id == f.group.id })
+        #expect(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id) == nil)
+        #expect(!FileManager.default.fileExists(atPath: f.root.appending(path: "group-context-links.json").path))
+        try await store.save(current)
+        let fresh = try #require(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id))
+        #expect(f.model.saveGroupContextLink(fresh))
+        let requests = await f.probe.requests; #expect(requests.isEmpty)
+    }
+
     @Test func confirmedLinkReadsFreshTextOnLaterHumanTurnsAndSurvivesReopeningWithoutCopyingPrivateHistory() async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         let groupBytes = try Data(contentsOf: f.root.appending(path: "groups.json"))

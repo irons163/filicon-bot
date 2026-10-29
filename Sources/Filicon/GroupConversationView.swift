@@ -12,6 +12,9 @@ struct GroupContextLinkControls: View {
     @State private var groupID: UUID?
     @State private var review: AppModel.GroupContextReview?
     @State private var failed = false
+    @State private var preparing = false
+    @State private var preparationID = UUID()
+    @State private var preparationTask: Task<Void, Never>?
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let link = model.groupContextLink(conversationID: conversation.id) {
@@ -28,20 +31,41 @@ struct GroupContextLinkControls: View {
                     ForEach(sources) { Text(verbatim: $0.name).tag(Optional($0.id)) }
                 }
                 Button(l10n("Review group context…")) { prepareReview() }
-                    .disabled(groupID == nil || model.isConversationWorking(conversation.id))
+                    .disabled(groupID == nil || preparing || model.isConversationWorking(conversation.id))
             }
             if failed { Text(l10n("This group context link is invalid or no longer available. Review the group and agent again."))
                 .font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
         }
         .sheet(item: $review) { GroupContextLinkSheet(review: $0).environmentObject(model) }
-        .onChange(of: model.settings.accountScope) { _, _ in review?.close(); review = nil; groupID = nil }
+        .onChange(of: groupID) { _, _ in cancelPreparation(); failed = false }
+        .onChange(of: model.settings.accountScope) { _, _ in
+            cancelPreparation()
+            if let review { model.endGroupContextReview(review) }
+            review = nil; groupID = nil
+        }
+        .onDisappear {
+            cancelPreparation()
+            if let review { model.endGroupContextReview(review) }
+            review = nil
+        }
     }
     private func prepareReview() {
-        guard let groupID else { return }
-        Task {
+        guard let groupID, !preparing else { return }
+        let id = UUID()
+        preparationID = id; preparing = true; failed = false
+        preparationTask = Task {
             let value = await model.reviewGroupContextLink(conversationID: conversation.id, groupID: groupID)
+            guard !Task.isCancelled, preparationID == id else {
+                if let value { model.endGroupContextReview(value) }
+                return
+            }
+            preparationTask = nil; preparing = false
             failed = value == nil; review = value
         }
+    }
+    private func cancelPreparation() {
+        preparationID = UUID()
+        preparationTask?.cancel(); preparationTask = nil; preparing = false
     }
 }
 
