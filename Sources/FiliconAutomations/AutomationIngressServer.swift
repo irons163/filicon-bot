@@ -57,6 +57,10 @@ public actor AutomationIngressController {
     private struct CIFollowUp { let id: UUID; let task: Task<Void, Never> }
     private enum CIAttemptClaim { case allowed, expired, persistenceFailed }
     private var ciFollowUps: [CIFollowUpKey: CIFollowUp] = [:]
+    // Multiple signed deliveries can be awaiting different sink outcomes for
+    // the same branch head. A rejection must not remove another admission.
+    private var ciAdmissionClaims: [CIFollowUpKey: Set<UUID>] = [:]
+    private var ciUnacceptedAdmissions: Set<CIFollowUpKey> = []
     private var ciFollowUpDelay: Duration = .seconds(10)
     private static let maximumCIFollowUps = 16
     private static let maximumCIFollowUpAttempts = 6
@@ -92,6 +96,7 @@ public actor AutomationIngressController {
 
     // Tests can exercise delayed work without waiting for real CI intervals.
     func setCIFollowUpDelayForTesting(_ delay: Duration) { ciFollowUpDelay = delay }
+    func simulateListenerReadyForTesting() { listenerChanged(.ready, port: runtime.port, generation: listenerGeneration) }
 
     public func routes() -> [AutomationIngressRoute] { persistent.routes }
     public func audits(limit: Int = 100) -> [AutomationIngressAuditEntry] {
@@ -279,20 +284,57 @@ public actor AutomationIngressController {
                       persistent.routes.contains(route), !Task.isCancelled else { throw AutomationIngressError.invalidRoute }
                 guard nonceKeys.allSatisfy({ persistent.usedNonces[$0] == nil }) else { throw AutomationIngressError.replay }
             }
+            // Persist the verified candidate together with both replay keys
+            // before yielding to the sink. A crash during the handoff can then
+            // resume verification without retaining the webhook or credentials.
+            let previousFollowUps = persistent.ciFollowUps
+            var ciClaim: (key: CIFollowUpKey, id: UUID, isNew: Bool)?
+            if let candidate = pendingCI {
+                let key = CIFollowUpKey(routeID: route.id, sha: candidate.sha)
+                let existing = (persistent.ciFollowUps ?? []).contains { $0.routeID == key.routeID && $0.sha == key.sha }
+                if existing || (persistent.ciFollowUps ?? []).count < Self.maximumCIFollowUps {
+                    if !existing {
+                        persistent.ciFollowUps = (persistent.ciFollowUps ?? []) + [
+                            .init(routeID: key.routeID, sha: key.sha, createdAt: event.occurredAt, attempts: 0)]
+                    }
+                    ciClaim = (key, UUID(), !existing)
+                } else {
+                    try? record(.init(routeID: route.id, provider: route.provider, receivedAt: now,
+                                      disposition: .rejected, reason: "CI follow-up capacity reached"))
+                    pendingCI = nil
+                }
+            }
             for key in nonceKeys { persistent.usedNonces[key] = admissionTime }
             do { try saveState() }
-            catch { for key in nonceKeys { persistent.usedNonces[key] = nil }; throw error }
+            catch {
+                for key in nonceKeys { persistent.usedNonces[key] = nil }
+                persistent.ciFollowUps = previousFollowUps
+                throw error
+            }
+            if let ciClaim {
+                ciAdmissionClaims[ciClaim.key, default: []].insert(ciClaim.id)
+                if ciClaim.isNew { ciUnacceptedAdmissions.insert(ciClaim.key) }
+            }
             pendingNonces.formUnion(nonceKeys)
             defer { pendingNonces.subtract(nonceKeys) }
             let queued = await sink(event)
             if !queued {
-                // Only a confirmed rejection is safe to release. Unknown outcomes or
-                // failures after acceptance must retain their durable replay marker.
+                // Only a confirmed rejection is safe to release. Keep a shared
+                // candidate if another admitted delivery still owns or accepted it.
+                let previousFollowUps = persistent.ciFollowUps
+                if let ciClaim, releaseCIAdmission(key: ciClaim.key, id: ciClaim.id, accepted: false) {
+                    persistent.ciFollowUps?.removeAll { $0.routeID == ciClaim.key.routeID && $0.sha == ciClaim.key.sha }
+                }
                 for key in nonceKeys { persistent.usedNonces[key] = nil }
                 do { try saveState() }
-                catch { for key in nonceKeys { persistent.usedNonces[key] = admissionTime }; throw error }
+                catch {
+                    for key in nonceKeys { persistent.usedNonces[key] = admissionTime }
+                    persistent.ciFollowUps = previousFollowUps
+                    throw error
+                }
                 throw AutomationIngressError.busy
             }
+            if let ciClaim { _ = releaseCIAdmission(key: ciClaim.key, id: ciClaim.id, accepted: true) }
             for key in nonceKeys { persistent.usedNonces[key] = max(admissionTime, self.now()) }
             try saveState()
             if let pendingCI, let revision {
@@ -315,9 +357,20 @@ public actor AutomationIngressController {
         }
     }
 
+    /// Returns true only when the last unaccepted admission may be removed.
+    private func releaseCIAdmission(key: CIFollowUpKey, id: UUID, accepted: Bool) -> Bool {
+        guard ciAdmissionClaims[key]?.remove(id) != nil else { return false }
+        if accepted { ciUnacceptedAdmissions.remove(key) }
+        guard ciAdmissionClaims[key]?.isEmpty == true else { return false }
+        ciAdmissionClaims.removeValue(forKey: key)
+        return ciUnacceptedAdmissions.remove(key) != nil && ciFollowUps[key] == nil
+    }
+
     private func cancelCIFollowUps(routeID: UUID? = nil) {
         let keys = ciFollowUps.keys.filter { routeID == nil || $0.routeID == routeID }
         for key in keys { ciFollowUps.removeValue(forKey: key)?.task.cancel() }
+        let claims = ciAdmissionClaims.keys.filter { routeID == nil || $0.routeID == routeID }
+        for key in claims { ciAdmissionClaims.removeValue(forKey: key); ciUnacceptedAdmissions.remove(key) }
     }
 
     private func scheduleCIFollowUp(request: AutomationHTTPRequest, event: AutomationEvent, route: AutomationIngressRoute,
@@ -385,6 +438,9 @@ public actor AutomationIngressController {
     /// the signed webhook body, headers and credentials are never persisted here.
     private func restoreCIFollowUps(generation: UInt64) {
         for item in persistent.ciFollowUps ?? [] {
+            // A delayed ready callback must not start a candidate while its
+            // live admission is still waiting for an explicit sink outcome.
+            if ciUnacceptedAdmissions.contains(.init(routeID: item.routeID, sha: item.sha)) { continue }
             guard let route = persistent.routes.first(where: { $0.id == item.routeID && $0.enabled && $0.provider == .github }),
                   let configuration = route.githubCI,
                   item.attempts < Self.maximumCIFollowUpAttempts,

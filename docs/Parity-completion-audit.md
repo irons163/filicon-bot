@@ -1,5 +1,28 @@
 # 完成驗收入口（2026-09-27）
 
+## GitHub CI 通知交接時保存待查工作（2026-10-30）
+
+`github-ci-atomic-handoff-red-20261030.log` 重現在接收佇列回覆
+前只有防重送記錄、尚無待查資料。現在已驗證的 pending SHA 與
+兩項 replay keys 在同一狀態檔保存，然後才交給事件佇列；等待
+回覆時中斷可由既有有限重啟機制恢復。明確拒收會釋放自己的
+replay keys；只有同一提交的所有尚未接受請求都拒收，才移除
+其待查記錄。持久保存失敗不交給佇列，其他已接受請求保留。
+延遲到達的 listener ready 不會提早啟動仍在等待回覆的工作。
+
+`github-ci-atomic-handoff-related-20261030.log` 的 36 tests／3
+suites 通過；其後加入 ready callback 保護與失敗案例，最終
+`github-ci-atomic-handoff-final-20261030.log` 的 6 tests 通過，
+涵蓋等待中恢復、並行接受與拒收、拒收後重試、持久保存失敗、
+路由撤銷和延遲 ready。arm64 Debug App 建置及套件、deep strict
+簽章驗證分別記錄於 `github-ci-atomic-handoff-native-20261030.log`
+與 `github-ci-atomic-handoff-verify-20261030.log`。
+
+此設計在回覆未知時選擇恢復已驗證工作，可能處理原佇列後來
+會拒收的通知；不能保證已送到記憶體事件佇列的結果在執行前
+崩潰後仍保留，也未提供同資料目錄的跨程序互斥。未使用真實
+GitHub，AUTO-03 維持 partial。
+
 ## 帶附件訊息的私聊文字分支（2026-10-30）
 
 `direct-branch-attachment-red-20261030.log` 重現圖片及文件
@@ -87,8 +110,8 @@ AGENT-02／04 維持 partial。
 `github-ci-restart-revocation-20261030.log` 另確認三種撤銷後
 磁碟記錄清除。arm64 Debug App 建置與套件、deep strict 簽章
 驗證記錄於 `github-ci-restart-native-20261030.log` 與
-`github-ci-restart-verify-20261030.log`。這不是持久事件佇列：初次接收至待查資料保存前，以及結果送入記憶體佇列
-至實際執行前，崩潰可能漏掉結果；同資料目錄的多程序也未提供
+`github-ci-restart-verify-20261030.log`。這不是持久事件佇列：後續已把待查資料與 replay keys 一併保存；結果送入
+記憶體佇列至實際執行前，崩潰仍可能漏掉結果；同資料目錄的多程序也未提供
 互斥保證。未連接真實 GitHub，AUTO-03 維持 partial。
 
 ## 設定寫入期間的跨 App 確認（2026-10-30）
