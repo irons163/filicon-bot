@@ -47,6 +47,7 @@ public actor AutomationEventBatcher {
     public func flush(automationID: UUID) async {
         timers.removeValue(forKey: automationID)?.task.cancel()
         await drain(automationID: automationID)
+        await waitUntilIdle(automationID: automationID)
     }
 
     /// Suspends until the debounce timer and every sink invocation for this queue finish.
@@ -68,21 +69,27 @@ public actor AutomationEventBatcher {
     }
 
     private func drain(automationID: UUID) async {
-        let values = pending.removeValue(forKey: automationID) ?? []
-        guard !values.isEmpty else {
+        // A sink may suspend for the whole automation run. A later timer must
+        // leave its events queued until that run finishes, rather than racing
+        // it and losing events to the service's per-agent busy admission.
+        guard inFlight[automationID] == nil else { return }
+        guard pending[automationID] != nil else {
             resumeIdleWaitersIfNeeded(automationID: automationID)
             return
         }
-        inFlight[automationID, default: 0] += 1
-        var start = 0
-        while start < values.count {
-            let end = min(start + AutomationService.maximumCoalescedEvents, values.count)
-            await sink(automationID, Array(values[start..<end]))
-            start = end
+        inFlight[automationID] = 1
+        while let values = pending.removeValue(forKey: automationID) {
+            var start = 0
+            while start < values.count {
+                let end = min(start + AutomationService.maximumCoalescedEvents, values.count)
+                await sink(automationID, Array(values[start..<end]))
+                start = end
+            }
+            // If the new debounce is still running, leave it to fire normally.
+            // If it already fired during the sink, drain its queued batch now.
+            if timers[automationID] != nil { break }
         }
-        let remaining = (inFlight[automationID] ?? 1) - 1
-        if remaining == 0 { inFlight.removeValue(forKey: automationID) }
-        else { inFlight[automationID] = remaining }
+        inFlight.removeValue(forKey: automationID)
         resumeIdleWaitersIfNeeded(automationID: automationID)
     }
 

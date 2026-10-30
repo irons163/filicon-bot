@@ -16,9 +16,33 @@ private actor BlockingAutomationExecutor: AutomationExecutor {
     func release() { continuation?.resume(returning: .init(detail: "late")); continuation = nil }
 }
 
+private actor BlockingFirstEventExecutor: AutomationExecutor {
+    private var first: CheckedContinuation<Void, Never>?
+    private(set) var eventIDs: [[String]] = []
+
+    func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
+        eventIDs.append(events.map(\.externalEventID))
+        if eventIDs.count == 1 { await withCheckedContinuation { first = $0 } }
+        return .init(detail: "completed")
+    }
+
+    func release() { first?.resume(); first = nil }
+}
+
 private actor EventBatchProbe {
     private(set) var batches: [[String]] = []
     func record(_ events: [AutomationEvent]) { batches.append(events.map(\.externalEventID)) }
+}
+
+private actor BlockingEventBatchProbe {
+    private var first: CheckedContinuation<Void, Never>?
+    private(set) var batches: [[String]] = []
+    func record(_ events: [AutomationEvent]) async {
+        let ids = events.map(\.externalEventID)
+        batches.append(ids)
+        if ids == ["first"] { await withCheckedContinuation { first = $0 } }
+    }
+    func release() { first?.resume(); first = nil }
 }
 
 private actor CancellationProbe {
@@ -154,6 +178,90 @@ struct AutomationTests {
         await batcher.waitUntilIdle(automationID: automationID)
         #expect(await probe.batches.map(\.count) == [25, 5])
         #expect(await probe.batches.flatMap { $0 }.count == 30)
+    }
+
+    @Test func triggerHubWaitsForEarlierEventRunBeforeDispatchingNextBatch() async throws {
+        let (root, service) = try sandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let connector = UUID()
+        let listener = try await service.save(.init(agentID: UUID(), name: "Event", prompt: "process",
+            trigger: .event(.init(connectorID: connector, kind: "deploy"))))
+        let executor = BlockingFirstEventExecutor()
+        let hub = AutomationTriggerHub(service: service, executor: executor, debounce: .milliseconds(10))
+        func event(_ id: String) -> AutomationEvent {
+            .init(connectorID: connector, kind: "deploy", externalEventID: id, payloadJSON: Data("{}".utf8))
+        }
+        #expect(await hub.ingest(event("first")))
+        for _ in 0..<200 {
+            if await executor.eventIDs.count == 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let started = await executor.eventIDs.count == 1
+        #expect(started)
+        if started {
+            #expect(await hub.ingest(event("second")))
+            // Let the second debounce expire while the first run is still active.
+            try await Task.sleep(for: .milliseconds(100))
+            await executor.release()
+            await hub.waitUntilIdle()
+            #expect(await executor.eventIDs == [["first"], ["second"]])
+            #expect(await service.history(automationID: listener.id).count == 2)
+        }
+    }
+
+    @Test func flushingBusyQueueWaitsWhileOtherQueuesContinue() async throws {
+        let probe = BlockingEventBatchProbe(), firstQueue = UUID(), otherQueue = UUID(), connector = UUID()
+        let batcher = AutomationEventBatcher(debounce: .seconds(30)) { _, events in await probe.record(events) }
+        func event(_ id: String) -> AutomationEvent {
+            .init(connectorID: connector, kind: "test", externalEventID: id, payloadJSON: Data("{}".utf8))
+        }
+        #expect(await batcher.enqueue(event("first"), automationID: firstQueue))
+        let firstFlush = Task { await batcher.flush(automationID: firstQueue) }
+        for _ in 0..<200 {
+            if await probe.batches.count == 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let started = await probe.batches == [["first"]]
+        #expect(started)
+        if started {
+            #expect(await batcher.enqueue(event("second"), automationID: firstQueue))
+            let secondFlush = Task { await batcher.flush(automationID: firstQueue) }
+            #expect(await batcher.enqueue(event("other"), automationID: otherQueue))
+            await batcher.flush(automationID: otherQueue)
+            #expect(await probe.batches == [["first"], ["other"]])
+            await probe.release()
+            await firstFlush.value
+            await secondFlush.value
+            #expect(await probe.batches == [["first"], ["other"], ["second"]])
+        } else {
+            await probe.release()
+            await firstFlush.value
+        }
+    }
+
+    @Test func cancellingBusyQueueDiscardsWaitingEventsAndCanBeReused() async throws {
+        let probe = BlockingEventBatchProbe(), queue = UUID(), connector = UUID()
+        let batcher = AutomationEventBatcher(debounce: .seconds(30)) { _, events in await probe.record(events) }
+        func event(_ id: String) -> AutomationEvent {
+            .init(connectorID: connector, kind: "test", externalEventID: id, payloadJSON: Data("{}".utf8))
+        }
+        #expect(await batcher.enqueue(event("first"), automationID: queue))
+        let flush = Task { await batcher.flush(automationID: queue) }
+        for _ in 0..<200 {
+            if await probe.batches.count == 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let started = await probe.batches == [["first"]]
+        #expect(started)
+        if started {
+            #expect(await batcher.enqueue(event("discarded"), automationID: queue))
+            await batcher.cancel(automationID: queue)
+            #expect(await batcher.queuedCount(automationID: queue) == 0)
+        }
+        await probe.release()
+        await flush.value
+        #expect(await batcher.enqueue(event("after"), automationID: queue))
+        await batcher.flush(automationID: queue)
+        #expect(await probe.batches == [["first"], ["after"]])
     }
 
     @Test func debounceTimerDoesNotCancelItsOwnSink() async {
