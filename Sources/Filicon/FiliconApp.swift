@@ -1493,6 +1493,7 @@ struct TranscriptMessageView: View {
     let onJumpToMessage: (UUID) -> Void
     @State private var isHovered = false
     @State private var sharingExcerpt: AppModel.ChatExcerpt?
+    @State private var branchReview: AppModel.DirectTextBranchReview?
 
     var body: some View {
         let _ = uiLocale.identifier
@@ -1543,6 +1544,9 @@ struct TranscriptMessageView: View {
         .onHover { isHovered = $0 }
         .sheet(item: $sharingExcerpt) { excerpt in
             ChatExcerptShareView(excerpt: excerpt).environmentObject(model)
+        }
+        .sheet(item: $branchReview) { review in
+            DirectTextBranchView(review: review).environmentObject(model)
         }
     }
 
@@ -1713,6 +1717,18 @@ struct TranscriptMessageView: View {
             FiliconIconButton(label: l10n("Reply"), systemName: "arrowshape.turn.up.left", size: 25) { model.beginReply(to: message.id) }
             FiliconIconButton(label: l10n("Copy Message"), systemName: "doc.on.doc", size: 25) {
                 TranscriptPasteboard.copy(TranscriptClipboardContent.messageText(message))
+            }
+            if model.canReviewDirectTextBranch(conversationID: conversation.id, messageID: message.id) {
+                FiliconIconButton(label: l10n("Continue in a new chat…"), systemName: "arrow.triangle.branch", size: 25) {
+                    Task {
+                        if let review = await model.reviewDirectTextBranch(conversationID: conversation.id, messageID: message.id) {
+                            branchReview = review
+                        } else {
+                            model.errorMessage = l10n("Cannot preview this message. It may be too large or the chat may have changed.")
+                        }
+                    }
+                }
+                .help(l10n("Continue in a new chat…"))
             }
             if let excerpt = model.chatExcerpt(conversationID: conversation.id, messageID: message.id) {
                 FiliconIconButton(label: l10n("Share to group…"), systemName: "person.2.badge.plus", size: 25) {

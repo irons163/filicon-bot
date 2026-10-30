@@ -1929,3 +1929,9 @@
 
 "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery is required. The delivery and event headers are unsigned. The replay window also suppresses identical signed bodies, even if deliveries differ." = "x-hub-signature-256：sha256=HMAC(rawBody)；必須提供 x-github-delivery。delivery 與 event 標頭不受簽章保護。在防重送時間內，即使 delivery 不同，相同的已簽章內容也只會處理一次。";
 "A member with an unpublished draft may receive one extra model turn to decide whether to post it." = "成員若有尚未發布的草稿，可能額外呼叫一次模型，讓成員決定是否發布。";
+"Continue in a new chat…" = "在新聊天中繼續…";
+"Creates an independent text-only chat through this message. Attachments, tools, cards, reactions and permissions are not copied. The original chat will not change. The copied text will be sent to the selected model when you send a new message." = "建立獨立的純文字聊天，內容截至此訊息。附件、工具、卡片、反應與權限不會複製，原聊天不會改變。傳送新訊息時，複製的文字會送至所選模型。";
+"Branch name" = "分支名稱";
+"Some earlier messages or non-text content are excluded." = "部分較早訊息或非文字內容不會包含在內。";
+"This chat is no longer available. Open a new branch preview." = "此聊天已無法使用，請重新開啟分支預覽。";
+"Cannot preview this message. It may be too large or the chat may have changed." = "無法預覽此訊息。訊息可能過大，或聊天已發生變更。";

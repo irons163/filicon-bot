@@ -1929,3 +1929,9 @@
 
 "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery is required. The delivery and event headers are unsigned. The replay window also suppresses identical signed bodies, even if deliveries differ." = "x-hub-signature-256: sha256=HMAC(rawBody); se requiere x-github-delivery. Las cabeceras delivery y event no están firmadas. Durante el periodo de protección contra repeticiones, los cuerpos firmados idénticos se procesan una sola vez, aunque las entregas sean distintas.";
 "A member with an unpublished draft may receive one extra model turn to decide whether to post it." = "Un miembro con un borrador sin publicar puede recibir un turno adicional del modelo para decidir si lo publica.";
+"Continue in a new chat…" = "Continuar en una conversación nueva…";
+"Creates an independent text-only chat through this message. Attachments, tools, cards, reactions and permissions are not copied. The original chat will not change. The copied text will be sent to the selected model when you send a new message." = "Crea una conversación independiente de solo texto hasta este mensaje. No copia archivos adjuntos, herramientas, tarjetas, reacciones ni permisos. La conversación original no cambia. El texto copiado se enviará al modelo elegido al enviar un mensaje nuevo.";
+"Branch name" = "Nombre de la rama";
+"Some earlier messages or non-text content are excluded." = "Se excluyen algunos mensajes anteriores o contenidos no textuales.";
+"This chat is no longer available. Open a new branch preview." = "Esta conversación ya no está disponible. Abre una nueva vista previa de la rama.";
+"Cannot preview this message. It may be too large or the chat may have changed." = "No se puede previsualizar este mensaje. Puede ser demasiado largo o la conversación puede haber cambiado.";

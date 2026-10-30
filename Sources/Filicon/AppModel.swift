@@ -10964,6 +10964,135 @@ final class AppModel: ObservableObject {
         catch { errorMessage = error.localizedDescription; return false }
     }
 
+    /// A reviewed, bounded text-only snapshot. The new chat is independent
+    /// and deliberately receives no agent binding or inherited permissions.
+    final class DirectTextBranchReview: Identifiable, @unchecked Sendable {
+        let id = UUID()
+        let sourceID: UUID
+        let sourceTitle: String
+        let providerID: ProviderID
+        let modelID: ModelID
+        let reasoningEffort: ReasoningEffort
+        let messages: [ChatMessage]
+        let omittedCount: Int
+        fileprivate let accountID: String
+        fileprivate let generation: UInt64
+        fileprivate let lease: AgentWorkflowExecutionScope.Lease
+        private let lock = NSLock()
+        private var started = false
+        private var closed = false
+        private var committed = false
+        fileprivate init(source: Conversation, messages: [ChatMessage], omittedCount: Int, accountID: String,
+                         generation: UInt64, lease: AgentWorkflowExecutionScope.Lease) {
+            sourceID = source.id; sourceTitle = source.title; providerID = source.providerID; modelID = source.modelID
+            reasoningEffort = source.reasoningEffort; self.messages = messages; self.omittedCount = omittedCount
+            self.accountID = accountID; self.generation = generation; self.lease = lease
+        }
+        var isActive: Bool { lock.withLock { !closed && !started } && lease.isActive }
+        fileprivate func begin() -> Bool { lock.withLock { guard !closed, !started else { return false }; started = true; return true } }
+        fileprivate func commit(_ operation: () throws -> Void) throws {
+            try lease.commit {
+                try lock.withLock {
+                    guard started, !closed, !committed else { throw CancellationError() }
+                    try operation(); committed = true
+                }
+            }
+        }
+        fileprivate var wasCommitted: Bool { lock.withLock { committed } }
+        func close() { lock.withLock { closed = true } }
+    }
+
+    private static func canBranchText(_ message: ChatMessage) -> Bool {
+        [.user, .assistant].contains(message.role) && message.deliveryStatus == .succeeded
+            && !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !message.text.contains("\0")
+            // A source-local message address must never be retargeted to a
+            // different message in the newly numbered independent chat.
+            && !message.text.localizedCaseInsensitiveContains("sand-msg:")
+            && message.attachments.isEmpty && message.toolActivities.isEmpty && message.transcriptCards.isEmpty
+            && message.agentMessageSource == nil && message.externalChannelSource == nil
+            && message.remoteAttachment == nil && message.remoteImages == nil && !message.isAutomationActivityCardBody
+    }
+
+    func canReviewDirectTextBranch(conversationID: UUID, messageID: UUID) -> Bool {
+        guard isBootstrapped, !agentMessagingAccountTransition, !isConversationWorking(conversationID),
+              !deletedConversationIDs.contains(conversationID),
+              let chat = conversations.first(where: { $0.id == conversationID }), chat.agentBinding == nil,
+              chat.hiddenAt == nil, !isConversationHidden(chat),
+              chat.messages.filter({ $0.id == messageID }).count == 1,
+              let message = chat.messages.first(where: { $0.id == messageID }) else { return false }
+        return Self.canBranchText(message)
+    }
+
+    func reviewDirectTextBranch(conversationID: UUID, messageID: UUID) async -> DirectTextBranchReview? {
+        guard canReviewDirectTextBranch(conversationID: conversationID, messageID: messageID),
+              let visible = conversations.first(where: { $0.id == conversationID }),
+              let selected = visible.messages.first(where: { $0.id == messageID }),
+              let lease = try? workflowExecutionScope.capture() else { return nil }
+        let account = settings.accountScope ?? "local", generation = autoReviewAccountGeneration
+        do {
+            guard let source = try await store.conversation(id: conversationID), source.agentBinding == nil,
+                  source.hiddenAt == nil, source.providerID == visible.providerID, source.modelID == visible.modelID,
+                  source.reasoningEffort == visible.reasoningEffort,
+                  source.messages.filter({ $0.id == messageID }).count == 1,
+                  let index = source.messages.firstIndex(where: { $0.id == messageID }), source.messages[index] == selected,
+                  generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"), lease.isActive,
+                  canReviewDirectTextBranch(conversationID: conversationID, messageID: messageID) else { return nil }
+            let prefix = Array(source.messages[...index])
+            var included: [ChatMessage] = []
+            for message in prefix.reversed() where Self.canBranchText(message) {
+                let clean = ChatMessage(role: message.role, text: message.text, createdAt: message.createdAt)
+                let candidate = [clean] + included
+                guard candidate.count <= 40, try JSONEncoder().encode(candidate).count <= 64_000 else { break }
+                included = candidate
+            }
+            guard included.last?.text == selected.text, included.last?.role == selected.role else { return nil }
+            return .init(source: source, messages: included, omittedCount: prefix.count - included.count,
+                         accountID: account, generation: generation, lease: lease)
+        } catch { return nil }
+    }
+
+    func canCreateDirectTextBranch(_ review: DirectTextBranchReview) -> Bool {
+        review.isActive && !agentMessagingAccountTransition && review.generation == autoReviewAccountGeneration
+            && review.accountID == (settings.accountScope ?? "local") && !isConversationWorking(review.sourceID)
+            && !deletedConversationIDs.contains(review.sourceID)
+            && conversations.contains { $0.id == review.sourceID && $0.agentBinding == nil && $0.hiddenAt == nil && !isConversationHidden($0) }
+    }
+
+    @discardableResult func createDirectTextBranch(_ review: DirectTextBranchReview, title: String) async -> UUID? {
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 100, canCreateDirectTextBranch(review), review.begin() else { return nil }
+        defer { review.close() }
+        var branch = Conversation(title: name, providerID: review.providerID, modelID: review.modelID,
+                                  reasoningEffort: review.reasoningEffort, messages: review.messages)
+        // New message IDs and empty metadata prevent copied cards, references,
+        // reactions, attachments or authorization from becoming live objects.
+        branch.agentBinding = nil
+        let value = branch, previousSelection = selection, previousRoute = route
+        do {
+            let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .secondsSince1970
+            do {
+                try await quotaWrite(scope: "conversation", key: value.id.uuidString, data: encoder.encode(value)) { [store] in
+                    try await store.upsert(value, replacingLoadedMessageIDs: [], historyComplete: true,
+                                           commit: { try review.commit($0) })
+                }
+            } catch {
+                guard review.wasCommitted else { throw error }
+                errorMessage = Self.quotaMessage(error)
+            }
+            guard review.generation == autoReviewAccountGeneration, review.accountID == (settings.accountScope ?? "local") else { return value.id }
+            conversations.insert(value, at: 0)
+            loadedMessageIDs[value.id] = Set(value.messages.map(\.id)); completeMessageHistories.insert(value.id)
+            draftCache[value.id] = ""
+            if selection == previousSelection, route == previousRoute {
+                persistCurrentDraftImmediately(); selection = value.id; setRoute(.conversation(value.id), recordingHistory: true)
+                isRestoringDraft = true; draft = ""; isRestoringDraft = false
+                await refreshModels()
+            }
+            return value.id
+        } catch is CancellationError { return nil }
+        catch { errorMessage = error.localizedDescription; return nil }
+    }
+
     struct ChatExcerpt: Identifiable, Sendable {
         struct Source: Sendable {
             let sourceTitle: String

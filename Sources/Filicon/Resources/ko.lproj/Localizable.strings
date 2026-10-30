@@ -1929,3 +1929,9 @@
 
 "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery is required. The delivery and event headers are unsigned. The replay window also suppresses identical signed bodies, even if deliveries differ." = "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery가 필요합니다. delivery 및 event 헤더에는 서명이 없습니다. 재전송 방지 시간 동안에는 전송 ID가 달라도 동일한 서명 본문은 한 번만 처리됩니다.";
 "A member with an unpublished draft may receive one extra model turn to decide whether to post it." = "게시하지 않은 초안이 있는 구성원에게 게시 여부를 결정하도록 모델을 한 번 더 호출할 수 있습니다.";
+"Continue in a new chat…" = "새 채팅에서 계속…";
+"Creates an independent text-only chat through this message. Attachments, tools, cards, reactions and permissions are not copied. The original chat will not change. The copied text will be sent to the selected model when you send a new message." = "이 메시지까지의 텍스트만 포함하는 독립적인 채팅을 만듭니다. 첨부 파일, 도구, 카드, 반응 및 권한은 복사되지 않으며 원래 채팅은 변경되지 않습니다. 새 메시지를 보내면 복사된 텍스트가 선택한 모델로 전송됩니다.";
+"Branch name" = "분기 이름";
+"Some earlier messages or non-text content are excluded." = "일부 이전 메시지나 텍스트가 아닌 콘텐츠는 제외됩니다.";
+"This chat is no longer available. Open a new branch preview." = "이 채팅을 더 이상 사용할 수 없습니다. 분기 미리보기를 다시 여세요.";
+"Cannot preview this message. It may be too large or the chat may have changed." = "이 메시지를 미리 볼 수 없습니다. 메시지가 너무 크거나 채팅이 변경되었을 수 있습니다.";

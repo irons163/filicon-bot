@@ -1929,3 +1929,9 @@
 
 "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery is required. The delivery and event headers are unsigned. The replay window also suppresses identical signed bodies, even if deliveries differ." = "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery is required. The delivery and event headers are unsigned. The replay window also suppresses identical signed bodies, even if deliveries differ.";
 "A member with an unpublished draft may receive one extra model turn to decide whether to post it." = "A member with an unpublished draft may receive one extra model turn to decide whether to post it.";
+"Continue in a new chat…" = "Continue in a new chat…";
+"Creates an independent text-only chat through this message. Attachments, tools, cards, reactions and permissions are not copied. The original chat will not change. The copied text will be sent to the selected model when you send a new message." = "Creates an independent text-only chat through this message. Attachments, tools, cards, reactions and permissions are not copied. The original chat will not change. The copied text will be sent to the selected model when you send a new message.";
+"Branch name" = "Branch name";
+"Some earlier messages or non-text content are excluded." = "Some earlier messages or non-text content are excluded.";
+"This chat is no longer available. Open a new branch preview." = "This chat is no longer available. Open a new branch preview.";
+"Cannot preview this message. It may be too large or the chat may have changed." = "Cannot preview this message. It may be too large or the chat may have changed.";
