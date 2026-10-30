@@ -380,6 +380,24 @@ struct GroupToolExecutionTests {
         #expect(!GroupConversationResponder.canRemindAboutUserInput(.init(groupID: groupID, senderID: nil, text: "hello", files: [file])))
     }
 
+    @Test func delegatedReminderRequiresTheExactPlainPeerMessage() {
+        let group = UUID(), sender = UUID(), recipient = UUID()
+        let incoming = RoomMessage(groupID: group, senderID: sender, text: "Review")
+        var stored = incoming; stored.shortAddress = "s1"
+        #expect(GroupConversationResponder.canRemindAboutDelegatedInput(incoming, history: [stored], agentID: recipient))
+        #expect(!GroupConversationResponder.canRemindAboutDelegatedInput(incoming, history: [stored], agentID: sender))
+        #expect(!GroupConversationResponder.canRemindAboutDelegatedInput(incoming, history: [], agentID: recipient))
+        #expect(!GroupConversationResponder.canRemindAboutDelegatedInput(incoming, history: [stored, stored], agentID: recipient))
+        var changed = stored; changed.text = "Different"
+        #expect(!GroupConversationResponder.canRemindAboutDelegatedInput(incoming, history: [changed], agentID: recipient))
+        let image = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "image.png",
+            mimeType: "image/png", byteCount: 1, kind: .image, createdAt: Date())
+        changed = incoming; changed.images = [image]
+        #expect(!GroupConversationResponder.canRemindAboutDelegatedInput(changed, history: [changed], agentID: recipient))
+        changed = incoming; changed.replyToMessageID = UUID()
+        #expect(!GroupConversationResponder.canRemindAboutDelegatedInput(changed, history: [changed], agentID: recipient))
+    }
+
     @Test func questionReminderRequiresTheExactAcceptedAnswerAndAsker() throws {
         let groupID = UUID(), asker = UUID()
         let question = try AgentQuestion.parse(Data(#"{"prompt":"Choose","options":[{"label":"Yes"}],"allowCustom":true}"#.utf8))

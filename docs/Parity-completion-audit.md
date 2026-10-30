@@ -1,5 +1,25 @@
 # 完成驗收入口（2026-09-27）
 
+## 群組委派草稿的發布提醒（2026-10-30）
+
+`group-peer-draft-red-20261030.log` 重現群組收到委派後，成員
+只留下私人草稿而未產生公開回覆。現在僅對新到、精確匹配已保存
+的純文字 peer 訊息，在原群組回合與原成員執行 lane 提供一次
+受限發布提醒。提醒不是新的人類要求或工具授權；PASS、已有
+發布或反應、其他非可信查閱工具，以及停止或成員撤銷均保留
+原有防線。額外模型 pass 可能產生成本，未使用真實模型。
+
+`group-peer-draft-related-20261030.log` 的 49 tests／4 suites
+涵蓋群組工具、回覆及優先中止；`group-peer-draft-host-20261030-v2.log`
+補驗原始委派格式、已發布、PASS、靜默、失敗的其他工具、停止
+及成員變更。首次其他工具 fixture 因輸入格式錯誤在執行前被
+拒絕，不能證明工具執行後的行為；修正 fixture 後通過。
+`group-peer-draft-broadcast-20261030.log` 另有 8 tests／1 suite，
+包含實際 App 從核准委派至群組發布、私人內容隔離及重開。
+arm64 Debug App 建置與套件、deep strict 簽章驗證記錄於
+`group-peer-draft-native-20261030.log` 及 `group-peer-draft-verify-20261030.log`。
+AGENT-02／04 維持 partial。
+
 ## GitHub CI 待查工作重啟恢復（2026-10-30）
 
 待查資料只保存路由、SHA、收到時間與已用次數，且在每次 API

@@ -15,6 +15,14 @@ private actor GroupReplyAppProbe {
     func record(_ receipt: GroupReplySavedReceipt) { receipts.append(receipt) }
 }
 
+private actor GroupReplyReminderGate {
+    var entered = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var opened = false
+    func wait() async { entered = true; if !opened { await withCheckedContinuation { continuation = $0 } } }
+    func open() { opened = true; continuation?.resume(); continuation = nil }
+}
+
 private struct GroupReplySavedReceipt: Decodable, Equatable, Sendable {
     let messageID: UUID
     let shortAddress: String
@@ -616,6 +624,106 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
         await model.reloadWorkspaceData()
         #expect(model.groupMessages[group.id, default: []].allSatisfy { $0.replyToMessageID == nil && $0.text != "Late reply must not publish" })
         #expect(model.runningGroups.isEmpty)
+    }
+
+    @Test(arguments: ["draft", "pass", "silent", "published", "other-tool"])
+    func delegatedPeerDraftCanBePublishedInTheOriginalGroup(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-delegated-group-draft-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let sender = try await agents.create(name: "Engineer", providerID: "group-reply-fixture", modelID: "test")
+        let peer = try await agents.create(name: "Designer", providerID: "group-reply-fixture", modelID: "test")
+        let groups = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
+        let group = try await groups.create(name: "Team", memberIDs: [sender.id, peer.id])
+        let audience = try await groups.audience(groupID: group.id, senderID: sender.id)
+        let incoming = RoomMessage(groupID: group.id, senderID: sender.id, text: "Please review the layout")
+        try await groups.postAgentMessage(incoming, audience: audience, lifetime: .init())
+        _ = try #require(await groups.messages(groupID: group.id).first { $0.id == incoming.id })
+        let registry = ProviderRegistry(), probe = GroupReplyAppProbe()
+        let coordinator = TurnCoordinator(registry: registry, toolCatalog: ToolCatalog())
+        let messenger = try AgentMessenger(service: agents, storeURL: root.appending(path: "mailbox.json"))
+        let originID = UUID()
+        let session = AgentMessagingSession(originConversationID: originID, agents: agents, messenger: messenger,
+            registry: registry, coordinator: coordinator, groups: groups)
+        await registry.register(GroupReplyAppProvider { request, execute in
+            _ = await probe.record(request)
+            let reminder = request.messages.contains { $0.text.contains("host-bound group delegation reminder") }
+            if reminder {
+                expectNoDifference(request.tools.map(\.name), ["SendMessage"])
+                #expect(request.toolExchanges.contains { $0.assistantText == "PRIVATE_DELEGATED_DRAFT" })
+                return try await publishReplyFixture("Reviewed layout", using: execute)
+            }
+            if mode == "published" { return try await publishReplyFixture("Already published", using: execute) }
+            if mode == "other-tool" {
+                do {
+                    let call = try NormalizedToolCall(id: "invalid-delegation", name: "SendToAgent",
+                        argumentsJSON: JSONEncoder().encode(["recipientID": UUID().uuidString, "message": "fixture"]))
+                    #expect(try await execute(call).isError)
+                } catch {}
+            }
+            if mode == "pass" { return "PASS" }
+            if mode == "silent" { return "" }
+            return "PRIVATE_DELEGATED_DRAFT"
+        })
+        let produced = try await groups.run(groupID: group.id,
+            responder: GroupConversationResponder(groupID: group.id, registry: registry, coordinator: coordinator,
+                messaging: session, delegatedMessage: incoming, toolScopeID: originID),
+            delegatedAudience: audience, delegatedSenderID: sender.id)
+        let reminders = await probe.requests.filter { $0.messages.contains { $0.text.contains("host-bound group delegation reminder") } }
+        expectNoDifference(reminders.count, mode == "draft" ? 1 : 0)
+        expectNoDifference(produced.map(\.text), mode == "draft" ? ["Reviewed layout"] : mode == "published" ? ["Already published"] : [])
+        #expect(produced.allSatisfy { $0.senderID == peer.id })
+        let reopened = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
+        let persisted = await reopened.messages(groupID: group.id)
+        #expect(!persisted.contains { $0.text.contains("PRIVATE_DELEGATED_DRAFT") || $0.text.contains("host-bound group delegation reminder") })
+        if mode == "draft" { #expect(persisted.contains { $0.text == "Reviewed layout" && $0.senderID == peer.id }) }
+        try await session.close()
+    }
+
+    @Test(arguments: ["stop", "members"])
+    func delegatedReminderCannotPublishAfterGroupAuthorityChanges(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-delegated-reminder-stop-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let sender = try await agents.create(name: "Engineer", providerID: "group-reply-fixture", modelID: "test")
+        let peer = try await agents.create(name: "Designer", providerID: "group-reply-fixture", modelID: "test")
+        let groups = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
+        let group = try await groups.create(name: "Team", memberIDs: [sender.id, peer.id])
+        let audience = try await groups.audience(groupID: group.id, senderID: sender.id)
+        let incoming = RoomMessage(groupID: group.id, senderID: sender.id, text: "Review this")
+        try await groups.postAgentMessage(incoming, audience: audience, lifetime: .init())
+        _ = try #require(await groups.messages(groupID: group.id).first { $0.id == incoming.id })
+        let registry = ProviderRegistry(), gate = GroupReplyReminderGate(), originID = UUID()
+        let coordinator = TurnCoordinator(registry: registry, toolCatalog: ToolCatalog())
+        let messenger = try AgentMessenger(service: agents, storeURL: root.appending(path: "mailbox.json"))
+        let session = AgentMessagingSession(originConversationID: originID, agents: agents, messenger: messenger,
+            registry: registry, coordinator: coordinator, groups: groups)
+        await registry.register(GroupReplyAppProvider { request, execute in
+            if request.messages.contains(where: { $0.text.contains("host-bound group delegation reminder") }) {
+                await gate.wait()
+                do {
+                    let call = try NormalizedToolCall(id: "late-reminder", name: "SendMessage",
+                        argumentsJSON: Data(#"{"text":"LATE_DELEGATED_REPLY"}"#.utf8))
+                    _ = try await execute(call)
+                } catch {}
+            }
+            return "PRIVATE_DELEGATED_DRAFT"
+        })
+        let task = Task { try await groups.run(groupID: group.id,
+            responder: GroupConversationResponder(groupID: group.id, registry: registry, coordinator: coordinator,
+                messaging: session, delegatedMessage: incoming, toolScopeID: originID),
+            delegatedAudience: audience, delegatedSenderID: sender.id) }
+        defer { task.cancel(); Task { await gate.open() } }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !(await gate.entered), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await gate.entered)
+        if mode == "stop" { await groups.stop(groupID: group.id) }
+        else { try await groups.updateMembers(groupID: group.id, memberIDs: [sender.id]) }
+        await gate.open()
+        _ = try? await task.value
+        let persisted = await groups.messages(groupID: group.id)
+        #expect(!persisted.contains { $0.text.contains("PRIVATE_DELEGATED_DRAFT") || $0.text.contains("LATE_DELEGATED_REPLY") })
+        try await session.close()
     }
 
     @Test func backgroundPeerReplyQuotesOnlyDestinationRoomWithDurableReceipt() async throws {

@@ -135,6 +135,43 @@ private actor BroadcastGate {
         expectNoDifference(f.model.agentMessages, [])
     }
 
+    @Test func approvedBroadcastCanPublishTheRecipientsPrivateDraft() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let probe = BroadcastProbe(), sourceID = f.source.id, targetID = f.target.id
+        await f.model.registry.register(GroupBroadcastProvider { request, execute in
+            if request.conversationID == sourceID {
+                let call = try NormalizedToolCall(id: "draft-broadcast", name: "SendToAgent",
+                    argumentsJSON: JSONEncoder().encode(["recipientID": targetID.uuidString, "message": "Review contrast only"]))
+                #expect(!(try await execute(call)).isError)
+                return "Review queued"
+            }
+            _ = await probe.record(request)
+            #expect(!request.messages.map(\.text).joined().contains("SOURCE_PRIVATE_ONLY"))
+            guard request.messages.first?.text.contains("Designer") == true else { return "PASS" }
+            if request.messages.contains(where: { $0.text.contains("host-bound group delegation reminder") }) {
+                expectNoDifference(request.tools.map(\.name), ["SendMessage"])
+                let call = try NormalizedToolCall(id: "draft-report", name: "SendMessage",
+                    argumentsJSON: Data(#"{"text":"Contrast reviewed"}"#.utf8))
+                #expect(!(try await execute(call)).isError)
+                return "PRIVATE_FINAL"
+            }
+            return "PRIVATE_DELEGATED_DRAFT"
+        })
+        let task = Task { await f.model.sendGroupMessage(groupID: sourceID, text: "SOURCE_PRIVATE_ONLY: ask the review team") }
+        let approval = try await pending(f.model)
+        await f.model.resolveGroupApproval(approval, groupID: sourceID, approve: true)
+        await task.value
+        let posts = f.model.groupMessages[targetID] ?? []
+        #expect(posts.contains { $0.senderID == f.designer.id && $0.text == "Contrast reviewed" })
+        #expect(!posts.contains { $0.text.contains("PRIVATE_DELEGATED_DRAFT") || $0.text.contains("SOURCE_PRIVATE_ONLY") })
+        let reminders = await probe.requests.filter { $0.messages.contains { $0.text.contains("host-bound group delegation reminder") } }
+        expectNoDifference(reminders.count, 1)
+        let restored = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await restored.reloadWorkspaceData()
+        #expect((restored.groupMessages[targetID] ?? []).contains { $0.senderID == f.designer.id && $0.text == "Contrast reviewed" })
+        #expect(f.model.runningGroups.isEmpty)
+    }
+
     @Test(arguments: ["stop", "account", "members"])
     func invalidatedApprovalCannotPublishOrWake(mode: String) async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
