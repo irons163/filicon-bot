@@ -80,6 +80,10 @@ public actor AutomationService {
     private let storeURL: URL
     private var state: AutomationPersistentState
     private var activeAgents: Set<UUID> = []
+    // Reserve only in memory while trusted execution contexts are resolved.
+    // Other writes must not accidentally persist an event as consumed before
+    // context validation has succeeded.
+    private var eventReservations: Set<String> = []
     // A guard pause changes admission, not the reviewed task/identity. Keep
     // definition revisions stable and fence only this owner's suspended host
     // dispatches. No epoch needs to survive a process restart: its batches do not.
@@ -402,13 +406,21 @@ public actor AutomationService {
     public func fire(events: [AutomationEvent], executor: any AutomationExecutor, now: Date = Date()) async -> [AutomationRun] {
         let unique = events.prefix(Self.maximumQueuedEvents).filter { event in
             let key = "\(event.connectorID):\(event.externalEventID)"
-            guard !state.eventClaims.contains(key) else { return false }
-            state.eventClaims.insert(key); return true
+            guard !state.eventClaims.contains(key), !eventReservations.contains(key) else { return false }
+            eventReservations.insert(key); return true
         }
-        guard !unique.isEmpty else { try? persist(); return [] }
-        try? persist()
+        guard !unique.isEmpty else { return [] }
+        let keys = unique.map { "\($0.connectorID):\($0.externalEventID)" }
+        defer { eventReservations.subtract(keys) }
         let definitions = state.automations.filter(\.enabled), guardEpochs = guardDispatchEpochs
         guard let contexts = try? await reconcileSpendGuardContexts(executor: executor) else { return [] }
+        // Only publish consumption after the validated snapshot and durable
+        // write succeed. A caller may retry a failed admission safely.
+        var candidate = state
+        candidate.eventClaims.formUnion(keys)
+        do { try Self.save(candidate, to: storeURL) } catch { return [] }
+        state = candidate
+        let dispatchStarted = Date()
         var results: [AutomationRun] = []
         for automation in definitions {
             var start = 0
@@ -423,14 +435,34 @@ public actor AutomationService {
                 // making different batches share one execution claim.
                 let identities = batch.map { "\($0.connectorID):\($0.externalEventID)" }.sorted()
                 let claim = "event:v2:\(automation.id):" + identities.map { "\($0.utf8.count):\($0)" }.joined()
+                let wasBusy = activeAgents.contains(automation.agentID)
+                guard let context = contexts[automation.id],
+                      await waitForEventAgent(automation, context: context, guardEpoch: guardEpochs[automation.agentID] ?? 0) else {
+                    start = end
+                    continue
+                }
+                let admissionTime = wasBusy ? now.addingTimeInterval(max(0, Date().timeIntervalSince(dispatchStarted))) : now
                 if let run = try? await fire(automation: automation, origin: .event, events: batch, claim: claim, executor: executor,
-                                             now: now, guardEpoch: guardEpochs[automation.agentID] ?? 0, context: contexts[automation.id]) {
+                                             now: admissionTime, guardEpoch: guardEpochs[automation.agentID] ?? 0, context: context) {
                     results.append(run)
                 }
                 start = end
             }
         }
         return results
+    }
+
+    private func waitForEventAgent(_ automation: Automation, context: AutomationSpendGuardContext, guardEpoch: UInt64) async -> Bool {
+        while activeAgents.contains(automation.agentID) {
+            // Do not route an old event through a changed definition, account,
+            // group binding or spend-guard cycle while waiting for a run.
+            guard !Task.isCancelled, context.isCurrent,
+                  context.reviewedGroupBindingID != nil || guardEpoch == (guardDispatchEpochs[automation.agentID] ?? 0),
+                  let current = state.automations.first(where: { $0.id == automation.id }),
+                  current.enabled, current.revision == automation.revision, current.agentID == automation.agentID else { return false }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return false }
+        }
+        return !Task.isCancelled
     }
 
     public func history(automationID: UUID) -> [AutomationRun] {

@@ -8,6 +8,31 @@ private struct EchoAutomationExecutor: AutomationExecutor {
     }
 }
 
+private struct FailingContextExecutor: AutomationExecutor {
+    enum ContextError: Error { case unavailable }
+    func spendGuardContext(for automation: Automation) async throws -> AutomationSpendGuardContext {
+        throw ContextError.unavailable
+    }
+    func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
+        Issue.record("An event must not execute without a validated context")
+        return .init(detail: "unexpected")
+    }
+}
+
+private actor BlockingContextExecutor: AutomationExecutor {
+    private var gate: CheckedContinuation<Void, Never>?
+    private(set) var waiting = false
+    func spendGuardContext(for automation: Automation) async throws -> AutomationSpendGuardContext {
+        waiting = true
+        await withCheckedContinuation { gate = $0 }
+        return .init()
+    }
+    func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
+        .init(detail: "completed")
+    }
+    func release() { gate?.resume(); gate = nil }
+}
+
 private actor BlockingAutomationExecutor: AutomationExecutor {
     private var continuation: CheckedContinuation<AutomationExecutionResult, Never>?
     func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
@@ -206,6 +231,124 @@ struct AutomationTests {
             #expect(await executor.eventIDs == [["first"], ["second"]])
             #expect(await service.history(automationID: listener.id).count == 2)
         }
+    }
+
+    @Test func eventWaitsForManualRunOfSameAgent() async throws {
+        let (root, service) = try sandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let connector = UUID()
+        let listener = try await service.save(.init(agentID: UUID(), name: "Event", prompt: "process",
+            trigger: .event(.init(connectorID: connector, kind: "deploy"))))
+        let executor = BlockingFirstEventExecutor()
+        let manual = Task { try await service.runNow(id: listener.id, executor: executor) }
+        for _ in 0..<200 {
+            if await executor.eventIDs.count == 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let started = await executor.eventIDs == [[]]
+        #expect(started)
+        if started {
+            let hub = AutomationTriggerHub(service: service, executor: executor, debounce: .milliseconds(10))
+            #expect(await hub.ingest(.init(connectorID: connector, kind: "deploy", externalEventID: "queued",
+                payloadJSON: Data("{}".utf8))))
+            try await Task.sleep(for: .milliseconds(100))
+            await executor.release()
+            _ = try await manual.value
+            await hub.waitUntilIdle()
+            #expect(await executor.eventIDs == [[], ["queued"]])
+            #expect(await service.history(automationID: listener.id).count == 2)
+        } else {
+            await executor.release()
+            _ = try await manual.value
+        }
+    }
+
+    @Test func failedEventContextDoesNotConsumeReplayAcrossRestart() async throws {
+        let (root, service) = try sandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let connector = UUID()
+        let listener = try await service.save(.init(agentID: UUID(), name: "Event", prompt: "process",
+            trigger: .event(.init(connectorID: connector, kind: "deploy"))))
+        let event = AutomationEvent(connectorID: connector, kind: "deploy", externalEventID: "retry",
+            payloadJSON: Data("{}".utf8))
+        #expect(await service.fire(events: [event], executor: FailingContextExecutor()).isEmpty)
+        let reopened = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        #expect(await reopened.fire(events: [event], executor: EchoAutomationExecutor()).count == 1)
+        #expect(await reopened.history(automationID: listener.id).count == 1)
+        #expect(await reopened.fire(events: [event], executor: EchoAutomationExecutor()).isEmpty)
+    }
+
+    @Test func eventWaitingOnBusyAgentDoesNotRunAfterRoutineIsDisabled() async throws {
+        let (root, service) = try sandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let connector = UUID()
+        let listener = try await service.save(.init(agentID: UUID(), name: "Event", prompt: "process",
+            trigger: .event(.init(connectorID: connector, kind: "deploy"))))
+        let executor = BlockingFirstEventExecutor()
+        let manual = Task { try await service.runNow(id: listener.id, executor: executor) }
+        for _ in 0..<200 {
+            if await executor.eventIDs.count == 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let started = await executor.eventIDs == [[]]
+        #expect(started)
+        if started {
+            let event = AutomationEvent(connectorID: connector, kind: "deploy", externalEventID: "queued",
+                payloadJSON: Data("{}".utf8))
+            let dispatch = Task { await service.fire(events: [event], executor: executor) }
+            try await Task.sleep(for: .milliseconds(100))
+            try await service.setEnabled(id: listener.id, enabled: false)
+            await executor.release()
+            _ = try await manual.value
+            #expect(await dispatch.value.isEmpty)
+            #expect(await executor.eventIDs == [[]])
+        } else {
+            await executor.release()
+            _ = try await manual.value
+        }
+    }
+
+    @Test func failedEventClaimWriteDoesNotConsumeOrExecuteEvent() async throws {
+        let (root, service) = try sandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let connector = UUID(), store = root.appending(path: "automations.json"), backup = root.appending(path: "backup.json")
+        let listener = try await service.save(.init(agentID: UUID(), name: "Event", prompt: "process",
+            trigger: .event(.init(connectorID: connector, kind: "deploy"))))
+        let event = AutomationEvent(connectorID: connector, kind: "deploy", externalEventID: "retry-write",
+            payloadJSON: Data("{}".utf8))
+        try FileManager.default.moveItem(at: store, to: backup)
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: false)
+        #expect(await service.fire(events: [event], executor: EchoAutomationExecutor()).isEmpty)
+        #expect(await service.history(automationID: listener.id).isEmpty)
+        try FileManager.default.removeItem(at: store)
+        try FileManager.default.moveItem(at: backup, to: store)
+        #expect(await service.fire(events: [event], executor: EchoAutomationExecutor()).count == 1)
+        #expect(await service.fire(events: [event], executor: EchoAutomationExecutor()).isEmpty)
+    }
+
+    @Test func pendingContextReservationDoesNotLeakIntoOtherStateWrites() async throws {
+        let (root, service) = try sandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let connector = UUID(), agent = UUID()
+        _ = try await service.save(.init(agentID: agent, name: "Event", prompt: "process",
+            trigger: .event(.init(connectorID: connector, kind: "deploy"))))
+        let event = AutomationEvent(connectorID: connector, kind: "deploy", externalEventID: "in-progress",
+            payloadJSON: Data("{}".utf8))
+        let executor = BlockingContextExecutor()
+        let dispatch = Task { await service.fire(events: [event], executor: executor) }
+        for _ in 0..<200 {
+            if await executor.waiting { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await executor.waiting
+        #expect(waiting)
+        if waiting {
+            #expect(await service.fire(events: [event], executor: EchoAutomationExecutor()).isEmpty)
+            try await service.recordViewed(agentID: agent, at: Date().addingTimeInterval(5))
+            let data = try Data(contentsOf: root.appending(path: "automations.json"))
+            let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let claims = try #require(object["eventClaims"] as? [String])
+            #expect(claims.isEmpty)
+        }
+        await executor.release()
+        #expect(await dispatch.value.count == 1)
+        let reopened = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        #expect(await reopened.fire(events: [event], executor: EchoAutomationExecutor()).isEmpty)
     }
 
     @Test func flushingBusyQueueWaitsWhileOtherQueuesContinue() async throws {
