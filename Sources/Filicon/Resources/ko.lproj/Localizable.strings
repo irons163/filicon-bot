@@ -1925,6 +1925,6 @@
 "Enter shared text of up to 4,000 characters and 16,000 bytes." = "공유할 텍스트를 4,000자 및 16,000바이트 이내로 입력하세요.";
 "This text is too long to share. Remove text until it fits the limit." = "공유하기에 텍스트가 너무 깁니다. 제한에 맞게 텍스트를 줄이세요.";
 
-"Pending CI is rechecked up to six times, about 10 seconds apart, while Filicon runs. Rechecks are limited and stop when the listener stops or restarts." = "Filicon이 실행 중인 동안 대기 중인 CI를 약 10초 간격으로 최대 6회 다시 확인합니다. 재확인 수에는 제한이 있으며 리스너를 중지하거나 다시 시작하면 취소됩니다.";
+"Pending CI is rechecked up to six times, about 10 seconds apart. After a restart, checks resume if the listener is restored within 10 minutes of the notification. Stopping the listener or changing the route cancels them." = "대기 중인 CI는 약 10초 간격으로 최대 6회 다시 확인합니다. 재시작 후 알림을 받은 지 10분 이내에 리스너가 복구되면 확인이 재개됩니다. 리스너를 중지하거나 경로를 변경하면 확인이 취소됩니다.";
 
 "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery is required. The delivery and event headers are unsigned. The replay window also suppresses identical signed bodies, even if deliveries differ." = "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery가 필요합니다. delivery 및 event 헤더에는 서명이 없습니다. 재전송 방지 시간 동안에는 전송 ID가 달라도 동일한 서명 본문은 한 번만 처리됩니다.";
