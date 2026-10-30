@@ -6,9 +6,26 @@ import Testing
 import FiliconAgents
 import FiliconAppServices
 import FiliconDomain
+import FiliconPersistence
 import FiliconProviderKit
 @testable import Filicon
 
+private final class GroupLinkQuotaBarrier: @unchecked Sendable {
+    private let lock = NSLock()
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var armed = false
+    private var waiting = false
+    var isWaiting: Bool { lock.withLock { waiting } }
+    func arm() { lock.withLock { armed = true } }
+    func open() { semaphore.signal() }
+    func inject(_ point: StorageQuotaFaultPoint) throws {
+        let shouldWait = lock.withLock {
+            guard armed, point == .afterTemporaryWriteBeforeRename else { return false }
+            armed = false; waiting = true; return true
+        }
+        if shouldWait, semaphore.wait(timeout: .now() + 10) == .timedOut { throw CocoaError(.fileWriteUnknown) }
+    }
+}
 private actor GroupLinkProbe {
     var requests: [InferenceRequest] = []
     func record(_ request: InferenceRequest) { requests.append(request) }
@@ -85,7 +102,7 @@ struct GroupContextLinkAppTests {
         let peerChatID: UUID
         let probe: GroupLinkProbe
     }
-    private func fixture(withExcludedTail: Bool = false) async throws -> Fixture {
+    private func fixture(withExcludedTail: Bool = false, quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in }) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appending(path: "group-link-app-\(UUID())")
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await agents.create(name: "Engineer", instructions: "OWN_PRIVATE_PERSONA", providerID: "group-link-fixture", modelID: "fixture")
@@ -105,7 +122,7 @@ struct GroupContextLinkAppTests {
         peerChat.agentBinding = .init(accountID: "local", agentID: peer.id)
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
         try await store.save([chat, peerChat])
-        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false), probe = GroupLinkProbe()
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, quotaFaultInjector: quotaFaultInjector), probe = GroupLinkProbe()
         await model.registry.register(GroupLinkProvider(probe: probe))
         await model.bootstrap(); await model.setAutomationRuntimeActive(false)
         model.selection = chat.id; try await model.loadAllMessages(for: chat.id); await model.refreshModels()
@@ -486,6 +503,33 @@ struct GroupContextLinkAppTests {
         }
         #expect(!f.model.saveGroupContextLink(review))
         #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().isEmpty)
+    }
+
+    @Test func reviewCannotBeginWhileVisibilityWriteIsSuspended() async throws {
+        let barrier = GroupLinkQuotaBarrier()
+        let f = try await fixture(quotaFaultInjector: { try barrier.inject($0) })
+        defer { barrier.open(); try? FileManager.default.removeItem(at: f.root) }
+        let other = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await other.registry.register(GroupLinkProvider(probe: GroupLinkProbe())); await other.bootstrap()
+        await other.setAutomationRuntimeActive(false)
+        barrier.arm()
+        let hiding = Task { await f.model.saveBoundConversationVisibility(id: f.chatID, hidden: true) }
+        try await waitUntil { barrier.isWaiting }
+        #expect(await other.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id) == nil)
+        barrier.open()
+        #expect(await hiding.value)
+        #expect(await other.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id) == nil)
+    }
+
+    @Test func reviewCannotBeginDuringAnotherHostAuthorityWrite() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json"))
+        let mutation = try other.beginAuthorityMutation(matching: .group(f.group.id))
+        defer { mutation.fence.close() }
+        #expect(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id) == nil)
+        mutation.fence.close()
+        let review = try #require(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id))
+        #expect(f.model.saveGroupContextLink(review))
     }
 
     @Test(arguments: ["membership", "persona"])

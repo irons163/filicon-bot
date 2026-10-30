@@ -1,5 +1,22 @@
 # 完成驗收入口（2026-09-27）
 
+## 設定寫入期間的跨 App 確認（2026-10-30）
+
+授權檔鎖從撤銷授權延伸至目前 App 偵測到且參與協定的成員、
+代理身分與可見性寫入結束，新確認的版本讀取和保存均使用同一把非等待鎖。鎖
+忙時其他確認及設定變更可能需重試。異常和程序退出會釋放鎖，
+已撤銷授權不會復原。對話刪除仍沿用原有撤銷流程，不能保證
+撤銷後至刪除完成之間的新確認；舊版及直接修改不在協定內。
+
+初次嘗試將刪除也持鎖時，`twoFailedDeletionsRetryTheirOwnTargetsIndependently`
+暴露不同聊天並行刪除被阻擋；已恢復既有刪除流程，避免此回歸。
+`group-link-authority-fence-targeted-20261030-v2.log` 記錄 41 tests／
+4 suites 通過，包括實際暫停可見性寫入、其他 App 確認、舊
+確認、代理核准與刪除回歸。arm64 Debug App 建置與套件、deep
+strict 簽章驗證分別記錄於 `group-link-authority-fence-native-20261030.log`
+與 `group-link-authority-fence-verify-20261030.log`。未用真實模型，
+AGENT-01／02／04 維持 partial。
+
 ## 跨 App 的舊確認畫面（2026-10-30）
 
 `group-link-review-revision-red-20261030.log` 重現另一個 App 將

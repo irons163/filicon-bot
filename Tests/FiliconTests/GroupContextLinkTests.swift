@@ -115,6 +115,30 @@ struct GroupContextLinkTests {
         expectNoDifference(Set(try GroupContextLinkStore(url: file).links()), Set([other, reviewed]))
     }
 
+    @Test func authorityMutationBlocksNewReviewsAndSavesUntilReleased() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "group-link-mutation-fence-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "links.json")
+        let first = try GroupContextLinkStore(url: file), second = try GroupContextLinkStore(url: file)
+        let agent = AgentProfile(name: "Member"), old = try link(agent: agent), unrelated = try link(agent: agent)
+        try first.save(old, commit: { try $0() }); try first.save(unrelated, commit: { try $0() })
+        let revision = try second.currentReviewRevision()
+        let mutation = try first.beginAuthorityMutation(matching: .conversation(old.conversationID))
+        expectNoDifference(mutation.removed, [old])
+        #expect(throws: GroupContextLinkError.unavailable) { try second.currentReviewRevision() }
+        #expect(throws: GroupContextLinkError.unavailable) {
+            try second.saveReviewed(old, expectedRevision: revision, commit: { try $0() })
+        }
+        #expect(throws: GroupContextLinkError.unavailable) { try second.beginAuthorityMutation(matching: .agent(agent.id)) }
+        mutation.fence.close(); mutation.fence.close()
+        #expect(throws: GroupContextLinkError.invalid) {
+            try second.saveReviewed(old, expectedRevision: revision, commit: { try $0() })
+        }
+        let fresh = try second.currentReviewRevision()
+        try second.saveReviewed(old, expectedRevision: fresh, commit: { try $0() })
+        expectNoDifference(Set(try GroupContextLinkStore(url: file).links()), Set([old, unrelated]))
+    }
+
     @Test func anotherProcessHoldingThePreferenceLockFailsWithoutChangingConsent() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "group-link-held-lock-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

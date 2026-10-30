@@ -2202,8 +2202,10 @@ final class AppModel: ObservableObject {
         guard !agentMessagingAccountTransition, manualSidebarChanges[id] == nil, let agentService,
               let chat = conversations.first(where: { $0.id == id }), let binding = chat.agentBinding,
               binding.accountID == (settings.accountScope ?? "local") else { return false }
+        var authorityFence: GroupContextAuthorityMutation?
+        defer { authorityFence?.close() }
         if hidden || isConversationHidden(chat) {
-            do { try revokeDurableGroupContextLinks(matching: .conversation(id)) }
+            do { authorityFence = try revokeDurableGroupContextLinks(matching: .conversation(id), holdingFence: true) }
             catch { errorMessage = error.localizedDescription; return false }
         }
         if hidden {
@@ -6630,10 +6632,12 @@ final class AppModel: ObservableObject {
     @discardableResult
     func updateAgent(_ profile: AgentProfile) async -> Bool {
         guard let agentService else { errorMessage = l10n("Agent storage is unavailable."); return false }
+        var authorityFence: GroupContextAuthorityMutation?
+        defer { authorityFence?.close() }
         if let before = agents.first(where: { $0.id == profile.id }),
            profile.archivedAt != before.archivedAt
             || (try? GroupContextLink.digest(profile: before, reasoning: .disabled)) != (try? GroupContextLink.digest(profile: profile, reasoning: .disabled)) {
-            do { try revokeDurableGroupContextLinks(matching: .agent(profile.id)) }
+            do { authorityFence = try revokeDurableGroupContextLinks(matching: .agent(profile.id), holdingFence: true) }
             catch { errorMessage = error.localizedDescription; return false }
         }
         invalidateDelegatedChannelProfile(profile)
@@ -6672,8 +6676,10 @@ final class AppModel: ObservableObject {
 
     func archiveAgent(id: UUID) async {
         guard let agentService else { return }
-        do { try revokeDurableGroupContextLinks(matching: .agent(id)) }
+        let authorityFence: GroupContextAuthorityMutation?
+        do { authorityFence = try revokeDurableGroupContextLinks(matching: .agent(id), holdingFence: true) }
         catch { errorMessage = error.localizedDescription; return }
+        defer { authorityFence?.close() }
         closeDelegatedChannelScopes { $0.identities[id] != nil }
         closeMailboxChannelScopes { $0.identities[id] != nil }
         for value in preparingChannelFailures.values where value.notice.publication.owner.agentID == id {
@@ -6712,8 +6718,10 @@ final class AppModel: ObservableObject {
 
     func restoreAgent(id: UUID) async {
         guard let agentService else { return }
-        do { try revokeDurableGroupContextLinks(matching: .agent(id)) }
+        let authorityFence: GroupContextAuthorityMutation?
+        do { authorityFence = try revokeDurableGroupContextLinks(matching: .agent(id), holdingFence: true) }
         catch { errorMessage = error.localizedDescription; return }
+        defer { authorityFence?.close() }
         do { try await agentService.restore(id: id); agents = await agentService.list(includeArchived: true) }
         catch { errorMessage = error.localizedDescription }
     }
@@ -9335,8 +9343,10 @@ final class AppModel: ObservableObject {
         var proposed = await agentService.profile(id: change.targetID) ?? AgentProfile(
             id: change.targetID, name: change.name, instructions: change.description,
             providerID: change.providerID, modelID: change.modelID)
+        var authorityFence: GroupContextAuthorityMutation?
+        defer { authorityFence?.close() }
         if change.operation != .create, proposed.name != change.name || proposed.summary != change.description {
-            try revokeDurableGroupContextLinks(matching: .agent(change.targetID), preservingOrigin: originID)
+            authorityFence = try revokeDurableGroupContextLinks(matching: .agent(change.targetID), preservingOrigin: originID, holdingFence: true)
         }
         proposed.name = change.name; proposed.summary = change.description
         invalidateDelegatedChannelProfile(proposed)
@@ -9948,6 +9958,8 @@ final class AppModel: ObservableObject {
               var proposed = await agentService.profile(id: change.agentID) else { throw CancellationError() }
         proposed.notifyOnAgentUpdates = change.notifyOnUpdates
         let payload = try JSONEncoder().encode(proposed)
+        var authorityFence: GroupContextAuthorityMutation?
+        defer { authorityFence?.close() }
         let lease: ConversationBindingLease?
         if let visibility = change.visibility {
             let target = visibility.proposed
@@ -9961,7 +9973,7 @@ final class AppModel: ObservableObject {
             }
             try bindingLease.withValidBinding {}
             if target.hidden || visibility.previousHidden {
-                try revokeDurableGroupContextLinks(matching: .conversation(target.conversationID), preservingOrigin: originID)
+                authorityFence = try revokeDurableGroupContextLinks(matching: .conversation(target.conversationID), preservingOrigin: originID, holdingFence: true)
             }
             lease = bindingLease
         } else { lease = nil }
@@ -11085,8 +11097,10 @@ final class AppModel: ObservableObject {
 
     func saveGroupSettings(groupID: UUID, name: String, summary: String, memberIDs: [UUID]) async -> Bool {
         guard let groupService else { errorMessage = l10n("Group storage is unavailable."); return false }
+        var authorityFence: GroupContextAuthorityMutation?
+        defer { authorityFence?.close() }
         if groups.first(where: { $0.id == groupID })?.memberIDs != memberIDs {
-            do { try revokeDurableGroupContextLinks(matching: .group(groupID)) }
+            do { authorityFence = try revokeDurableGroupContextLinks(matching: .group(groupID), holdingFence: true) }
             catch { errorMessage = error.localizedDescription; return false }
         }
         do {
@@ -11243,8 +11257,9 @@ final class AppModel: ObservableObject {
     /// Fence cached work and remove matching grants from the latest durable
     /// snapshot before a manual authority change. An unavailable store stops
     /// the change instead of leaving an unseen grant reusable after restore.
-    private func revokeDurableGroupContextLinks(matching scope: GroupContextLinkRevocationScope,
-                                                preservingOrigin originID: UUID? = nil) throws {
+    @discardableResult private func revokeDurableGroupContextLinks(matching scope: GroupContextLinkRevocationScope,
+                                                preservingOrigin originID: UUID? = nil,
+                                                holdingFence: Bool = false) throws -> GroupContextAuthorityMutation? {
         let preserved = originID.flatMap { linkedGroupTurns[$0]?.link }.flatMap { scope.contains($0) ? $0 : nil }
         if let preserved, !groupContextLinks.contains(preserved) { throw CancellationError() }
         for link in allGroupContextLinks where scope.contains(link) {
@@ -11255,12 +11270,15 @@ final class AppModel: ObservableObject {
             } else { revokeGroupContextLink(link) }
         }
         guard let groupContextLinkStore else { throw GroupContextLinkError.unavailable }
-        let removed = Set(try groupContextLinkStore.removeAll(matching: scope))
+        let mutation = holdingFence ? try groupContextLinkStore.beginAuthorityMutation(matching: scope) : nil
+        let removed = Set(try mutation?.removed ?? groupContextLinkStore.removeAll(matching: scope))
         groupContextLinks.removeAll { removed.contains($0) }
         if let preserved, !removed.contains(preserved) {
             groupContextLinks.removeAll { $0 == preserved }
+            mutation?.fence.close()
             throw CancellationError()
         }
+        return mutation?.fence
     }
 
     private func invalidateGroupContextConversationChanges(from previous: [Conversation]) {
@@ -11434,8 +11452,10 @@ final class AppModel: ObservableObject {
 
     func updateGroupMembers(groupID: UUID, memberIDs: [UUID]) async {
         guard let groupService else { return }
+        var authorityFence: GroupContextAuthorityMutation?
+        defer { authorityFence?.close() }
         if groups.first(where: { $0.id == groupID })?.memberIDs != memberIDs {
-            do { try revokeDurableGroupContextLinks(matching: .group(groupID)) }
+            do { authorityFence = try revokeDurableGroupContextLinks(matching: .group(groupID), holdingFence: true) }
             catch { errorMessage = error.localizedDescription; return }
         }
         invalidateBackgroundMemorySynthesis(originID: groupID)

@@ -58,6 +58,22 @@ public enum GroupContextLinkRevocationScope: Sendable {
     }
 }
 
+/// Holds the nonblocking cross-process fence until the authority write ends.
+public final class GroupContextAuthorityMutation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var descriptor: Int32
+    fileprivate init(descriptor: Int32) { self.descriptor = descriptor }
+    public func close() {
+        lock.withLock {
+            guard descriptor >= 0 else { return }
+            flock(descriptor, LOCK_UN)
+            Darwin.close(descriptor)
+            descriptor = -1
+        }
+    }
+    deinit { close() }
+}
+
 /// Small, bounded preference file. Saves are synchronous so the host can hold
 /// its original consent/binding/membership fence through the atomic write.
 public final class GroupContextLinkStore: @unchecked Sendable {
@@ -100,7 +116,7 @@ public final class GroupContextLinkStore: @unchecked Sendable {
         try lock.withLock { try Self.read(url).links.contains(link) }
     }
     public func currentReviewRevision() throws -> UUID? {
-        try lock.withLock { try Self.read(url).reviewRevision }
+        try lock.withLock { try withFileLock { try Self.read(url).reviewRevision } }
     }
     /// Read the durable identity and audience without creating service actors,
     /// which can perform startup recovery writes. This is a point-in-time check;
@@ -168,9 +184,34 @@ public final class GroupContextLinkStore: @unchecked Sendable {
         }
     }
 
+    /// The returned fence must remain alive until the corresponding authority
+    /// write completes, including errors and cancellation. Process exit releases it.
+    public func beginAuthorityMutation(matching scope: GroupContextLinkRevocationScope) throws
+        -> (removed: [GroupContextLink], fence: GroupContextAuthorityMutation) {
+        try lock.withLock {
+            let fence = try acquireFileLock()
+            do {
+                var next = try Self.read(url)
+                let removed = next.links.filter { scope.contains($0) }
+                next.links.removeAll { scope.contains($0) }
+                next.reviewRevision = UUID()
+                try write(next)
+                return (removed, fence)
+            } catch {
+                fence.close()
+                throw error
+            }
+        }
+    }
+
     /// A stable lock coordinates participating local hosts. Never wait on the
     /// main thread for another process that may be suspended or crashed.
     private func withFileLock<Value>(_ operation: () throws -> Value) throws -> Value {
+        let fence = try acquireFileLock()
+        defer { fence.close() }
+        return try operation()
+    }
+    private func acquireFileLock() throws -> GroupContextAuthorityMutation {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let parent = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -178,14 +219,13 @@ public final class GroupContextLinkStore: @unchecked Sendable {
         defer { Darwin.close(parent) }
         let fd = openat(parent, url.lastPathComponent + ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
         guard fd >= 0 else { throw GroupContextLinkError.unavailable }
-        defer { Darwin.close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 else {
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+              flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            Darwin.close(fd)
             throw GroupContextLinkError.unavailable
         }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw GroupContextLinkError.unavailable }
-        defer { flock(fd, LOCK_UN) }
-        return try operation()
+        return GroupContextAuthorityMutation(descriptor: fd)
     }
     private func write(_ next: State) throws {
         let data = try JSONEncoder().encode(next)
