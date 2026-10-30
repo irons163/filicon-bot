@@ -13,7 +13,8 @@ import FiliconAutomations
     @Test func authorityAndMemoryDisclosuresAreLocalized() {
         let keys = ["Background group session", "Background memory consent", "Allow saved facts for this background group",
             "Approve group session", "Revoke group session", "Text-only · no group session consent",
-            "Runs may incur model costs; no price or whole-group budget guarantee is provided."]
+            "Runs may incur model costs; no price or whole-group budget guarantee is provided.",
+            "A member with an unpublished draft may receive one extra model turn to decide whether to post it."]
             + [AutomationGroupSessionError.unavailable.rawValue, AutomationGroupSessionError.reviewRequired.rawValue,
                AutomationGroupSessionError.busy.rawValue]
         for language in ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"] {

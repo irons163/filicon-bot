@@ -1,5 +1,20 @@
 # 完成驗收入口（2026-09-27）
 
+## 群組例行任務草稿的發布提醒（2026-10-30）
+
+`routine-group-draft-red-20261030.log` 重現手動、排程與事件
+入口留下私人草稿後沒有群組結果。修正只接受目前 run ID 的
+routine seed，沿用原執行 lease、群組成員與發布工具；提醒
+不自動公開草稿、不新增工具權限，也不把外部事件當成授權。
+`routine-group-draft-related-20261030.log` 53 tests／5 suites
+通過，涵蓋三種入口、PASS、靜默、既有發布、停止、撤銷、
+帳號變更、群組委派及優先中止；`routine-group-draft-other-tool-20261030.log`
+補驗其他工具失敗後不提醒。七語成本說明與畫面渲染記錄於
+`routine-group-draft-localized-20261030.log`。arm64 Debug App 建置
+及套件、deep strict 簽章驗證分別記錄於
+`routine-group-draft-native-20261030.log` 與 `routine-group-draft-verify-20261030.log`。
+未用真實模型或外部事件服務，AGENT-02／04 維持 partial。
+
 ## 群組委派草稿的發布提醒（2026-10-30）
 
 `group-peer-draft-red-20261030.log` 重現群組收到委派後，成員

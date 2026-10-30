@@ -1928,3 +1928,4 @@
 "Pending CI is rechecked up to six times, about 10 seconds apart. After a restart, checks resume if the listener is restored within 10 minutes of the notification. Stopping the listener or changing the route cancels them." = "대기 중인 CI는 약 10초 간격으로 최대 6회 다시 확인합니다. 재시작 후 알림을 받은 지 10분 이내에 리스너가 복구되면 확인이 재개됩니다. 리스너를 중지하거나 경로를 변경하면 확인이 취소됩니다.";
 
 "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery is required. The delivery and event headers are unsigned. The replay window also suppresses identical signed bodies, even if deliveries differ." = "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery가 필요합니다. delivery 및 event 헤더에는 서명이 없습니다. 재전송 방지 시간 동안에는 전송 ID가 달라도 동일한 서명 본문은 한 번만 처리됩니다.";
+"A member with an unpublished draft may receive one extra model turn to decide whether to post it." = "게시하지 않은 초안이 있는 구성원에게 게시 여부를 결정하도록 모델을 한 번 더 호출할 수 있습니다.";

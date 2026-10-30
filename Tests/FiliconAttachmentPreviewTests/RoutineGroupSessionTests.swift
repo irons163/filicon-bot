@@ -79,6 +79,49 @@ private struct RoutineGroupProvider: InteractiveToolProvider {
     }
 }
 
+private struct RoutineGroupDraftProvider: InteractiveToolProvider {
+    let descriptor = ProviderDescriptor(id: "routine-group-fixture", displayName: "Routine draft fixture", requiresAPIKey: false)
+    let probe: RoutineGroupProbe
+    var gate: RoutineGroupGate? = nil
+    var mode: String = "draft"
+    func models() async throws -> [AIModel] { [.init(id: "fixture")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
+    }
+    func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    _ = await probe.sharedRequest(request)
+                    let reminder = request.messages.contains { $0.text.contains("host-bound routine group reminder") }
+                    let engineer = request.messages.first?.text.contains("ENGINEER_PERSONA") == true
+                    if reminder {
+                        try await gate?.wait()
+                        #expect(request.tools.map(\.name) == ["SendMessage"])
+                        let result = try await executeTool(.init(id: "routine-draft-publication", name: "SendMessage",
+                            argumentsJSON: Data(#"{"text":"ROUTINE_REVIEWED_RESULT"}"#.utf8)))
+                        #expect(!result.isError)
+                        continuation.yield(.textDelta("PASS"))
+                    } else if engineer && mode == "draft" { continuation.yield(.textDelta("ROUTINE_PRIVATE_DRAFT")) }
+                    else if engineer && mode == "published" {
+                        _ = try await executeTool(.init(id: "already-published", name: "SendMessage",
+                            argumentsJSON: Data(#"{"text":"ALREADY_PUBLISHED"}"#.utf8)))
+                        continuation.yield(.textDelta("PRIVATE_FINAL"))
+                    } else if engineer && mode == "other-tool" {
+                        let result = try await executeTool(.init(id: "invalid-peer", name: "SendToAgent",
+                            argumentsJSON: JSONEncoder().encode(["recipientID": UUID().uuidString, "message": "fixture"])))
+                        #expect(result.isError)
+                        continuation.yield(.textDelta("ROUTINE_PRIVATE_DRAFT"))
+                    } else if engineer && mode == "silent" { }
+                    else { continuation.yield(.textDelta("PASS")) }
+                    continuation.yield(.completed(.stop)); continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
 @Suite("Routine group sessions", .timeLimit(.minutes(1)))
 @MainActor struct RoutineGroupSessionTests {
     private let base = Date(timeIntervalSince1970: 1_000)
@@ -161,6 +204,68 @@ private struct RoutineGroupProvider: InteractiveToolProvider {
         }
         #expect(!model.runningGroups.contains(group.id))
         #expect(model.pendingAutoReviewApprovals.isEmpty)
+    }
+
+    @Test(arguments: ["manual", "scheduled", "event"])
+    func reviewedRoutineCanPublishAUsersGroupResultAfterPrivateDraft(trigger: String) async throws {
+        let (root, model, original, group, probe) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let automation: Automation
+        if trigger == "event" {
+            let connector = UUID()
+            await model.createAutomation(agentID: original.agentID, name: "Event routine", prompt: "EVENT_TASK",
+                trigger: .event(.init(connectorID: connector, kind: "fixture")))
+            automation = try #require(model.automations.first { $0.id != original.id })
+            try await approve(model, automation: automation, group: group)
+            await model.registry.register(RoutineGroupDraftProvider(probe: probe))
+            await model.ingestAutomationEvent(.init(connectorID: connector, kind: "fixture", externalEventID: "event-1",
+                payloadJSON: Data(#"{"text":"UNTRUSTED_EVENT"}"#.utf8), occurredAt: base))
+            try await eventually { await model.reloadAutomationDetails(); return model.automationHistory[automation.id]?.first?.status == .ok }
+        } else {
+            automation = original
+            try await approve(model, automation: automation, group: group)
+            await model.registry.register(RoutineGroupDraftProvider(probe: probe))
+            if trigger == "manual" { await model.runAutomationNow(id: automation.id) }
+            else { await model.runAutomationScheduleTick(at: Date(timeIntervalSince1970: 3_600)) }
+        }
+        expectNoDifference(model.automationHistory[automation.id]?.first?.status, .ok)
+        let rows = model.groupMessages[group.id] ?? []
+        expectNoDifference(rows.filter { $0.text == "ROUTINE_REVIEWED_RESULT" }.count, 1)
+        #expect(!rows.contains { $0.text.contains("ROUTINE_PRIVATE_DRAFT") || $0.text.contains("host-bound routine group reminder") })
+        let requests = await probe.interactive
+        let reminders = requests.filter { $0.messages.contains { $0.text.contains("host-bound routine group reminder") } }
+        expectNoDifference(reminders.count, 1)
+        #expect(reminders.first?.toolExchanges.contains { $0.assistantText == "ROUTINE_PRIVATE_DRAFT" } == true)
+        let reopened = try GroupService(agents: AgentService(storeURL: root.appending(path: "agents.json")), storeURL: root.appending(path: "groups.json"))
+        #expect(await reopened.messages(groupID: group.id).contains { $0.text == "ROUTINE_REVIEWED_RESULT" })
+    }
+
+    @Test(arguments: ["pass", "silent", "published", "other-tool"])
+    func routineDoesNotRemindWhenThereIsNoUnpublishedDraft(mode: String) async throws {
+        let (root, model, automation, group, probe) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await approve(model, automation: automation, group: group)
+        await model.registry.register(RoutineGroupDraftProvider(probe: probe, mode: mode))
+        await model.runAutomationNow(id: automation.id)
+        #expect(!(await probe.interactive).contains { $0.messages.contains { $0.text.contains("host-bound routine group reminder") } })
+        expectNoDifference((model.groupMessages[group.id] ?? []).filter { $0.text == "ALREADY_PUBLISHED" }.count, mode == "published" ? 1 : 0)
+    }
+
+    @Test(arguments: ["stop", "revoke", "account"])
+    func routineDraftReminderCannotPublishAfterRevocation(change: String) async throws {
+        let (root, model, automation, group, probe) = try await fixture()
+        let gate = RoutineGroupGate()
+        defer { try? FileManager.default.removeItem(at: root); Task { await gate.release() } }
+        try await approve(model, automation: automation, group: group)
+        await model.registry.register(RoutineGroupDraftProvider(probe: probe, gate: gate))
+        let task = Task { await model.runAutomationNow(id: automation.id) }
+        defer { task.cancel() }
+        try await eventually { (await probe.interactive).contains { $0.messages.contains { $0.text.contains("host-bound routine group reminder") } } }
+        if change == "stop" { await model.stopGroup(id: group.id) }
+        else if change == "revoke" { await model.revokeRoutineGroupSession(try #require(model.automationGroupBindings.first)) }
+        else { await model.cancelAutoReviewApprovals(nextAccountID: "other") }
+        await gate.release(); await task.value
+        #expect(!(model.groupMessages[group.id] ?? []).contains { $0.text == "ROUTINE_REVIEWED_RESULT" || $0.text == "ROUTINE_PRIVATE_DRAFT" })
     }
 
     @Test func unreviewedRoutineStaysTextOnlyWithoutBorrowingAGroup() async throws {

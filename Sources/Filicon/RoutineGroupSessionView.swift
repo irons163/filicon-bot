@@ -52,6 +52,8 @@ struct RoutineGroupSessionView: View {
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Text(l10n("Runs may incur model costs; no price or whole-group budget guarantee is provided."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(l10n("A member with an unpublished draft may receive one extra model turn to decide whether to post it."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Section(l10n("Background memory consent")) {
                 Toggle(l10n("Allow saved facts for this background group"), isOn: $allowsSavedFacts)

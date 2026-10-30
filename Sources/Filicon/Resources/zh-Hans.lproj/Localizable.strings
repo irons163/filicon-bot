@@ -1928,3 +1928,4 @@
 "Pending CI is rechecked up to six times, about 10 seconds apart. After a restart, checks resume if the listener is restored within 10 minutes of the notification. Stopping the listener or changing the route cancels them." = "待完成的 CI 最多每隔约 10 秒重新检查一次，共六次。重新启动后，如果监听器在收到通知后 10 分钟内恢复，待查任务会继续。停止监听器或更改路由会取消待查任务。";
 
 "x-hub-signature-256: sha256=HMAC(rawBody); x-github-delivery is required. The delivery and event headers are unsigned. The replay window also suppresses identical signed bodies, even if deliveries differ." = "x-hub-signature-256：sha256=HMAC(rawBody)；必须提供 x-github-delivery。delivery 和 event 标头不受签名保护。在防重放时间内，即使 delivery 不同，相同的已签名内容也只会处理一次。";
+"A member with an unpublished draft may receive one extra model turn to decide whether to post it." = "成员若有尚未发布的草稿，可能额外调用一次模型，让成员决定是否发布。";
