@@ -1937,3 +1937,7 @@
 "Cannot preview this message. It may be too large or the chat may have changed." = "이 메시지를 미리 볼 수 없습니다. 메시지가 너무 크거나 채팅이 변경되었을 수 있습니다.";
 "Attachment not copied. Add it again in the new chat if needed." = "첨부 파일은 복사되지 않았습니다. 필요한 경우 새 채팅에 다시 추가하세요.";
 "Attachment omitted from this branch." = "이 분기에 첨부 파일이 포함되지 않았습니다.";
+"Required check names, one per line (optional)" = "필수 확인 이름, 한 줄에 하나씩 (선택 사항)";
+"Required check names" = "필수 확인 이름";
+"Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check." = "지정한 각 확인 실행 이름 또는 상태 컨텍스트가 정확히 일치할 때까지 기다립니다. 보고된 모든 확인도 계속 포함됩니다. 브랜치 보호 설정을 읽거나 확인을 만든 앱을 검증하지는 않습니다.";
+"Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "중복되지 않는 확인 이름을 최대 50개 입력하세요. 각 이름은 UTF-8 기준 200바이트 이하여야 하며 제어 문자를 포함할 수 없습니다.";

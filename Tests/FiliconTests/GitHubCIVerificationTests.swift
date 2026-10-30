@@ -94,7 +94,7 @@ struct GitHubCIVerificationTests {
             let suite: [String: Any] = ["id": 1, "head_sha": sha, "status": mode == "pending-suite" ? "in_progress" : "completed",
                 "conclusion": mode == "startup-failure" ? "startup_failure" : ["failed-check", "failed-pending"].contains(mode) ? "failure" : "success",
                 "latest_check_runs_count": mode == "suite-count" ? 2 : mode == "startup-failure" ? 0 : 1]
-            var check: [String: Any] = ["id": mode == "rerun" || mode == "changed" && index >= 5 ? 3 : 2, "head_sha": sha,
+            var check: [String: Any] = ["name": mode == "required-late" && index < 9 || mode == "required-name-change" && index >= 6 ? "other" : "build", "id": mode == "rerun" || mode == "changed" && index >= 5 ? 3 : 2, "head_sha": sha,
                 "check_suite": ["id": 1], "status": mode == "pending-check" || ["pending-once", "pending-head", "pending-error"].contains(mode) && index < 5 || ["pending-twice", "pending-followup-error-once", "pending-followup-head"].contains(mode) && index < 9 ? "queued" : "completed",
                 "conclusion": ["failed-check", "failed-pending"].contains(mode) ? "failure" : mode == "neutral" ? "neutral" : "success"]
             if mode == "bad-sha" { check["head_sha"] = String(repeating: "b", count: 40) }
@@ -112,9 +112,9 @@ struct GitHubCIVerificationTests {
                          "check_runs": ["empty", "startup-failure"].contains(mode) ? [] : [check]]
             } else {
                 #expect(path.hasSuffix("/status"))
-                let state = ["pending-status", "failed-pending"].contains(mode) ? "pending" : mode == "failed-status" ? "failure" : "success"
-                let statuses: [[String: Any]] = ["pending-status", "failed-status", "failed-pending", "with-status", "duplicate-status"].contains(mode)
-                    ? [["id": 4, "context": "external-ci", "state": state]] : []
+                let state = ["pending-status", "failed-pending"].contains(mode) ? "pending" : ["failed-status", "same-named-status-failure"].contains(mode) ? "failure" : "success"
+                let statuses: [[String: Any]] = ["pending-status", "failed-status", "failed-pending", "with-status", "duplicate-status", "same-named-status-failure"].contains(mode)
+                    ? [["id": 4, "context": mode == "same-named-status-failure" ? "build" : "external-ci", "state": state]] : []
                 value = ["sha": sha, "repository": ["full_name": "example/project"],
                          "state": statuses.isEmpty ? "pending" : state,
                          "total_count": mode == "duplicate-status" ? 2 : statuses.count,
@@ -125,6 +125,85 @@ struct GitHubCIVerificationTests {
             let code = mode == "http-error" || mode == "pending-error" && index >= 5 || mode == "pending-followup-error-once" && index == 9 ? 403 : mode == "redirect" ? 302 : 200
             return (try #require(HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)), data)
         }
+    }
+
+    @Test(arguments: ["build", "external-ci", "missing", "Build"])
+    func configuredCheckNamesMustAppearInVerifiedSnapshots(name: String) async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: "with-status")
+        defer { CIURLProtocol.respond = nil }
+        let config = try JSONDecoder().decode(GitHubCIConfiguration.self, from: JSONSerialization.data(withJSONObject: [
+            "repository": "example/project", "branch": "feature/ci", "tokenReference": "read", "requiredContexts": [name]
+        ]))
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing", githubCI: config)
+        let request = try request(route: route)
+        let event = try AutomationIngressEventNormalizer.event(route: route, request: request, nonce: "fixture", now: now)
+        let result = try await GitHubCIVerifier(session: session()).verification(event: event, request: request,
+            configuration: config, token: "ci-read-fixture")
+        let present = name == "build" || name == "external-ci"
+        expectNoDifference(result.pending, !present)
+        expectNoDifference(try fields(result.event)["event"] as? String, present ? "ci-passed" : "unknown")
+    }
+
+    @Test func configuredNamesAreValidatedAndOldRoutesRemainReadable() throws {
+        let old = Data(#"{"repository":"example/project","branch":"main","tokenReference":"read"}"#.utf8)
+        let legacy = try JSONDecoder().decode(GitHubCIConfiguration.self, from: old)
+        expectNoDifference(legacy.requiredCheckNames, [])
+        let valid = try GitHubCIConfiguration(repository: "example/project", branch: "main", tokenReference: "read",
+            requiredContexts: ["build / tests", "status, one"])
+        expectNoDifference(try JSONDecoder().decode(GitHubCIConfiguration.self, from: JSONEncoder().encode(valid)), valid)
+        for names in [[""], [" build"], ["name\nline"], ["duplicate", "duplicate"], [String(repeating: "x", count: 201)],
+                      (0..<51).map { "check-\($0)" }] {
+            #expect(throws: GitHubCIVerificationError.requiredNames) {
+                try GitHubCIConfiguration(repository: "example/project", branch: "main", tokenReference: "read", requiredContexts: names)
+            }
+        }
+    }
+
+    @Test(arguments: [("build", "failed-check", false), ("build", "same-named-status-failure", false),
+                      ("missing", "failed-check", true), ("missing", "empty", true)])
+    func missingNamedChecksNeverEmitEvenWhenReportedChecksFailOrAreAbsent(scenario: (String, String, Bool)) async throws {
+        let (name, mode, pending) = scenario
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: mode)
+        defer { CIURLProtocol.respond = nil }
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read", requiredContexts: [name])
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing", githubCI: config)
+        let request = try request(route: route)
+        let event = try AutomationIngressEventNormalizer.event(route: route, request: request, nonce: "fixture", now: now)
+        let result = try await GitHubCIVerifier(session: session()).verification(event: event, request: request, configuration: config, token: "ci-read-fixture")
+        expectNoDifference(result.pending, pending)
+        expectNoDifference(try fields(result.event)["event"] as? String, pending ? "unknown" : "ci-failed")
+    }
+
+    @Test func renamedRequiredCheckBetweenSnapshotsFailsClosed() async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: "required-name-change")
+        defer { CIURLProtocol.respond = nil }
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read", requiredContexts: ["build"])
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing", githubCI: config)
+        let request = try request(route: route)
+        let event = try AutomationIngressEventNormalizer.event(route: route, request: request, nonce: "fixture", now: now)
+        await #expect(throws: GitHubCIVerificationError.response) {
+            try await GitHubCIVerifier(session: session()).verification(event: event, request: request, configuration: config, token: "ci-read-fixture")
+        }
+    }
+
+    @Test func missingNamedCheckCanAppearDuringTheBackgroundRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-required-late-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let recorder = CIRequestRecorder(), events = CIEventRecorder()
+        stub(recorder: recorder, mode: "required-late")
+        let configuration = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read", requiredContexts: ["build"])
+        let host = try AutomationIngressController(stateURL: root.appending(path: "routes.json"), auditURL: root.appending(path: "audit.json"),
+            secrets: CISecrets(), now: { now }, githubCI: .init(session: session())) { event in await events.append(event); return true }
+        await host.setCIFollowUpDelayForTesting(.milliseconds(10))
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration))
+        let response = await host.process(try request(route: route)); expectNoDifference(response.status, 202)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while await events.events.count < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let received = await events.events
+        #expect(received.count == 2)
+        expectNoDifference(try fields(try #require(received.first))["event"] as? String, "unknown")
+        expectNoDifference(try fields(try #require(received.last))["event"] as? String, "ci-passed")
+        try await host.stop()
     }
 
     @Test(arguments: ["", "owner", "owner/repo/extra", "../repo", "owner/%repo", "owner/repo?x"])
@@ -418,8 +497,10 @@ struct GitHubCIVerificationTests {
                 await events.append(event); return true
             }
         try await first?.start()
+        let requiredConfiguration = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci",
+            tokenReference: "read", requiredContexts: ["build"])
         let route = try #require(try await first?.saveRoute(.init(name: "CI", provider: .github,
-            secretReference: "signing", githubCI: configuration())))
+            secretReference: "signing", githubCI: requiredConfiguration)))
         await first?.setCIFollowUpDelayForTesting(.seconds(60))
         let response = try #require(await first?.process(request(route: route, id: "PRIVATE_DELIVERY_MARKER") { body in
             body["private_marker"] = "PRIVATE_WEBHOOK_MARKER"
@@ -435,6 +516,7 @@ struct GitHubCIVerificationTests {
             now: { expired ? now.addingTimeInterval(601) : now }, githubCI: .init(session: session())) { event in
                 await events.append(event); return true
             }
+        #expect(await restarted.routes().first?.githubCI?.requiredCheckNames == ["build"])
         await restarted.setCIFollowUpDelayForTesting(.milliseconds(10))
         try await restarted.restoreIfNeeded(localNetworkOptIn: false)
         let deadline = ContinuousClock.now.advanced(by: .seconds(4))

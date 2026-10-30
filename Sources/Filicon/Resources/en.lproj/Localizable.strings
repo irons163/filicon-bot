@@ -1937,3 +1937,7 @@
 "Cannot preview this message. It may be too large or the chat may have changed." = "Cannot preview this message. It may be too large or the chat may have changed.";
 "Attachment not copied. Add it again in the new chat if needed." = "Attachment not copied. Add it again in the new chat if needed.";
 "Attachment omitted from this branch." = "Attachment omitted from this branch.";
+"Required check names, one per line (optional)" = "Required check names, one per line (optional)";
+"Required check names" = "Required check names";
+"Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check." = "Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check.";
+"Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters.";

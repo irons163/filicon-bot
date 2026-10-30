@@ -1,5 +1,29 @@
 # 完成驗收入口（2026-09-27）
 
+## GitHub CI 等待指定檢查名稱（2026-10-30）
+
+`github-ci-required-names-red-20261030.log` 重現指定但不存在的
+檢查仍被當成 CI 成功。現在路由可保存最多 50 個精確名稱；每個
+名稱須出現在 check-run name 或 status context，全部已回報檢查
+仍參與結果。缺少名稱為 pending，可經既有背景／重啟重查；快照
+間名稱改變會拒絕，舊設定缺少新欄位保持原行為。名稱清單不
+證明應用來源或 GitHub 的實際 required checks，也不查 rulesets。
+
+`github-ci-required-names-related-20261030.log` 的 42 tests／3
+suites 通過；更新輸入錯誤提示及重啟案例後，
+`github-ci-required-names-final-20261030.log` 的 9 tests 通過。
+`github-ci-required-names-same-status-20261030.log` 補驗同名 check
+成功但 status 失敗；七語字串記錄於
+`github-ci-required-names-localization-20261030.log`。arm64 Debug
+App 建置與套件、deep strict 簽章驗證分別記錄於
+`github-ci-required-names-native-20261030.log` 及
+`github-ci-required-names-verify-20261030.log`。
+
+[GitHub 分支保護 API](https://docs.github.com/en/rest/branches/branch-protection#get-status-checks-protection)
+使用 Administration read，且[同名 check 與 status 均須通過](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)。
+本功能依使用者清單保守等待全部已回報結果，並非完整分支保護
+或 PR 可合併性判定。未用真實 GitHub，AUTO-03 維持 partial。
+
 ## GitHub CI 通知交接時保存待查工作（2026-10-30）
 
 `github-ci-atomic-handoff-red-20261030.log` 重現在接收佇列回覆

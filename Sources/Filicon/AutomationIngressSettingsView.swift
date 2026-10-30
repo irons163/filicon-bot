@@ -126,6 +126,7 @@ struct GitHubCIVerificationFields: View {
     @Binding var repository: String
     @Binding var branch: String
     @Binding var token: String
+    @Binding var requiredContexts: String
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Toggle(l10n("Verify reported GitHub CI checks together"), isOn: $enabled)
@@ -133,6 +134,10 @@ struct GitHubCIVerificationFields: View {
                 TextField(l10n("Repository (owner/repository)"), text: $repository)
                 TextField(l10n("Exact CI branch"), text: $branch)
                 SecureField(l10n("GitHub read token"), text: $token)
+                TextField(l10n("Required check names, one per line (optional)"), text: $requiredContexts, axis: .vertical)
+                    .lineLimit(2...5)
+                Text(l10n("Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Text(l10n("For github.com only. Use a token with read access to Checks, Commit statuses and Contents for this repository. It is stored in Keychain separately from the webhook signing secret."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Text(l10n("CI triggers after the branch head's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements."))
@@ -154,6 +159,7 @@ struct AutomationIngressSettingsView: View {
     @State private var githubRepository = ""
     @State private var githubBranch = "main"
     @State private var githubToken = ""
+    @State private var githubRequiredContexts = ""
     @State private var isSavingRoute = false
     @State private var bindMode: AutomationIngressBindMode = .loopback
     @State private var port = "0"
@@ -198,7 +204,8 @@ struct AutomationIngressSettingsView: View {
             TextField(l10n("Route name"), text: $routeName)
             SecureField(l10n("Signing secret"), text: $secret)
             if provider == .github {
-                GitHubCIVerificationFields(enabled: $verifyGitHubCI, repository: $githubRepository, branch: $githubBranch, token: $githubToken)
+                GitHubCIVerificationFields(enabled: $verifyGitHubCI, repository: $githubRepository, branch: $githubBranch,
+                    token: $githubToken, requiredContexts: $githubRequiredContexts)
             }
             Text(FiliconLocalization.string(provider.authenticationSemantics))
                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -214,6 +221,12 @@ struct AutomationIngressSettingsView: View {
                             if let configuration = route.githubCI {
                                 Text(l10n("Verified CI: \(configuration.repository) · \(configuration.branch)"))
                                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                if !configuration.requiredCheckNames.isEmpty {
+                                    Text(l10n("Required check names"))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Text(verbatim: configuration.requiredCheckNames.joined(separator: "\n"))
+                                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                }
                             }
                         }
                         Spacer()
@@ -270,13 +283,14 @@ struct AutomationIngressSettingsView: View {
     private func addRoute() {
         guard !isSavingRoute else { return }
         isSavingRoute = true
-        let values = (routeName, provider, secret, verifyGitHubCI && provider == .github, githubRepository, githubBranch, githubToken)
+        let values = (routeName, provider, secret, verifyGitHubCI && provider == .github, githubRepository, githubBranch, githubToken, githubRequiredContexts)
+        let names = values.7.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         Task {
             let saved = await model.saveAutomationIngressRoute(name: values.0, provider: values.1, secret: values.2,
                 githubRepository: values.3 ? values.4 : nil, githubBranch: values.3 ? values.5 : nil,
-                githubToken: values.3 ? values.6 : nil)
-            if saved, routeName == values.0, secret == values.2, githubToken == values.6 {
-                routeName = ""; secret = ""; githubToken = ""
+                githubToken: values.3 ? values.6 : nil, githubRequiredContexts: values.3 ? names : [])
+            if saved, routeName == values.0, secret == values.2, githubToken == values.6, githubRequiredContexts == values.7 {
+                routeName = ""; secret = ""; githubToken = ""; githubRequiredContexts = ""
             }
             isSavingRoute = false
             await refreshEndpoints()

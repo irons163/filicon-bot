@@ -1937,3 +1937,7 @@
 "Cannot preview this message. It may be too large or the chat may have changed." = "Impossible de prévisualiser ce message. Il est peut-être trop volumineux ou la conversation a changé.";
 "Attachment not copied. Add it again in the new chat if needed." = "Pièce jointe non copiée. Ajoutez-la à nouveau dans la nouvelle conversation si nécessaire.";
 "Attachment omitted from this branch." = "Pièce jointe exclue de cette branche.";
+"Required check names, one per line (optional)" = "Noms des vérifications requises, un par ligne (facultatif)";
+"Required check names" = "Noms des vérifications requises";
+"Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check." = "Attend chaque nom exact de vérification ou contexte de statut indiqué. Toutes les vérifications signalées restent prises en compte. Ne lit pas la protection de branche et ne vérifie pas l’application ayant créé une vérification.";
+"Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "Saisissez au plus 50 noms de vérification distincts, de 200 octets UTF-8 maximum chacun, sans caractères de contrôle.";

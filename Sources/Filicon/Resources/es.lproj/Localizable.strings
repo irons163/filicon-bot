@@ -1937,3 +1937,7 @@
 "Cannot preview this message. It may be too large or the chat may have changed." = "No se puede previsualizar este mensaje. Puede ser demasiado largo o la conversación puede haber cambiado.";
 "Attachment not copied. Add it again in the new chat if needed." = "El archivo adjunto no se copió. Vuelve a añadirlo en la nueva conversación si lo necesitas.";
 "Attachment omitted from this branch." = "El archivo adjunto se omitió de esta rama.";
+"Required check names, one per line (optional)" = "Nombres de comprobaciones requeridas, uno por línea (opcional)";
+"Required check names" = "Nombres de comprobaciones requeridas";
+"Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check." = "Espera cada nombre exacto de comprobación o contexto de estado indicado. Todas las comprobaciones notificadas siguen contando. No lee la protección de la rama ni verifica qué aplicación creó una comprobación.";
+"Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "Introduce hasta 50 nombres de comprobación distintos, de 200 bytes UTF-8 como máximo cada uno y sin caracteres de control.";

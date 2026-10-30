@@ -1937,3 +1937,7 @@
 "Cannot preview this message. It may be too large or the chat may have changed." = "无法预览此消息。消息可能过大，或聊天已发生更改。";
 "Attachment not copied. Add it again in the new chat if needed." = "附件未复制；如有需要，请在新聊天中重新添加。";
 "Attachment omitted from this branch." = "此分支未包含附件。";
+"Required check names, one per line (optional)" = "必要检查名称，每行一个（选填）";
+"Required check names" = "必要检查名称";
+"Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check." = "等待列出的每个完全匹配的检查运行名称或状态名称出现。所有已报告的检查仍会计入。这不会读取分支保护设置，也不验证创建检查的应用程序。";
+"Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "请输入最多 50 个不重复的检查名称，每个最多 200 个 UTF-8 字节，不可包含控制字符。";
