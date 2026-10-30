@@ -240,7 +240,7 @@ struct GroupContextLinkAppTests {
         try await store.delete(id: f.chatID)
         #expect(f.model.groupContextSources(conversationID: f.chatID).contains { $0.id == f.group.id })
         #expect(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id) == nil)
-        #expect(!FileManager.default.fileExists(atPath: f.root.appending(path: "group-context-links.json").path))
+        #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().isEmpty)
         try await store.save(current)
         let fresh = try #require(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id))
         #expect(f.model.saveGroupContextLink(fresh))
@@ -461,8 +461,31 @@ struct GroupContextLinkAppTests {
         await other.updateGroupMembers(groupID: f.group.id, memberIDs: [f.owner.id])
         #expect(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id) == nil)
         #expect(f.model.groupContextLink(conversationID: f.chatID) == nil)
-        #expect(!FileManager.default.fileExists(atPath: f.root.appending(path: "group-context-links.json").path))
+        #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().isEmpty)
         let requests = await f.probe.requests; #expect(requests.isEmpty)
+    }
+
+    @Test(arguments: ["membership", "persona", "hidden", "archived"])
+    func reviewCannotSaveAfterAnotherHostChangesAndRestoresItsAuthority(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await other.registry.register(GroupLinkProvider(probe: GroupLinkProbe())); await other.bootstrap()
+        await other.setAutomationRuntimeActive(false)
+        let review = try #require(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id))
+        switch mode {
+        case "membership":
+            await other.updateGroupMembers(groupID: f.group.id, memberIDs: [f.owner.id])
+            await other.updateGroupMembers(groupID: f.group.id, memberIDs: f.group.memberIDs)
+        case "persona":
+            var changed = f.owner; changed.instructions = "TEMPORARY_PERSONA"
+            #expect(await other.updateAgent(changed)); #expect(await other.updateAgent(f.owner))
+        case "hidden":
+            #expect(await other.saveBoundConversationVisibility(id: f.chatID, hidden: true))
+            #expect(await other.saveBoundConversationVisibility(id: f.chatID, hidden: false))
+        default: await other.archiveAgent(id: f.owner.id); await other.restoreAgent(id: f.owner.id)
+        }
+        #expect(!f.model.saveGroupContextLink(review))
+        #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().isEmpty)
     }
 
     @Test(arguments: ["membership", "persona"])
@@ -566,7 +589,7 @@ struct GroupContextLinkAppTests {
         try await mutate(mode, fixture: f)
         #expect(!f.model.saveGroupContextLink(review))
         if mode == "busy" { f.model.running.remove(f.chatID) }
-        #expect(!FileManager.default.fileExists(atPath: f.root.appending(path: "group-context-links.json").path))
+        #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().isEmpty)
         let requests = await f.probe.requests; #expect(requests.isEmpty)
     }
 

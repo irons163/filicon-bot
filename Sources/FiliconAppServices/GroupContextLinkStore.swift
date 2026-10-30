@@ -61,7 +61,13 @@ public enum GroupContextLinkRevocationScope: Sendable {
 /// Small, bounded preference file. Saves are synchronous so the host can hold
 /// its original consent/binding/membership fence through the atomic write.
 public final class GroupContextLinkStore: @unchecked Sendable {
-    private struct State: Codable { let schemaVersion: Int; var links: [GroupContextLink] }
+    private struct State: Codable {
+        let schemaVersion: Int
+        var links: [GroupContextLink]
+        // Nil is the legacy initial revision. Authority changes replace it
+        // even when no link exists, invalidating already-open reviews.
+        var reviewRevision: UUID? = nil
+    }
     private struct DurableAgents: Decodable {
         let agents: [AgentProfile]?
         let sidebarVisibility: [AgentSidebarVisibility]?
@@ -93,6 +99,9 @@ public final class GroupContextLinkStore: @unchecked Sendable {
     public func currentlyContains(_ link: GroupContextLink) throws -> Bool {
         try lock.withLock { try Self.read(url).links.contains(link) }
     }
+    public func currentReviewRevision() throws -> UUID? {
+        try lock.withLock { try Self.read(url).reviewRevision }
+    }
     /// Read the durable identity and audience without creating service actors,
     /// which can perform startup recovery writes. This is a point-in-time check;
     /// unrelated history, memories and tool records are not decoded.
@@ -112,10 +121,19 @@ public final class GroupContextLinkStore: @unchecked Sendable {
         return try GroupContextLink.digest(profile: profile, reasoning: reasoning) == link.identityDigest
     }
     public func save(_ link: GroupContextLink, commit: ConversationCommitGuard) throws {
+        try save(link, expectedRevision: nil, checksRevision: false, commit: commit)
+    }
+    /// A review cannot create new consent after any participating host has
+    /// changed authority since it was prepared, including change-and-restore.
+    public func saveReviewed(_ link: GroupContextLink, expectedRevision: UUID?, commit: ConversationCommitGuard) throws {
+        try save(link, expectedRevision: expectedRevision, checksRevision: true, commit: commit)
+    }
+    private func save(_ link: GroupContextLink, expectedRevision: UUID?, checksRevision: Bool, commit: ConversationCommitGuard) throws {
         try link.validate()
         try lock.withLock {
             try withFileLock {
                 var next = try Self.read(url)
+                guard !checksRevision || next.reviewRevision == expectedRevision else { throw GroupContextLinkError.invalid }
                 next.links.removeAll { $0.conversationID == link.conversationID }
                 guard next.links.count < 50, !next.links.contains(where: { $0.id == link.id }) else { throw GroupContextLinkError.full }
                 next.links.append(link)
@@ -142,8 +160,8 @@ public final class GroupContextLinkStore: @unchecked Sendable {
             try withFileLock {
                 var next = try Self.read(url)
                 let removed = next.links.filter { scope.contains($0) }
-                guard !removed.isEmpty else { state = next; return [] }
                 next.links.removeAll { scope.contains($0) }
+                next.reviewRevision = UUID()
                 try write(next)
                 return removed
             }

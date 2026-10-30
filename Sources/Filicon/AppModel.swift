@@ -11109,14 +11109,15 @@ final class AppModel: ObservableObject {
         let agent: AgentProfile
         let context: GroupForkContext?
         fileprivate let generation: UInt64
+        fileprivate let reviewRevision: UUID?
         fileprivate let membership: GroupReadStateLease
         fileprivate let binding: ConversationBindingLease
         private let lock = NSLock()
         private var consumed = false
         fileprivate init(link: GroupContextLink, group: AgentGroup, agent: AgentProfile, context: GroupForkContext?,
-                         generation: UInt64, membership: GroupReadStateLease, binding: ConversationBindingLease) {
+                         generation: UInt64, reviewRevision: UUID?, membership: GroupReadStateLease, binding: ConversationBindingLease) {
             self.link = link; self.group = group; self.agent = agent; self.context = context
-            self.generation = generation; self.membership = membership; self.binding = binding
+            self.generation = generation; self.reviewRevision = reviewRevision; self.membership = membership; self.binding = binding
         }
         var isActive: Bool { lock.withLock { !consumed } && membership.isActive && binding.isActive }
         fileprivate func commit(_ operation: () throws -> Void) throws {
@@ -11152,6 +11153,8 @@ final class AppModel: ObservableObject {
               let chat = conversations.first(where: { $0.id == conversationID }), let owner = chat.agentBinding else { return nil }
         let generation = autoReviewAccountGeneration
         do {
+            guard let groupContextLinkStore else { return nil }
+            let reviewRevision = try groupContextLinkStore.currentReviewRevision()
             guard let visibleAgent = agents.first(where: { $0.id == owner.agentID }) else { return nil }
             let link = try GroupContextLink(accountID: owner.accountID, conversationID: conversationID, agentID: owner.agentID,
                 groupID: groupID, memberIDs: group.memberIDs, identityDigest: GroupContextLink.digest(profile: visibleAgent, reasoning: chat.reasoningEffort))
@@ -11175,7 +11178,7 @@ final class AppModel: ObservableObject {
             let context = try await groupService.latestDurableTextContext(groupID: groupID, memberID: owner.agentID, expectedMemberIDs: link.memberIDs)
             guard try await durableGroupContextAuthorityMatches(link, reasoning: chat.reasoningEffort) else { return nil }
             let review = GroupContextReview(link: link, group: group, agent: identity.profile, context: context,
-                generation: generation, membership: membership, binding: binding)
+                generation: generation, reviewRevision: reviewRevision, membership: membership, binding: binding)
             guard canSaveGroupContextLink(review) else { review.close(); return nil }
             delivered = true
             return review
@@ -11192,7 +11195,7 @@ final class AppModel: ObservableObject {
         guard let groupContextLinkStore, canSaveGroupContextLink(review) else { return false }
         defer { endGroupContextReview(review) }
         do {
-            try groupContextLinkStore.save(review.link, commit: { try review.commit($0) })
+            try groupContextLinkStore.saveReviewed(review.link, expectedRevision: review.reviewRevision, commit: { try review.commit($0) })
             groupContextLinks = groupContextLinkStore.links()
             return true
         } catch { errorMessage = error.localizedDescription; return false }

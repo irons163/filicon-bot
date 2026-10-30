@@ -95,6 +95,26 @@ struct GroupContextLinkTests {
         expectNoDifference(try GroupContextLinkStore(url: file).links(), [])
     }
 
+    @Test func reviewRevisionSurvivesRestartAndRejectsStaleConsentWithoutDeletingOtherLinks() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "group-link-review-revision-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "links.json"), first = try GroupContextLinkStore(url: file)
+        let second = try GroupContextLinkStore(url: file), owner = AgentProfile(name: "Owner")
+        let reviewed = try link(agent: owner), other = try link(agent: owner)
+        let revision = try first.currentReviewRevision()
+        try second.save(other, commit: { try $0() })
+        expectNoDifference(try second.removeAll(matching: .group(UUID())), [])
+        let after = try GroupContextLinkStore(url: file)
+        #expect(try after.currentReviewRevision() != revision)
+        #expect(throws: GroupContextLinkError.invalid) {
+            try first.saveReviewed(reviewed, expectedRevision: revision, commit: { try $0() })
+        }
+        expectNoDifference(try GroupContextLinkStore(url: file).links(), [other])
+        let fresh = try after.currentReviewRevision()
+        try after.saveReviewed(reviewed, expectedRevision: fresh, commit: { try $0() })
+        expectNoDifference(Set(try GroupContextLinkStore(url: file).links()), Set([other, reviewed]))
+    }
+
     @Test func anotherProcessHoldingThePreferenceLockFailsWithoutChangingConsent() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "group-link-held-lock-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
