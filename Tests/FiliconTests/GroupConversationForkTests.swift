@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import CustomDump
 import FiliconAgents
+import FiliconDomain
 
 @Suite("Independent group discussion branches")
 struct GroupConversationForkTests {
@@ -41,6 +42,72 @@ struct GroupConversationForkTests {
         #expect(secondContext.entries.count == 40 && secondContext.omittedMessageCount == 6)
         let oldHistory = await reopened.messages(groupID: source.id)
         expectNoDifference(oldHistory, try durable(history))
+    }
+
+    @Test(arguments: ["image", "document"])
+    func branchMarksOmittedMediaWhileLiveTextOmitsItsMetadata(kind: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "group-fork-media-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let member = try await agents.create(name: "Member")
+        let file = root.appending(path: "groups.json"), service = try GroupService(agents: agents, storeURL: file)
+        let group = try await service.create(name: "Source", memberIDs: [member.id])
+        let media = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "PRIVATE_MEDIA_NAME",
+            mimeType: kind == "image" ? "image/png" : "text/plain", byteCount: 1,
+            kind: kind == "image" ? .image : .document, createdAt: Date())
+        let selected: RoomMessage
+        if kind == "image" { selected = try await service.postUserMessage("Review this", groupID: group.id, images: [media]) }
+        else {
+            let message = RoomMessage(groupID: group.id, senderID: member.id, text: "Review this", files: [media])
+            try await service.recordDelegatedMessage(message)
+            selected = try #require(await service.messages(groupID: group.id).first { $0.id == message.id })
+        }
+        let context = try await service.forkContext(groupID: group.id, through: selected.id)
+        expectNoDifference(context.entries.map(\.text), ["Review this"])
+        let serialized = try JSONEncoder().encode(context)
+        let object = try #require(JSONSerialization.jsonObject(with: serialized) as? [String: Any])
+        let entry = try #require((object["entries"] as? [[String: Any]])?.first)
+        #expect(entry["omittedMedia"] as? Bool == true)
+        #expect(!String(decoding: serialized, as: UTF8.self).contains("PRIVATE_MEDIA_NAME"))
+        let live = try #require(try await service.latestTextContext(groupID: group.id, memberID: member.id))
+        let durable = try #require(try await service.latestDurableTextContext(groupID: group.id, memberID: member.id, expectedMemberIDs: [member.id]))
+        expectNoDifference(live.entries.map(\.text), context.entries.map(\.text))
+        #expect(live.entries.allSatisfy { !$0.omittedMedia })
+        expectNoDifference(durable, live)
+        let branch = try await service.fork(source: group, name: "New", context: context, commit: { try $0() })
+        let reopened = try GroupService(agents: agents, storeURL: file)
+        let saved = try #require(await reopened.list().first { $0.id == branch.id }?.forkContext)
+        expectNoDifference(saved, context)
+        let inheritedLive = try #require(try await reopened.latestTextContext(groupID: branch.id, memberID: member.id))
+        #expect(inheritedLive.entries.allSatisfy { !$0.omittedMedia })
+        expectNoDifference(inheritedLive.entries.map(\.text), context.entries.map(\.text))
+    }
+
+    @Test func liveTextLimitIsIndependentOfWhetherSourceMessagesHadMedia() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "group-live-media-budget-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let member = try await agents.create(name: "Member")
+        let service = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
+        let plain = try await service.create(name: "Source", memberIDs: [member.id])
+        let image = try await service.create(name: "Source", memberIDs: [member.id])
+        let media = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "PRIVATE_MEDIA_NAME",
+            mimeType: "image/png", byteCount: 1, kind: .image, createdAt: Date())
+        let size = try #require((3_800...4_000).reversed().first { length in
+            guard let entry = try? GroupChatExcerpt(sourceTitle: "", role: .user, text: String(repeating: "x", count: length)),
+                  let context = try? GroupForkContext(sourceGroupName: "Source", entries: Array(repeating: entry, count: 16), omittedMessageCount: 0),
+                  let data = try? JSONEncoder().encode(context) else { return false }
+            return data.count <= 64_000 && data.count > 63_800
+        })
+        for _ in 0..<16 {
+            _ = try await service.postUserMessage(String(repeating: "x", count: size), groupID: plain.id)
+            _ = try await service.postUserMessage(String(repeating: "x", count: size), groupID: image.id, images: [media])
+        }
+        let a = try #require(try await service.latestTextContext(groupID: plain.id, memberID: member.id))
+        let b = try #require(try await service.latestTextContext(groupID: image.id, memberID: member.id))
+        expectNoDifference(a, b)
+        expectNoDifference(a.entries.count, 16)
+        #expect(try JSONEncoder().encode(b).count <= 64_000)
     }
 
     @Test(arguments: [false, true])
@@ -87,6 +154,10 @@ struct GroupConversationForkTests {
         #expect(throws: (any Error).self) {
             try JSONDecoder().decode(GroupForkContext.self, from: Data(#"{"sourceGroupName":"Source","entries":[],"omittedMessageCount":-1}"#.utf8))
         }
+        let legacyExcerpt = try JSONDecoder().decode(GroupChatExcerpt.self,
+            from: Data(#"{"sourceTitle":"Member","role":"assistant","text":"Legacy"}"#.utf8))
+        #expect(!legacyExcerpt.omittedMedia)
+        #expect(!String(decoding: try JSONEncoder().encode(legacyExcerpt), as: UTF8.self).contains("omittedMedia"))
         let legacy = AgentGroup(name: "Legacy", memberIDs: [UUID()])
         expectNoDifference(try JSONDecoder().decode(AgentGroup.self, from: JSONEncoder().encode(legacy)), legacy)
     }

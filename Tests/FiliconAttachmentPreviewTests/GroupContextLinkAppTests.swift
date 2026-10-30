@@ -102,14 +102,16 @@ struct GroupContextLinkAppTests {
         let peerChatID: UUID
         let probe: GroupLinkProbe
     }
-    private func fixture(withExcludedTail: Bool = false, quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in }) async throws -> Fixture {
+    private func fixture(withExcludedTail: Bool = false, withImage: Bool = false, quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in }) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appending(path: "group-link-app-\(UUID())")
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await agents.create(name: "Engineer", instructions: "OWN_PRIVATE_PERSONA", providerID: "group-link-fixture", modelID: "fixture")
         let peer = try await agents.create(name: "Designer", instructions: "OTHER_PRIVATE_PERSONA", providerID: "group-link-fixture", modelID: "fixture")
         let groups = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
         let group = try await groups.create(name: "Source group", memberIDs: [owner.id, peer.id])
-        _ = try await groups.postUserMessage("GROUP_ONE @everyone", groupID: group.id)
+        let image = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "PRIVATE_LINKED_IMAGE",
+            mimeType: "image/png", byteCount: 1, kind: .image, createdAt: Date())
+        _ = try await groups.postUserMessage("GROUP_ONE @everyone", groupID: group.id, images: withImage ? [image] : [])
         if withExcludedTail {
             let excerpt = try GroupChatExcerpt(sourceTitle: "Private chat", role: .user, text: "PRIVATE_EXCLUDED_TEXT")
             _ = try await groups.postUserMessage("EXCLUDED_SHARED_REQUEST", groupID: group.id, sharedExcerpt: excerpt)
@@ -503,6 +505,20 @@ struct GroupContextLinkAppTests {
         }
         #expect(!f.model.saveGroupContextLink(review))
         #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().isEmpty)
+    }
+
+    @Test func linkedGroupTextDoesNotShareMediaMetadataOrBytes() async throws {
+        let f = try await fixture(withImage: true); defer { try? FileManager.default.removeItem(at: f.root) }
+        let review = try #require(await f.model.reviewGroupContextLink(conversationID: f.chatID, groupID: f.group.id))
+        #expect(review.context?.entries.first?.omittedMedia == false)
+        #expect(f.model.saveGroupContextLink(review))
+        try await send("Review the group", model: f.model, conversationID: f.chatID)
+        let request = try #require(await f.probe.requests.first { $0.conversationID == f.chatID })
+        let context = try #require(request.messages.first { $0.text.contains("User-approved linked group context follows") })
+        #expect(!context.text.contains("\"omittedMedia\":"))
+        #expect(context.text.contains("original attachments are not available"))
+        #expect(request.attachmentsByMessageID.isEmpty)
+        #expect(!String(reflecting: request).contains("PRIVATE_LINKED_IMAGE"))
     }
 
     @Test func reviewCannotBeginWhileVisibilityWriteIsSuspended() async throws {

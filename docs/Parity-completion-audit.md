@@ -1,5 +1,31 @@
 # 完成驗收入口（2026-09-27）
 
+## 群組分支與私聊連結的附件缺失提示（2026-10-30）
+
+`group-context-media-red-20261030.log` 重現圖片和文件的公開
+文字會進入分支／私聊連結，但沒有逐筆標記附件未複製。現在
+有界 `GroupChatExcerpt` 在來源有圖片、文件或遠端附件時保存
+可選布林標記；新群組的審閱畫面會逐筆顯示，確認後交給模型。
+既有私聊連結只經使用者同意傳送文字，預覽及模型 payload 都
+移除逐筆標記，並以通用文字說明附件不可用。原始文字與不帶
+附件的既有編碼相容，只有附件而無文字仍省略。
+
+`group-context-media-final-20261030-v3.log` 的 61 tests／6 suites
+通過，涵蓋圖片、文件、保存重開、模型輸入、舊資料、私聊
+預覽及 64 KB 邊界。私聊的預覽和模型 payload 都不帶逐筆
+標記，且相同文字在有／無附件時取得相同快照。
+`group-context-media-localization-20261030.log` 七語各 1,915 keys
+無缺漏；七語明暗預覽記錄於 `group-context-media-ui-20261030.log`，
+繁中淺色已抽查。
+arm64 Debug App 建置及套件簽章驗證通過，記錄於
+`group-context-media-native-20261030-final.log` 與
+`group-context-media-verify-20261030.log`。
+
+新群組的標記會揭露來源訊息是否有附件，但不複製檔名、資料、
+位置或權限；建立前預覽。舊分支沒有標記，無法推導其原始
+附件，舊版 App 重寫也可能丟失新欄位。未用真實模型，
+AGENT-02／04 維持 partial。
+
 ## GitHub CI 等待指定檢查名稱（2026-10-30）
 
 `github-ci-required-names-red-20261030.log` 重現指定但不存在的

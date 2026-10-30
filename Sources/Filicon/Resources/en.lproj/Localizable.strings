@@ -1941,3 +1941,4 @@
 "Required check names" = "Required check names";
 "Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check." = "Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check.";
 "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters.";
+"Attachments from this message are not included." = "Attachments from this message are not included.";

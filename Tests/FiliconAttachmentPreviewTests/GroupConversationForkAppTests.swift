@@ -37,7 +37,7 @@ struct GroupConversationForkAppTests {
         let members: [AgentProfile]
         let probe: ForkProbe
     }
-    private func fixture() async throws -> Fixture {
+    private func fixture(withImage: Bool = false) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appending(path: "group-fork-app-\(UUID())")
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let one = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "PRIVATE_ENGINEER",
@@ -48,7 +48,9 @@ struct GroupConversationForkAppTests {
         let group = try #require(model.groups.first)
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let store = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
-        let anchor = try await store.postUserMessage("COPIED_CONTEXT @everyone", groupID: group.id)
+        let media = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "PRIVATE_IMAGE_NAME",
+            mimeType: "image/png", byteCount: 1, kind: .image, createdAt: Date())
+        let anchor = try await store.postUserMessage("COPIED_CONTEXT @everyone", groupID: group.id, images: withImage ? [media] : [])
         _ = try await store.postUserMessage("LATER_NOT_COPIED", groupID: group.id)
         // Reopen after fixture seeding so the App uses the actual durable actor state.
         let reopened = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
@@ -91,6 +93,23 @@ struct GroupConversationForkAppTests {
         #expect(later[0].messages.contains { $0.text.contains("COPIED_CONTEXT") })
     }
 
+    @Test func groupBranchShowsAndTransmitsMissingMediaWithoutItsBytesOrName() async throws {
+        let f = try await fixture(withImage: true); defer { try? FileManager.default.removeItem(at: f.root) }
+        let review = try #require(await f.model.reviewGroupFork(groupID: f.source.id, messageID: f.anchor.id))
+        #expect(review.context.entries.first?.omittedMedia == true)
+        let branch = try #require(await f.model.createGroupFork(review, name: "Text branch"))
+        await f.model.sendGroupMessage(groupID: branch.id, text: "@Engineer continue")
+        let request = try #require(await f.probe.requests.first)
+        let context = try #require(request.messages.first { $0.text.contains("Reviewed context from an earlier discussion") })
+        #expect(context.text.contains("\"omittedMedia\":true"))
+        #expect(context.text.contains("original attachments are not available"))
+        #expect(!String(reflecting: request).contains("PRIVATE_IMAGE_NAME"))
+        #expect(request.attachmentsByMessageID.isEmpty)
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.reloadWorkspaceData()
+        #expect(reopened.groups.first { $0.id == branch.id }?.forkContext?.entries.first?.omittedMedia == true)
+    }
+
     @Test(arguments: ["cancel", "account-aba", "membership-aba", "persona-aba", "archive", "busy"])
     func staleBranchPreviewNeverCreatesAGroupOrRunsWork(mode: String) async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
@@ -122,7 +141,7 @@ struct GroupConversationForkAppTests {
     @Test(arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
     func branchContextRendersWithoutReusingOldInteractiveControls(language: String) async throws {
         let context = try GroupForkContext(sourceGroupName: "Original team",
-            entries: [.init(sourceTitle: "", role: .user, text: "REVIEWED TASK"),
+            entries: [.init(sourceTitle: "", role: .user, text: "REVIEWED TASK", omittedMedia: true),
                       .init(sourceTitle: "Engineer", role: .assistant, text: "REVIEWED RESULT")], omittedMessageCount: 2)
         let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
         for dark in [false, true] {

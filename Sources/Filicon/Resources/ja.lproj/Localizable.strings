@@ -1941,3 +1941,4 @@
 "Required check names" = "必須チェック名";
 "Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check." = "指定した各チェック実行名またはステータスのコンテキストが完全一致で現れるまで待ちます。報告済みのすべてのチェックも対象です。ブランチ保護設定やチェックを作成したアプリは検証しません。";
 "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "重複しないチェック名を 50 個以内で入力してください。各名前は UTF-8 で 200 バイト以内とし、制御文字は使用できません。";
+"Attachments from this message are not included." = "このメッセージの添付ファイルは含まれていません。";

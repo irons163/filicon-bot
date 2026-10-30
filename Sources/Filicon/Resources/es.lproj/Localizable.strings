@@ -1941,3 +1941,4 @@
 "Required check names" = "Nombres de comprobaciones requeridas";
 "Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check." = "Espera cada nombre exacto de comprobación o contexto de estado indicado. Todas las comprobaciones notificadas siguen contando. No lee la protección de la rama ni verifica qué aplicación creó una comprobación.";
 "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "Introduce hasta 50 nombres de comprobación distintos, de 200 bytes UTF-8 como máximo cada uno y sin caracteres de control.";
+"Attachments from this message are not included." = "Los archivos adjuntos de este mensaje no están incluidos.";

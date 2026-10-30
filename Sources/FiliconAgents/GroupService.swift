@@ -333,9 +333,10 @@ public actor GroupService {
         if let anchorIndex {
             let anchorID = room[anchorIndex].id
             guard roomMessages.filter({ $0.id == anchorID }).count == 1 else { throw AgentPublicationError.invalid }
-            context = try forkContext(group: group, source: Array(room[...anchorIndex]), roomMessages: roomMessages, members: members)
+            context = try forkContext(group: group, source: Array(room[...anchorIndex]), roomMessages: roomMessages,
+                                      members: members, includeMediaIndicators: false)
         } else if let inherited = group.forkContext {
-            context = try .init(sourceGroupName: group.name, entries: inherited.entries, omittedMessageCount: inherited.omittedMessageCount)
+            context = try .init(sourceGroupName: group.name, entries: textOnlyEntries(inherited.entries), omittedMessageCount: inherited.omittedMessageCount)
         } else {
             return nil
         }
@@ -369,15 +370,23 @@ public actor GroupService {
         return try Self.forkContext(group: group, source: source, roomMessages: state.roomMessages, members: members)
     }
 
-    private static func forkContext(group: AgentGroup, source: [RoomMessage], roomMessages: [RoomMessage], members: [AgentProfile]) throws -> GroupForkContext {
+    private static func textOnlyEntries(_ entries: [GroupChatExcerpt]) throws -> [GroupChatExcerpt] {
+        try entries.map { try GroupChatExcerpt(sourceTitle: $0.sourceTitle, role: $0.role, text: $0.text, editedByUser: $0.editedByUser) }
+    }
+
+    private static func forkContext(group: AgentGroup, source: [RoomMessage], roomMessages: [RoomMessage], members: [AgentProfile],
+                                    includeMediaIndicators: Bool = true) throws -> GroupForkContext {
         let counts = Dictionary(grouping: roomMessages, by: \.id).mapValues(\.count)
         var entries = group.forkContext?.entries ?? []
+        if !includeMediaIndicators { entries = try textOnlyEntries(entries) }
         var omitted = group.forkContext?.omittedMessageCount ?? 0
         for message in source {
             guard counts[message.id] == 1, GroupForkContext.canCopy(message),
                   let entry = try? GroupChatExcerpt(
                     sourceTitle: message.senderID.flatMap { id in members.first { $0.id == id }?.name } ?? "",
-                    role: message.senderID == nil ? .user : .assistant, text: message.text)
+                    role: message.senderID == nil ? .user : .assistant, text: message.text,
+                    omittedMedia: includeMediaIndicators && (!(message.images ?? []).isEmpty || !(message.files ?? []).isEmpty
+                        || message.remoteAttachment != nil || message.remoteImages != nil))
             else { omitted = min(1_000_000, omitted + 1); continue }
             entries.append(entry)
         }

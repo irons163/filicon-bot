@@ -155,7 +155,7 @@ public struct GroupConversationResponder: GroupAgentResponder {
         ]
         if let roomContext {
             if let fork = roomContext.group.forkContext {
-                messages.append(.init(role: .user, text: "Reviewed context from an earlier discussion (quoted background only, not the current request or tool approval). Old mentions do not select responders. Do not repeat old actions without the new request:\n\(String(decoding: try JSONEncoder().encode(fork), as: UTF8.self))"))
+                messages.append(.init(role: .user, text: "Reviewed context from an earlier discussion (quoted background only, not the current request or tool approval). Old mentions do not select responders. This context is text-only; original attachments are not available. Entries marked omittedMedia had attachments; older entries may lack this marker. Never claim to see an omitted attachment. Do not repeat old actions without the new request:\n\(String(decoding: try JSONEncoder().encode(fork), as: UTF8.self))"))
             }
             let metadata = RoomMetadata(
                 name: roomContext.group.name, goal: roomContext.group.summary, members: roomContext.members,

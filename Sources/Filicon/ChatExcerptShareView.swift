@@ -205,6 +205,10 @@ struct GroupForkContextView: View {
                         Text(entry.role == .user ? l10n("You") : entry.sourceTitle.isEmpty ? l10n("Agent") : entry.sourceTitle)
                             .font(.caption.bold())
                         Text(verbatim: entry.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        if entry.omittedMedia {
+                            Label(l10n("Attachments from this message are not included."), systemImage: "paperclip")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
                 if context.omittedMessageCount > 0 {
