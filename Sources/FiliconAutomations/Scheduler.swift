@@ -97,14 +97,34 @@ public actor AutomationScheduler {
 public actor AutomationTriggerHub {
     private static let queueIdentifier = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
     private let batcher: AutomationEventBatcher
+    private let service: AutomationService
+    private let executor: any AutomationExecutor
 
     public init(
         service: AutomationService,
         executor: any AutomationExecutor,
         debounce: Duration = .milliseconds(750)
     ) {
+        self.service = service
+        self.executor = executor
         batcher = AutomationEventBatcher(debounce: debounce) { _, events in
             _ = await service.fire(events: events, executor: executor)
+        }
+    }
+
+    /// Used before a signed ingress reserves its replay key. A known retained
+    /// or consumed duplicate is already admitted even if contexts are now down.
+    public func canAdmit(_ event: AutomationEvent) async -> Bool {
+        if await batcher.containsRetained(event, automationID: Self.queueIdentifier) { return true }
+        if await service.hasConsumedEvent(event) { return true }
+        do {
+            _ = try await service.reconcileSpendGuardContexts(executor: executor)
+            return true
+        } catch {
+            // A concurrent delivery may have retained the same event while
+            // context lookup was suspended. Do not reject its duplicate.
+            if await batcher.containsRetained(event, automationID: Self.queueIdentifier) { return true }
+            return await service.hasConsumedEvent(event)
         }
     }
 

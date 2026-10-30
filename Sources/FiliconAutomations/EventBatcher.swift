@@ -13,6 +13,7 @@ public actor AutomationEventBatcher {
     }
     private var timers: [UUID: Timer] = [:]
     private var inFlight: [UUID: Int] = [:]
+    private var inFlightEvents: [UUID: [AutomationEvent]] = [:]
     private var idleWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
 
     public init(debounce: Duration = .milliseconds(750), sink: @escaping Sink) {
@@ -79,12 +80,14 @@ public actor AutomationEventBatcher {
         }
         inFlight[automationID] = 1
         while let values = pending.removeValue(forKey: automationID) {
+            inFlightEvents[automationID] = values
             var start = 0
             while start < values.count {
                 let end = min(start + AutomationService.maximumCoalescedEvents, values.count)
                 await sink(automationID, Array(values[start..<end]))
                 start = end
             }
+            inFlightEvents.removeValue(forKey: automationID)
             // If the new debounce is still running, leave it to fire normally.
             // If it already fired during the sink, drain its queued batch now.
             if timers[automationID] != nil { break }
@@ -94,6 +97,12 @@ public actor AutomationEventBatcher {
     }
 
     public func queuedCount(automationID: UUID) -> Int { pending[automationID]?.count ?? 0 }
+
+    /// A retained event may already be executing while a signed retry arrives.
+    func containsRetained(_ event: AutomationEvent, automationID: UUID) -> Bool {
+        (pending[automationID] ?? []).contains { $0.connectorID == event.connectorID && $0.externalEventID == event.externalEventID }
+            || (inFlightEvents[automationID] ?? []).contains { $0.connectorID == event.connectorID && $0.externalEventID == event.externalEventID }
+    }
 
     public func cancel(automationID: UUID) {
         timers.removeValue(forKey: automationID)?.task.cancel()

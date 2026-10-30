@@ -35,12 +35,14 @@ public actor AutomationIngressController {
     /// True means retained (including an already queued copy). Return false only
     /// when the event was not retained or delivered: the sender may then retry.
     public typealias EventSink = @Sendable (AutomationEvent) async -> Bool
+    public typealias EventPreflight = @Sendable (AutomationEvent) async -> Bool
     public static let maximumAuditEntries = 1_000
 
     private let stateURL: URL
     private let auditURL: URL
     private let secrets: any AutomationIngressSecretProvider
     private let sink: EventSink
+    private let preflight: EventPreflight
     private let limits: AutomationIngressLimits
     private let now: @Sendable () -> Date
     private let githubCI: GitHubCIVerifier
@@ -70,9 +72,10 @@ public actor AutomationIngressController {
     public init(stateURL: URL, auditURL: URL, secrets: any AutomationIngressSecretProvider,
                 limits: AutomationIngressLimits = .init(), now: @escaping @Sendable () -> Date = { Date() },
                 githubCI: GitHubCIVerifier = .init(),
+                preflight: @escaping EventPreflight = { _ in true },
                 sink: @escaping EventSink) throws {
         self.stateURL = stateURL; self.auditURL = auditURL; self.secrets = secrets
-        self.limits = limits; self.now = now; self.sink = sink; self.githubCI = githubCI
+        self.limits = limits; self.now = now; self.sink = sink; self.preflight = preflight; self.githubCI = githubCI
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         if FileManager.default.fileExists(atPath: stateURL.path) {
             persistent = try decoder.decode(AutomationIngressPersistentState.self, from: Data(contentsOf: stateURL))
@@ -284,6 +287,19 @@ public actor AutomationIngressController {
                       persistent.routes.contains(route), !Task.isCancelled else { throw AutomationIngressError.invalidRoute }
                 guard nonceKeys.allSatisfy({ persistent.usedNonces[$0] == nil }) else { throw AutomationIngressError.replay }
             }
+            // Reject an unavailable execution context before reserving the
+            // signed delivery, allowing the original sender to retry it.
+            let admissible = await preflight(event)
+            guard generation == listenerGeneration, revision == routeRevisions[route.id, default: 0],
+                  persistent.routes.contains(route), route.enabled, !Task.isCancelled else { throw AutomationIngressError.invalidRoute }
+            // Context lookup can suspend; do not admit a signed request whose
+            // freshness window expired during that wait.
+            _ = try AutomationIngressSignatureVerifier.verify(provider: route.provider, request: request,
+                                                                secret: secret, now: self.now(),
+                                                                replayWindow: limits.replayWindow)
+            guard nonceKeys.allSatisfy({ persistent.usedNonces[$0] == nil }) else { throw AutomationIngressError.replay }
+            guard admissible else { throw AutomationIngressError.busy }
+            let reservationTime = self.now()
             // Persist the verified candidate together with both replay keys
             // before yielding to the sink. A crash during the handoff can then
             // resume verification without retaining the webhook or credentials.
@@ -304,7 +320,7 @@ public actor AutomationIngressController {
                     pendingCI = nil
                 }
             }
-            for key in nonceKeys { persistent.usedNonces[key] = admissionTime }
+            for key in nonceKeys { persistent.usedNonces[key] = reservationTime }
             do { try saveState() }
             catch {
                 for key in nonceKeys { persistent.usedNonces[key] = nil }
@@ -328,14 +344,14 @@ public actor AutomationIngressController {
                 for key in nonceKeys { persistent.usedNonces[key] = nil }
                 do { try saveState() }
                 catch {
-                    for key in nonceKeys { persistent.usedNonces[key] = admissionTime }
+                    for key in nonceKeys { persistent.usedNonces[key] = reservationTime }
                     persistent.ciFollowUps = previousFollowUps
                     throw error
                 }
                 throw AutomationIngressError.busy
             }
             if let ciClaim { _ = releaseCIAdmission(key: ciClaim.key, id: ciClaim.id, accepted: true) }
-            for key in nonceKeys { persistent.usedNonces[key] = max(admissionTime, self.now()) }
+            for key in nonceKeys { persistent.usedNonces[key] = max(reservationTime, self.now()) }
             try saveState()
             if let pendingCI, let revision {
                 try scheduleCIFollowUp(request: request, event: event, route: route, configuration: pendingCI.configuration,

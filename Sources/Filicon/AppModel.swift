@@ -1591,7 +1591,8 @@ final class AppModel: ObservableObject {
             automationIngress = try? AutomationIngressController(
                 stateURL: root.appending(path: "automation-ingress.json"),
                 auditURL: root.appending(path: "automation-ingress-audit.json"),
-                secrets: ingressSecrets
+                secrets: ingressSecrets,
+                preflight: { event in await hub.canAdmit(event) }
             ) { event in await hub.ingest(event) }
         }
         if let url = URL(string: pluginCatalogURLString), url.scheme?.lowercased() == "https" {

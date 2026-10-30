@@ -66,6 +66,24 @@ private struct UnusedAdmissionExecutor: AutomationExecutor {
     }
 }
 
+private actor AdmissionContextExecutor: AutomationExecutor {
+    enum Failure: Error { case unavailable }
+    private var available = false
+    private let gate: AdmissionGate?
+    private(set) var delivered: [[String]] = []
+    init(gate: AdmissionGate? = nil) { self.gate = gate }
+    func setAvailable(_ value: Bool) { available = value }
+    func spendGuardContext(for automation: Automation) async throws -> AutomationSpendGuardContext {
+        guard available else { throw Failure.unavailable }
+        return .init()
+    }
+    func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
+        delivered.append(events.map(\.externalEventID))
+        await gate?.enter()
+        return .init(detail: "completed")
+    }
+}
+
 @Suite("Ingress admission and safe retries", .timeLimit(.minutes(1)))
 struct IngressAdmissionTests {
     private let connector = UUID(uuidString: "00000000-0000-0000-0000-000000000051")!
@@ -79,9 +97,11 @@ struct IngressAdmissionTests {
         return url
     }
     private func controller(_ root: URL, secrets: any AutomationIngressSecretProvider = AdmissionSecrets(),
-                            clock: AdmissionClock = .init(), sink: @escaping AutomationIngressController.EventSink) throws -> AutomationIngressController {
+                            clock: AdmissionClock = .init(),
+                            preflight: @escaping AutomationIngressController.EventPreflight = { _ in true },
+                            sink: @escaping AutomationIngressController.EventSink) throws -> AutomationIngressController {
         try .init(stateURL: root.appending(path: "state.json"), auditURL: root.appending(path: "audit.json"),
-                  secrets: secrets, now: { clock.now() }, sink: sink)
+                  secrets: secrets, now: { clock.now() }, preflight: preflight, sink: sink)
     }
     private func request(nonce: String = "delivery", date: Date = admissionDate) -> AutomationHTTPRequest {
         let body = Data(#"{"kind":"deploy","externalEventID":"event-1","payload":{}}"#.utf8)
@@ -126,6 +146,126 @@ struct IngressAdmissionTests {
         expectNoDifference(sinkCalls, 2)
         let dispositions = await ingress.audits().map(\.disposition)
         expectNoDifference(dispositions, [.rejected, .accepted, .rejected])
+    }
+
+    @Test func unavailableContextRejectsSignedDeliveryBeforeNonceAndAllowsSameRetry() async throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        let service = try AutomationService(storeURL: root.appending(path: "routines.json"))
+        let listener = try await service.save(.init(agentID: UUID(), name: "Event", prompt: "process",
+            trigger: .event(.init(connectorID: connector, kind: "deploy"))))
+        let executor = AdmissionContextExecutor()
+        let hub = AutomationTriggerHub(service: service, executor: executor, debounce: .milliseconds(10))
+        let ingress = try controller(root, preflight: { await hub.canAdmit($0) }) { await hub.ingest($0) }
+        try await ingress.saveRoute(route)
+        #expect(await ingress.process(request()).status == 503)
+        #expect(await hub.queuedCount() == 0)
+        #expect(await service.history(automationID: listener.id).isEmpty)
+        await executor.setAvailable(true)
+        #expect(await ingress.process(request()).status == 202)
+        await hub.waitUntilIdle()
+        #expect(await executor.delivered == [["event-1"]])
+        #expect(await service.history(automationID: listener.id).count == 1)
+        #expect(await ingress.process(request()).status == 401)
+    }
+
+    @Test func acceptedDuplicateRemainsAdmittedWhenContextBecomesUnavailable() async throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        let service = try AutomationService(storeURL: root.appending(path: "routines.json"))
+        _ = try await service.save(.init(agentID: UUID(), name: "Event", prompt: "process",
+            trigger: .event(.init(connectorID: connector, kind: "deploy"))))
+        let gate = AdmissionGate(), executor = AdmissionContextExecutor(gate: gate)
+        await executor.setAvailable(true)
+        let hub = AutomationTriggerHub(service: service, executor: executor, debounce: .milliseconds(10))
+        let ingress = try controller(root, preflight: { await hub.canAdmit($0) }) { await hub.ingest($0) }
+        try await ingress.saveRoute(route)
+        #expect(await ingress.process(request()).status == 202)
+        await gate.waitUntilEntered()
+        await executor.setAvailable(false)
+        #expect(await ingress.process(request(nonce: "resigned")).status == 202)
+        await gate.release()
+        await hub.waitUntilIdle()
+        #expect(await executor.delivered == [["event-1"]])
+    }
+
+    @Test(arguments: ["disable-enable", "remove-add", "stop"])
+    func routeChangesDuringPreflightInvalidateOldAdmission(_ mutation: String) async throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        let gate = AdmissionGate(), sink = AdmissionSink()
+        let ingress = try controller(root, preflight: { _ in await gate.enter(); return true }) { await sink.accept($0) }
+        try await ingress.saveRoute(route)
+        let first = Task { await ingress.process(request()) }
+        await gate.waitUntilEntered()
+        do {
+            if mutation == "disable-enable" {
+                var changed = route; changed.enabled = false
+                try await ingress.saveRoute(changed); try await ingress.saveRoute(route)
+            } else if mutation == "remove-add" {
+                try await ingress.removeRoute(id: route.id); try await ingress.saveRoute(route)
+            } else { try await ingress.stop() }
+        } catch { await gate.release(); _ = await first.value; throw error }
+        await gate.release()
+        #expect(await first.value.status == 404)
+        #expect(await sink.calls == 0)
+    }
+
+    @Test func signedFreshnessIsRecheckedAfterSlowPreflight() async throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        let gate = AdmissionGate(), sink = AdmissionSink(), clock = AdmissionClock()
+        let ingress = try controller(root, clock: clock, preflight: { _ in await gate.enter(); return true }) { await sink.accept($0) }
+        try await ingress.saveRoute(route)
+        let first = Task { await ingress.process(request()) }
+        await gate.waitUntilEntered()
+        clock.advance(301)
+        await gate.release()
+        #expect(await first.value.status == 401)
+        #expect(await sink.calls == 0)
+        #expect(await ingress.process(request(date: clock.now())).status == 202)
+    }
+
+    @Test func concurrentPreflightsCannotAdmitTheSameSignedDeliveryTwice() async throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        let gate = AdmissionGate(), sink = AdmissionSink()
+        let ingress = try controller(root, preflight: { _ in await gate.enter(); return true }) { await sink.accept($0) }
+        try await ingress.saveRoute(route)
+        let first = Task { await ingress.process(request()) }
+        await gate.waitUntilEntered()
+        #expect(await ingress.process(request()).status == 202)
+        await gate.release()
+        #expect(await first.value.status == 401)
+        #expect(await sink.calls == 1)
+    }
+
+    @Test func retainedInFlightBatchIncludesLaterChunks() async {
+        let gate = AdmissionGate()
+        let batcher = AutomationEventBatcher(debounce: .seconds(3_600)) { _, _ in await gate.enter() }
+        for index in 0..<30 { #expect(await batcher.enqueue(event("chunk-\(index)"), automationID: connector)) }
+        let flush = Task { await batcher.flush(automationID: connector) }
+        await gate.waitUntilEntered()
+        #expect(await batcher.containsRetained(event("chunk-29"), automationID: connector))
+        #expect(!(await batcher.containsRetained(event("absent"), automationID: connector)))
+        await gate.release()
+        await flush.value
+        #expect(!(await batcher.containsRetained(event("chunk-29"), automationID: connector)))
+    }
+
+    @Test func replayWindowStartsAtReservationAfterSlowPreflight() async throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        let preflightGate = AdmissionGate(), sinkGate = AdmissionGate(), clock = AdmissionClock(), sink = AdmissionSink()
+        let ingress = try controller(root, clock: clock, preflight: { _ in await preflightGate.enter(); return true }) { event in
+            await sinkGate.enter(); return await sink.accept(event)
+        }
+        try await ingress.saveRoute(route)
+        let first = Task { await ingress.process(request()) }
+        await preflightGate.waitUntilEntered()
+        clock.advance(200)
+        await preflightGate.release()
+        await sinkGate.waitUntilEntered()
+        clock.advance(101)
+        let reopened = try controller(root, clock: clock) { await sink.accept($0) }
+        #expect(await reopened.process(request(date: clock.now())).status == 401)
+        await sinkGate.release()
+        #expect(await first.value.status == 202)
+        #expect(await sink.calls == 1)
     }
 
     @Test func failedReservationNeverCallsSinkAndCanRetryAfterStorageRepair() async throws {

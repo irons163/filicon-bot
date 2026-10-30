@@ -1,5 +1,24 @@
 # 完成驗收入口（2026-09-27）
 
+## Webhook 收件前的執行脈絡檢查（2026-10-31）
+
+原生 App 的 ingress 在保存 replay key 之前透過 hub 核對執行
+脈絡，失敗回 503 並保留同一簽章重送機會；已排隊、正在交付或
+已消耗的重複事件仍受既有去重及佇列容量限制。等待後重新核對路由版本、監聽器、
+簽章時效及 replay key；防重時間從實際保留時起算，不新增
+webhook 內容或憑證的持久儲存。
+
+`ingress-preflight-related-20261031.log` 相關 98 tests／5 suites
+及 23 tests／2 suites 通過；最後 `ingress-preflight-final-20261031.log`
+的 20 tests／1 suite 及 23 tests／2 suites 通過，涵蓋完整簽章
+重送、路由 ABA、停止、簽章超時、並行防重與重開。原生建置與
+簽章驗證通過，見 `ingress-preflight-native-20261031.log` 及
+`ingress-preflight-verify-20261031.log`。
+
+新通知的核對包含所有已保存任務，可能增加收件延遲；HTTP 來源
+是否自動重送依平台而定。佇列接受後的失敗、背景 CI 重查及
+重啟恢復不由此保證。未使用真實平台或模型。
+
 ## 事件等待忙碌代理與前置檢查（2026-10-30）
 
 `event-admission-red-20261030.log` 重現手動執行占用代理時事件

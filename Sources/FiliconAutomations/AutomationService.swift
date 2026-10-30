@@ -452,6 +452,10 @@ public actor AutomationService {
         return results
     }
 
+    func hasConsumedEvent(_ event: AutomationEvent) -> Bool {
+        state.eventClaims.contains("\(event.connectorID):\(event.externalEventID)")
+    }
+
     private func waitForEventAgent(_ automation: Automation, context: AutomationSpendGuardContext, guardEpoch: UInt64) async -> Bool {
         while activeAgents.contains(automation.agentID) {
             // Do not route an old event through a changed definition, account,
