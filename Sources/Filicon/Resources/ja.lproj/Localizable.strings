@@ -1935,3 +1935,5 @@
 "Some earlier messages or non-text content are excluded." = "一部の過去のメッセージやテキスト以外の内容は含まれません。";
 "This chat is no longer available. Open a new branch preview." = "このチャットは利用できなくなりました。ブランチのプレビューを開き直してください。";
 "Cannot preview this message. It may be too large or the chat may have changed." = "このメッセージをプレビューできません。内容が大きすぎるか、チャットが変更された可能性があります。";
+"Attachment not copied. Add it again in the new chat if needed." = "添付ファイルはコピーされません。必要な場合は新しいチャットに追加し直してください。";
+"Attachment omitted from this branch." = "このブランチには添付ファイルが含まれていません。";

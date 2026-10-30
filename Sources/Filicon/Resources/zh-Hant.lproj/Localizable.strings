@@ -1935,3 +1935,5 @@
 "Some earlier messages or non-text content are excluded." = "部分較早訊息或非文字內容不會包含在內。";
 "This chat is no longer available. Open a new branch preview." = "此聊天已無法使用，請重新開啟分支預覽。";
 "Cannot preview this message. It may be too large or the chat may have changed." = "無法預覽此訊息。訊息可能過大，或聊天已發生變更。";
+"Attachment not copied. Add it again in the new chat if needed." = "附件未複製；如有需要，請在新聊天中重新加入。";
+"Attachment omitted from this branch." = "此分支未包含附件。";

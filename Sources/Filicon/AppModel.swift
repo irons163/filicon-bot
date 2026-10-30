@@ -10975,6 +10975,7 @@ final class AppModel: ObservableObject {
         let reasoningEffort: ReasoningEffort
         let messages: [ChatMessage]
         let omittedCount: Int
+        let attachmentOmittedMessageIDs: Set<UUID>
         fileprivate let accountID: String
         fileprivate let generation: UInt64
         fileprivate let lease: AgentWorkflowExecutionScope.Lease
@@ -10982,10 +10983,12 @@ final class AppModel: ObservableObject {
         private var started = false
         private var closed = false
         private var committed = false
-        fileprivate init(source: Conversation, messages: [ChatMessage], omittedCount: Int, accountID: String,
+        fileprivate init(source: Conversation, messages: [ChatMessage], omittedCount: Int,
+                         attachmentOmittedMessageIDs: Set<UUID>, accountID: String,
                          generation: UInt64, lease: AgentWorkflowExecutionScope.Lease) {
             sourceID = source.id; sourceTitle = source.title; providerID = source.providerID; modelID = source.modelID
             reasoningEffort = source.reasoningEffort; self.messages = messages; self.omittedCount = omittedCount
+            self.attachmentOmittedMessageIDs = attachmentOmittedMessageIDs
             self.accountID = accountID; self.generation = generation; self.lease = lease
         }
         var isActive: Bool { lock.withLock { !closed && !started } && lease.isActive }
@@ -11008,7 +11011,7 @@ final class AppModel: ObservableObject {
             // A source-local message address must never be retargeted to a
             // different message in the newly numbered independent chat.
             && !message.text.localizedCaseInsensitiveContains("sand-msg:")
-            && message.attachments.isEmpty && message.toolActivities.isEmpty && message.transcriptCards.isEmpty
+            && message.toolActivities.isEmpty && message.transcriptCards.isEmpty
             && message.agentMessageSource == nil && message.externalChannelSource == nil
             && message.remoteAttachment == nil && message.remoteImages == nil && !message.isAutomationActivityCardBody
     }
@@ -11039,15 +11042,24 @@ final class AppModel: ObservableObject {
                   canReviewDirectTextBranch(conversationID: conversationID, messageID: messageID) else { return nil }
             let prefix = Array(source.messages[...index])
             var included: [ChatMessage] = []
+            var attachmentOmittedMessageIDs: Set<UUID> = []
+            var selectedWasIncluded = false
             for message in prefix.reversed() where Self.canBranchText(message) {
-                let clean = ChatMessage(role: message.role, text: message.text, createdAt: message.createdAt)
+                // The host-authored notice is visible in the preview and stays
+                // in future model context, so an omitted image is not mistaken
+                // for an image the new model has actually received.
+                let text = message.attachments.isEmpty ? message.text
+                    : message.text + "\n\n[" + l10n("Attachment omitted from this branch.") + "]"
+                let clean = ChatMessage(role: message.role, text: text, createdAt: message.createdAt)
                 let candidate = [clean] + included
                 guard candidate.count <= 40, try JSONEncoder().encode(candidate).count <= 64_000 else { break }
                 included = candidate
+                if !message.attachments.isEmpty { attachmentOmittedMessageIDs.insert(clean.id) }
+                if message.id == selected.id { selectedWasIncluded = true }
             }
-            guard included.last?.text == selected.text, included.last?.role == selected.role else { return nil }
+            guard selectedWasIncluded else { return nil }
             return .init(source: source, messages: included, omittedCount: prefix.count - included.count,
-                         accountID: account, generation: generation, lease: lease)
+                         attachmentOmittedMessageIDs: attachmentOmittedMessageIDs, accountID: account, generation: generation, lease: lease)
         } catch { return nil }
     }
 

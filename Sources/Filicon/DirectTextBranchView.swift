@@ -30,6 +30,11 @@ struct DirectTextBranchView: View {
                                 .font(.caption.bold()).foregroundStyle(.secondary)
                             Text(verbatim: message.text).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                            if review.attachmentOmittedMessageIDs.contains(message.id) {
+                                Label(l10n("Attachment not copied. Add it again in the new chat if needed."), systemImage: "paperclip.badge.ellipsis")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)

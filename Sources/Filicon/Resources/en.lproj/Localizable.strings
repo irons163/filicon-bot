@@ -1935,3 +1935,5 @@
 "Some earlier messages or non-text content are excluded." = "Some earlier messages or non-text content are excluded.";
 "This chat is no longer available. Open a new branch preview." = "This chat is no longer available. Open a new branch preview.";
 "Cannot preview this message. It may be too large or the chat may have changed." = "Cannot preview this message. It may be too large or the chat may have changed.";
+"Attachment not copied. Add it again in the new chat if needed." = "Attachment not copied. Add it again in the new chat if needed.";
+"Attachment omitted from this branch." = "Attachment omitted from this branch.";

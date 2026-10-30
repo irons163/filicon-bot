@@ -93,6 +93,58 @@ struct DirectTextBranchAppTests {
         #expect(!model.isConversationWorking(id))
     }
 
+    @Test(arguments: ["image", "document"])
+    func branchKeepsReviewedTextButDoesNotCopyOrSendItsAttachments(kind: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "direct-branch-attachment-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let attachment = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "PRIVATE_ATTACHMENT_NAME",
+            mimeType: kind == "image" ? "image/png" : "text/plain", byteCount: 1,
+            kind: kind == "image" ? .image : .document, createdAt: Date())
+        let selected = ChatMessage(role: .user, text: "Please review this attachment", attachments: [attachment])
+        let empty = ChatMessage(role: .user, text: "", attachments: [attachment])
+        let chat = Conversation(title: "Original", providerID: "fake", modelID: "fake-stream", messages: [selected, empty])
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        let probe = DirectBranchProbe()
+        await model.bootstrap(); await model.setAutomationRuntimeActive(false); try await model.loadAllMessages(for: chat.id)
+        await model.registry.register(DirectBranchProvider(probe: probe))
+        #expect(!model.canReviewDirectTextBranch(conversationID: chat.id, messageID: empty.id))
+        let review = try #require(await model.reviewDirectTextBranch(conversationID: chat.id, messageID: selected.id))
+        let copied = try #require(review.messages.first)
+        #expect(copied.text.hasPrefix(selected.text))
+        #expect(copied.text.contains(l10n("Attachment omitted from this branch.")))
+        #expect(copied.attachments.isEmpty)
+        #expect(review.attachmentOmittedMessageIDs.contains(copied.id))
+        if kind == "image" {
+            for language in ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"] {
+                let renderReview = try #require(await model.reviewDirectTextBranch(conversationID: chat.id, messageID: selected.id))
+                try await withUIRenderTurn(language: language) {
+                    let host = NSHostingView(rootView: DirectTextBranchView(review: renderReview).environmentObject(model)
+                        .environment(\.locale, Locale(identifier: language)))
+                    host.frame = .init(x: 0, y: 0, width: 560, height: 800); host.layoutSubtreeIfNeeded()
+                    #expect(host.fittingSize.height <= 800)
+                    let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                    host.cacheDisplay(in: host.bounds, to: bitmap)
+                    #expect(bitmap.representation(using: .png, properties: [:]) != nil)
+                }
+            }
+        }
+        let id = try #require(await model.createDirectTextBranch(review, title: "New discussion"))
+        let reopenedStore = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let branch = try #require(try await reopenedStore.conversation(id: id))
+        #expect(branch.messages.allSatisfy { $0.attachments.isEmpty })
+        #expect(!String(reflecting: branch).contains("PRIVATE_ATTACHMENT_NAME"))
+        model.selection = id; await model.refreshModels(); model.draft = "Continue"; model.send()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while await probe.requests.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let request = try #require(await probe.requests.first)
+        #expect(request.messages.contains { $0.text == copied.text })
+        #expect(request.attachmentsByMessageID.isEmpty)
+        #expect(!String(reflecting: request).contains("PRIVATE_ATTACHMENT_NAME"))
+        while model.isConversationWorking(id), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+    }
+
     @Test func closedOrWrongAccountReviewCannotCreateAChat() async throws {
         let (root, model, source) = try await fixture(); defer { try? FileManager.default.removeItem(at: root) }
         let anchor = try #require(source.messages.first { $0.text == "Follow-up" })

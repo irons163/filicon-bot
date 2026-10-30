@@ -1,11 +1,31 @@
 # 完成驗收入口（2026-09-27）
 
+## 帶附件訊息的私聊文字分支（2026-10-30）
+
+`direct-branch-attachment-red-20261030.log` 重現圖片及文件
+訊息的文字無法作為分支起點。現在保留符合條件的文字，預覽
+標示每筆未複製附件，並在複製的文字加入在地化提示；該提示
+會隨新聊天保存並提供給下一次模型請求。附件資料、檔名及
+metadata 均不複製；無文字的附件訊息仍不支援。
+
+`direct-branch-attachment-related-20261030-v2.log` 的 23 tests／
+4 suites 通過；圖片及文件均測到保存與新請求，確認無附件
+bytes／metadata。`direct-branch-attachment-reopen-20261030.log`
+另用新儲存庫實例重開驗證。七語各 1,910 keys，見
+`direct-branch-attachment-localization-20261030.log`。arm64 Debug
+建置及套件、deep strict 簽章驗證記錄於
+`direct-branch-attachment-native-20261030.log` 與
+`direct-branch-attachment-verify-20261030.log`。初輪 UI 測試
+卸載畫面時關閉了同一份預覽，且在 bootstrap 前註冊的假模型被
+覆寫；分離預覽並調整註冊順序後重跑通過。未使用真實模型，
+AGENT-02／04 維持 partial。
+
 ## 私聊文字討論分支（2026-10-30）
 
 在普通未綁定代理人的聊天，以所選訊息建立經預覽的獨立文字
 快照，新聊天／訊息有新 ID，模型設定沿用來源，內容最多 40 筆
-且 JSON 不超過 64 KB。含附件、工具、卡片、外部／代理訊息或
-內部訊息連結的列不複製；其他非文字 metadata 不帶入。來源與
+且 JSON 不超過 64 KB。含工具、卡片、外部／代理訊息或內部訊息連結的列不複製；
+附件訊息的後續文字支援見上節，其他非文字 metadata 不帶入。來源與
 新聊天不持續同步，綁定代理人的聊天不適用。建立不執行模型，
 新請求才送出預覽文字；尚非完整 session fork。預覽期間其他
 程序對來源的變更與複製不是原子交易。

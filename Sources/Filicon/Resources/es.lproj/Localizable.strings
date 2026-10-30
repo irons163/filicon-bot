@@ -1935,3 +1935,5 @@
 "Some earlier messages or non-text content are excluded." = "Se excluyen algunos mensajes anteriores o contenidos no textuales.";
 "This chat is no longer available. Open a new branch preview." = "Esta conversación ya no está disponible. Abre una nueva vista previa de la rama.";
 "Cannot preview this message. It may be too large or the chat may have changed." = "No se puede previsualizar este mensaje. Puede ser demasiado largo o la conversación puede haber cambiado.";
+"Attachment not copied. Add it again in the new chat if needed." = "El archivo adjunto no se copió. Vuelve a añadirlo en la nueva conversación si lo necesitas.";
+"Attachment omitted from this branch." = "El archivo adjunto se omitió de esta rama.";
