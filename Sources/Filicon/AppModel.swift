@@ -2202,8 +2202,11 @@ final class AppModel: ObservableObject {
         guard !agentMessagingAccountTransition, manualSidebarChanges[id] == nil, let agentService,
               let chat = conversations.first(where: { $0.id == id }), let binding = chat.agentBinding,
               binding.accountID == (settings.accountScope ?? "local") else { return false }
+        if hidden || isConversationHidden(chat) {
+            do { try revokeDurableGroupContextLinks(matching: .conversation(id)) }
+            catch { errorMessage = error.localizedDescription; return false }
+        }
         if hidden {
-            removeGroupContextLink(conversationID: id)
             for (origin, recovery) in peerRecoveryBindings where recovery.conversationID == id {
                 peerRecoveryCancellationScopes[origin]?.invalidate()
             }
@@ -2263,7 +2266,8 @@ final class AppModel: ObservableObject {
     }
 
     func deleteConversation(id: UUID) {
-        for link in allGroupContextLinks where link.conversationID == id { revokeGroupContextLink(link) }
+        do { try revokeDurableGroupContextLinks(matching: .conversation(id)) }
+        catch { errorMessage = error.localizedDescription; return }
         if conversationDeletionIntents[id] != nil {
             retryConversationDeletion(id: id)
             return
@@ -6629,7 +6633,8 @@ final class AppModel: ObservableObject {
         if let before = agents.first(where: { $0.id == profile.id }),
            profile.archivedAt != before.archivedAt
             || (try? GroupContextLink.digest(profile: before, reasoning: .disabled)) != (try? GroupContextLink.digest(profile: profile, reasoning: .disabled)) {
-            for link in allGroupContextLinks where link.agentID == profile.id { revokeGroupContextLink(link) }
+            do { try revokeDurableGroupContextLinks(matching: .agent(profile.id)) }
+            catch { errorMessage = error.localizedDescription; return false }
         }
         invalidateDelegatedChannelProfile(profile)
         // Fence before the actor hop, including semantic edit-and-restore. A
@@ -6667,7 +6672,8 @@ final class AppModel: ObservableObject {
 
     func archiveAgent(id: UUID) async {
         guard let agentService else { return }
-        for link in allGroupContextLinks where link.agentID == id { revokeGroupContextLink(link) }
+        do { try revokeDurableGroupContextLinks(matching: .agent(id)) }
+        catch { errorMessage = error.localizedDescription; return }
         closeDelegatedChannelScopes { $0.identities[id] != nil }
         closeMailboxChannelScopes { $0.identities[id] != nil }
         for value in preparingChannelFailures.values where value.notice.publication.owner.agentID == id {
@@ -6706,6 +6712,8 @@ final class AppModel: ObservableObject {
 
     func restoreAgent(id: UUID) async {
         guard let agentService else { return }
+        do { try revokeDurableGroupContextLinks(matching: .agent(id)) }
+        catch { errorMessage = error.localizedDescription; return }
         do { try await agentService.restore(id: id); agents = await agentService.list(includeArchived: true) }
         catch { errorMessage = error.localizedDescription }
     }
@@ -9327,6 +9335,9 @@ final class AppModel: ObservableObject {
         var proposed = await agentService.profile(id: change.targetID) ?? AgentProfile(
             id: change.targetID, name: change.name, instructions: change.description,
             providerID: change.providerID, modelID: change.modelID)
+        if change.operation != .create, proposed.name != change.name || proposed.summary != change.description {
+            try revokeDurableGroupContextLinks(matching: .agent(change.targetID), preservingOrigin: originID)
+        }
         proposed.name = change.name; proposed.summary = change.description
         invalidateDelegatedChannelProfile(proposed)
         let payload = try JSONEncoder().encode(proposed)
@@ -9949,6 +9960,9 @@ final class AppModel: ObservableObject {
                 throw CancellationError()
             }
             try bindingLease.withValidBinding {}
+            if target.hidden || visibility.previousHidden {
+                try revokeDurableGroupContextLinks(matching: .conversation(target.conversationID), preservingOrigin: originID)
+            }
             lease = bindingLease
         } else { lease = nil }
         let profile: AgentProfile
@@ -11072,7 +11086,8 @@ final class AppModel: ObservableObject {
     func saveGroupSettings(groupID: UUID, name: String, summary: String, memberIDs: [UUID]) async -> Bool {
         guard let groupService else { errorMessage = l10n("Group storage is unavailable."); return false }
         if groups.first(where: { $0.id == groupID })?.memberIDs != memberIDs {
-            for link in allGroupContextLinks where link.groupID == groupID { revokeGroupContextLink(link) }
+            do { try revokeDurableGroupContextLinks(matching: .group(groupID)) }
+            catch { errorMessage = error.localizedDescription; return false }
         }
         do {
             if runningGroups.contains(groupID) || runningAgentMessageScopes.contains(groupID) { await stopGroup(id: groupID) }
@@ -11222,6 +11237,29 @@ final class AppModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
 
+    /// Fence cached work and remove matching grants from the latest durable
+    /// snapshot before a manual authority change. An unavailable store stops
+    /// the change instead of leaving an unseen grant reusable after restore.
+    private func revokeDurableGroupContextLinks(matching scope: GroupContextLinkRevocationScope,
+                                                preservingOrigin originID: UUID? = nil) throws {
+        let preserved = originID.flatMap { linkedGroupTurns[$0]?.link }.flatMap { scope.contains($0) ? $0 : nil }
+        if let preserved, !groupContextLinks.contains(preserved) { throw CancellationError() }
+        for link in allGroupContextLinks where scope.contains(link) {
+            if link == preserved {
+                // Let the already approved mutation commit before its own
+                // linked turn observes the removed grant and stops.
+                groupContextReviewAdmissions.removeValue(forKey: link.id)?.scope.invalidate()
+            } else { revokeGroupContextLink(link) }
+        }
+        guard let groupContextLinkStore else { throw GroupContextLinkError.unavailable }
+        let removed = Set(try groupContextLinkStore.removeAll(matching: scope))
+        groupContextLinks.removeAll { removed.contains($0) }
+        if let preserved, !removed.contains(preserved) {
+            groupContextLinks.removeAll { $0 == preserved }
+            throw CancellationError()
+        }
+    }
+
     private func invalidateGroupContextConversationChanges(from previous: [Conversation]) {
         for link in allGroupContextLinks {
             guard let before = previous.first(where: { $0.id == link.conversationID }),
@@ -11250,7 +11288,12 @@ final class AppModel: ObservableObject {
         guard let turn = linkedGroupTurns[conversationID] else { return }
         guard !blockedGroupContextLinkIDs.contains(turn.link.id), groupContextLinks.contains(turn.link),
               matchesGroupContextLink(turn.link) else { throw CancellationError() }
-        guard let groupContextLinkStore, try groupContextLinkStore.currentlyContains(turn.link) else { throw CancellationError() }
+        guard let groupContextLinkStore else { throw GroupContextLinkError.unavailable }
+        if try !groupContextLinkStore.currentlyContains(turn.link) {
+            groupContextLinks.removeAll { $0 == turn.link }
+            blockedGroupContextLinkIDs.remove(turn.link.id)
+            throw CancellationError()
+        }
         try turn.membership.withValidMembership {}; try turn.binding.withValidBinding {}
     }
 
@@ -11389,7 +11432,8 @@ final class AppModel: ObservableObject {
     func updateGroupMembers(groupID: UUID, memberIDs: [UUID]) async {
         guard let groupService else { return }
         if groups.first(where: { $0.id == groupID })?.memberIDs != memberIDs {
-            for link in allGroupContextLinks where link.groupID == groupID { revokeGroupContextLink(link) }
+            do { try revokeDurableGroupContextLinks(matching: .group(groupID)) }
+            catch { errorMessage = error.localizedDescription; return }
         }
         invalidateBackgroundMemorySynthesis(originID: groupID)
         if runningGroups.contains(groupID) || runningAgentMessageScopes.contains(groupID) { await stopGroup(id: groupID) }

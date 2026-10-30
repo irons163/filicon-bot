@@ -344,12 +344,71 @@ struct GroupContextLinkAppTests {
         }
         if mode == "archived" { await other.archiveAgent(id: f.owner.id) }
         if mode == "hidden" { #expect(await other.saveBoundConversationVisibility(id: f.chatID, hidden: true)) }
-        // The other host was opened before the link existed; its cached list
-        // did not remove the durable consent during its own mutation.
-        #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().count == 1)
+        // The other host opened before the link existed, so the revocation
+        // must consult durable state rather than only its cached list.
+        #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().isEmpty)
         try await send("AFTER_OTHER_HOST_CHANGE", model: f.model, conversationID: f.chatID)
-        let requests = await f.probe.requests
-        #expect(requests.isEmpty)
+        let request = try #require(await f.probe.requests.last { $0.conversationID == f.chatID })
+        #expect(!request.messages.contains { $0.text.contains("User-approved linked group context follows") })
+        #expect(f.model.groupContextLink(conversationID: f.chatID) == nil)
+    }
+
+    @Test(arguments: ["membership", "settings", "persona", "archived", "hidden"])
+    func authorityChangesStopWhenUnseenLinksCannotBeRead(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await other.registry.register(GroupLinkProvider(probe: GroupLinkProbe())); await other.bootstrap()
+        await other.setAutomationRuntimeActive(false)
+        _ = try await saveLink(f)
+        let file = f.root.appending(path: "group-context-links.json"), broken = Data("invalid links".utf8)
+        try broken.write(to: file, options: .atomic)
+        switch mode {
+        case "membership": await other.updateGroupMembers(groupID: f.group.id, memberIDs: [f.owner.id])
+        case "settings":
+            #expect(!(await other.saveGroupSettings(groupID: f.group.id, name: f.group.name, summary: f.group.summary, memberIDs: [f.owner.id])))
+        case "persona":
+            var changed = f.owner; changed.instructions = "MUST_NOT_SAVE"
+            #expect(!(await other.updateAgent(changed)))
+        case "archived": await other.archiveAgent(id: f.owner.id)
+        default: #expect(!(await other.saveBoundConversationVisibility(id: f.chatID, hidden: true)))
+        }
+        expectNoDifference(other.groups.first { $0.id == f.group.id }?.memberIDs, f.group.memberIDs)
+        expectNoDifference(other.agents.first { $0.id == f.owner.id }?.instructions, f.owner.instructions)
+        #expect(other.agents.first { $0.id == f.owner.id }?.archivedAt == nil)
+        #expect(other.agentSidebarVisibility.first { $0.conversationID == f.chatID }?.hidden != true)
+        expectNoDifference(try Data(contentsOf: file), broken)
+    }
+
+    @Test(arguments: ["membership", "settings", "persona", "archived", "hidden"])
+    func anotherHostChangingAndRestoringAuthorityCannotReviveAnUnseenLink(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await other.registry.register(GroupLinkProvider(probe: GroupLinkProbe())); await other.bootstrap()
+        await other.setAutomationRuntimeActive(false)
+        #expect(other.groupContextLink(conversationID: f.chatID) == nil)
+        _ = try await saveLink(f)
+        switch mode {
+        case "membership":
+            await other.updateGroupMembers(groupID: f.group.id, memberIDs: [f.owner.id])
+            await other.updateGroupMembers(groupID: f.group.id, memberIDs: f.group.memberIDs)
+        case "settings":
+            #expect(await other.saveGroupSettings(groupID: f.group.id, name: f.group.name, summary: f.group.summary, memberIDs: [f.owner.id]))
+            #expect(await other.saveGroupSettings(groupID: f.group.id, name: f.group.name, summary: f.group.summary, memberIDs: f.group.memberIDs))
+        case "persona":
+            var changed = f.owner; changed.instructions = "TEMPORARY_OTHER_HOST_PERSONA"
+            #expect(await other.updateAgent(changed))
+            #expect(await other.updateAgent(f.owner))
+        case "archived":
+            await other.archiveAgent(id: f.owner.id); await other.restoreAgent(id: f.owner.id)
+        default:
+            #expect(await other.saveBoundConversationVisibility(id: f.chatID, hidden: true))
+            #expect(await other.saveBoundConversationVisibility(id: f.chatID, hidden: false))
+        }
+        let durable = try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json"))
+        #expect(durable.links().isEmpty)
+        try await send("AFTER_OTHER_HOST_RESTORE", model: f.model, conversationID: f.chatID)
+        let request = try #require(await f.probe.requests.last { $0.conversationID == f.chatID })
+        #expect(!request.messages.contains { $0.text.contains("User-approved linked group context follows") })
         #expect(f.model.groupContextLink(conversationID: f.chatID) == nil)
     }
 
@@ -426,7 +485,7 @@ struct GroupContextLinkAppTests {
             var changed = f.owner; changed.instructions = "CHANGED_WHILE_QUEUED"
             #expect(await other.updateAgent(changed))
         }
-        #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().count == 1)
+        #expect(try GroupContextLinkStore(url: f.root.appending(path: "group-context-links.json")).links().isEmpty)
         await gate.open(); try await blocker.value
         try await waitUntil { !f.model.isConversationWorking(f.chatID) }
         let requests = await f.probe.requests

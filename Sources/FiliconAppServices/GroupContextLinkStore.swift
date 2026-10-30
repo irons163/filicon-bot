@@ -45,6 +45,19 @@ public enum GroupContextLinkError: String, LocalizedError, Sendable {
     public var errorDescription: String? { rawValue }
 }
 
+/// An exact local authority change, scoped to links that depend on it.
+public enum GroupContextLinkRevocationScope: Sendable {
+    case agent(UUID), group(UUID), conversation(UUID)
+
+    public func contains(_ link: GroupContextLink) -> Bool {
+        switch self {
+        case .agent(let id): link.agentID == id
+        case .group(let id): link.groupID == id
+        case .conversation(let id): link.conversationID == id
+        }
+    }
+}
+
 /// Small, bounded preference file. Saves are synchronous so the host can hold
 /// its original consent/binding/membership fence through the atomic write.
 public final class GroupContextLinkStore: @unchecked Sendable {
@@ -117,6 +130,22 @@ public final class GroupContextLinkStore: @unchecked Sendable {
                 guard next.links.contains(link) else { state = next; return }
                 next.links.removeAll { $0 == link }
                 try write(next)
+            }
+        }
+    }
+
+    /// Re-read under the same cross-process lock as consent saves. A host may
+    /// have opened before another host created a link, so its cache is not a
+    /// complete list of grants affected by an authority change.
+    @discardableResult public func removeAll(matching scope: GroupContextLinkRevocationScope) throws -> [GroupContextLink] {
+        try lock.withLock {
+            try withFileLock {
+                var next = try Self.read(url)
+                let removed = next.links.filter { scope.contains($0) }
+                guard !removed.isEmpty else { state = next; return [] }
+                next.links.removeAll { scope.contains($0) }
+                try write(next)
+                return removed
             }
         }
     }

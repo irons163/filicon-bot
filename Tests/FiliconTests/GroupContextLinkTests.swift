@@ -79,6 +79,22 @@ struct GroupContextLinkTests {
         expectNoDifference(Set(try GroupContextLinkStore(url: file).links()), Set([replacement, c]))
     }
 
+    @Test func authorityScopesRemoveOnlyMatchingFreshDurableLinks() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "group-link-scoped-remove-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "links.json"), first = try GroupContextLinkStore(url: file)
+        let second = try GroupContextLinkStore(url: file), owner = AgentProfile(name: "Owner"), peer = AgentProfile(name: "Peer")
+        let groupA = UUID(), groupB = UUID()
+        let a = try link(agent: owner, group: groupA), b = try link(agent: owner, group: groupB)
+        let c = try link(agent: peer, group: groupA), d = try link(agent: peer, group: groupB)
+        for value in [a, b, c, d] { try first.save(value, commit: { try $0() }) }
+        expectNoDifference(Set(try second.removeAll(matching: .group(groupA))), Set([a, c]))
+        expectNoDifference(Set(try GroupContextLinkStore(url: file).links()), Set([b, d]))
+        expectNoDifference(try first.removeAll(matching: .agent(owner.id)), [b])
+        expectNoDifference(try second.removeAll(matching: .conversation(d.conversationID)), [d])
+        expectNoDifference(try GroupContextLinkStore(url: file).links(), [])
+    }
+
     @Test func anotherProcessHoldingThePreferenceLockFailsWithoutChangingConsent() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "group-link-held-lock-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -107,6 +123,7 @@ sys.stdin.buffer.read(1)
         let next = try link(agent: agent)
         #expect(throws: GroupContextLinkError.unavailable) { try store.save(next, commit: { try $0() }) }
         #expect(throws: GroupContextLinkError.unavailable) { try store.remove(original) }
+        #expect(throws: GroupContextLinkError.unavailable) { try store.removeAll(matching: .agent(agent.id)) }
         expectNoDifference(try Data(contentsOf: file), before)
         expectNoDifference(store.links(), [original])
         process.terminate()
@@ -125,6 +142,7 @@ sys.stdin.buffer.read(1)
         try FileManager.default.createSymbolicLink(atPath: file.path + ".lock", withDestinationPath: target.path)
         let store = try GroupContextLinkStore(url: file), agent = AgentProfile(name: "Member")
         #expect(throws: GroupContextLinkError.unavailable) { try store.save(link(agent: agent), commit: { try $0() }) }
+        #expect(throws: GroupContextLinkError.unavailable) { try store.removeAll(matching: .agent(agent.id)) }
         expectNoDifference(try Data(contentsOf: target), privateBytes)
         #expect(!FileManager.default.fileExists(atPath: file.path))
     }

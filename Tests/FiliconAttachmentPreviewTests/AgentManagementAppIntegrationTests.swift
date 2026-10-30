@@ -63,6 +63,11 @@ private actor ManagementWakeProbe {
     func record(_ request: InferenceRequest) { requests.append(request) }
 }
 
+private actor ManagementChangeSequence {
+    private var count = 0
+    func next() -> Int { defer { count += 1 }; return count }
+}
+
 private actor ManagementSettingsCallGate {
     private var continuation: CheckedContinuation<Void, Never>?
     private(set) var isWaiting = false
@@ -3409,6 +3414,79 @@ private actor ManagementSettingsCallGate {
         expectNoDifference(model.agents.first { $0.id == sender.id }?.name, "Project engineer")
         expectNoDifference(model.agents.first { $0.id == sender.id }?.instructions, sender.instructions)
         #expect(model.pendingAutoReviewApprovals.isEmpty)
+    }
+
+    @Test(arguments: ["profile", "visibility"])
+    func approvedChangesFromAnotherHostRevokeLinksEvenAfterValuesAreRestored(mode: String) async throws {
+        let (root, first, groupID, owner, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await first.bootstrap()
+        let chatID = try #require(await first.addConversation(agentID: owner.id))
+        let other = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        let sequence = ManagementChangeSequence()
+        await other.registry.register(ManagingAgentProvider { _, execute in
+            let index = await sequence.next()
+            let arguments: Data
+            if mode == "profile" {
+                let name = index == 0 ? "Temporary engineer" : "Engineer"
+                arguments = try JSONSerialization.data(withJSONObject: ["target": "profile", "action": "set", "name": name])
+            } else {
+                arguments = try JSONSerialization.data(withJSONObject: ["target": "settings", "action": "set", "hidden_from_sidebar": index == 0])
+            }
+            let result = try await execute(.init(id: ToolCallID(rawValue: "change-\(index)"), name: "update_state", argumentsJSON: arguments))
+            #expect(!result.isError)
+            return "PASS"
+        })
+        await other.bootstrap(); await other.setAutomationRuntimeActive(false)
+        await other.setAutoReviewEnabled(true); await other.setAutoReviewRules(allow: ["update_state"], ask: [])
+        #expect(other.groupContextLink(conversationID: chatID) == nil)
+        let review = try #require(await first.reviewGroupContextLink(conversationID: chatID, groupID: groupID))
+        #expect(first.saveGroupContextLink(review))
+        for index in 0..<2 {
+            let run = Task { await other.sendGroupMessage(groupID: groupID, text: "Apply approved change \(index)") }
+            let approval = try await pending(other, tool: "update_state")
+            await other.resolveGroupApproval(approval, groupID: groupID, approve: true)
+            await run.value
+        }
+        #expect(other.agents.first { $0.id == owner.id }?.name == "Engineer")
+        #expect(!other.hiddenConversations.contains { $0.id == chatID })
+        #expect(try GroupContextLinkStore(url: root.appending(path: "group-context-links.json")).links().isEmpty)
+    }
+
+    @Test(arguments: ["approved", "revoked"])
+    func linkedDirectTurnCanCommitItsApprovedProfileChangeBeforeStopping(mode: String) async throws {
+        let (root, model, groupID, owner, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await model.bootstrap(); await model.setAutomationRuntimeActive(false)
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            #expect(request.messages.contains { $0.text.contains("User-approved linked group context follows") })
+            _ = try await execute(.init(id: "approved-linked-profile", name: "update_state",
+                argumentsJSON: Data(#"{"target":"profile","action":"set","name":"Updated engineer"}"#.utf8)))
+            return "LATE_RESPONSE"
+        })
+        let chatID = try #require(await model.addConversation(agentID: owner.id))
+        model.selection = chatID; try await model.loadAllMessages(for: chatID); await model.refreshModels()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while (model.isLoadingModels || model.selectedConversationConfigurationError != nil), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(model.selectedConversationConfigurationError == nil && !model.isLoadingModels)
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let writer = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
+        _ = try await writer.postUserMessage("SHARED_CONTEXT", groupID: groupID)
+        let review = try #require(await model.reviewGroupContextLink(conversationID: chatID, groupID: groupID))
+        try #require(model.saveGroupContextLink(review))
+        model.draft = "Change the public profile"; model.send()
+        let approval = try await pending(model, tool: "update_state")
+        if mode == "revoked" {
+            try GroupContextLinkStore(url: root.appending(path: "group-context-links.json")).remove(review.link)
+        }
+        model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+        let completion = ContinuousClock.now.advanced(by: .seconds(8))
+        while model.isConversationWorking(chatID), ContinuousClock.now < completion { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!model.isConversationWorking(chatID))
+        #expect(model.agents.first { $0.id == owner.id }?.name == (mode == "approved" ? "Updated engineer" : "Engineer"))
+        #expect(try GroupContextLinkStore(url: root.appending(path: "group-context-links.json")).links().isEmpty)
     }
 
     @Test func mailboxSelfUpdateUsesTheRecipientIdentityAndCanClearPublicSummary() async throws {
