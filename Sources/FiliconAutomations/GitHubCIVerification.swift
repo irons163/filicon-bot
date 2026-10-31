@@ -72,7 +72,8 @@ public struct GitHubCIVerifier: Sendable {
     }
 
     func verification(event: AutomationEvent, request: AutomationHTTPRequest,
-                      configuration: GitHubCIConfiguration, token: String) async throws -> GitHubCIVerificationResult {
+                      configuration: GitHubCIConfiguration, token: String,
+                      confirmingPreviousSnapshot: Bool = false) async throws -> GitHubCIVerificationResult {
         try configuration.validate()
         guard let object = try JSONSerialization.jsonObject(with: request.body) as? [String: Any],
               var payload = try JSONSerialization.jsonObject(with: event.payloadJSON) as? [String: Any] else {
@@ -100,8 +101,11 @@ public struct GitHubCIVerifier: Sendable {
         // during the read. This is not a promise that no future check can start.
         let first = try await api.snapshot(sha: sha)
         guard first.settled else { return try result(pendingSHA: sha) }
-        let second = try await api.snapshot(sha: sha)
-        guard first == second, try await api.head() == sha else { throw GitHubCIVerificationError.response }
+        if !confirmingPreviousSnapshot {
+            let second = try await api.snapshot(sha: sha)
+            guard first == second else { throw GitHubCIVerificationError.response }
+        }
+        guard try await api.head() == sha else { throw GitHubCIVerificationError.response }
         guard first.count > 0 else { return try result() }
         payload["event"] = first.failed ? "ci-failed" : "ci-passed"
         payload["branch"] = configuration.branch

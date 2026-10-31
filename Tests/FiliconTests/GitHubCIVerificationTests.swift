@@ -720,7 +720,7 @@ struct GitHubCIVerificationTests {
         #expect(!String(decoding: bytes, as: UTF8.self).contains("PRIVATE_DIRECT_HELD"))
         await host.simulateListenerReadyForTesting()
         try await Task.sleep(for: .milliseconds(80))
-        #expect(await recorder.requests.count == 8)
+        #expect(await recorder.requests.count == 13)
         await gate.release()
         #expect(await first.value.status == 503)
         let rejected = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
@@ -728,6 +728,132 @@ struct GitHubCIVerificationTests {
         #expect((rejected["usedNonces"] as? [String: Any] ?? [:]).isEmpty)
         #expect(await host.process(signed).status == 202)
         #expect(await events.events.count == 2)
+        try await host.stop()
+    }
+
+    @Test(arguments: ["old-head", "pending-check", "rerun", "failed-status", "http-error"])
+    func immediatelyVerifiedCIRechecksSnapshotAfterSlowPreflight(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-preflight-snapshot-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let state = root.appending(path: "routes.json"), gate = CIGate(), events = CIEventRecorder()
+        let recorder = CIRequestRecorder(); stub(recorder: recorder)
+        let host = try AutomationIngressController(stateURL: state, auditURL: root.appending(path: "audit.json"),
+            secrets: CISecrets(), now: { now }, githubCI: .init(session: session()),
+            preflight: { _ in if !(await gate.entered) { await gate.wait() }; return true },
+            followUpDeliveryStatus: { _, _ in .retained }) { event in await events.append(event); return true }
+        await host.setCIFollowUpDelayForTesting(.seconds(3_600))
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        let signed = try request(route: route, id: "snapshot-retry")
+        let first = Task { await host.process(signed) }
+        defer { first.cancel(); Task { await gate.release(); try? await host.stop() } }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !(await gate.entered), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await gate.entered)
+        stub(recorder: recorder, mode: mode)
+        await gate.release()
+        let response = await first.value
+        #expect(response.status == (mode == "http-error" ? 500 : 503))
+        #expect(!String(decoding: response.body, as: UTF8.self).contains("ci-read-fixture"))
+        #expect(await events.events.isEmpty)
+        let saved = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
+        #expect((saved["usedNonces"] as? [String: Any] ?? [:]).isEmpty)
+        #expect((saved["ciFollowUps"] as? [[String: Any]] ?? []).isEmpty)
+        stub(recorder: recorder)
+        #expect(await host.process(signed).status == 202)
+        #expect(await events.events.count == 1)
+        try await host.stop()
+    }
+
+    @Test(arguments: ["remove", "route-aba", "stop"])
+    func revocationDuringCIConfirmationPreventsHandoff(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-confirm-revoke-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let gate = CIGate(), recorder = CIRequestRecorder(), events = CIEventRecorder()
+        stub(recorder: recorder, gate: gate, gateIndex: 9)
+        let host = try AutomationIngressController(stateURL: root.appending(path: "routes.json"),
+            auditURL: root.appending(path: "audit.json"), secrets: CISecrets(), now: { now },
+            githubCI: .init(session: session()), followUpDeliveryStatus: { _, _ in .retained }) { event in
+                await events.append(event); return true
+            }
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        let first = Task { await host.process(try request(route: route)) }
+        defer { first.cancel(); Task { await gate.release(); try? await host.stop() } }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !(await gate.entered), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await gate.entered)
+        if mode == "remove" { try await host.removeRoute(id: route.id) }
+        if mode == "route-aba" {
+            var changed = route; changed.enabled = false; _ = try await host.saveRoute(changed); _ = try await host.saveRoute(route)
+        }
+        if mode == "stop" { try await host.stop() }
+        await gate.release()
+        #expect(try await first.value.status == 404)
+        #expect(await events.events.isEmpty)
+        let saved = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: root.appending(path: "routes.json"))) as? [String: Any])
+        #expect((saved["usedNonces"] as? [String: Any] ?? [:]).isEmpty)
+    }
+
+    @Test func ciSignatureFreshnessIsRecheckedAfterConfirmation() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-confirm-freshness-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let gate = CIGate(), recorder = CIRequestRecorder(), events = CIEventRecorder(), clock = CIFollowUpClock()
+        stub(recorder: recorder, gate: gate, gateIndex: 9)
+        let host = try AutomationIngressController(stateURL: root.appending(path: "routes.json"),
+            auditURL: root.appending(path: "audit.json"), secrets: CISecrets(), now: { clock.now() },
+            githubCI: .init(session: session()), followUpDeliveryStatus: { _, _ in .retained }) { event in
+                await events.append(event); return true
+            }
+        await host.setCIFollowUpDelayForTesting(.seconds(3_600))
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        let signed = try request(route: route)
+        var headers = signed.headers; headers["x-filicon-timestamp"] = "3000"
+        let timed = AutomationHTTPRequest(method: signed.method, path: signed.path, headers: headers, body: signed.body)
+        let first = Task { await host.process(timed) }
+        defer { first.cancel(); Task { await gate.release(); try? await host.stop() } }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !(await gate.entered), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await gate.entered)
+        clock.advance(301)
+        await gate.release()
+        #expect(await first.value.status == 401)
+        #expect(await events.events.isEmpty)
+        headers["x-filicon-timestamp"] = "3301"
+        let refreshed = AutomationHTTPRequest(method: signed.method, path: signed.path, headers: headers, body: signed.body)
+        #expect(await host.process(refreshed).status == 202)
+        #expect(await events.events.count == 1)
+        try await host.stop()
+    }
+
+    @Test func ciExpiredDuringPreflightDoesNotPerformConfirmationRead() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-preflight-freshness-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let gate = CIGate(), recorder = CIRequestRecorder(), events = CIEventRecorder(), clock = CIFollowUpClock()
+        stub(recorder: recorder)
+        let host = try AutomationIngressController(stateURL: root.appending(path: "routes.json"),
+            auditURL: root.appending(path: "audit.json"), secrets: CISecrets(), now: { clock.now() },
+            githubCI: .init(session: session()),
+            preflight: { _ in if !(await gate.entered) { await gate.wait() }; return true },
+            followUpDeliveryStatus: { _, _ in .retained }) { event in await events.append(event); return true }
+        await host.setCIFollowUpDelayForTesting(.seconds(3_600))
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        let signed = try request(route: route)
+        var headers = signed.headers; headers["x-filicon-timestamp"] = "3000"
+        let timed = AutomationHTTPRequest(method: signed.method, path: signed.path, headers: headers, body: signed.body)
+        let first = Task { await host.process(timed) }
+        defer { first.cancel(); Task { await gate.release(); try? await host.stop() } }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !(await gate.entered), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await gate.entered)
+        #expect(await recorder.requests.count == 8)
+        clock.advance(301)
+        await gate.release()
+        #expect(await first.value.status == 401)
+        #expect(await recorder.requests.count == 8)
+        #expect(await events.events.isEmpty)
+        headers["x-filicon-timestamp"] = "3301"
+        let refreshed = AutomationHTTPRequest(method: signed.method, path: signed.path, headers: headers, body: signed.body)
+        #expect(await host.process(refreshed).status == 202)
+        #expect(await events.events.count == 1)
         try await host.stop()
     }
 

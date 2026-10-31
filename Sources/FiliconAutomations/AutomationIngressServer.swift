@@ -312,13 +312,43 @@ public actor AutomationIngressController {
             let admissible = await preflight(event)
             guard generation == listenerGeneration, revision == routeRevisions[route.id, default: 0],
                   persistent.routes.contains(route), route.enabled, !Task.isCancelled else { throw AutomationIngressError.invalidRoute }
+            guard admissible else { throw AutomationIngressError.busy }
+            if let candidate = pendingCI, let expectedID = candidate.eventID {
+                // Avoid another GitHub read when preflight already outlived the
+                // signed request or a concurrent delivery already reserved it.
+                _ = try AutomationIngressSignatureVerifier.verify(provider: route.provider, request: request,
+                                                                    secret: secret, now: self.now(),
+                                                                    replayWindow: limits.replayWindow)
+                guard nonceKeys.allSatisfy({ persistent.usedNonces[$0] == nil }) else { throw AutomationIngressError.replay }
+                // The preflight can suspend after the two original CI snapshots.
+                // Re-read the head and one full snapshot, then compare its digest
+                // to the already validated result before handing it off.
+                do {
+                    let token = try await secrets.secret(for: candidate.configuration.tokenReference)
+                    guard generation == listenerGeneration, revision == routeRevisions[route.id, default: 0],
+                          persistent.routes.contains(route), route.enabled, !Task.isCancelled else { throw AutomationIngressError.invalidRoute }
+                    guard let text = String(data: token, encoding: .utf8) else { throw GitHubCIVerificationError.unavailable }
+                    let confirmation = try await githubCI.verification(event: event, request: request,
+                        configuration: candidate.configuration, token: text, confirmingPreviousSnapshot: true)
+                    guard generation == listenerGeneration, revision == routeRevisions[route.id, default: 0],
+                          persistent.routes.contains(route), route.enabled, !Task.isCancelled else { throw AutomationIngressError.invalidRoute }
+                    guard confirmation.verifiedSHA == candidate.sha, confirmation.event.externalEventID == expectedID else {
+                        throw AutomationIngressError.busy
+                    }
+                    event = confirmation.event
+                } catch let error as AutomationIngressError { throw error }
+                catch {
+                    guard generation == listenerGeneration, revision == routeRevisions[route.id, default: 0],
+                          persistent.routes.contains(route), route.enabled, !Task.isCancelled else { throw AutomationIngressError.invalidRoute }
+                    throw AutomationIngressError.network(GitHubCIVerificationError.response.rawValue)
+                }
+            }
             // Context lookup can suspend; do not admit a signed request whose
             // freshness window expired during that wait.
             _ = try AutomationIngressSignatureVerifier.verify(provider: route.provider, request: request,
                                                                 secret: secret, now: self.now(),
                                                                 replayWindow: limits.replayWindow)
             guard nonceKeys.allSatisfy({ persistent.usedNonces[$0] == nil }) else { throw AutomationIngressError.replay }
-            guard admissible else { throw AutomationIngressError.busy }
             let reservationTime = self.now()
             // Persist the verified candidate together with both replay keys
             // before yielding to the sink. A crash during the handoff can then

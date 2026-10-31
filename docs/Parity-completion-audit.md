@@ -1,5 +1,22 @@
 # 完成驗收入口（2026-09-27）
 
+## CI 脈絡等待後重新核對快照（2026-10-31）
+
+`ci-after-preflight-red-20261031.log` 重現已驗證 CI 在等待脈絡
+期間遇到分支、檢查或結果變動，仍交付舊摘要。現在有交接恢復
+的路由在脈絡檢查成功後重新讀取分支及一份完整快照，與原本兩次
+一致快照產生的摘要比對；不一致回 503，讀取失敗不消耗 nonce。
+重新讀取後也檢查路由版本、監聽器與簽章時效。
+
+追加「過期時不讀取 GitHub」的預檢前，`ci-after-preflight-related-20261031.log`
+的 72 tests／2 suites 及 23 tests／2 suites 通過；最終快照、撤銷、時效與失敗重試的
+6 tests／1 suite 記於 `ci-after-preflight-focused-final-20261031.log`。
+原生建置及套件簽章驗證記於 `ci-after-preflight-native-final-20261031.log`
+及 `ci-after-preflight-verify-final-20261031.log`。
+
+此確認至少增加五次 GitHub 讀取，分頁時可能更多；最後快照之後
+仍可能出現新檢查。未使用真實 GitHub 或模型。
+
 ## 立即完成的 GitHub CI 交接恢復（2026-10-31）
 
 `ci-immediate-recovery-red-20261031.log` 重現首次或短暫重查後
