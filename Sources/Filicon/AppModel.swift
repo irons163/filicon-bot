@@ -11147,8 +11147,9 @@ final class AppModel: ObservableObject {
                             sourceProviderID: review.providerID, sourceModelID: review.modelID,
                             sourceReasoningEffort: review.reasoningEffort, commit: { try review.commit($0) })
                     } else {
-                        try await store.upsert(value, replacingLoadedMessageIDs: [], historyComplete: true,
-                                               commit: { try review.commit($0) })
+                        try await store.insertIndependentTextBranch(value, sourceConversationID: review.sourceID,
+                            sourceProviderID: review.providerID, sourceModelID: review.modelID,
+                            sourceReasoningEffort: review.reasoningEffort, commit: { try review.commit($0) })
                     }
                 }
             } catch {

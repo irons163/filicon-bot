@@ -128,6 +128,30 @@ struct DirectTextBranchAppTests {
         #expect(!model.isConversationWorking(id))
     }
 
+    @Test(arguments: ["binding", "hidden", "provider", "model", "reasoning", "deleted"])
+    func ordinaryBranchRejectsSourceChangesFromAnotherStore(mode: String) async throws {
+        let (root, model, source) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selected = try #require(source.messages.first { $0.text == "Follow-up" })
+        let review = try #require(await model.reviewDirectTextBranch(conversationID: source.id, messageID: selected.id))
+        let other = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        var changed = try #require(try await other.conversation(id: source.id))
+        switch mode {
+        case "binding": changed.agentBinding = .init(accountID: "local", agentID: UUID())
+        case "hidden": changed.hiddenAt = Date()
+        case "provider": changed.providerID = "other"
+        case "model": changed.modelID = "other"
+        case "reasoning": changed.reasoningEffort = .high
+        default: break
+        }
+        if mode == "deleted" { try await other.delete(id: source.id) }
+        else { try await other.upsert(changed, replacingLoadedMessageIDs: [], historyComplete: true) }
+        let before = try await other.load()
+        #expect(await model.createDirectTextBranch(review, title: "Stale branch") == nil)
+        let after = try await other.load()
+        expectNoDifference(after, before)
+    }
+
     @Test func agentBoundPrivateChatCanCreateReviewedUnboundTextBranch() async throws {
         let (root, model, source) = try await boundFixture()
         defer { try? FileManager.default.removeItem(at: root) }

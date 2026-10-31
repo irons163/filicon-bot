@@ -285,18 +285,40 @@ public actor ConversationRepository {
         // for quota or the final commit guard.
         try commit {
             try sourceBindingLease.withValidBinding {
-                try persist(activityAt: activityAt, historicalImport: false) {
-                    guard let source = try uniqueBoundConversation(accountID: sourceBindingLease.binding.accountID,
-                                                                   agentID: sourceBindingLease.binding.agentID),
-                          source.id == sourceBindingLease.conversationID, source.hiddenAt == nil,
-                          source.providerID == sourceProviderID, source.modelID == sourceModelID,
-                          source.reasoningEffort == sourceReasoningEffort else { throw CancellationError() }
-                    var values = try load()
-                    guard !values.contains(where: { $0.id == conversation.id }) else { throw CancellationError() }
-                    values.append(conversation)
-                    return values
-                }
+                try persistIndependentTextBranch(conversation, sourceID: sourceBindingLease.conversationID,
+                    sourceBinding: sourceBindingLease.binding, sourceProviderID: sourceProviderID,
+                    sourceModelID: sourceModelID, sourceReasoningEffort: sourceReasoningEffort, activityAt: activityAt)
             }
+        }
+    }
+
+    /// An ordinary source has no agent lease. Its identity and settings are
+    /// nevertheless checked in the same write transaction as the new row.
+    public func insertIndependentTextBranch(_ conversation: Conversation, sourceConversationID: UUID,
+                                            sourceProviderID: ProviderID, sourceModelID: ModelID,
+                                            sourceReasoningEffort: ReasoningEffort,
+                                            activityAt: Date = Date(), commit: ConversationCommitGuard) throws {
+        guard activityAt.timeIntervalSince1970.isFinite, conversation.agentBinding == nil else { throw CancellationError() }
+        try commit {
+            try persistIndependentTextBranch(conversation, sourceID: sourceConversationID, sourceBinding: nil,
+                sourceProviderID: sourceProviderID, sourceModelID: sourceModelID,
+                sourceReasoningEffort: sourceReasoningEffort, activityAt: activityAt)
+        }
+    }
+
+    private func persistIndependentTextBranch(_ conversation: Conversation, sourceID: UUID,
+                                              sourceBinding: DirectConversationAgentBinding?, sourceProviderID: ProviderID,
+                                              sourceModelID: ModelID, sourceReasoningEffort: ReasoningEffort,
+                                              activityAt: Date) throws {
+        try persist(activityAt: activityAt, historicalImport: false) {
+            var values = try load()
+            guard let source = values.first(where: { $0.id == sourceID }), source.agentBinding == sourceBinding,
+                  source.hiddenAt == nil, source.providerID == sourceProviderID, source.modelID == sourceModelID,
+                  source.reasoningEffort == sourceReasoningEffort,
+                  sourceBinding.map({ binding in values.filter { $0.agentBinding == binding }.count == 1 }) ?? true,
+                  !values.contains(where: { $0.id == conversation.id }) else { throw CancellationError() }
+            values.append(conversation)
+            return values
         }
     }
 

@@ -1,5 +1,22 @@
 # 完成驗收入口（2026-09-27）
 
+## 一般私聊分支的資料庫交易（2026-10-31）
+
+`ordinary-branch-transaction-red-20261031.log` 的 App 測試重現
+來源被另一連線綁定、隱藏、改模型或刪除後，舊預覽仍建立分支。
+現在一般私聊與代理人私聊共用交易內的來源及目的地檢查，讀取
+最新資料後才寫入獨立文字副本；一般來源必須仍未綁定。另以兩個
+獨立連線驗證等待寫入期間的十種變更，包括其他聊天及目標 ID。
+
+首次相關回歸 `ordinary-branch-transaction-related-20261031.log` 中，
+兩組同步閘門測試大量並行導致等待逾時；調整案例為依序執行後，
+`ordinary-branch-transaction-related-final-20261031.log` 的
+8 tests／2 suites 和 40 tests／2 suites 通過。原生建置與封裝簽章驗證見
+`ordinary-branch-transaction-native-20261031.log` 及
+`ordinary-branch-transaction-verify-20261031.log`。測試使用同程序
+的獨立連線；交易前其他程序改變再還原，以及交易後其他寫入者以
+舊快照覆蓋資料的情況仍不保證；未使用真實模型。
+
 ## 代理人私聊分支的資料庫交易（2026-10-31）
 
 `branch-concurrent-red-20261031.log` 以兩個 ConversationStore／SQLite
@@ -14,7 +31,7 @@ SQLite 寫入交易後才重新讀取來源、唯一綁定和整份最新資料�
 `branch-concurrent-native-20261031.log` 及
 `branch-concurrent-verify-20261031.log`。測試使用同程序的獨立
 連線；交易前其他程序改變再還原，以及交易後其他寫入者以舊快照
-覆蓋資料的情況仍不保證，普通未綁定聊天亦不使用此路徑。
+覆蓋資料的情況仍不保證；普通未綁定聊天的後續支援見上節。
 
 ## 代理人私聊的獨立文字分支（2026-10-31）
 
@@ -254,8 +271,8 @@ AGENT-02／04 維持 partial。
 且 JSON 不超過 64 KB。含工具、卡片、外部／代理訊息或內部訊息連結的列不複製；
 附件訊息的後續文字支援見上節，其他非文字 metadata 不帶入。來源與
 新聊天不持續同步，綁定代理人的聊天後續支援見上節。建立不執行模型，
-新請求才送出預覽文字；尚非完整 session fork。預覽期間其他
-程序對來源的變更與複製不是原子交易。
+新請求才送出預覽文字；尚非完整 session fork。跨連線寫入的
+後續交易補強見上節。
 
 `direct-text-branch-related-20261030-final.log` 的 22 tests／4
 suites 通過，含首次送出、重開、上限、內部連結排除、取消與

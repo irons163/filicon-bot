@@ -19,7 +19,55 @@ private final class BranchCommitGate: @unchecked Sendable {
 
 @Suite("Conversation final commit guards")
 struct ConversationCommitGuardTests {
-    @Test(arguments: ["rebind", "hidden", "duplicate", "provider", "model", "reasoning", "deleted", "rename", "messages", "unrelated"])
+    @Test(.serialized, arguments: ["binding", "hidden", "provider", "model", "reasoning", "deleted", "rename", "messages", "unrelated", "destination"])
+    func ordinaryBranchReadsOtherRepositoryChangesAtCommit(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "ordinary-branch-commit-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "conversations.json")
+        let store = ConversationStore(fileURL: url), other = ConversationStore(fileURL: url)
+        let original = Conversation(title: "Original", messages: [.init(role: .user, text: "Original text")])
+        try await store.save([original])
+        _ = try await other.load()
+        let branch = Conversation(title: "Independent", messages: [.init(role: .user, text: "Reviewed text")])
+        let gate = BranchCommitGate()
+        let task = Task.detached {
+            try await store.insertIndependentTextBranch(branch, sourceConversationID: original.id,
+                sourceProviderID: original.providerID, sourceModelID: original.modelID,
+                sourceReasoningEffort: original.reasoningEffort, commit: { try gate.commit($0) })
+        }
+        defer { gate.proceed.signal() }
+        let entered = await Task.detached { gate.waitUntilEntered() }.value
+        #expect(entered)
+        guard entered else { _ = try? await task.value; return }
+        var changed = original
+        switch mode {
+        case "binding": changed.agentBinding = .init(accountID: "local", agentID: UUID())
+        case "hidden": changed.hiddenAt = Date()
+        case "provider": changed.providerID = "other"
+        case "model": changed.modelID = "other"
+        case "reasoning": changed.reasoningEffort = .high
+        case "rename": changed.title = "Renamed elsewhere"
+        case "messages": changed.messages.append(.init(role: .assistant, text: "Later"))
+        default: break
+        }
+        if mode == "deleted" { try await other.delete(id: original.id) }
+        else if changed != original { try await other.upsert(changed, replacingLoadedMessageIDs: [], historyComplete: true) }
+        if mode == "unrelated" { try await other.upsert(Conversation(title: "Unrelated"), replacingLoadedMessageIDs: [], historyComplete: true) }
+        if mode == "destination" {
+            try await other.upsert(Conversation(id: branch.id, title: "Existing destination"), replacingLoadedMessageIDs: [], historyComplete: true)
+        }
+        let before = try await other.load()
+        gate.proceed.signal()
+        let succeeded = (try? await task.value) != nil
+        #expect(succeeded == ["rename", "messages", "unrelated"].contains(mode))
+        let after = try await other.load()
+        let existing = succeeded ? after.filter { $0.id != branch.id } : after
+        expectNoDifference(existing.sorted { $0.id.uuidString < $1.id.uuidString },
+                           before.sorted { $0.id.uuidString < $1.id.uuidString })
+        #expect(after.contains { $0.id == branch.id } == (succeeded || mode == "destination"))
+    }
+
+    @Test(.serialized, arguments: ["rebind", "hidden", "duplicate", "provider", "model", "reasoning", "deleted", "rename", "messages", "unrelated"])
     func independentBranchReadsOtherRepositoryChangesAtCommit(mode: String) async throws {
         let (root, store, original, binding) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }
