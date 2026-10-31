@@ -4,9 +4,70 @@ import CustomDump
 import FiliconAgents
 import FiliconAppServices
 import FiliconDomain
+import FiliconPersistence
+
+private final class BranchCommitGate: @unchecked Sendable {
+    let entered = DispatchSemaphore(value: 0)
+    let proceed = DispatchSemaphore(value: 0)
+    func waitUntilEntered() -> Bool { entered.wait(timeout: .now() + 10) == .success }
+    func commit(_ operation: () throws -> Void) throws {
+        entered.signal()
+        guard proceed.wait(timeout: .now() + 10) == .success else { throw CancellationError() }
+        try operation()
+    }
+}
 
 @Suite("Conversation final commit guards")
 struct ConversationCommitGuardTests {
+    @Test(arguments: ["rebind", "hidden", "duplicate", "provider", "model", "reasoning", "deleted", "rename", "messages", "unrelated"])
+    func independentBranchReadsOtherRepositoryChangesAtCommit(mode: String) async throws {
+        let (root, store, original, binding) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let other = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        _ = try await other.load()
+        let lease = try await store.leaseUniqueBinding(accountID: binding.accountID, agentID: binding.agentID, conversationID: original.id)
+        defer { lease.close() }
+        let branch = Conversation(title: "Independent", messages: [.init(role: .user, text: "Reviewed text")])
+        let gate = BranchCommitGate()
+        let task = Task.detached {
+            try await store.insertIndependentTextBranch(branch, sourceBindingLease: lease,
+                sourceProviderID: original.providerID, sourceModelID: original.modelID,
+                sourceReasoningEffort: original.reasoningEffort, commit: { try gate.commit($0) })
+        }
+        defer { gate.proceed.signal() }
+        let entered = await Task.detached { gate.waitUntilEntered() }.value
+        #expect(entered)
+        guard entered else { _ = try? await task.value; return }
+        var changed = original
+        switch mode {
+        case "rebind": changed.agentBinding = .init(accountID: "other", agentID: binding.agentID)
+        case "hidden": changed.hiddenAt = Date()
+        case "provider": changed.providerID = "other"
+        case "model": changed.modelID = "other"
+        case "reasoning": changed.reasoningEffort = .high
+        case "rename": changed.title = "Renamed in another repository"
+        case "messages": changed.messages.append(.init(role: .user, text: "Later message"))
+        default: break
+        }
+        if mode == "deleted" { try await other.delete(id: original.id) }
+        else if changed != original { try await other.upsert(changed, replacingLoadedMessageIDs: [], historyComplete: true) }
+        if mode == "duplicate" {
+            var duplicate = Conversation(title: "Duplicate owner"); duplicate.agentBinding = binding
+            try await other.upsert(duplicate, replacingLoadedMessageIDs: [], historyComplete: true)
+        }
+        if mode == "unrelated" {
+            try await other.upsert(Conversation(title: "Concurrent unrelated chat"), replacingLoadedMessageIDs: [], historyComplete: true)
+        }
+        let before = try await other.load()
+        gate.proceed.signal()
+        let succeeded = (try? await task.value) != nil
+        #expect(succeeded == ["rename", "messages", "unrelated"].contains(mode))
+        let after = try await other.load()
+        expectNoDifference(after.filter { $0.id != branch.id }.sorted { $0.id.uuidString < $1.id.uuidString },
+                           before.sorted { $0.id.uuidString < $1.id.uuidString })
+        #expect(after.contains { $0.id == branch.id } == succeeded)
+    }
+
     private func fixture() async throws -> (URL, ConversationStore, Conversation, DirectConversationAgentBinding) {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-commit-guard-\(UUID())")
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))

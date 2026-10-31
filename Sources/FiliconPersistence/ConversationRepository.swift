@@ -279,18 +279,25 @@ public actor ConversationRepository {
                                             activityAt: Date = Date(), commit: ConversationCommitGuard) throws {
         guard activityAt.timeIntervalSince1970.isFinite, conversation.agentBinding == nil,
               sourceBindingLease.legacyHiddenAt == nil,
-              bindingLeases.contains(where: { $0 === sourceBindingLease }),
-              let source = try uniqueBoundConversation(accountID: sourceBindingLease.binding.accountID,
-                                                       agentID: sourceBindingLease.binding.agentID),
-              source.id == sourceBindingLease.conversationID, source.hiddenAt == nil,
-              source.providerID == sourceProviderID, source.modelID == sourceModelID,
-              source.reasoningEffort == sourceReasoningEffort else { throw CancellationError() }
-        var values = try load()
-        guard !values.contains(where: { $0.id == conversation.id }) else { throw CancellationError() }
-        values.append(conversation)
-        // A new unbound row cannot alter source ownership; avoid general-save
-        // lease cleanup while the source lease is held by this commit.
-        try commit { try sourceBindingLease.withValidBinding { try persist(values, activityAt: activityAt, historicalImport: false) } }
+              bindingLeases.contains(where: { $0 === sourceBindingLease }) else { throw CancellationError() }
+        // Read and validate under the same SQLite write transaction as the
+        // insert. Another connection may have committed while the host waited
+        // for quota or the final commit guard.
+        try commit {
+            try sourceBindingLease.withValidBinding {
+                try persist(activityAt: activityAt, historicalImport: false) {
+                    guard let source = try uniqueBoundConversation(accountID: sourceBindingLease.binding.accountID,
+                                                                   agentID: sourceBindingLease.binding.agentID),
+                          source.id == sourceBindingLease.conversationID, source.hiddenAt == nil,
+                          source.providerID == sourceProviderID, source.modelID == sourceModelID,
+                          source.reasoningEffort == sourceReasoningEffort else { throw CancellationError() }
+                    var values = try load()
+                    guard !values.contains(where: { $0.id == conversation.id }) else { throw CancellationError() }
+                    values.append(conversation)
+                    return values
+                }
+            }
+        }
     }
 
     private static func isNativeModelReaction(_ reaction: ChatReaction) -> Bool {
@@ -564,10 +571,15 @@ public actor ConversationRepository {
     /// Storage-only commit for a canonical mutation that cannot change binding
     /// or visibility. General saves must revoke ownership leases before entry.
     private func persist(_ values: [Conversation], activityAt: Date, historicalImport: Bool) throws {
+        try persist(activityAt: activityAt, historicalImport: historicalImport) { values }
+    }
+
+    private func persist(activityAt: Date, historicalImport: Bool, values: () throws -> [Conversation]) throws {
         guard activityAt.timeIntervalSince1970.isFinite else {
             throw PersistenceError.invalidData(table: "conversation_read_state", row: "save", field: "timestamp")
         }
         try withUnreadObservationTransaction("save conversations") {
+            let values = try values()
             let keep = Set(values.map { $0.id.uuidString })
             let existing = try database.prepare("SELECT id FROM conversations", operation: "list conversations for pruning")
             var remove: [String] = []

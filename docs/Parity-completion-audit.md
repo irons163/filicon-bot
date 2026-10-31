@@ -1,5 +1,21 @@
 # 完成驗收入口（2026-09-27）
 
+## 代理人私聊分支的資料庫交易（2026-10-31）
+
+`branch-concurrent-red-20261031.log` 以兩個 ConversationStore／SQLite
+連線重現等待最終寫入時的來源變更與其他聊天遺失。現在取得
+SQLite 寫入交易後才重新讀取來源、唯一綁定和整份最新資料，
+再寫入未綁定文字分支；保留原有的使用者取消及來源租約保護。
+
+`branch-concurrent-related-20261031.log` 的 7 tests／2 suites 與
+39 tests／2 suites 通過，涵蓋十種跨連線變動、來源租約及 App
+流程；`branch-concurrent-persistence-20261031.log` 的 60 tests／
+5 suites 通過。原生建置與封裝簽章驗證見
+`branch-concurrent-native-20261031.log` 及
+`branch-concurrent-verify-20261031.log`。測試使用同程序的獨立
+連線；交易前其他程序改變再還原，以及交易後其他寫入者以舊快照
+覆蓋資料的情況仍不保證，普通未綁定聊天亦不使用此路徑。
+
 ## 代理人私聊的獨立文字分支（2026-10-31）
 
 `bound-direct-branch-red-20261031.log` 重現已綁定代理人的私聊
@@ -15,8 +31,8 @@
 arm64 Debug 建置及套件簽章驗證見
 `bound-direct-branch-localization-20261031.log`、
 `bound-direct-branch-native-20261031.log` 和
-`bound-direct-branch-verify-20261031.log`。跨程序來源變更未受
-此寫入保護；未使用真實模型，完整 session fork 仍未完成。
+`bound-direct-branch-verify-20261031.log`。跨連線寫入的後續補強
+見上節；未使用真實模型，完整 session fork 仍未完成。
 
 ## CI 脈絡等待後重新核對快照（2026-10-31）
 
