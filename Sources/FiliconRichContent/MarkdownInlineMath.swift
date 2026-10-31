@@ -84,8 +84,25 @@ enum MarkdownMathScanner {
 
     static func spans(in source: String, mode: MathMode, maximum: Int = .max) -> [Span] {
         let codeEnds = indexedCodeEnds(in: source)
+        // Block code may occur inside lists or quotes, where it must remain in
+        // the surrounding prose instead of becoming a top-level code view.
+        // Still exclude its literal text from formula recognition.
+        var lineStarts: [String.Index] = [source.startIndex]
+        let blocks = (source.contains("    ") || source.contains("\t") || source.contains("```") || source.contains("~~~"))
+            ? (MarkdownCodeBlockRanges.find(in: source) ?? []) : []
+        if !blocks.isEmpty {
+            for index in source.indices where source[index] == "\n" { lineStarts.append(source.index(after: index)) }
+        }
+        let codeRegions: [Range<String.Index>] = blocks.map { block in
+            lineStarts[block.start]..<(block.end < lineStarts.count ? lineStarts[block.end] : source.endIndex)
+        }.sorted { $0.lowerBound < $1.lowerBound }
+        var codeIndex = 0
         var cursor = source.startIndex, result: [Span] = [], destinationScanFailed = false, tagScanFailed = false
         while cursor < source.endIndex {
+            while codeIndex < codeRegions.count, codeRegions[codeIndex].upperBound <= cursor { codeIndex += 1 }
+            if codeIndex < codeRegions.count, codeRegions[codeIndex].contains(cursor) {
+                cursor = codeRegions[codeIndex].upperBound; continue
+            }
             if source[cursor] == "`", !isEscaped(cursor, in: source) {
                 let markerEnd = source[cursor...].firstIndex(where: { $0 != "`" }) ?? source.endIndex
                 let marker = String(source[cursor..<markerEnd])
@@ -123,6 +140,9 @@ enum MarkdownMathScanner {
             let limit = detected == .inline ? source[start...].firstIndex(where: \.isNewline) ?? source.endIndex : source.endIndex
             var search = start, closing: Range<String.Index>?
             while search < limit, let candidate = source.range(of: closer, range: search..<limit) {
+                if let code = codeRegions.dropFirst(codeIndex).first(where: { $0.contains(candidate.lowerBound) }) {
+                    search = code.upperBound; continue
+                }
                 if !isEscaped(candidate.lowerBound, in: source) { closing = candidate; break }
                 search = candidate.upperBound
             }

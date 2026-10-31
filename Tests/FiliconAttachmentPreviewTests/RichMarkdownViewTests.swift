@@ -242,11 +242,33 @@ struct RichMarkdownViewTests {
     }
 
     @Test func indentedCodeAndHeadingsReachTranscriptAsTextRatherThanTables() {
-        for source in ["    Name | Value\n    --- | ---\n    x | y", "# Heading | Value\n--- | ---"] {
-            let projection = RichMarkdownProjection.make(source: source)
-            expectNoDifference(projection.blocks, [.prose(source)])
-            #expect(RichMarkdownProseLayout.make(source) != nil)
-        }
+        let code = "    Name | Value\n    --- | ---\n    x | y"
+        expectNoDifference(RichMarkdownProjection.make(source: code).blocks,
+                           [.code(language: nil, source: "Name | Value\n--- | ---\nx | y", isTerminated: true)])
+        let heading = "# Heading | Value\n--- | ---"
+        expectNoDifference(RichMarkdownProjection.make(source: heading).blocks, [.prose(heading)])
+        #expect(RichMarkdownProseLayout.make(heading) != nil)
+    }
+
+    @Test func indentedCodeDoesNotActivateFormulaOrFetchURLPreviews() {
+        let source = "Intro\n\n    \\(x\\)\n    \\[y\\]\n    https://secret.example/code\n\nVisit https://visible.example"
+        let projection = RichMarkdownProjection.make(source: source)
+        #expect(projection.blocks.contains { if case .code(_, let value, _) = $0 { value.contains("\\(x\\)") && value.contains("\\[y\\]") } else { false } })
+        #expect(!projection.blocks.contains { if case .math = $0 { true } else { false } })
+        expectNoDifference(projection.safeHTTPLinks(maximum: 3).map(\.absoluteString), ["https://visible.example"])
+    }
+
+    @Test func nestedIndentedCodeURLsAreNotAutomaticallyPreviewed() {
+        let source = "- Item\n\n        \\[hidden\\]\n        \\(hidden\\)\n        https://secret.example/code\n\nVisit https://visible.example"
+        #expect(RichMarkdownProjection.make(source: source).blocks == [.prose(source)])
+        expectNoDifference(RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 3).map(\.absoluteString), ["https://visible.example"])
+    }
+
+    @Test func indentedParagraphContinuationStillAllowsVisibleLinkPreview() {
+        let source = "Paragraph continues\n    https://visible.example/continuation"
+        let projection = RichMarkdownProjection.make(source: source)
+        expectNoDifference(projection.blocks, [.prose(source)])
+        expectNoDifference(projection.safeHTTPLinks(maximum: 3).map(\.absoluteString), ["https://visible.example/continuation"])
     }
 
     @Test func tableLinkAtStartOfRowRemainsAnExplicitSafeLink() throws {

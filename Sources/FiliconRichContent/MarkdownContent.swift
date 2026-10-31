@@ -27,11 +27,53 @@ public enum RichMarkdownBlock: Sendable, Equatable {
     case mermaid(source: String, presentation: MermaidPresentation)
 }
 
+/// Source lines classified as code by Foundation's block parser. Line bounds
+/// are zero-based and end-exclusive; nested blocks retain their container.
+public enum MarkdownCodeBlockRanges {
+    public struct Block: Sendable, Hashable {
+        public let start: Int
+        public let end: Int
+        public let nested: Bool
+    }
+
+    public static func find(in source: String) -> [Block]? {
+        guard let parsed = try? AttributedString(markdown: source,
+            options: .init(interpretedSyntax: .full, appliesSourcePositionAttributes: true)) else { return nil }
+        let lineCount = source.split(separator: "\n", omittingEmptySubsequences: false).count
+        var blocks: [Block] = [], seen: Set<Block> = []
+        for run in parsed.runs {
+            guard let components = run.presentationIntent?.components,
+                  components.contains(where: { if case .codeBlock = $0.kind { true } else { false } }) else { continue }
+            guard let position = run.markdownSourcePosition else { return nil }
+            let start = position.startLine - 1
+            let end = position.endColumn == 0 ? position.endLine - 1 : position.endLine
+            guard start >= 0, end > start, end <= lineCount else { return nil }
+            let nested = components.contains {
+                switch $0.kind { case .listItem, .blockQuote: true; default: false }
+            }
+            let block = Block(start: start, end: end, nested: nested)
+            if seen.insert(block).inserted { blocks.append(block) }
+        }
+        return blocks
+    }
+
+    /// Never scan literal code lines for automatically fetched link previews.
+    public static func maskingCodeLines(in source: String) -> String? {
+        guard let blocks = find(in: source) else { return nil }
+        var lines = source.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        for block in blocks { for index in block.start..<block.end { lines[index] = "" } }
+        return lines.joined(separator: "\n")
+    }
+}
+
 public struct RichMarkdownParser: Sendable {
     public init() {}
 
     public func parse(_ markdown: String) -> [RichMarkdownBlock] {
         let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let hasIndentedLine = lines.contains(where: Self.hasCodeIndent)
+        let indentedBlocks = Dictionary((hasIndentedLine ? (MarkdownCodeBlockRanges.find(in: markdown) ?? []) : [])
+            .filter { !$0.nested }.map { ($0.start, $0) }, uniquingKeysWith: { $0.end >= $1.end ? $0 : $1 })
         var result: [RichMarkdownBlock] = []
         var prose: [String] = []
         func flush() {
@@ -42,6 +84,12 @@ public struct RichMarkdownParser: Sendable {
         var index = 0
         while index < lines.count {
             let line = lines[index]
+            if let code = indentedBlocks[index], Self.hasCodeIndent(line) {
+                flush()
+                let text = lines[code.start..<code.end].map(Self.removingCodeIndent).joined(separator: "\n")
+                result.append(.code(language: nil, source: text, isTerminated: true))
+                index = code.end; continue
+            }
             if let fence = openingFence(line) {
                 flush()
                 var body: [String] = []
@@ -86,6 +134,28 @@ public struct RichMarkdownParser: Sendable {
         }
         flush()
         return result.filter { if case .prose(let value) = $0 { return !value.isEmpty }; return true }
+    }
+
+    private static func hasCodeIndent(_ line: String) -> Bool {
+        var columns = 0
+        for char in line {
+            if char == " " { columns += 1 }
+            else if char == "\t" { columns += 4 - columns % 4 }
+            else { break }
+            if columns >= 4 { return true }
+        }
+        return false
+    }
+
+    private static func removingCodeIndent(_ line: String) -> String {
+        var columns = 0, cursor = line.startIndex
+        while cursor < line.endIndex, columns < 4 {
+            if line[cursor] == " " { columns += 1 }
+            else if line[cursor] == "\t" { columns += 4 - columns % 4 }
+            else { break }
+            cursor = line.index(after: cursor)
+        }
+        return String(line[cursor...])
     }
 
     private func openingFence(_ line: String) -> (marker: String, language: String?)? {

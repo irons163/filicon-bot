@@ -121,7 +121,9 @@ struct RichMarkdownProjection: Sendable, Equatable {
             guard case .prose(let original) = block else { continue }
             // Inline TeX is now part of prose. Never let a URL inside it turn
             // into a metadata request or a Markdown reference.
-            guard let source = MarkdownInlineMath.metadataSource(original),
+            guard original.utf8.count <= 262_144,
+                  let withoutCode = MarkdownCodeBlockRanges.maskingCodeLines(in: original),
+                  let source = MarkdownInlineMath.metadataSource(withoutCode),
                   let attributed = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .full)) else { continue }
             for run in attributed.runs {
                 guard let url = run.link, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),

@@ -24,6 +24,28 @@ struct MarkdownContentTests {
         }
     }
 
+    @Test func indentedCodeKeepsFormulaDelimitersAndBlankLinesLiteral() {
+        let source = "Intro\n\n    \\(x\\)\n    \\[y\\]\n    $$\n\n    https://example.com/code\n\nAfter"
+        expectNoDifference(parser.parse(source), [
+            .prose("Intro\n"),
+            .code(language: nil, source: "\\(x\\)\n\\[y\\]\n$$\n\nhttps://example.com/code", isTerminated: true),
+            .prose("\nAfter")
+        ])
+    }
+
+    @Test func tabAndMixedIndentProduceLiteralCode() {
+        let source = "\talpha\n  \tbeta"
+        expectNoDifference(parser.parse(source), [.code(language: nil, source: "alpha\nbeta", isTerminated: true)])
+    }
+
+    @Test func nestedCodeDoesNotBecomeMathOrConsumeLaterFormula() {
+        let source = "- Item\n\n        \\[x\\]\n        \\(y\\)\n\nOutside \\(z\\)"
+        expectNoDifference(parser.parse(source), [.prose(source)])
+        guard case .protected(let protected) = MarkdownInlineMath.prepare(source) else { Issue.record("Expected outside formula"); return }
+        expectNoDifference(protected.formulas.map(\.source), ["z"])
+        #expect(protected.markdown.contains("\\[x\\]") && protected.markdown.contains("\\(y\\)"))
+    }
+
     @Test func singleDollarAndEscapedDelimiterStayProse() {
         #expect(parser.parse("It costs $5 and $x$ stays literal") == [.prose("It costs $5 and $x$ stays literal")])
         #expect(parser.parse(#"literal \\(not math\\)"#) == [.prose(#"literal \\(not math\\)"#)])
@@ -49,12 +71,19 @@ struct MarkdownContentTests {
                       "1. Item | Detail\n--- | ---",
                       "First | Second\n    --- | ---"])
     func blockSyntaxDoesNotBecomeATable(source: String) {
-        expectNoDifference(parser.parse(source), [.prose(source)])
+        if source.hasPrefix("    ") || source.hasPrefix("\t") {
+            let code = source.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+                line.hasPrefix("\t") ? String(line.dropFirst()) : String(line.dropFirst(4))
+            }.joined(separator: "\n")
+            expectNoDifference(parser.parse(source), [.code(language: nil, source: code, isTerminated: true)])
+        } else {
+            expectNoDifference(parser.parse(source), [.prose(source)])
+        }
     }
 
     @Test func fenceIndentationKeepsIndentedCodeAndLiteralFenceText() {
         let indented = "    ```mermaid\n    graph LR\n    A --> B\n    ```"
-        expectNoDifference(parser.parse(indented), [.prose(indented)])
+        expectNoDifference(parser.parse(indented), [.code(language: nil, source: "```mermaid\ngraph LR\nA --> B\n```", isTerminated: true)])
         let source = "```swift\nfirst\n    ```\nsecond\n```"
         expectNoDifference(parser.parse(source), [.code(language: "swift", source: "first\n    ```\nsecond", isTerminated: true)])
         let invalidInfo = "```swift`extra\nsource\n```"

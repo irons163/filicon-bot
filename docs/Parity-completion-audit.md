@@ -1,5 +1,21 @@
 # 完成驗收入口（2026-09-27）
 
+## 縮排程式碼、公式與網址預覽（2026-10-31）
+
+`indented-code-red-20261031.log` 重現頂層縮排程式碼內公式被拆出、
+網址進入自動預覽，以及巢狀縮排程式碼網址被預覽。現在依 Markdown
+區塊解析結果將頂層縮排程式碼輸出為文字程式碼區塊；巢狀程式碼
+仍留在原容器，公式掃描略過程式碼行，自動預覽也不掃描這些行。
+無法取得區塊位置時，自動預覽保守停用。
+
+`indented-code-related-final-20261031.log` 的 35 tests／2 suites 及
+32 tests／2 suites 通過；一般縮排段落及程式碼網址預覽另以
+`indented-code-preview-final-20261031.log` 的 3 tests／1 suite 驗證。
+原生建置與封裝簽章驗證見
+`indented-code-native-final-20261031.log` 及
+`indented-code-verify-final-20261031.log`。完整巢狀 Markdown 語法、
+最低 macOS 與真人畫面仍待驗收。
+
 ## Markdown 表格與程式碼區塊邊界（2026-10-31）
 
 `markdown-block-boundary-red-20261031.log` 重現縮排文字、標題、
