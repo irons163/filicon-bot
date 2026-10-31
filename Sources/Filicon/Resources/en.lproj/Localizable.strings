@@ -1943,3 +1943,11 @@
 "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters.";
 "Attachments from this message are not included." = "Attachments from this message are not included.";
 "The agent's identity, instructions and memory are not copied. This branch is an ordinary chat." = "The agent's identity, instructions and memory are not copied. This branch is an ordinary chat.";
+"PDF documents" = "PDF documents";
+"Remove documents" = "Remove documents";
+"Attach PDF documents…" = "Attach PDF documents…";
+"Choose a valid PDF document." = "Choose a valid PDF document.";
+"Use at most 4 PDF documents, 5 MB each and 12 MB total." = "Use at most 4 PDF documents, 5 MB each and 12 MB total.";
+"This document is not available in the current request." = "This document is not available in the current request.";
+"The recipient model does not support document input. No document was sent to the model." = "The recipient model does not support document input. No document was sent to the model.";
+"PDFs stay in group history. All members' models receive them unless you choose recipients with @name." = "PDFs stay in group history. All members' models receive them unless you choose recipients with @name.";

@@ -1371,6 +1371,10 @@ final class AppModel: ObservableObject {
     private var globalSearchTask: Task<Void, Never>?
     private var attachmentPreviewGeneration = 0
     private var stagedAttachments: [String: StagedAttachment] = [:]
+    private var stagedGroupDocuments: [UUID: [StagedAttachment]] = [:]
+    @Published private(set) var groupDocumentDrafts: [UUID: [AttachmentMetadata]] = [:]
+    private var groupDocumentImports: [UUID: UUID] = [:]
+    private var groupDocumentScopes: [UUID: AgentWorkflowExecutionScope] = [:]
     private var composerAttachmentImports: Set<UUID> = []
     private var isRestoringDraft = false
     private var draftCache: [UUID: String] = [:]
@@ -5609,6 +5613,15 @@ final class AppModel: ObservableObject {
         if !abandoned.isEmpty {
             Task { for upload in abandoned { try? await attachmentLifecycle?.abort(upload) } }
         }
+        let groupUploads = stagedGroupDocuments.values.flatMap { $0 }
+        stagedGroupDocuments.removeAll()
+        groupDocumentDrafts.removeAll()
+        groupDocumentImports.removeAll()
+        for scope in groupDocumentScopes.values { scope.invalidate() }
+        groupDocumentScopes.removeAll()
+        if !groupUploads.isEmpty {
+            Task { for upload in groupUploads { try? await attachmentLifecycle?.abort(upload) } }
+        }
     }
 
     func removePendingAttachment(id: String) {
@@ -7538,6 +7551,58 @@ final class AppModel: ObservableObject {
         _ = try await agentImageStore.load(images)
         guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition else { throw CancellationError() }
         return images
+    }
+
+    func importGroupDocuments(_ urls: [URL], groupID: UUID) async throws -> [AttachmentMetadata] {
+        let generation = autoReviewAccountGeneration
+        guard !agentMessagingAccountTransition, groups.contains(where: { $0.id == groupID }),
+              !isConversationWorking(groupID), let attachmentLifecycle,
+              groupDocumentImports[groupID] == nil else { throw GroupDocumentError.unavailable }
+        let importID = UUID(); groupDocumentImports[groupID] = importID
+        defer { if groupDocumentImports[groupID] == importID { groupDocumentImports[groupID] = nil } }
+        var uploads = stagedGroupDocuments[groupID] ?? [], added: [StagedAttachment] = []
+        do {
+            for url in urls {
+                try Task.checkCancellation()
+                guard generation == autoReviewAccountGeneration, groupDocumentImports[groupID] == importID, !agentMessagingAccountTransition,
+                      groups.contains(where: { $0.id == groupID }), !isConversationWorking(groupID) else { throw CancellationError() }
+                let scoped = url.startAccessingSecurityScopedResource()
+                let upload: StagedAttachment
+                do { upload = try await stageAttachment(fileURL: url, declaredMIMEType: "application/pdf") }
+                catch { if scoped { url.stopAccessingSecurityScopedResource() }; throw error }
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                added.append(upload)
+                let file = upload.metadata
+                guard file.kind == .document, file.mimeType == "application/pdf", file.byteCount > 0,
+                      file.byteCount <= 5 * 1_024 * 1_024 else { throw GroupDocumentError.limit }
+                let bytes = try await attachmentStore.data(for: file)
+                try await Task.detached(priority: .userInitiated) { try GroupDocumentValidation.validatePDF(bytes) }.value
+                if !uploads.contains(where: { $0.metadata.id == file.id }) { uploads.append(upload) }
+                else { try await attachmentLifecycle.abort(upload); added.removeLast() }
+                guard uploads.count <= 4, uploads.reduce(Int64(0), { $0 + $1.metadata.byteCount }) <= 12 * 1_024 * 1_024 else { throw GroupDocumentError.limit }
+            }
+            try Task.checkCancellation()
+            guard generation == autoReviewAccountGeneration, groupDocumentImports[groupID] == importID, !agentMessagingAccountTransition,
+                  groups.contains(where: { $0.id == groupID }), !isConversationWorking(groupID) else { throw CancellationError() }
+            if stagedGroupDocuments[groupID] != uploads || groupDocumentScopes[groupID] == nil {
+                groupDocumentScopes.removeValue(forKey: groupID)?.invalidate()
+                groupDocumentScopes[groupID] = AgentWorkflowExecutionScope()
+            }
+            stagedGroupDocuments[groupID] = uploads
+            groupDocumentDrafts[groupID] = uploads.map(\.metadata)
+            return uploads.map(\.metadata)
+        } catch {
+            for upload in added { try? await attachmentLifecycle.abort(upload) }
+            throw error
+        }
+    }
+
+    func discardGroupDocuments(groupID: UUID) {
+        groupDocumentImports[groupID] = nil
+        groupDocumentScopes.removeValue(forKey: groupID)?.invalidate()
+        let uploads = stagedGroupDocuments.removeValue(forKey: groupID) ?? []
+        groupDocumentDrafts[groupID] = nil
+        Task { for upload in uploads { try? await attachmentLifecycle?.abort(upload) } }
     }
 
     func agentMessageImageData(_ image: AttachmentMetadata) async throws -> Data {
@@ -11686,6 +11751,7 @@ final class AppModel: ObservableObject {
     }
 
     func sendGroupMessage(groupID: UUID, text: String, images: [AttachmentMetadata] = [],
+                          documents: [AttachmentMetadata] = [],
                           replyToMessageID: UUID? = nil,
                           questionReply: (UUID, AgentQuestionAnswer)? = nil,
                           sharedExcerpt: GroupChatExcerpt? = nil,
@@ -11695,9 +11761,19 @@ final class AppModel: ObservableObject {
               !runningGroups.contains(groupID), !stoppingGroups.contains(groupID),
               !runningAgentMessageScopes.contains(groupID) else { return }
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !images.isEmpty || questionReply != nil,
+        guard !text.isEmpty || !images.isEmpty || !documents.isEmpty || questionReply != nil,
               let group = groups.first(where: { $0.id == groupID }), !group.memberIDs.isEmpty else { return }
-        guard questionReply == nil || (images.isEmpty && replyToMessageID == nil && sharedExcerpt == nil) else { return }
+        guard questionReply == nil || (images.isEmpty && documents.isEmpty && replyToMessageID == nil && sharedExcerpt == nil),
+              sharedExcerpt == nil || documents.isEmpty else { return }
+        let documentLease: AgentWorkflowExecutionScope.Lease?
+        if documents.isEmpty { documentLease = nil }
+        else {
+            guard stagedGroupDocuments[groupID]?.map(\.metadata) == documents,
+                  let scope = groupDocumentScopes[groupID], let lease = try? scope.capture() else {
+                errorMessage = FiliconLocalization.string(GroupDocumentError.unavailable.rawValue); return
+            }
+            documentLease = lease
+        }
         let generation = autoReviewAccountGeneration
         let executionLease: AgentWorkflowExecutionScope.Lease
         do { executionLease = try workflowExecutionScope.capture() }
@@ -11711,6 +11787,11 @@ final class AppModel: ObservableObject {
         agentMessagingSessions[groupID] = messaging
         var imageRecipientName: String?
         var imageRecipientIDs: Set<UUID> = []
+        var documentRecipientIDs: Set<UUID> = []
+        let userMessageID = UUID()
+        let documentOwner = AttachmentReferenceOwner(conversationID: groupID, messageID: userMessageID)
+        var referencedDocuments: [AttachmentMetadata] = []
+        var postedDocuments = false
         var preserveMemorySynthesis = false
         defer {
             questionLifetime.close()
@@ -11726,20 +11807,36 @@ final class AppModel: ObservableObject {
         do {
             guard text.count <= 8_000 else { throw AgentServiceError.messageTooLong }
             let loadedImages = try await agentImageStore.load(images)
-            if !images.isEmpty {
+            var loadedDocuments: [InferenceAttachment] = []
+            if !documents.isEmpty {
+                guard let uploads = stagedGroupDocuments[groupID], uploads.map(\.metadata) == documents,
+                      documents.count <= 4, Set(documents.map(\.id)).count == documents.count else { throw GroupDocumentError.unavailable }
+                for document in documents {
+                    let bytes = try await attachmentStore.data(for: document)
+                    guard document.kind == .document, document.mimeType == "application/pdf" else { throw GroupDocumentError.invalid }
+                    try await Task.detached(priority: .userInitiated) { try GroupDocumentValidation.validatePDF(bytes) }.value
+                    loadedDocuments.append(.init(metadata: document, data: bytes))
+                }
+            }
+            if !images.isEmpty || !documents.isEmpty {
                 let members = agents.filter { group.memberIDs.contains($0.id) && $0.archivedAt == nil }
                 if let unknown = GroupService.unknownMentions(in: text, members: members).first {
                     throw AgentServiceError.unknownGroupMention(unknown)
                 }
                 let mentions = GroupService.parseMentions(in: text, members: members)
                 let recipients = members.filter { mentions.everyone || mentions.memberIDs.isEmpty || mentions.memberIDs.contains($0.id) }
-                guard !recipients.isEmpty else { throw AgentImageError.unsupported }
+                if recipients.isEmpty {
+                    if !images.isEmpty { throw AgentImageError.unsupported }
+                    throw GroupDocumentError.unavailable
+                }
                 for recipient in recipients {
                     imageRecipientName = recipient.name
-                    try await GroupConversationResponder.validateImageInput(agent: recipient, registry: registry)
+                    if !images.isEmpty { try await GroupConversationResponder.validateImageInput(agent: recipient, registry: registry) }
+                    if !documents.isEmpty { try await GroupConversationResponder.validateDocumentInput(agent: recipient, registry: registry) }
                 }
                 imageRecipientName = nil
-                imageRecipientIDs = Set(recipients.map(\.id))
+                if !images.isEmpty { imageRecipientIDs = Set(recipients.map(\.id)) }
+                if !documents.isEmpty { documentRecipientIDs = Set(recipients.map(\.id)) }
             }
             guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
                   !cancelledGroupRuns.contains(groupID) else { throw CancellationError() }
@@ -11749,12 +11846,30 @@ final class AppModel: ObservableObject {
                 posted = try await groupService.answerQuestion(groupID: groupID, messageID: messageID, answer: answer,
                     accountID: settings.accountScope ?? "local", lifetime: questionLifetime)
             } else {
+                if !documents.isEmpty {
+                    guard let attachmentLifecycle else { throw GroupDocumentError.unavailable }
+                    for document in documents {
+                        referencedDocuments.append(document)
+                        try await attachmentLifecycle.addReference(document, owner: documentOwner)
+                        guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                              !cancelledGroupRuns.contains(groupID) else { throw CancellationError() }
+                    }
+                }
                 posted = try await groupService.postUserMessage(text, groupID: groupID, images: images,
+                    files: documents, messageID: userMessageID,
                     expectedMemberIDs: group.memberIDs, replyToMessageID: replyToMessageID,
                     sharedExcerpt: sharedExcerpt, commit: { operation in
-                        if let excerptReview { try excerptReview.commit(operation) }
+                        if let documentLease { try documentLease.commit(operation) }
+                        else if let excerptReview { try excerptReview.commit(operation) }
                         else { try operation() }
                     })
+                postedDocuments = true
+                if !documents.isEmpty {
+                    let uploads = stagedGroupDocuments.removeValue(forKey: groupID) ?? []
+                    groupDocumentDrafts[groupID] = nil
+                    groupDocumentScopes.removeValue(forKey: groupID)?.invalidate()
+                    for upload in uploads { try? await attachmentLifecycle?.abort(upload) }
+                }
             }
             guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition else { throw CancellationError() }
             onPosted()
@@ -11765,6 +11880,7 @@ final class AppModel: ObservableObject {
                 groupID: groupID,
                 responder: GroupConversationResponder(groupID: groupID, registry: registry, coordinator: coordinator, messaging: messaging,
                     userMessageID: posted.id, userImages: loadedImages, imageRecipientIDs: imageRecipientIDs,
+                    userDocuments: loadedDocuments, documentRecipientIDs: documentRecipientIDs,
                     questionAccountID: settings.accountScope ?? "local", questionLifetime: questionLifetime,
                     onExecutionInterrupted: { [weak self] context in await self?.retireInterruptedGroupApprovals(context) }),
                 executionLease: executionLease,
@@ -11798,9 +11914,11 @@ final class AppModel: ObservableObject {
                 preserveMemorySynthesis = true
             }
         } catch is CancellationError {
+            if !postedDocuments { for document in referencedDocuments { try? await attachmentLifecycle?.removeReference(blobID: document.id, owner: documentOwner) } }
             let messages = await groupService.messages(groupID: groupID)
             if generation == autoReviewAccountGeneration { groupMessages[groupID] = messages }
         } catch {
+            if !postedDocuments { for document in referencedDocuments { try? await attachmentLifecycle?.removeReference(blobID: document.id, owner: documentOwner) } }
             let messages = await groupService.messages(groupID: groupID)
             if generation == autoReviewAccountGeneration { groupMessages[groupID] = messages }
             if !stoppingGroups.contains(groupID), !cancelledGroupRuns.contains(groupID), generation == autoReviewAccountGeneration {
@@ -11829,6 +11947,10 @@ final class AppModel: ObservableObject {
             return
         }
         guard runningGroups.contains(id), stoppingGroups.insert(id).inserted else { return }
+        if let scope = groupDocumentScopes[id] {
+            scope.invalidate()
+            groupDocumentScopes[id] = AgentWorkflowExecutionScope()
+        }
         groupQuestionLifetimes[id]?.close()
         agentMessagingSessions[id]?.revokeProfileChanges()
         cancelledGroupRuns.insert(id)

@@ -141,13 +141,14 @@ struct GroupWorkspaceView: View {
     @State private var showingNewGroup = false
     @State private var drafts = GroupComposerDrafts()
     @State private var imageDrafts = GroupImageDrafts()
+    @State private var documentDrafts = GroupImageDrafts()
     @State private var replyDrafts: [UUID: UUID] = [:]
 
     var body: some View {
         let _ = locale.identifier
         Group {
             if let group = model.groups.first(where: { $0.id == model.selectedGroupID }) ?? model.groups.first {
-                GroupConversationView(group: group, draft: $drafts[group.id], images: $imageDrafts[group.id], replyTargetID: $replyDrafts[group.id])
+                GroupConversationView(group: group, draft: $drafts[group.id], images: $imageDrafts[group.id], documents: $documentDrafts[group.id], replyTargetID: $replyDrafts[group.id])
                     .id(group.id)
             } else {
                 VStack(spacing: 0) {
@@ -179,7 +180,7 @@ struct GroupWorkspaceView: View {
         .background(FiliconTheme.canvas)
         .sheet(isPresented: $showingNewGroup) { CreateGroupSheet() }
         .onChange(of: model.settings.accountScope) {
-            drafts = GroupComposerDrafts(); imageDrafts = GroupImageDrafts(); replyDrafts = [:]
+            drafts = GroupComposerDrafts(); imageDrafts = GroupImageDrafts(); documentDrafts = GroupImageDrafts(); replyDrafts = [:]
         }
     }
 }
@@ -190,6 +191,7 @@ struct GroupConversationView: View {
     let group: AgentGroup
     @Binding var draft: String
     @Binding var images: [AttachmentMetadata]
+    @Binding var documents: [AttachmentMetadata]
     @Binding var replyTargetID: UUID?
     @State private var inspectorVisible = true
     @State private var compactInspectorPresented = false
@@ -200,6 +202,7 @@ struct GroupConversationView: View {
     @State private var selectedMention = 0
     @State private var folderPromptHeight: CGFloat = 180
     @State private var importingImages = false
+    @State private var importingDocuments = false
     @State private var posting = false
     @State private var threadPresentation = GroupThreadPresentationState()
     @State private var forkReview: AppModel.GroupForkReview?
@@ -408,6 +411,24 @@ struct GroupConversationView: View {
                     AgentMessageImagePreviews(images: images, compact: true)
                 }.disabled(isRunning || posting)
             }
+            if !documents.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(l10n("PDF documents")).font(.caption.bold())
+                        Spacer()
+                        Button(l10n("Remove documents"), systemImage: "xmark") {
+                            model.discardGroupDocuments(groupID: group.id); documents = []
+                        }.labelStyle(.iconOnly)
+                    }
+                    ForEach(documents) { document in
+                        Label(document.filename, systemImage: "doc.text").font(.caption).lineLimit(1)
+                    }
+                    Text(l10n("Use at most 4 PDF documents, 5 MB each and 12 MB total."))
+                        .font(.caption2).foregroundStyle(FiliconTheme.textSecondary)
+                    Text(l10n("PDFs stay in group history. All members' models receive them unless you choose recipients with @name."))
+                        .font(.caption2).foregroundStyle(FiliconTheme.textSecondary).fixedSize(horizontal: false, vertical: true)
+                }.disabled(isRunning || posting || importingDocuments)
+            }
             if mentionQuery != nil { mentionMenu }
             if let replyTargetID {
                 GroupReplyComposerPreview(original: replyTarget(replyTargetID), author: authorName(replyTarget(replyTargetID)),
@@ -417,8 +438,13 @@ struct GroupConversationView: View {
             }
             HStack(alignment: .bottom, spacing: 10) {
                 FiliconIconButton(label: l10n("Attach images…"), systemName: "photo.badge.plus", size: 30, action: attachImages)
-                    .disabled(isRunning || posting || importingImages)
+                    .disabled(isRunning || posting || importingImages || importingDocuments)
                     .accessibilityIdentifier("group-attach-images")
+                FiliconIconButton(label: l10n("Attach PDF documents…"), systemName: "paperclip", size: 30) {
+                    Task { await chooseDocuments() }
+                }
+                .disabled(isRunning || posting || importingImages || importingDocuments)
+                .accessibilityIdentifier("group-attach-documents")
                 GroupComposerEditor(
                     text: $draft, selection: $composerSelection,
                     focused: $composerFocused, composing: $composerComposing,
@@ -429,7 +455,7 @@ struct GroupConversationView: View {
                     FiliconIconButton(label: l10n("Stop"), systemName: "stop.fill", size: 30, isProminent: true, action: stop)
                 } else {
                     FiliconIconButton(label: l10n("Send"), systemName: "arrow.up", size: 30, isProminent: true, action: send)
-                        .disabled((draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty) || group.memberIDs.isEmpty || posting || importingImages)
+                        .disabled((draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty && documents.isEmpty) || group.memberIDs.isEmpty || posting || importingImages || importingDocuments)
                         .keyboardShortcut(.return, modifiers: .command)
                 }
             }
@@ -439,6 +465,8 @@ struct GroupConversationView: View {
         }
         .padding(.horizontal, 22).padding(.top, 8).padding(.bottom, 22)
         .disabled(!model.isBootstrapped)
+        .onAppear { documents = model.groupDocumentDrafts[group.id] ?? [] }
+        .onChange(of: model.groupDocumentDrafts[group.id]) { _, value in documents = value ?? [] }
         .onChange(of: mentionQuery) { selectedMention = 0 }
         .onChange(of: mentionCandidates.map(\.id)) { selectedMention = 0 }
     }
@@ -558,8 +586,8 @@ struct GroupConversationView: View {
     }
 
     private func send() {
-        guard !isRunning, !posting, !importingImages, !group.memberIDs.isEmpty,
-              !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty else { return }
+        guard !isRunning, !posting, !importingImages, !importingDocuments, !group.memberIDs.isEmpty,
+              !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty || !documents.isEmpty else { return }
         let members = model.agents.filter { group.memberIDs.contains($0.id) && $0.archivedAt == nil }
         if let unknown = GroupService.unknownMentions(in: draft, members: members).first {
             model.errorMessage = l10n("No group member matches @\(unknown). Add the member or choose an existing name.")
@@ -567,15 +595,17 @@ struct GroupConversationView: View {
         }
         let value = draft
         let selectedImages = images
+        let selectedDocuments = documents
         let selectedReply = replyTargetID
         posting = true
         Task {
             defer { posting = false }
-            await model.sendGroupMessage(groupID: group.id, text: value, images: selectedImages, replyToMessageID: selectedReply) {
+            await model.sendGroupMessage(groupID: group.id, text: value, images: selectedImages, documents: selectedDocuments, replyToMessageID: selectedReply) {
                 // Preserve the draft if validation/persistence failed, and never
                 // clear text the user started editing while preflight awaited.
                 if draft == value { draft = ""; composerSelection = NSRange(location: 0, length: 0) }
                 if images == selectedImages { images = [] }
+                if documents == selectedDocuments { documents = [] }
                 if replyTargetID == selectedReply { replyTargetID = nil }
                 dismissedMention = nil
             }
@@ -585,6 +615,20 @@ struct GroupConversationView: View {
     private func removeImages() { images = [] }
 
     private func attachImages() { Task { await chooseImages() } }
+
+    private func chooseDocuments() async {
+        importingDocuments = true
+        defer { importingDocuments = false }
+        let account = model.settings.accountScope
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.pdf]; panel.allowsMultipleSelection = true; panel.canChooseDirectories = false
+        guard await panel.begin() == .OK, account == model.settings.accountScope else { return }
+        do {
+            let selected = try await model.importGroupDocuments(panel.urls, groupID: group.id)
+            guard account == model.settings.accountScope else { return }
+            documents = selected
+        } catch is CancellationError {} catch { model.errorMessage = FiliconLocalization.string(error.localizedDescription) }
+    }
 
     private func chooseImages() async {
         importingImages = true

@@ -542,19 +542,22 @@ public actor GroupService {
     }
 
     public func postUserMessage(_ text: String, groupID: UUID, images: [AttachmentMetadata] = [],
+                                files: [AttachmentMetadata] = [], messageID: UUID = UUID(),
                                 expectedMemberIDs: [UUID]? = nil, replyToMessageID: UUID? = nil,
                                 sharedExcerpt: GroupChatExcerpt? = nil,
                                 commit: GroupMessageCommitGuard = { try $0() }) async throws -> RoomMessage {
         // Truncating can remove a trailing @mention and turn a targeted image
         // request into a broadcast. Reject oversized input without posting it.
         guard text.count <= 8_000 else { throw AgentServiceError.messageTooLong }
-        guard sharedExcerpt == nil || (images.isEmpty && replyToMessageID == nil) else { throw AgentPublicationError.invalid }
+        guard sharedExcerpt == nil || (images.isEmpty && files.isEmpty && replyToMessageID == nil),
+              !state.roomMessages.contains(where: { $0.id == messageID }) else { throw AgentPublicationError.invalid }
         guard let group = state.groups.first(where: { $0.id == groupID }) else { throw AgentServiceError.unknownGroup(groupID) }
         if let expectedMemberIDs, group.memberIDs != expectedMemberIDs { throw CancellationError() }
         let epoch = epochs[groupID]
         let members = await resolveMembers(group.memberIDs)
         try Task.checkCancellation()
-        guard epochs[groupID] == epoch, state.groups.first(where: { $0.id == groupID })?.memberIDs == group.memberIDs else {
+        guard epochs[groupID] == epoch, state.groups.first(where: { $0.id == groupID })?.memberIDs == group.memberIDs,
+              !state.roomMessages.contains(where: { $0.id == messageID }) else {
             throw CancellationError()
         }
         if let unknown = Self.unknownMentions(in: text, members: members).first {
@@ -565,7 +568,7 @@ public actor GroupService {
                 throw GroupReplyError.unavailable
             }
         }
-        var message = RoomMessage(groupID: groupID, senderID: nil, text: text, images: images)
+        var message = RoomMessage(id: messageID, groupID: groupID, senderID: nil, text: text, images: images, files: files)
         message.replyToMessageID = replyToMessageID
         message.sharedExcerpt = sharedExcerpt
         try commit {

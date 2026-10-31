@@ -1943,3 +1943,11 @@
 "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "請輸入最多 50 個不重複的檢查名稱，每個最多 200 個 UTF-8 位元組，不可含控制字元。";
 "Attachments from this message are not included." = "此訊息的附件未包含在內。";
 "The agent's identity, instructions and memory are not copied. This branch is an ordinary chat." = "不會複製代理人的身分、指示或記憶。此分支是一般聊天。";
+"PDF documents" = "PDF 文件";
+"Remove documents" = "移除文件";
+"Attach PDF documents…" = "附加 PDF 文件⋯";
+"Choose a valid PDF document." = "請選擇有效的 PDF 文件。";
+"Use at most 4 PDF documents, 5 MB each and 12 MB total." = "最多使用 4 份 PDF，每份 5 MB、總計 12 MB。";
+"This document is not available in the current request." = "目前的請求無法使用此文件。";
+"The recipient model does not support document input. No document was sent to the model." = "接收者的模型不支援文件輸入，未將文件傳送給模型。";
+"PDFs stay in group history. All members' models receive them unless you choose recipients with @name." = "PDF 會保留在群組紀錄中。除非用 @名稱 指定對象，否則會傳給所有成員的模型。";

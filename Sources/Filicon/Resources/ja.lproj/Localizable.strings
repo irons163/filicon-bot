@@ -1943,3 +1943,11 @@
 "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "重複しないチェック名を 50 個以内で入力してください。各名前は UTF-8 で 200 バイト以内とし、制御文字は使用できません。";
 "Attachments from this message are not included." = "このメッセージの添付ファイルは含まれていません。";
 "The agent's identity, instructions and memory are not copied. This branch is an ordinary chat." = "エージェントの識別情報、指示、メモリーはコピーされません。この分岐は通常のチャットです。";
+"PDF documents" = "PDF 書類";
+"Remove documents" = "書類を削除";
+"Attach PDF documents…" = "PDF 書類を添付…";
+"Choose a valid PDF document." = "有効な PDF 書類を選択してください。";
+"Use at most 4 PDF documents, 5 MB each and 12 MB total." = "PDF は最大 4 件、各 5 MB、合計 12 MB までです。";
+"This document is not available in the current request." = "この書類は現在のリクエストでは利用できません。";
+"The recipient model does not support document input. No document was sent to the model." = "宛先モデルは書類入力に対応していません。書類は送信されませんでした。";
+"PDFs stay in group history. All members' models receive them unless you choose recipients with @name." = "PDF はグループ履歴に残ります。@名前 で指定しない場合は全メンバーのモデルに送られます。";

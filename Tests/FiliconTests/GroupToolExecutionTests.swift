@@ -377,7 +377,9 @@ struct GroupToolExecutionTests {
             mimeType: "text/plain", byteCount: 1, kind: .document, createdAt: date)
         #expect(GroupConversationResponder.canRemindAboutUserInput(.init(groupID: groupID, senderID: nil, text: "hello")))
         #expect(GroupConversationResponder.canRemindAboutUserInput(.init(groupID: groupID, senderID: nil, text: "hello", images: [image])))
-        #expect(!GroupConversationResponder.canRemindAboutUserInput(.init(groupID: groupID, senderID: nil, text: "hello", files: [file])))
+        let documentMessage = RoomMessage(groupID: groupID, senderID: nil, text: "hello", files: [file])
+        #expect(!GroupConversationResponder.canRemindAboutUserInput(documentMessage))
+        #expect(GroupConversationResponder.canRemindAboutUserInput(documentMessage, documentInputValidated: true))
     }
 
     @Test func delegatedReminderRequiresTheExactPlainPeerMessage() {

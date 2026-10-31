@@ -1943,3 +1943,11 @@
 "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "Introduce hasta 50 nombres de comprobación distintos, de 200 bytes UTF-8 como máximo cada uno y sin caracteres de control.";
 "Attachments from this message are not included." = "Los archivos adjuntos de este mensaje no están incluidos.";
 "The agent's identity, instructions and memory are not copied. This branch is an ordinary chat." = "No se copian la identidad, las instrucciones ni la memoria del agente. Esta rama es un chat normal.";
+"PDF documents" = "Documentos PDF";
+"Remove documents" = "Quitar documentos";
+"Attach PDF documents…" = "Adjuntar documentos PDF…";
+"Choose a valid PDF document." = "Elige un documento PDF válido.";
+"Use at most 4 PDF documents, 5 MB each and 12 MB total." = "Usa hasta 4 PDF, de 5 MB cada uno y 12 MB en total.";
+"This document is not available in the current request." = "Este documento no está disponible para la solicitud actual.";
+"The recipient model does not support document input. No document was sent to the model." = "El modelo destinatario no admite documentos. No se ha enviado ningún documento al modelo.";
+"PDFs stay in group history. All members' models receive them unless you choose recipients with @name." = "Los PDF quedan en el historial. Todos los modelos de los miembros los reciben salvo que elijas destinatarios con @nombre.";
