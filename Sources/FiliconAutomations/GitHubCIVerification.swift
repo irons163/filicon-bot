@@ -1,6 +1,40 @@
 import CryptoKit
 import Foundation
 
+/// A human-configured check-run name and its GitHub App numeric ID. Commit
+/// statuses do not carry this check-run app identity and cannot satisfy it.
+public struct GitHubRequiredAppCheck: Codable, Hashable, Sendable {
+    public let name: String
+    public let appID: Int
+    public init(name: String, appID: Int) { self.name = name; self.appID = appID }
+
+    public static func parse(_ input: String) throws -> [Self] {
+        let lines = input.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard lines.count <= 50 else { throw GitHubCIVerificationError.requiredApps }
+        let values = try lines.map { line -> Self in
+            guard let colon = line.firstIndex(of: ":") else { throw GitHubCIVerificationError.requiredApps }
+            let id = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let name = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            guard !id.isEmpty, id.utf8.allSatisfy({ (48...57).contains($0) }), id.first != "0",
+                  let appID = Int(id), appID <= 9_007_199_254_740_991 else { throw GitHubCIVerificationError.requiredApps }
+            return .init(name: name, appID: appID)
+        }
+        try validate(values)
+        return values
+    }
+
+    fileprivate static func validate(_ checks: [Self]) throws {
+        guard checks.count <= 50, Set(checks).count == checks.count,
+              checks.allSatisfy({ $0.appID > 0 && $0.appID <= 9_007_199_254_740_991
+                  && !$0.name.isEmpty && $0.name.utf8.count <= 200
+                  && $0.name == $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                  && $0.name.rangeOfCharacter(from: .controlCharacters) == nil }) else {
+            throw GitHubCIVerificationError.requiredApps
+        }
+    }
+}
+
 public struct GitHubCIConfiguration: Codable, Hashable, Sendable {
     public let repository: String
     public let branch: String
@@ -8,12 +42,16 @@ public struct GitHubCIConfiguration: Codable, Hashable, Sendable {
     // Optional keeps routes saved before this feature readable.
     public let requiredContexts: [String]?
     public var requiredCheckNames: [String] { requiredContexts ?? [] }
+    public let requiredAppChecks: [GitHubRequiredAppCheck]?
+    public var appChecks: [GitHubRequiredAppCheck] { requiredAppChecks ?? [] }
 
-    public init(repository: String, branch: String, tokenReference: String, requiredContexts: [String] = []) throws {
+    public init(repository: String, branch: String, tokenReference: String, requiredContexts: [String] = [],
+                requiredAppChecks: [GitHubRequiredAppCheck] = []) throws {
         self.repository = repository.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.branch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
         self.tokenReference = tokenReference
         self.requiredContexts = requiredContexts.isEmpty ? nil : requiredContexts
+        self.requiredAppChecks = requiredAppChecks.isEmpty ? nil : requiredAppChecks
         try validate()
     }
 
@@ -32,12 +70,14 @@ public struct GitHubCIConfiguration: Codable, Hashable, Sendable {
               requiredCheckNames.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 200
                   && $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines)
                   && $0.rangeOfCharacter(from: .controlCharacters) == nil }) else { throw GitHubCIVerificationError.requiredNames }
+        try GitHubRequiredAppCheck.validate(appChecks)
     }
 }
 
 public enum GitHubCIVerificationError: String, LocalizedError, Sendable {
     case configuration = "Enter a GitHub repository, exact branch and read token for CI verification."
     case requiredNames = "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters."
+    case requiredApps = "Enter up to 50 different app checks as APP_ID:check name, one per line."
     case unavailable = "GitHub CI verification is unavailable. No CI event was emitted."
     case response = "GitHub CI verification could not read a complete, consistent snapshot. No CI event was emitted."
     public var errorDescription: String? { rawValue }
@@ -113,6 +153,8 @@ public struct GitHubCIVerifier: Sendable {
         payload["ciVerification"] = ["headSHA": sha, "checkCount": first.count, "scope": "reported-checks"]
         let identity = [configuration.repository, configuration.branch, sha] + first.identities
             + configuration.requiredCheckNames.sorted().map { "required:" + $0 }
+            + configuration.appChecks.sorted { ($0.name, $0.appID) < ($1.name, $1.appID) }
+                .map { "required-app:\($0.appID):\($0.name)" }
         let encoded = try JSONEncoder().encode(identity)
         let digest = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
         return try result("github-ci:" + digest, verifiedSHA: sha)
@@ -171,6 +213,8 @@ private struct GitHubCIReader {
         var expectedCounts: [Int: Int] = [:], actualCounts: [Int: Int] = [:], suiteFailures: Set<Int> = []
         var observedRequiredNames: Set<String> = []
         let requiredNames = Set(configuration.requiredCheckNames)
+        let requiredApps = Set(configuration.appChecks)
+        var observedRequiredApps: Set<GitHubRequiredAppCheck> = []
         let passing: Set<String> = ["success", "neutral", "skipped"]
         let failing: Set<String> = ["failure", "timed_out", "cancelled", "action_required", "stale", "startup_failure"]
         let running: Set<String> = ["queued", "in_progress", "waiting", "requested", "pending"]
@@ -194,11 +238,16 @@ private struct GitHubCIReader {
                   let status = check["status"] as? String, status == "completed" || running.contains(status)
             else { throw GitHubCIVerificationError.response }
             actualCounts[suiteID, default: 0] += 1
-            if !requiredNames.isEmpty {
+            if !requiredNames.isEmpty || !requiredApps.isEmpty {
                 guard let name = check["name"] as? String, !name.isEmpty, name.utf8.count <= 1_024,
                       name.rangeOfCharacter(from: .controlCharacters) == nil else { throw GitHubCIVerificationError.response }
                 if requiredNames.contains(name) { observedRequiredNames.insert(name) }
                 identities.append("check-name:\(id):\(name)")
+                if !requiredApps.isEmpty {
+                    let appID = integer((check["app"] as? [String: Any])?["id"])
+                    if let appID { observedRequiredApps.insert(.init(name: name, appID: appID)) }
+                    identities.append("check-app:\(id):\(appID.map(String.init) ?? "missing")")
+                }
             }
             if status != "completed" { settled = false; identities.append("check:\(id):\(status)"); continue }
             guard let conclusion = check["conclusion"] as? String, passing.contains(conclusion) || failing.contains(conclusion)
@@ -222,6 +271,7 @@ private struct GitHubCIReader {
         let expected = anyFailure ? "failure" : (anyPending || statuses.isEmpty ? "pending" : "success")
         guard combined["state"] as? String == expected else { throw GitHubCIVerificationError.response }
         settled = settled && !anyPending && requiredNames.isSubset(of: observedRequiredNames)
+            && requiredApps.isSubset(of: observedRequiredApps)
         failed = failed || anyFailure
         // A suite can fail before creating any check run (for example startup
         // failure). Keep that terminal failure instead of treating it as no CI.

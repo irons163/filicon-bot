@@ -1951,3 +1951,8 @@
 "This document is not available in the current request." = "This document is not available in the current request.";
 "The recipient model does not support document input. No document was sent to the model." = "The recipient model does not support document input. No document was sent to the model.";
 "PDFs stay in group history. All members' models receive them unless you choose recipients with @name." = "PDFs stay in group history. All members' models receive them unless you choose recipients with @name.";
+"These names can match any app's check run or commit status. All reported checks still count." = "These names can match any app's check run or commit status. All reported checks still count.";
+"Required app checks: APP_ID:check name, one per line (optional)" = "Required app checks: APP_ID:check name, one per line (optional)";
+"App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge." = "App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge.";
+"Required app checks" = "Required app checks";
+"Enter up to 50 different app checks as APP_ID:check name, one per line." = "Enter up to 50 different app checks as APP_ID:check name, one per line.";

@@ -127,16 +127,23 @@ struct GitHubCIVerificationFields: View {
     @Binding var branch: String
     @Binding var token: String
     @Binding var requiredContexts: String
+    @Binding var requiredAppChecks: String
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 5) {
             Toggle(l10n("Verify reported GitHub CI checks together"), isOn: $enabled)
             if enabled {
                 TextField(l10n("Repository (owner/repository)"), text: $repository)
                 TextField(l10n("Exact CI branch"), text: $branch)
                 SecureField(l10n("GitHub read token"), text: $token)
+                Text(l10n("Required check names")).font(.caption.weight(.medium))
                 TextField(l10n("Required check names, one per line (optional)"), text: $requiredContexts, axis: .vertical)
                     .lineLimit(2...5)
-                Text(l10n("Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check."))
+                Text(l10n("These names can match any app's check run or commit status. All reported checks still count."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(l10n("Required app checks")).font(.caption.weight(.medium))
+                TextField(l10n("Required app checks: APP_ID:check name, one per line (optional)"), text: $requiredAppChecks, axis: .vertical)
+                    .lineLimit(2...5)
+                Text(l10n("App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Text(l10n("For github.com only. Use a token with read access to Checks, Commit statuses and Contents for this repository. It is stored in Keychain separately from the webhook signing secret."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -160,6 +167,7 @@ struct AutomationIngressSettingsView: View {
     @State private var githubBranch = "main"
     @State private var githubToken = ""
     @State private var githubRequiredContexts = ""
+    @State private var githubRequiredAppChecks = ""
     @State private var isSavingRoute = false
     @State private var bindMode: AutomationIngressBindMode = .loopback
     @State private var port = "0"
@@ -205,7 +213,7 @@ struct AutomationIngressSettingsView: View {
             SecureField(l10n("Signing secret"), text: $secret)
             if provider == .github {
                 GitHubCIVerificationFields(enabled: $verifyGitHubCI, repository: $githubRepository, branch: $githubBranch,
-                    token: $githubToken, requiredContexts: $githubRequiredContexts)
+                    token: $githubToken, requiredContexts: $githubRequiredContexts, requiredAppChecks: $githubRequiredAppChecks)
             }
             Text(FiliconLocalization.string(provider.authenticationSemantics))
                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -225,6 +233,12 @@ struct AutomationIngressSettingsView: View {
                                     Text(l10n("Required check names"))
                                         .font(.caption).foregroundStyle(.secondary)
                                     Text(verbatim: configuration.requiredCheckNames.joined(separator: "\n"))
+                                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                }
+                                if !configuration.appChecks.isEmpty {
+                                    Text(l10n("Required app checks"))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Text(verbatim: configuration.appChecks.map { "\($0.appID):\($0.name)" }.joined(separator: "\n"))
                                         .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                                 }
                             }
@@ -283,14 +297,15 @@ struct AutomationIngressSettingsView: View {
     private func addRoute() {
         guard !isSavingRoute else { return }
         isSavingRoute = true
-        let values = (routeName, provider, secret, verifyGitHubCI && provider == .github, githubRepository, githubBranch, githubToken, githubRequiredContexts)
+        let values = (routeName, provider, secret, verifyGitHubCI && provider == .github, githubRepository, githubBranch, githubToken, githubRequiredContexts, githubRequiredAppChecks)
         let names = values.7.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         Task {
             let saved = await model.saveAutomationIngressRoute(name: values.0, provider: values.1, secret: values.2,
                 githubRepository: values.3 ? values.4 : nil, githubBranch: values.3 ? values.5 : nil,
-                githubToken: values.3 ? values.6 : nil, githubRequiredContexts: values.3 ? names : [])
-            if saved, routeName == values.0, secret == values.2, githubToken == values.6, githubRequiredContexts == values.7 {
-                routeName = ""; secret = ""; githubToken = ""; githubRequiredContexts = ""
+                githubToken: values.3 ? values.6 : nil, githubRequiredContexts: values.3 ? names : [],
+                githubRequiredAppChecks: values.3 ? values.8 : "")
+            if saved, routeName == values.0, secret == values.2, githubToken == values.6, githubRequiredContexts == values.7, githubRequiredAppChecks == values.8 {
+                routeName = ""; secret = ""; githubToken = ""; githubRequiredContexts = ""; githubRequiredAppChecks = ""
             }
             isSavingRoute = false
             await refreshEndpoints()

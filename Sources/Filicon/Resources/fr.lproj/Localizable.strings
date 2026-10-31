@@ -1951,3 +1951,8 @@
 "This document is not available in the current request." = "Ce document est indisponible pour la demande actuelle.";
 "The recipient model does not support document input. No document was sent to the model." = "Le modèle destinataire ne prend pas en charge les documents. Aucun document ne lui a été envoyé.";
 "PDFs stay in group history. All members' models receive them unless you choose recipients with @name." = "Les PDF restent dans l’historique. Tous les modèles des membres les reçoivent sauf si vous choisissez les destinataires avec @nom.";
+"These names can match any app's check run or commit status. All reported checks still count." = "Ces noms peuvent correspondre à une exécution de vérification de toute application ou à un statut de commit. Toutes les vérifications signalées sont prises en compte.";
+"Required app checks: APP_ID:check name, one per line (optional)" = "Vérifications d’application requises : APP_ID:nom, une par ligne (facultatif)";
+"App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge." = "Les vérifications d’application exigent le nom exact et l’identifiant numérique de la GitHub App. Les statuts de commit ne satisfont pas ces entrées. La protection de branche et la possibilité de fusionner ne sont pas vérifiées.";
+"Required app checks" = "Vérifications d’application requises";
+"Enter up to 50 different app checks as APP_ID:check name, one per line." = "Saisissez au plus 50 vérifications distinctes au format APP_ID:nom, une par ligne.";

@@ -16,11 +16,12 @@ struct GitHubCIVerificationAppTests {
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let saved = await model.saveAutomationIngressRoute(name: "Verified CI", provider: .github, secret: "ci-signing-app-fixture",
             githubRepository: "Example/Project", githubBranch: "feature/ci", githubToken: "ci-read-app-fixture",
-            githubRequiredContexts: ["build / tests", "status, one"])
+            githubRequiredContexts: ["build / tests", "status, one"], githubRequiredAppChecks: "123:build / tests\n456:lint")
         try #require(saved)
         let route = try #require(model.automationIngressRoutes.first)
         let configuration = try #require(route.githubCI)
         expectNoDifference(configuration.requiredCheckNames, ["build / tests", "status, one"])
+        expectNoDifference(configuration.appChecks, [.init(name: "build / tests", appID: 123), .init(name: "lint", appID: 456)])
         let signing = CredentialRef(providerID: .init(rawValue: "automation.ingress.\(route.secretReference)"))
         let read = CredentialRef(providerID: .init(rawValue: "automation.ingress.\(configuration.tokenReference)"))
         defer { Task { try? await model.credentials.remove(signing); try? await model.credentials.remove(read) } }
@@ -42,7 +43,7 @@ struct GitHubCIVerificationAppTests {
         #expect(!signingExists && !readExists)
     }
 
-    @Test(arguments: ["repository", "branch", "token", "provider", "checks"])
+    @Test(arguments: ["repository", "branch", "token", "provider", "checks", "app-checks"])
     func invalidConfigurationDoesNotSaveAnyRoute(mode: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "ci-invalid-settings-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -50,7 +51,8 @@ struct GitHubCIVerificationAppTests {
         let saved = await model.saveAutomationIngressRoute(name: "CI", provider: mode == "provider" ? .generic : .github,
             secret: "ci-invalid-signing-fixture", githubRepository: mode == "repository" ? "owner/repo?x" : "owner/repo",
             githubBranch: mode == "branch" ? "main..bad" : "main", githubToken: mode == "token" ? "" : "ci-invalid-read-fixture",
-            githubRequiredContexts: mode == "checks" ? ["duplicate", "duplicate"] : [])
+            githubRequiredContexts: mode == "checks" ? ["duplicate", "duplicate"] : [],
+            githubRequiredAppChecks: mode == "app-checks" ? "not-an-id:build" : "")
         #expect(!saved && model.automationIngressRoutes.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: root.appending(path: "automation-ingress.json").path))
     }
@@ -62,7 +64,8 @@ struct GitHubCIVerificationAppTests {
             for width in [360.0, 560.0] {
                 try await withUIRenderTurn(language: language) {
                     let content = GitHubCIVerificationFields(enabled: .constant(true), repository: .constant("example/project"),
-                        branch: .constant("feature/ci"), token: .constant(""), requiredContexts: .constant("build\ntest"))
+                        branch: .constant("feature/ci"), token: .constant(""), requiredContexts: .constant("build\ntest"),
+                        requiredAppChecks: .constant("123:build"))
                         .padding(20).frame(width: width).background(FiliconTheme.canvas)
                         .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light)
                     let host = NSHostingView(rootView: content)

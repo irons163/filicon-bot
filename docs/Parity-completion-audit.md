@@ -1,5 +1,20 @@
 # 完成驗收入口（2026-09-27）
 
+## GitHub CI 指定檢查來源 App（2026-10-31）
+
+驗證路由可手動指定 check-run 名稱與 GitHub App 數字 ID；不同
+App 的同名檢查與提交狀態不能滿足此條件。缺少匹配時仍受原有
+有限重查與重啟期限限制，兩次快照之間的來源變更不產生結果。
+舊路由相容；此功能不讀取 GitHub 保護規則或判斷 PR 可否合併。
+`github-ci-app-source-v2-20261031.log` 的核心 67 tests／2 suites
+及 `github-ci-app-source-ui-v3-20261031.log` 的 15 tests／2 suites
+通過，包括錯誤或缺少 App、同名狀態、來源變更、重啟後等待及
+七語畫面。原生建置及套件驗證見 `github-ci-app-source-native-v3-20261031.log`
+與 `github-ci-app-source-verify-v3-20261031.log`。未連接真實 GitHub，
+AUTO-03 仍為 partial。
+不支援此欄位的舊版程式不能提供來源 App 身分驗證，且重寫路由
+可能丟失此欄位；不對混用舊版程式的情況提供此保證。
+
 ## 純附件訊息的文字連結導覽（2026-10-31）
 
 純圖片和文件訊息可在群組、完整載入的私聊及相同代理人信箱中

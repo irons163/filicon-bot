@@ -1951,3 +1951,8 @@
 "This document is not available in the current request." = "현재 요청에서 이 문서를 사용할 수 없습니다.";
 "The recipient model does not support document input. No document was sent to the model." = "수신 모델이 문서 입력을 지원하지 않아 문서가 전송되지 않았습니다.";
 "PDFs stay in group history. All members' models receive them unless you choose recipients with @name." = "PDF는 그룹 기록에 남습니다. @이름으로 수신자를 지정하지 않으면 모든 구성원의 모델에 전송됩니다.";
+"These names can match any app's check run or commit status. All reported checks still count." = "이 이름은 모든 앱의 검사 실행 또는 커밋 상태와 일치할 수 있습니다. 보고된 모든 검사가 판정에 포함됩니다.";
+"Required app checks: APP_ID:check name, one per line (optional)" = "필수 앱 검사: APP_ID:검사 이름, 한 줄에 하나씩 (선택 사항)";
+"App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge." = "앱 검사는 정확한 검사 실행 이름과 숫자로 된 GitHub 앱 ID가 일치해야 합니다. 커밋 상태로는 이 조건을 충족할 수 없습니다. 브랜치 보호를 읽거나 풀 리퀘스트의 병합 가능 여부를 판단하지 않습니다.";
+"Required app checks" = "필수 앱 검사";
+"Enter up to 50 different app checks as APP_ID:check name, one per line." = "APP_ID:검사 이름을 한 줄에 하나씩 중복 없이 최대 50개 입력하세요.";

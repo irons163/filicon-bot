@@ -1951,3 +1951,8 @@
 "This document is not available in the current request." = "当前请求无法使用此文档。";
 "The recipient model does not support document input. No document was sent to the model." = "接收方的模型不支持文档输入，未向模型发送文档。";
 "PDFs stay in group history. All members' models receive them unless you choose recipients with @name." = "PDF 会保留在群组记录中。除非用 @名称 指定对象，否则会传给所有成员的模型。";
+"These names can match any app's check run or commit status. All reported checks still count." = "这些名称可匹配任何 App 的检查运行或提交状态。所有已报告的检查仍会计入判断。";
+"Required app checks: APP_ID:check name, one per line (optional)" = "指定 App 的必要检查：APP_ID:检查名称，每行一项（可选）";
+"App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge." = "App 检查必须匹配完整的检查运行名称和 GitHub App 数字 ID；提交状态不能满足这些条件。此功能不读取分支保护，也不判断 Pull Request 能否合并。";
+"Required app checks" = "指定 App 的必要检查";
+"Enter up to 50 different app checks as APP_ID:check name, one per line." = "请每行以 APP_ID:检查名称 输入，最多 50 项且不能重复。";

@@ -137,9 +137,11 @@ struct GitHubCIVerificationTests {
             let suite: [String: Any] = ["id": 1, "head_sha": sha, "status": mode == "pending-suite" ? "in_progress" : "completed",
                 "conclusion": mode == "startup-failure" ? "startup_failure" : ["failed-check", "failed-pending"].contains(mode) ? "failure" : "success",
                 "latest_check_runs_count": mode == "suite-count" ? 2 : mode == "startup-failure" ? 0 : 1]
-            var check: [String: Any] = ["name": mode == "required-late" && index < 9 || mode == "required-name-change" && index >= 6 ? "other" : "build", "id": mode == "rerun" || mode == "changed" && index >= 5 ? 3 : 2, "head_sha": sha,
+            var check: [String: Any] = ["name": mode == "required-late" && index < 9 || mode == "required-name-change" && index >= 6 || mode == "app-status-forgery" ? "other" : "build", "id": mode == "rerun" || mode == "changed" && index >= 5 ? 3 : 2, "head_sha": sha,
                 "check_suite": ["id": 1], "status": mode == "pending-check" || ["pending-once", "pending-head", "pending-error"].contains(mode) && index < 5 || ["pending-twice", "pending-followup-error-once", "pending-followup-head"].contains(mode) && index < 9 ? "queued" : "completed",
-                "conclusion": ["failed-check", "failed-pending"].contains(mode) ? "failure" : mode == "neutral" ? "neutral" : "success"]
+                "conclusion": ["failed-check", "failed-pending"].contains(mode) ? "failure" : mode == "neutral" ? "neutral" : "success",
+                "app": ["id": mode == "wrong-app" || mode == "app-late" && index < 9 || mode == "app-change" && index >= 6 ? 999 : 123]]
+            if mode == "missing-app" { check.removeValue(forKey: "app") }
             if mode == "bad-sha" { check["head_sha"] = String(repeating: "b", count: 40) }
             if mode == "unknown" { check["conclusion"] = "unknown" }
             var value: [String: Any]
@@ -156,8 +158,8 @@ struct GitHubCIVerificationTests {
             } else {
                 #expect(path.hasSuffix("/status"))
                 let state = ["pending-status", "failed-pending"].contains(mode) ? "pending" : ["failed-status", "same-named-status-failure"].contains(mode) ? "failure" : "success"
-                let statuses: [[String: Any]] = ["pending-status", "failed-status", "failed-pending", "with-status", "duplicate-status", "same-named-status-failure"].contains(mode)
-                    ? [["id": 4, "context": mode == "same-named-status-failure" ? "build" : "external-ci", "state": state]] : []
+                let statuses: [[String: Any]] = ["pending-status", "failed-status", "failed-pending", "with-status", "duplicate-status", "same-named-status-failure", "app-status-forgery"].contains(mode)
+                    ? [["id": 4, "context": ["same-named-status-failure", "app-status-forgery"].contains(mode) ? "build" : "external-ci", "state": state]] : []
                 value = ["sha": sha, "repository": ["full_name": "example/project"],
                          "state": statuses.isEmpty ? "pending" : state,
                          "total_count": mode == "duplicate-status" ? 2 : statuses.count,
@@ -200,6 +202,80 @@ struct GitHubCIVerificationTests {
                 try GitHubCIConfiguration(repository: "example/project", branch: "main", tokenReference: "read", requiredContexts: names)
             }
         }
+    }
+
+    @Test func appCheckConfigurationParsesStrictlyAndRoundTripsWithLegacyRoutes() throws {
+        let old = try JSONDecoder().decode(GitHubCIConfiguration.self, from: Data(#"{"repository":"example/project","branch":"main","tokenReference":"read"}"#.utf8))
+        #expect(old.appChecks.isEmpty)
+        let parsed = try GitHubRequiredAppCheck.parse("123:build / tests\n456:lint:swift\n")
+        expectNoDifference(parsed, [.init(name: "build / tests", appID: 123), .init(name: "lint:swift", appID: 456)])
+        let configuration = try GitHubCIConfiguration(repository: "example/project", branch: "main", tokenReference: "read", requiredAppChecks: parsed)
+        expectNoDifference(try JSONDecoder().decode(GitHubCIConfiguration.self, from: JSONEncoder().encode(configuration)), configuration)
+        for invalid in ["0:build", "01:build", "-1:build", "abc:build", "9007199254740992:build", "123:", "123:build\n123:build", (0...50).map { "\($0 + 1):build" }.joined(separator: "\n")] {
+            #expect(throws: GitHubCIVerificationError.requiredApps) { try GitHubRequiredAppCheck.parse(invalid) }
+        }
+        #expect(throws: GitHubCIVerificationError.requiredApps) {
+            try GitHubCIConfiguration(repository: "example/project", branch: "main", tokenReference: "read", requiredAppChecks: [.init(name: "build\nother", appID: 123)])
+        }
+    }
+
+    @Test(arguments: ["pass", "wrong-app", "missing-app", "app-status-forgery", "failed-check"])
+    func appChecksRequireExactRunNameAndAppIdentity(mode: String) async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: mode)
+        defer { CIURLProtocol.respond = nil }
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read",
+            requiredAppChecks: [.init(name: "build", appID: 123)])
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing", githubCI: config)
+        let request = try request(route: route)
+        let event = try AutomationIngressEventNormalizer.event(route: route, request: request, nonce: "fixture", now: now)
+        let result = try await GitHubCIVerifier(session: session()).verification(event: event, request: request, configuration: config, token: "ci-read-fixture")
+        let expected = mode == "pass" ? "ci-passed" : mode == "failed-check" ? "ci-failed" : "unknown"
+        expectNoDifference(try fields(result.event)["event"] as? String, expected)
+        #expect(result.pending == (expected == "unknown"))
+    }
+
+    @Test func changedAppBetweenSnapshotsFailsClosed() async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: "app-change")
+        defer { CIURLProtocol.respond = nil }
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read",
+            requiredAppChecks: [.init(name: "build", appID: 123)])
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing", githubCI: config)
+        let request = try request(route: route)
+        let event = try AutomationIngressEventNormalizer.event(route: route, request: request, nonce: "fixture", now: now)
+        await #expect(throws: GitHubCIVerificationError.response) {
+            try await GitHubCIVerifier(session: session()).verification(event: event, request: request, configuration: config, token: "ci-read-fixture")
+        }
+    }
+
+    @Test func missingAppCheckIsRetriedAndSurvivesRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-app-restart-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let recorder = CIRequestRecorder(), events = CIEventRecorder()
+        stub(recorder: recorder, mode: "app-late")
+        let state = root.appending(path: "routes.json"), audit = root.appending(path: "audit.json")
+        var first: AutomationIngressController? = try AutomationIngressController(stateURL: state, auditURL: audit,
+            secrets: CISecrets(), now: { now }, githubCI: .init(session: session())) { event in await events.append(event); return true }
+        try await first?.start()
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read",
+            requiredAppChecks: [.init(name: "build", appID: 123)])
+        let route = try #require(try await first?.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: config)))
+        await first?.setCIFollowUpDelayForTesting(.seconds(60))
+        let response = try #require(await first?.process(request(route: route)))
+        #expect(response.status == 202)
+        let initialEvents = await events.events
+        expectNoDifference(try fields(try #require(initialEvents.first))["event"] as? String, "unknown")
+        first = nil
+        let restarted = try AutomationIngressController(stateURL: state, auditURL: audit, secrets: CISecrets(),
+            now: { now }, githubCI: .init(session: session())) { event in await events.append(event); return true }
+        #expect(await restarted.routes().first?.githubCI?.appChecks == config.appChecks)
+        await restarted.setCIFollowUpDelayForTesting(.milliseconds(10))
+        try await restarted.restoreIfNeeded(localNetworkOptIn: false)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while await events.events.count < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let received = await events.events
+        #expect(received.count == 2)
+        expectNoDifference(try fields(try #require(received.last))["event"] as? String, "ci-passed")
+        try await restarted.stop()
     }
 
     @Test(arguments: [("build", "failed-check", false), ("build", "same-named-status-failure", false),
