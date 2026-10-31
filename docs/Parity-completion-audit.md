@@ -1,5 +1,24 @@
 # 完成驗收入口（2026-09-27）
 
+## 立即完成的 GitHub CI 交接恢復（2026-10-31）
+
+`ci-immediate-recovery-red-20261031.log` 重現首次或短暫重查後
+已完成的 CI 沒有保存待交接摘要。現在這兩條路徑與防重紀錄
+一起原子保存提交及結果摘要，然後交給事件 hub；佇列重啟遺失時
+在原有嘗試與期限內重新驗證。相同路由與提交有未完成工作，或
+恢復容量已滿時，回覆 503 並保留防重重試，避免覆寫不同結果。
+
+`ci-immediate-recovery-related-20261031.log` 的 68 tests／2 suites
+及 23 tests／2 suites 通過；最終交接、容量及自然重試的
+6 tests／1 suite 記於 `ci-immediate-recovery-focused-final-20261031.log`。
+原生建置及套件簽章驗證記於 `ci-immediate-recovery-native-20261031.log`
+及 `ci-immediate-recovery-verify-20261031.log`。
+
+沒有新增 webhook 原文或憑證儲存。程序在佇列回覆前中斷，可能
+恢復原本會被拒收的已驗證工作；來源是否自動重送依平台而定。
+去重 claim 先於實際執行，不能保證執行完成；未使用真實 GitHub
+或模型，這不是完整持久佇列。
+
 ## 背景 GitHub CI 結果的佇列交接恢復（2026-10-31）
 
 背景待查得到驗證結果時，先保存其有界 `github-ci:` 摘要，再交給
@@ -12,7 +31,7 @@ event claim 才結束工作；若佇列在重啟後消失，仍須在原有六�
 23 tests／2 suites 通過；最後 4 tests／1 suite 記於
 `ci-receipt-focused-final-20261031.log`。原生建置及套件簽章驗證分別記於
 `ci-receipt-native-final-20261031.log` 與 `ci-receipt-verify-final-20261031.log`。
-待查上限仍為 16 筆；立即完成的 CI 通知不屬此背景恢復。本機
+待查上限仍為 16 筆；立即完成的 CI 通知恢復見上節。本機
 event claim 先於執行，不能保證已執行或所有匹配任務均完成；
 此功能不構成完整持久佇列，亦未使用真實 GitHub 或模型。
 

@@ -271,14 +271,14 @@ public actor AutomationIngressController {
             guard nonceKeys.allSatisfy({ persistent.usedNonces[$0] == nil }) else { throw AutomationIngressError.replay }
             var event = try AutomationIngressEventNormalizer.event(route: route, request: request,
                                                                     nonce: auth.nonce, now: admissionTime)
-            var pendingCI: (configuration: GitHubCIConfiguration, sha: String)?
+            var pendingCI: (configuration: GitHubCIConfiguration, sha: String, eventID: String?)?
             if let configuration = route.githubCI,
                ["workflow_run", "check_suite", "check_run", "status"].contains(request.headers["x-github-event"] ?? "") {
                 guard route.provider == .github else { throw AutomationIngressError.invalidRoute }
                 do {
                     let token = try await secrets.secret(for: configuration.tokenReference)
                     guard let text = String(data: token, encoding: .utf8) else { throw GitHubCIVerificationError.unavailable }
-                    let verification = try await githubCI.verification(event: event, request: request, configuration: configuration, token: text)
+                    var verification = try await githubCI.verification(event: event, request: request, configuration: configuration, token: text)
                     event = verification.event
                     if verification.pending {
                         // Briefly recheck a qualified current-head snapshot once;
@@ -288,10 +288,13 @@ public actor AutomationIngressController {
                               persistent.routes.contains(route), route.enabled, !Task.isCancelled else {
                             throw AutomationIngressError.invalidRoute
                         }
-                        let recheck = try await githubCI.verification(event: event, request: request,
-                                                                      configuration: configuration, token: text)
-                        event = recheck.event
-                        if let sha = recheck.pendingSHA { pendingCI = (configuration, sha) }
+                        verification = try await githubCI.verification(event: event, request: request,
+                                                                       configuration: configuration, token: text)
+                        event = verification.event
+                    }
+                    if let sha = verification.pendingSHA { pendingCI = (configuration, sha, nil) }
+                    else if followUpDeliveryStatus != nil, let sha = verification.verifiedSHA {
+                        pendingCI = (configuration, sha, event.externalEventID)
                     }
                 } catch {
                     // Keep failed reads retryable, without consuming a durable nonce
@@ -324,16 +327,24 @@ public actor AutomationIngressController {
             var ciClaim: (key: CIFollowUpKey, id: UUID, isNew: Bool)?
             if let candidate = pendingCI {
                 let key = CIFollowUpKey(routeID: route.id, sha: candidate.sha)
-                let existing = (persistent.ciFollowUps ?? []).contains { $0.routeID == key.routeID && $0.sha == key.sha }
+                let existingItem = (persistent.ciFollowUps ?? []).first { $0.routeID == key.routeID && $0.sha == key.sha }
+                let existing = existingItem != nil
+                // One durable item represents one admitted delivery for this
+                // route/head. Do not merge concurrent arrivals while a prior
+                // verification or result is still unresolved.
+                if followUpDeliveryStatus != nil, existing {
+                    throw AutomationIngressError.busy
+                }
                 if existing || (persistent.ciFollowUps ?? []).count < Self.maximumCIFollowUps {
                     if !existing {
                         persistent.ciFollowUps = (persistent.ciFollowUps ?? []) + [
-                            .init(routeID: key.routeID, sha: key.sha, createdAt: event.occurredAt, attempts: 0)]
+                            .init(routeID: key.routeID, sha: key.sha, createdAt: event.occurredAt, attempts: 0, eventID: candidate.eventID)]
                     }
                     ciClaim = (key, UUID(), !existing)
                 } else {
                     try? record(.init(routeID: route.id, provider: route.provider, receivedAt: now,
                                       disposition: .rejected, reason: "CI follow-up capacity reached"))
+                    if followUpDeliveryStatus != nil { throw AutomationIngressError.busy }
                     pendingCI = nil
                 }
             }

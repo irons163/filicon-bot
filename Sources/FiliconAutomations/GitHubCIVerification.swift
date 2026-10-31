@@ -48,6 +48,7 @@ struct GitHubCIVerificationResult: Sendable {
     let pending: Bool
     let pendingSHA: String?
     let verified: Bool
+    let verifiedSHA: String?
 }
 
 /// Reads only github.com. No webhook-supplied host, URL or repository can direct
@@ -78,13 +79,13 @@ public struct GitHubCIVerifier: Sendable {
             throw GitHubCIVerificationError.response
         }
         let kind = request.headers["x-github-event"] ?? ""
-        guard ["workflow_run", "check_suite", "check_run", "status"].contains(kind) else { return .init(event: event, pending: false, pendingSHA: nil, verified: false) }
+        guard ["workflow_run", "check_suite", "check_run", "status"].contains(kind) else { return .init(event: event, pending: false, pendingSHA: nil, verified: false, verifiedSHA: nil) }
         // Configured CI never falls back to the individual workflow conclusion.
         payload["event"] = "unknown"
-        func result(_ id: String = event.externalEventID, pendingSHA: String? = nil, verified: Bool = false) throws -> GitHubCIVerificationResult {
+        func result(_ id: String = event.externalEventID, pendingSHA: String? = nil, verifiedSHA: String? = nil) throws -> GitHubCIVerificationResult {
             .init(event: .init(connectorID: event.connectorID, kind: event.kind, externalEventID: id,
                   payloadJSON: try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), occurredAt: event.occurredAt),
-                  pending: pendingSHA != nil, pendingSHA: pendingSHA, verified: verified)
+                  pending: pendingSHA != nil, pendingSHA: pendingSHA, verified: verifiedSHA != nil, verifiedSHA: verifiedSHA)
         }
         guard let repository = (object["repository"] as? [String: Any])?["full_name"] as? String,
               repository.lowercased() == configuration.repository,
@@ -110,7 +111,7 @@ public struct GitHubCIVerifier: Sendable {
             + configuration.requiredCheckNames.sorted().map { "required:" + $0 }
         let encoded = try JSONEncoder().encode(identity)
         let digest = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
-        return try result("github-ci:" + digest, verified: true)
+        return try result("github-ci:" + digest, verifiedSHA: sha)
     }
 
     private func candidate(kind: String, object: [String: Any], configuration: GitHubCIConfiguration) -> String? {

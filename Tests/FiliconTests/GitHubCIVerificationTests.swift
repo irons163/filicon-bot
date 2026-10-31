@@ -31,6 +31,15 @@ private actor CIEventRecorder {
     var events: [AutomationEvent] = []
     func append(_ event: AutomationEvent) { events.append(event) }
 }
+private actor CIDeliveryStateSwitch {
+    private var state: CIFollowUpDeliveryState = .retained
+    func value() -> CIFollowUpDeliveryState {
+        let current = state
+        if case .consumed = current { state = .retained }
+        return current
+    }
+    func acknowledge() { state = .consumed }
+}
 private actor CIGate {
     var entered = false
     private var continuation: CheckedContinuation<Void, Never>?
@@ -635,6 +644,182 @@ struct GitHubCIVerificationTests {
         let final = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: restoredRoot.appending(path: "routes.json"))) as? [String: Any])
         #expect((final["ciFollowUps"] as? [[String: Any]] ?? []).isEmpty)
         try await restored.stop()
+    }
+
+    @Test(arguments: ["pass", "pending-once"])
+    func immediatelyVerifiedCIIsRecoverableBeforeQueueConsumption(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-direct-restart-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let state = root.appending(path: "routes.json"), store = root.appending(path: "automations.json")
+        let service = try AutomationService(storeURL: store)
+        let routine = try await service.save(.init(agentID: UUID(), name: "CI", prompt: "Review CI result",
+            trigger: .platform(.github(try .init(repo: "example/project", events: ["ci-passed"], ciBranch: "feature/ci")))))
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: mode)
+        let hub = AutomationTriggerHub(service: service, executor: CIExecutor(), debounce: .seconds(3_600))
+        let host = try AutomationIngressController(stateURL: state, auditURL: root.appending(path: "audit.json"),
+            secrets: CISecrets(), now: { now }, githubCI: .init(session: session()),
+            followUpDeliveryStatus: { await hub.ciFollowUpDeliveryState(routeID: $0, eventID: $1) }) { await hub.ingest($0) }
+        await host.setCIFollowUpDelayForTesting(.milliseconds(10))
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        #expect(await host.process(try request(route: route) { $0["private_marker"] = "PRIVATE_DIRECT_WEBHOOK" }).status == 202)
+        let bytes = try Data(contentsOf: state)
+        let saved = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        let pending = try #require(saved["ciFollowUps"] as? [[String: Any]])
+        #expect(pending.count == 1 && pending.first?["sha"] as? String == sha)
+        let eventID = try #require(pending.first?["eventID"] as? String)
+        #expect(eventID.hasPrefix("github-ci:") && eventID.utf8.count == 74)
+        #expect(!String(decoding: bytes, as: UTF8.self).contains("PRIVATE_DIRECT_WEBHOOK"))
+        #expect(!String(decoding: bytes, as: UTF8.self).contains("ci-read-fixture"))
+        let restoredRoot = root.appending(path: "restored")
+        try FileManager.default.createDirectory(at: restoredRoot, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: state, to: restoredRoot.appending(path: "routes.json"))
+        try FileManager.default.copyItem(at: store, to: restoredRoot.appending(path: "automations.json"))
+        try await host.stop(); await hub.cancel()
+        let restoredService = try AutomationService(storeURL: restoredRoot.appending(path: "automations.json"))
+        let restoredHub = AutomationTriggerHub(service: restoredService, executor: CIExecutor(), debounce: .milliseconds(10))
+        let restored = try AutomationIngressController(stateURL: restoredRoot.appending(path: "routes.json"),
+            auditURL: restoredRoot.appending(path: "audit.json"), secrets: CISecrets(), now: { now },
+            githubCI: .init(session: session()),
+            followUpDeliveryStatus: { await restoredHub.ciFollowUpDeliveryState(routeID: $0, eventID: $1) }) { await restoredHub.ingest($0) }
+        await restored.setCIFollowUpDelayForTesting(.milliseconds(10))
+        await restored.simulateListenerReadyForTesting()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while await restoredService.history(automationID: routine.id).isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await restoredHub.waitUntilIdle()
+        #expect(await restoredService.history(automationID: routine.id).count == 1)
+        try await restored.stop()
+    }
+
+    @Test func immediatelyVerifiedCandidateIsSavedBeforeHandoffAndReleasedOnRejection() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-direct-admission-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let state = root.appending(path: "routes.json"), gate = CIGate(), events = CIEventRecorder()
+        let recorder = CIRequestRecorder(); stub(recorder: recorder)
+        let host = try AutomationIngressController(stateURL: state, auditURL: root.appending(path: "audit.json"),
+            secrets: CISecrets(), now: { now }, githubCI: .init(session: session()),
+            followUpDeliveryStatus: { _, _ in .retained }) { event in
+                await events.append(event)
+                if await events.events.count == 1 { await gate.wait(); return false }
+                return true
+            }
+        await host.setCIFollowUpDelayForTesting(.milliseconds(10))
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        let signed = try request(route: route, id: "direct-held") { $0["private_marker"] = "PRIVATE_DIRECT_HELD" }
+        let first = Task { await host.process(signed) }
+        defer { first.cancel(); Task { await gate.release(); try? await host.stop() } }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !(await gate.entered), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await gate.entered)
+        let bytes = try Data(contentsOf: state)
+        let saved = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        let pending = try #require(saved["ciFollowUps"] as? [[String: Any]])
+        #expect(pending.count == 1 && (pending.first?["eventID"] as? String)?.hasPrefix("github-ci:") == true)
+        #expect((saved["usedNonces"] as? [String: Any])?.count == 2)
+        #expect(!String(decoding: bytes, as: UTF8.self).contains("PRIVATE_DIRECT_HELD"))
+        await host.simulateListenerReadyForTesting()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(await recorder.requests.count == 8)
+        await gate.release()
+        #expect(await first.value.status == 503)
+        let rejected = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
+        #expect((rejected["ciFollowUps"] as? [[String: Any]] ?? []).isEmpty)
+        #expect((rejected["usedNonces"] as? [String: Any] ?? [:]).isEmpty)
+        #expect(await host.process(signed).status == 202)
+        #expect(await events.events.count == 2)
+        try await host.stop()
+    }
+
+    @Test(arguments: ["pass", "pending-check"])
+    func anotherCIResultForUnresolvedHeadCanRetryWithoutOverwriting(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-direct-conflict-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let state = root.appending(path: "routes.json"), recorder = CIRequestRecorder()
+        stub(recorder: recorder, mode: mode)
+        let host = try AutomationIngressController(stateURL: state, auditURL: root.appending(path: "audit.json"),
+            secrets: CISecrets(), now: { now }, githubCI: .init(session: session()),
+            followUpDeliveryStatus: { _, _ in .retained }) { _ in true }
+        await host.setCIFollowUpDelayForTesting(.seconds(3_600))
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        #expect(await host.process(try request(route: route, id: "first")).status == 202)
+        let before = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
+        let original = try #require((before["ciFollowUps"] as? [[String: Any]])?.first)
+        stub(recorder: recorder, mode: "rerun")
+        let next = try request(route: route, id: "second")
+        #expect(await host.process(next).status == 503)
+        let blocked = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
+        let retained = try #require((blocked["ciFollowUps"] as? [[String: Any]])?.first)
+        #expect((retained["eventID"] as? String) == (original["eventID"] as? String))
+        #expect(!(blocked["usedNonces"] as? [String: Any] ?? [:]).keys.contains { $0.contains("second") })
+        try await host.removeRoute(id: route.id)
+        _ = try await host.saveRoute(route)
+        #expect(await host.process(next).status == 202)
+        try await host.stop()
+    }
+
+    @Test func anotherVerifiedResultCanRetryAfterPriorClaimIsAcknowledged() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-direct-serial-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let state = root.appending(path: "routes.json"), recorder = CIRequestRecorder(), status = CIDeliveryStateSwitch()
+        stub(recorder: recorder)
+        let host = try AutomationIngressController(stateURL: state, auditURL: root.appending(path: "audit.json"),
+            secrets: CISecrets(), now: { now }, githubCI: .init(session: session()),
+            followUpDeliveryStatus: { _, _ in await status.value() }) { _ in true }
+        await host.setCIFollowUpDelayForTesting(.milliseconds(10))
+        let route = try await host.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: configuration()))
+        #expect(await host.process(try request(route: route, id: "first")).status == 202)
+        let before = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
+        let firstID = try #require((before["ciFollowUps"] as? [[String: Any]])?.first?["eventID"] as? String)
+        stub(recorder: recorder, mode: "rerun")
+        let next = try request(route: route, id: "second")
+        #expect(await host.process(next).status == 503)
+        await status.acknowledge()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while ContinuousClock.now < deadline {
+            let saved = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
+            if (saved["ciFollowUps"] as? [[String: Any]] ?? []).isEmpty { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await host.process(next).status == 202)
+        let after = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
+        let secondID = try #require((after["ciFollowUps"] as? [[String: Any]])?.first?["eventID"] as? String)
+        #expect(secondID != firstID)
+        try await host.stop()
+    }
+
+    @Test func immediatelyVerifiedCIDoesNotConsumeNonceWhenRecoveryCapacityIsFull() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-direct-capacity-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let state = root.appending(path: "routes.json"), recorder = CIRequestRecorder()
+        stub(recorder: recorder, mode: "pending-check")
+        let host = try AutomationIngressController(stateURL: state, auditURL: root.appending(path: "audit.json"),
+            secrets: CISecrets(), limits: .init(maximumConcurrentRequests: 32), now: { now },
+            githubCI: .init(session: session()), followUpDeliveryStatus: { _, _ in .retained }) { _ in true }
+        await host.setCIFollowUpDelayForTesting(.seconds(3_600))
+        var routes: [AutomationIngressRoute] = []
+        var deliveries: [AutomationHTTPRequest] = []
+        for index in 0..<17 {
+            let route = try await host.saveRoute(.init(name: "CI \(index)", provider: .github, secretReference: "signing", githubCI: configuration()))
+            routes.append(route)
+            if index < 16 { deliveries.append(try request(route: route, id: "pending-\(index)")) }
+        }
+        let statuses = await withTaskGroup(of: Int.self, returning: [Int].self) { group in
+            for delivery in deliveries { group.addTask { await host.process(delivery).status } }
+            var values: [Int] = []
+            for await status in group { values.append(status) }
+            return values
+        }
+        #expect(statuses.count == 16 && statuses.allSatisfy { $0 == 202 })
+        stub(recorder: recorder)
+        let overflow = try request(route: routes[16], id: "overflow")
+        #expect(await host.process(overflow).status == 503)
+        let full = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
+        #expect((full["ciFollowUps"] as? [[String: Any]])?.count == 16)
+        #expect(!(full["usedNonces"] as? [String: Any] ?? [:]).keys.contains { $0.contains("overflow") })
+        try await host.removeRoute(id: routes[0].id)
+        #expect(await host.process(overflow).status == 202)
+        try await host.stop()
     }
 
     @Test func revokingRouteWhileDeliveryStatusIsPendingCannotRedeliver() async throws {
