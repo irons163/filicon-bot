@@ -36,6 +36,7 @@ public actor AutomationIngressController {
     /// when the event was not retained or delivered: the sender may then retry.
     public typealias EventSink = @Sendable (AutomationEvent) async -> Bool
     public typealias EventPreflight = @Sendable (AutomationEvent) async -> Bool
+    public typealias FollowUpPreflight = @Sendable () async -> Bool
     public static let maximumAuditEntries = 1_000
 
     private let stateURL: URL
@@ -43,6 +44,7 @@ public actor AutomationIngressController {
     private let secrets: any AutomationIngressSecretProvider
     private let sink: EventSink
     private let preflight: EventPreflight
+    private let followUpPreflight: FollowUpPreflight
     private let limits: AutomationIngressLimits
     private let now: @Sendable () -> Date
     private let githubCI: GitHubCIVerifier
@@ -73,9 +75,11 @@ public actor AutomationIngressController {
                 limits: AutomationIngressLimits = .init(), now: @escaping @Sendable () -> Date = { Date() },
                 githubCI: GitHubCIVerifier = .init(),
                 preflight: @escaping EventPreflight = { _ in true },
+                followUpPreflight: @escaping FollowUpPreflight = { true },
                 sink: @escaping EventSink) throws {
         self.stateURL = stateURL; self.auditURL = auditURL; self.secrets = secrets
-        self.limits = limits; self.now = now; self.sink = sink; self.preflight = preflight; self.githubCI = githubCI
+        self.limits = limits; self.now = now; self.sink = sink; self.preflight = preflight
+        self.followUpPreflight = followUpPreflight; self.githubCI = githubCI
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         if FileManager.default.fileExists(atPath: stateURL.path) {
             persistent = try decoder.decode(AutomationIngressPersistentState.self, from: Data(contentsOf: stateURL))
@@ -434,7 +438,7 @@ public actor AutomationIngressController {
         }
         if exhausted {
             try? record(.init(routeID: route.id, provider: route.provider, receivedAt: now(),
-                              disposition: .rejected, reason: "CI follow-up expired without a verified result"))
+                              disposition: .rejected, reason: "CI follow-up expired before a verified result was delivered"))
         }
     }
 
@@ -485,13 +489,28 @@ public actor AutomationIngressController {
             !Task.isCancelled && ciFollowUps[key]?.id == id && generation == listenerGeneration
                 && revision == routeRevisions[route.id, default: 0] && route.enabled && persistent.routes.contains(route)
         }
+        func withinAge() -> Bool {
+            guard let item = persistent.ciFollowUps?.first(where: { $0.routeID == key.routeID && $0.sha == key.sha }) else { return false }
+            let age = now().timeIntervalSince(item.createdAt)
+            guard age >= 0, age <= Self.maximumCIFollowUpAge else {
+                try? record(.init(routeID: route.id, provider: route.provider, receivedAt: now(),
+                                  disposition: .rejected, reason: "CI follow-up expired before a verified result was delivered"))
+                return false
+            }
+            return true
+        }
         guard current() else { return false }
         do {
+            // Resolve consent before reading GitHub so a slow lookup never
+            // turns a previously verified branch snapshot into a late result.
+            let admissible = await followUpPreflight()
+            guard current(), withinAge() else { return false }
+            guard admissible else { return true }
             let token = try await secrets.secret(for: configuration.tokenReference)
             guard current() else { return false }
             guard let text = String(data: token, encoding: .utf8) else { return true }
             let result = try await githubCI.verification(event: event, request: request, configuration: configuration, token: text)
-            guard current() else { return false }
+            guard current(), withinAge() else { return false }
             if result.pending { return true }
             // A changed branch head or an empty snapshot is not a CI result.
             guard result.verified else { return false }

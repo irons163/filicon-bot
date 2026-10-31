@@ -1,5 +1,23 @@
 # 完成驗收入口（2026-09-27）
 
+## 背景 GitHub CI 的執行脈絡檢查（2026-10-31）
+
+`ci-followup-preflight-red-20261031.log` 重現背景結果略過脈絡
+檢查。現在背景重查先經 host 的獨立脈絡檢查；失敗時不讀 GitHub，
+保留待查記錄並消耗既有嘗試次數。脈絡可用後才重新讀取分支與
+CI 快照，防止沿用等待前的狀態。等待或讀取期間撤銷路由、停止
+監聽器或超過十分鐘時，不交付結果；到期稽核文字也涵蓋無法交付
+的情況。
+
+`ci-followup-preflight-final-v2-20261031.log` 的 59 tests／2 suites
+及 23 tests／2 suites 通過；最終實際 hub、脈絡、撤銷與期限的
+6 tests／1 suite 記於 `ci-followup-preflight-focused-v3-20261031.log`。
+原生建置與簽章驗證通過，見
+`ci-followup-preflight-native-v2-20261031.log` 及
+`ci-followup-preflight-verify-v2-20261031.log`。待查狀態不新增
+原始 webhook 或憑證；結果交給記憶體佇列後仍無持久交付保證。
+未使用真實 GitHub 或模型。
+
 ## Webhook 收件前的執行脈絡檢查（2026-10-31）
 
 原生 App 的 ingress 在保存 replay key 之前透過 hub 核對執行
@@ -16,8 +34,8 @@ webhook 內容或憑證的持久儲存。
 `ingress-preflight-verify-20261031.log`。
 
 新通知的核對包含所有已保存任務，可能增加收件延遲；HTTP 來源
-是否自動重送依平台而定。佇列接受後的失敗、背景 CI 重查及
-重啟恢復不由此保證。未使用真實平台或模型。
+是否自動重送依平台而定。背景 CI 的脈絡檢查見上節；佇列接受後
+的失敗及重啟恢復不由此保證。未使用真實平台或模型。
 
 ## 事件等待忙碌代理與前置檢查（2026-10-30）
 

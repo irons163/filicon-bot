@@ -128,6 +128,13 @@ public actor AutomationTriggerHub {
         }
     }
 
+    /// Background checks have no final event identity until GitHub is read;
+    /// do not treat the earlier webhook's ID as an admitted CI result.
+    public func canStartBackgroundEvent() async -> Bool {
+        do { _ = try await service.reconcileSpendGuardContexts(executor: executor); return true }
+        catch { return false }
+    }
+
     @discardableResult
     public func ingest(_ event: AutomationEvent) async -> Bool {
         // A re-signed delivery already waiting in this connector's queue is admitted,
