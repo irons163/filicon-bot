@@ -212,6 +212,18 @@ public actor ConversationStore {
         if let saved = try await repository.conversation(id: merged.id) { try await transcriptService.reconcile(saved) }
     }
 
+    public func insertIndependentTextBranch(_ conversation: Conversation, sourceBindingLease: ConversationBindingLease,
+                                            sourceProviderID: ProviderID, sourceModelID: ModelID,
+                                            sourceReasoningEffort: ReasoningEffort,
+                                            commit: ConversationCommitGuard) async throws {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        try await repository.insertIndependentTextBranch(conversation, sourceBindingLease: sourceBindingLease,
+            sourceProviderID: sourceProviderID, sourceModelID: sourceModelID,
+            sourceReasoningEffort: sourceReasoningEffort, commit: commit)
+        if let saved = try await repository.conversation(id: conversation.id) { try await transcriptService.reconcile(saved) }
+    }
+
     public func delete(id: UUID) async throws {
         let repository = try resolveRepository()
         try await importLegacyIfNeeded(into: repository)

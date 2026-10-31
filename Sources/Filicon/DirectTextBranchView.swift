@@ -15,6 +15,10 @@ struct DirectTextBranchView: View {
             Text(verbatim: review.sourceTitle).font(.headline).textSelection(.enabled)
             Text(l10n("Creates an independent text-only chat through this message. Attachments, tools, cards, reactions and permissions are not copied. The original chat will not change. The copied text will be sent to the selected model when you send a new message."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if review.sourceHasAgent {
+                Text(l10n("The agent's identity, instructions and memory are not copied. This branch is an ordinary chat."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             TextField(l10n("Branch name"), text: $title)
             Text(verbatim: "\(review.providerID.rawValue) · \(review.modelID.rawValue)")
                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)

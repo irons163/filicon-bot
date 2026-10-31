@@ -21,6 +21,53 @@ struct ConversationCommitGuardTests {
         return (root, store, conversation, binding)
     }
 
+    @Test(arguments: ["unchanged", "rename", "messages", "rebind", "hidden", "duplicate", "provider", "model", "reasoning", "closed", "forged", "existing-id", "bound-destination"])
+    func independentBranchCommitRequiresTheOriginalUniqueSourceLease(mode: String) async throws {
+        let (root, store, original, binding) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sourceLease = try await store.leaseUniqueBinding(accountID: binding.accountID, agentID: binding.agentID, conversationID: original.id)
+        defer { sourceLease.close() }
+        var current = original
+        switch mode {
+        case "rename": current.title = "Renamed"
+        case "messages": current.messages.append(.init(role: .user, text: "Later"))
+        case "rebind": current.agentBinding = .init(accountID: "other", agentID: binding.agentID)
+        case "hidden": current.hiddenAt = Date()
+        case "provider": current.providerID = "other"
+        case "model": current.modelID = "other"
+        case "reasoning": current.reasoningEffort = .high
+        default: break
+        }
+        if current != original { try await store.upsert(current, replacingLoadedMessageIDs: [], historyComplete: true) }
+        if mode == "duplicate" {
+            var duplicate = Conversation(title: "Duplicate owner"); duplicate.agentBinding = binding
+            try await store.upsert(duplicate, replacingLoadedMessageIDs: [], historyComplete: true)
+        }
+        if mode == "closed" { sourceLease.close() }
+        let lease = mode == "forged" ? ConversationBindingLease(conversationID: original.id, binding: binding) : sourceLease
+        var branch = Conversation(id: mode == "existing-id" ? original.id : UUID(), title: "Independent",
+            messages: [.init(role: .user, text: "Reviewed text")])
+        if mode == "bound-destination" { branch.agentBinding = binding }
+        let proposed = branch
+        let before = try await store.load()
+        let succeeds = ["unchanged", "rename", "messages"].contains(mode)
+        if succeeds {
+            try await store.insertIndependentTextBranch(proposed, sourceBindingLease: lease,
+                sourceProviderID: original.providerID, sourceModelID: original.modelID,
+                sourceReasoningEffort: original.reasoningEffort, commit: { try $0() })
+            #expect(try await store.conversation(id: proposed.id)?.messages.map(\.text) == ["Reviewed text"])
+            #expect(sourceLease.isActive)
+        } else {
+            await #expect(throws: CancellationError.self) {
+                try await store.insertIndependentTextBranch(proposed, sourceBindingLease: lease,
+                    sourceProviderID: original.providerID, sourceModelID: original.modelID,
+                    sourceReasoningEffort: original.reasoningEffort, commit: { try $0() })
+            }
+            let after = try await store.load()
+            expectNoDifference(after, before)
+        }
+    }
+
     @Test(arguments: [false, true])
     func cancellationAtTheFinalWriteCannotCommitToCanonicalOrReplica(historyComplete: Bool) async throws {
         let (root, store, original, binding) = try await fixture()

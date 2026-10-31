@@ -269,6 +269,30 @@ public actor ConversationRepository {
         } else { try commit { try save(values, activityAt: activityAt) } }
     }
 
+    /// Insert a new, unbound text snapshot while holding the exact source
+    /// owner's repository lease through the transaction. Since the new record
+    /// has no binding and must not already exist, this cannot change another
+    /// conversation's owner or invalidate unrelated binding leases.
+    public func insertIndependentTextBranch(_ conversation: Conversation, sourceBindingLease: ConversationBindingLease,
+                                            sourceProviderID: ProviderID, sourceModelID: ModelID,
+                                            sourceReasoningEffort: ReasoningEffort,
+                                            activityAt: Date = Date(), commit: ConversationCommitGuard) throws {
+        guard activityAt.timeIntervalSince1970.isFinite, conversation.agentBinding == nil,
+              sourceBindingLease.legacyHiddenAt == nil,
+              bindingLeases.contains(where: { $0 === sourceBindingLease }),
+              let source = try uniqueBoundConversation(accountID: sourceBindingLease.binding.accountID,
+                                                       agentID: sourceBindingLease.binding.agentID),
+              source.id == sourceBindingLease.conversationID, source.hiddenAt == nil,
+              source.providerID == sourceProviderID, source.modelID == sourceModelID,
+              source.reasoningEffort == sourceReasoningEffort else { throw CancellationError() }
+        var values = try load()
+        guard !values.contains(where: { $0.id == conversation.id }) else { throw CancellationError() }
+        values.append(conversation)
+        // A new unbound row cannot alter source ownership; avoid general-save
+        // lease cleanup while the source lease is held by this commit.
+        try commit { try sourceBindingLease.withValidBinding { try persist(values, activityAt: activityAt, historicalImport: false) } }
+    }
+
     private static func isNativeModelReaction(_ reaction: ChatReaction) -> Bool {
         reaction.actorID.hasPrefix("agent:") && UUID(uuidString: String(reaction.actorID.dropFirst(6))) != nil
     }

@@ -1942,3 +1942,4 @@
 "Wait for every listed exact check-run name or status context. All reported checks still count. This does not read branch protection or verify which app created a check." = "等待列出的每個完全相符的檢查執行名稱或狀態名稱出現。所有已回報的檢查仍會計入。這不會讀取分支保護設定，也不驗證建立檢查的應用程式。";
 "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters." = "請輸入最多 50 個不重複的檢查名稱，每個最多 200 個 UTF-8 位元組，不可含控制字元。";
 "Attachments from this message are not included." = "此訊息的附件未包含在內。";
+"The agent's identity, instructions and memory are not copied. This branch is an ordinary chat." = "不會複製代理人的身分、指示或記憶。此分支是一般聊天。";

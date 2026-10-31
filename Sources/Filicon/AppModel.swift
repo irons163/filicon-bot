@@ -119,6 +119,7 @@ struct GroupReadContext: Sendable {
 final class AppModel: ObservableObject {
     @Published var conversations: [Conversation] = [] {
         didSet {
+            invalidateDirectTextBranchReviews(from: oldValue)
             invalidateGroupContextConversationChanges(from: oldValue)
             for admission in backgroundConversationAdmissions.values {
                 // A missing paged row cannot disprove its durable identity.
@@ -335,6 +336,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var agentSidebarVisibility: [AgentSidebarVisibility] = [] {
         didSet {
             if oldValue != agentSidebarVisibility {
+                for entry in directTextBranchReviews.values {
+                    guard let review = entry.value,
+                          let chat = conversations.first(where: { $0.id == review.sourceID }) else { continue }
+                    if isConversationHidden(chat) { review.close() }
+                }
                 for link in allGroupContextLinks {
                     if let chat = conversations.first(where: { $0.id == link.conversationID }), isConversationHidden(chat) {
                         revokeGroupContextLink(link)
@@ -10969,6 +10975,11 @@ final class AppModel: ObservableObject {
 
     /// A reviewed, bounded text-only snapshot. The new chat is independent
     /// and deliberately receives no agent binding or inherited permissions.
+    private struct WeakDirectTextBranchReview {
+        weak var value: DirectTextBranchReview?
+    }
+    private var directTextBranchReviews: [UUID: WeakDirectTextBranchReview] = [:]
+
     final class DirectTextBranchReview: Identifiable, @unchecked Sendable {
         let id = UUID()
         let sourceID: UUID
@@ -10979,6 +10990,9 @@ final class AppModel: ObservableObject {
         let messages: [ChatMessage]
         let omittedCount: Int
         let attachmentOmittedMessageIDs: Set<UUID>
+        fileprivate let sourceBinding: DirectConversationAgentBinding?
+        fileprivate let bindingLease: ConversationBindingLease?
+        var sourceHasAgent: Bool { sourceBinding != nil }
         fileprivate let accountID: String
         fileprivate let generation: UInt64
         fileprivate let lease: AgentWorkflowExecutionScope.Lease
@@ -10988,13 +11002,16 @@ final class AppModel: ObservableObject {
         private var committed = false
         fileprivate init(source: Conversation, messages: [ChatMessage], omittedCount: Int,
                          attachmentOmittedMessageIDs: Set<UUID>, accountID: String,
-                         generation: UInt64, lease: AgentWorkflowExecutionScope.Lease) {
+                         generation: UInt64, lease: AgentWorkflowExecutionScope.Lease,
+                         bindingLease: ConversationBindingLease?) {
             sourceID = source.id; sourceTitle = source.title; providerID = source.providerID; modelID = source.modelID
             reasoningEffort = source.reasoningEffort; self.messages = messages; self.omittedCount = omittedCount
             self.attachmentOmittedMessageIDs = attachmentOmittedMessageIDs
+            sourceBinding = source.agentBinding; self.bindingLease = bindingLease
             self.accountID = accountID; self.generation = generation; self.lease = lease
         }
-        var isActive: Bool { lock.withLock { !closed && !started } && lease.isActive }
+        deinit { bindingLease?.close() }
+        var isActive: Bool { lock.withLock { !closed && !started } && lease.isActive && (bindingLease?.isActive ?? true) }
         fileprivate func begin() -> Bool { lock.withLock { guard !closed, !started else { return false }; started = true; return true } }
         fileprivate func commit(_ operation: () throws -> Void) throws {
             try lease.commit {
@@ -11005,7 +11022,32 @@ final class AppModel: ObservableObject {
             }
         }
         fileprivate var wasCommitted: Bool { lock.withLock { committed } }
-        func close() { lock.withLock { closed = true } }
+        func close() {
+            lock.withLock { closed = true }
+            bindingLease?.close()
+        }
+    }
+
+    private func invalidateDirectTextBranchReviews(from previous: [Conversation]) {
+        directTextBranchReviews = directTextBranchReviews.filter { $0.value.value != nil }
+        for entry in directTextBranchReviews.values {
+            guard let review = entry.value else { continue }
+            guard let before = previous.first(where: { $0.id == review.sourceID }),
+                  let after = conversations.first(where: { $0.id == review.sourceID }) else { review.close(); continue }
+            let ownershipChanged = before.agentBinding != after.agentBinding || before.hiddenAt != after.hiddenAt
+                || before.providerID != after.providerID || before.modelID != after.modelID
+                || before.reasoningEffort != after.reasoningEffort || isConversationHidden(after)
+            let duplicateOwner = review.sourceBinding.map { binding in
+                conversations.filter { $0.agentBinding == binding }.count != 1
+            } ?? false
+            if ownershipChanged || duplicateOwner { review.close() }
+        }
+    }
+
+    private func isDirectTextBranchSourceAllowed(_ chat: Conversation) -> Bool {
+        guard let binding = chat.agentBinding else { return true }
+        return binding.accountID == (settings.accountScope ?? "local")
+            && conversations.filter { $0.agentBinding == binding }.count == 1
     }
 
     private static func canBranchText(_ message: ChatMessage) -> Bool {
@@ -11022,7 +11064,7 @@ final class AppModel: ObservableObject {
     func canReviewDirectTextBranch(conversationID: UUID, messageID: UUID) -> Bool {
         guard isBootstrapped, !agentMessagingAccountTransition, !isConversationWorking(conversationID),
               !deletedConversationIDs.contains(conversationID),
-              let chat = conversations.first(where: { $0.id == conversationID }), chat.agentBinding == nil,
+              let chat = conversations.first(where: { $0.id == conversationID }), isDirectTextBranchSourceAllowed(chat),
               chat.hiddenAt == nil, !isConversationHidden(chat),
               chat.messages.filter({ $0.id == messageID }).count == 1,
               let message = chat.messages.first(where: { $0.id == messageID }) else { return false }
@@ -11035,13 +11077,20 @@ final class AppModel: ObservableObject {
               let selected = visible.messages.first(where: { $0.id == messageID }),
               let lease = try? workflowExecutionScope.capture() else { return nil }
         let account = settings.accountScope ?? "local", generation = autoReviewAccountGeneration
+        var bindingLease: ConversationBindingLease?
+        var transferred = false
+        defer { if !transferred { bindingLease?.close() } }
         do {
-            guard let source = try await store.conversation(id: conversationID), source.agentBinding == nil,
+            if let owner = visible.agentBinding {
+                bindingLease = try await store.leaseUniqueBinding(accountID: owner.accountID, agentID: owner.agentID, conversationID: conversationID)
+            }
+            guard let source = try await store.conversation(id: conversationID), source.agentBinding == visible.agentBinding,
                   source.hiddenAt == nil, source.providerID == visible.providerID, source.modelID == visible.modelID,
                   source.reasoningEffort == visible.reasoningEffort,
                   source.messages.filter({ $0.id == messageID }).count == 1,
                   let index = source.messages.firstIndex(where: { $0.id == messageID }), source.messages[index] == selected,
                   generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"), lease.isActive,
+                  bindingLease?.isActive ?? (visible.agentBinding == nil),
                   canReviewDirectTextBranch(conversationID: conversationID, messageID: messageID) else { return nil }
             let prefix = Array(source.messages[...index])
             var included: [ChatMessage] = []
@@ -11061,8 +11110,12 @@ final class AppModel: ObservableObject {
                 if message.id == selected.id { selectedWasIncluded = true }
             }
             guard selectedWasIncluded else { return nil }
-            return .init(source: source, messages: included, omittedCount: prefix.count - included.count,
-                         attachmentOmittedMessageIDs: attachmentOmittedMessageIDs, accountID: account, generation: generation, lease: lease)
+            let review = DirectTextBranchReview(source: source, messages: included, omittedCount: prefix.count - included.count,
+                attachmentOmittedMessageIDs: attachmentOmittedMessageIDs, accountID: account, generation: generation,
+                lease: lease, bindingLease: bindingLease)
+            directTextBranchReviews[review.id] = .init(value: review)
+            transferred = true
+            return review
         } catch { return nil }
     }
 
@@ -11070,7 +11123,9 @@ final class AppModel: ObservableObject {
         review.isActive && !agentMessagingAccountTransition && review.generation == autoReviewAccountGeneration
             && review.accountID == (settings.accountScope ?? "local") && !isConversationWorking(review.sourceID)
             && !deletedConversationIDs.contains(review.sourceID)
-            && conversations.contains { $0.id == review.sourceID && $0.agentBinding == nil && $0.hiddenAt == nil && !isConversationHidden($0) }
+            && conversations.contains { $0.id == review.sourceID && $0.agentBinding == review.sourceBinding
+                && $0.providerID == review.providerID && $0.modelID == review.modelID && $0.reasoningEffort == review.reasoningEffort
+                && $0.hiddenAt == nil && !isConversationHidden($0) && isDirectTextBranchSourceAllowed($0) }
     }
 
     @discardableResult func createDirectTextBranch(_ review: DirectTextBranchReview, title: String) async -> UUID? {
@@ -11087,8 +11142,14 @@ final class AppModel: ObservableObject {
             let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .secondsSince1970
             do {
                 try await quotaWrite(scope: "conversation", key: value.id.uuidString, data: encoder.encode(value)) { [store] in
-                    try await store.upsert(value, replacingLoadedMessageIDs: [], historyComplete: true,
-                                           commit: { try review.commit($0) })
+                    if let bindingLease = review.bindingLease {
+                        try await store.insertIndependentTextBranch(value, sourceBindingLease: bindingLease,
+                            sourceProviderID: review.providerID, sourceModelID: review.modelID,
+                            sourceReasoningEffort: review.reasoningEffort, commit: { try review.commit($0) })
+                    } else {
+                        try await store.upsert(value, replacingLoadedMessageIDs: [], historyComplete: true,
+                                               commit: { try review.commit($0) })
+                    }
                 }
             } catch {
                 guard review.wasCommitted else { throw error }
