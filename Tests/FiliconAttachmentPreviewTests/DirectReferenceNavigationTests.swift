@@ -37,6 +37,9 @@ struct DirectReferenceNavigationTests {
             ChatMessage(role: index == 0 ? .user : .assistant, text: "Message \(index)",
                         shortAddress: index == 0 ? "t0u" : "t0s\(index - 1)")
         }
+        conversation.messages[0].text = ""
+        conversation.messages[0].attachments = [.init(id: String(repeating: "a", count: 64), filename: "reference.pdf",
+            mimeType: "application/pdf", byteCount: 1, kind: .document)]
         let original = try #require(conversation.messages.first)
         let response = try #require(conversation.messages.last)
         conversation.messages[159].text = "See [original](sand-msg:t0u)."

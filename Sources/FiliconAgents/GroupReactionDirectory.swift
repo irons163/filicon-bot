@@ -20,7 +20,7 @@ public struct GroupReactionDirectory: Sendable {
                   addressCounts[address] == 1, GroupMessageAddressing.isValid(address, for: message),
                   !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     || !(message.images ?? []).isEmpty || !(message.files ?? []).isEmpty
-                    || message.remoteAttachment != nil || message.externalPublication != nil
+                    || message.remoteAttachment != nil || message.remoteImages != nil || message.externalPublication != nil
             else { return nil }
             return Entry(message_address: address, sender: message.senderID.map { "agent:\($0.uuidString)" } ?? "user",
                 excerpt: String(message.text.prefix(240)), messageID: message.id)

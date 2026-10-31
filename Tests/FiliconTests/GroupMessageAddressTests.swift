@@ -16,6 +16,31 @@ struct GroupMessageAddressTests {
     private let member = UUID(uuidString: "22222222-2222-4222-8222-222222222222")!
     private let foreign = UUID(uuidString: "33333333-3333-4333-8333-333333333333")!
 
+    @Test func attachmentOnlyTargetsAreAdvertisedWithoutTheirMetadata() async throws {
+        let file = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "PRIVATE_FILENAME.pdf",
+            mimeType: "application/pdf", byteCount: 1, kind: .document)
+        var target = RoomMessage(groupID: group, senderID: nil, text: "", files: [file])
+        target.shortAddress = "t0u"
+        let tool = AgentUserMessageTool(conversationID: group, replyHistory: [target],
+            publishReply: { _, _, _ in }, publish: { _ in })
+        let runtime = try await tool.runtimeContext(for: .init(conversationID: group))
+        #expect(runtime.contains("\"shortAddress\":\"t0u\"") && runtime.contains("\"hasAttachments\":true"))
+        #expect(runtime.contains("including a message with attachments and an empty excerpt"))
+        #expect(!runtime.contains("PRIVATE_FILENAME.pdf") && !runtime.contains(file.id))
+    }
+
+    @Test func galleryOnlyHistoryGetsAStableAddressAndRemainsReplyable() throws {
+        let gallery = try RemoteImageGallery(images: [RemoteAttachmentReference(url: "https://example.invalid/private")])
+        var messages = [RoomMessage(groupID: group, senderID: member, text: "", remoteImages: gallery)]
+        GroupMessageAddressing.assignMissing(in: &messages)
+        #expect(messages[0].shortAddress == "tbs0")
+        #expect(GroupThreadProjection(history: messages, groupID: group).canReply(to: messages[0].id))
+        #expect(GroupReactionDirectory(history: messages, groupID: group, actorID: UUID()).contains(messages[0].id))
+        let original = messages
+        GroupMessageAddressing.assignMissing(in: &messages)
+        expectNoDifference(messages, original)
+    }
+
     private func message(user: Bool = false, text: String = "A message", address: String? = nil) -> RoomMessage {
         var result = RoomMessage(groupID: group, senderID: user ? nil : member, text: text, createdAt: Date(timeIntervalSince1970: 1_000))
         result.shortAddress = address

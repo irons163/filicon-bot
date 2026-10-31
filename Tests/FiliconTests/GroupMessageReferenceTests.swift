@@ -2,9 +2,27 @@ import Foundation
 import Testing
 import CustomDump
 import FiliconAgents
+import FiliconDomain
 
 @Suite("Group inline message references")
 struct GroupMessageReferenceTests {
+    @Test(arguments: ["image", "document", "remote-gallery"])
+    func attachmentOnlyMessagesAreNavigableWithoutWeakeningIdentityChecks(kind: String) throws {
+        let group = UUID()
+        let file = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "private", mimeType: "application/pdf", byteCount: 1, kind: .document)
+        let image = AttachmentMetadata(id: String(repeating: "b", count: 64), filename: "private.png", mimeType: "image/png", byteCount: 1, kind: .image)
+        let gallery = try RemoteImageGallery(images: [RemoteAttachmentReference(url: "https://example.invalid/private")])
+        var target = RoomMessage(groupID: group, senderID: nil, text: "", images: kind == "image" ? [image] : [],
+            files: kind == "document" ? [file] : [], remoteImages: kind == "remote-gallery" ? gallery : nil)
+        target.shortAddress = "t0u"
+        let source = row("t0s0", group: group)
+        let url = try #require(URL(string: "sand-msg:t0u"))
+        let index = GroupMessageReferenceDirectory(history: [target, source], groupID: group)
+        #expect(index.target(for: url, from: source.id) == target.id)
+        #expect(index.target(for: url, from: target.id) == nil)
+        #expect(GroupMessageReferenceDirectory(history: [target, target, source], groupID: group).target(for: url, from: source.id) == nil)
+        #expect(GroupMessageReferenceDirectory(history: [target, source], groupID: UUID()).target(for: url, from: source.id) == nil)
+    }
     private func row(_ address: String?, group: UUID, user: Bool = false) -> RoomMessage {
         var message = RoomMessage(groupID: group, senderID: user ? nil : UUID(), text: "Visible message")
         message.shortAddress = address

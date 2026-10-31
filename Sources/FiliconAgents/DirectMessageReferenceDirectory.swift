@@ -20,7 +20,9 @@ public struct DirectMessageReferenceDirectory: Sendable {
                 id: message.id, groupID: conversation.id,
                 senderID: message.role == .user ? nil : conversation.id,
                 text: message.text, createdAt: message.createdAt,
-                remoteAttachment: message.remoteAttachment, externalPublication: external)
+                images: message.attachments.filter { $0.kind == .image },
+                files: message.attachments.filter { $0.kind != .image },
+                remoteAttachment: message.remoteAttachment, remoteImages: message.remoteImages, externalPublication: external)
             // Keep every row/address for duplicate detection, including invalid roles.
             row.shortAddress = message.shortAddress
             let address = message.shortAddress

@@ -491,7 +491,7 @@ public actor AgentMessenger {
         let counts = Dictionary(grouping: candidates, by: \.id).mapValues(\.count)
         let addressCounts = Dictionary(grouping: candidates.compactMap(\.shortAddress), by: { $0 }).mapValues(\.count)
         return Array(candidates.filter {
-            counts[$0.id] == 1 && (!$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !($0.images ?? []).isEmpty || !($0.files ?? []).isEmpty || $0.remoteAttachment != nil)
+            counts[$0.id] == 1 && (!$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !($0.images ?? []).isEmpty || !($0.files ?? []).isEmpty || $0.remoteAttachment != nil || $0.remoteImages != nil)
         }.map { message in
             var target = message
             if let address = target.shortAddress,

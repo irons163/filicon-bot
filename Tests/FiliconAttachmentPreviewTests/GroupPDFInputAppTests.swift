@@ -110,6 +110,7 @@ struct GroupPDFInputAppTests {
         #expect(!rows.contains { $0.text.contains("PRIVATE DOCUMENT DRAFT") || $0.text.contains("host-bound reminder") })
         let requests = await f.probe.requests
         #expect(requests.count == 3)
+        #expect(requests.contains { $0.messages.contains { $0.text.contains("\"hasAttachments\":true") && $0.text.contains(user.id.uuidString) } })
         for request in requests {
             expectNoDifference(request.attachmentsByMessageID[user.id]?.map(\.data), [f.bytes])
             expectNoDifference(request.attachmentsByMessageID[user.id]?.map(\.metadata), files)
@@ -127,6 +128,18 @@ struct GroupPDFInputAppTests {
         #expect(abs(restored.createdAt.timeIntervalSince(files[0].createdAt)) < 0.001)
         let reopenedBytes = try await lifecycle.data(for: restored, owner: .init(conversationID: f.group.id, messageID: user.id))
         expectNoDifference(reopenedBytes, f.bytes)
+        if text.isEmpty {
+            let history = try #require(reopened.groupMessages[f.group.id])
+            let response = try #require(history.first { $0.senderID == f.agent.id && $0.text == "Reviewed document response" })
+            let address = try #require(user.shortAddress)
+            let directory = GroupMessageReferenceDirectory(history: history, groupID: f.group.id)
+            var revealed: UUID?
+            let view = RichMarkdownView.transcript(source: "[Document](sand-msg:\(address))", messageReferences: .init(
+                target: { directory.target(for: $0, from: response.id) }, show: { revealed = $0 }),
+                openLink: { _ in Issue.record("Internal reference opened an external URL"); return false })
+            #expect(view.open(try #require(URL(string: "sand-msg:\(address)"))))
+            #expect(revealed == user.id)
+        }
         await f.model.sendGroupMessage(groupID: f.group.id, text: "@Reader follow up")
         let later = try #require(await f.probe.requests.last)
         #expect(later.attachmentsByMessageID.isEmpty)

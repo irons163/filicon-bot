@@ -725,10 +725,10 @@ public actor GroupService {
                 guard epochs[groupID] == epoch, !Task.isCancelled else { return produced }
                 guard let agent = currentMembers.first(where: { $0.id == memberID }) else { continue }
                 let history = state.roomMessages.filter { $0.groupID == groupID }
-                let previousSpeech = history.lastIndex { $0.senderID == memberID && (!$0.text.isEmpty || !($0.images ?? []).isEmpty || !($0.files ?? []).isEmpty || $0.remoteAttachment != nil) }
+                let previousSpeech = history.lastIndex { $0.senderID == memberID && (!$0.text.isEmpty || !($0.images ?? []).isEmpty || !($0.files ?? []).isEmpty || $0.remoteAttachment != nil || $0.remoteImages != nil) }
                 let unread = history.dropFirst(seenMessageCounts[memberID] ?? previousSpeech.map { $0 + 1 } ?? 0)
                 if seenMessageCounts[memberID] != nil,
-                   !unread.contains(where: { $0.senderID != memberID && (!$0.text.isEmpty || !($0.images ?? []).isEmpty || !($0.files ?? []).isEmpty || $0.remoteAttachment != nil || !$0.toolActivities.isEmpty) }) {
+                   !unread.contains(where: { $0.senderID != memberID && (!$0.text.isEmpty || !($0.images ?? []).isEmpty || !($0.files ?? []).isEmpty || $0.remoteAttachment != nil || $0.remoteImages != nil || !$0.toolActivities.isEmpty) }) {
                     continue
                 }
                 let personaLease = try await agents.captureGroupMemberIdentity(agent)

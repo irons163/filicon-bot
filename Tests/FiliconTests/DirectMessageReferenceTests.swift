@@ -6,6 +6,22 @@ import FiliconAgents
 
 @Suite("Direct inline message reference index")
 struct DirectMessageReferenceTests {
+    @Test(arguments: ["image", "document", "remote-gallery"])
+    func attachmentOnlyTargetsRequireCompleteHistoryAndCorrectConversation(kind: String) throws {
+        let attachment = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "private", mimeType: kind == "image" ? "image/png" : "application/pdf", byteCount: 1, kind: kind == "image" ? .image : .document)
+        let gallery = try RemoteImageGallery(images: [RemoteAttachmentReference(url: "https://example.invalid/private")])
+        let target = ChatMessage(role: .user, text: "", attachments: kind == "remote-gallery" ? [] : [attachment],
+            shortAddress: "t0u", remoteImages: kind == "remote-gallery" ? gallery : nil)
+        let source = ChatMessage(role: .assistant, text: "See attachment", shortAddress: "t0s0")
+        var conversation = Conversation(title: "Attachments", messages: [target, source])
+        let url = try #require(URL(string: "sand-msg:t0u"))
+        let index = DirectMessageReferenceDirectory(conversation: conversation, historyComplete: true)
+        #expect(index.target(for: url, from: source.id, in: conversation.id) == target.id)
+        #expect(index.target(for: url, from: source.id, in: UUID()) == nil)
+        #expect(DirectMessageReferenceDirectory(conversation: conversation, historyComplete: false).target(for: url, from: source.id, in: conversation.id) == nil)
+        conversation.messages.insert(target, at: 0)
+        #expect(DirectMessageReferenceDirectory(conversation: conversation, historyComplete: true).target(for: url, from: source.id, in: conversation.id) == nil)
+    }
     @Test func remoteOnlyTargetsPreserveVisibilityAndAddressChecks() throws {
         let remote = try RemoteAttachmentReference(url: "https://example.com/report?signature=exact", alt: "Report")
         var conversation = Conversation(title: "Remote references")

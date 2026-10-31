@@ -3,6 +3,7 @@ import SwiftUI
 import Testing
 import CustomDump
 import FiliconAgents
+import FiliconDomain
 @testable import Filicon
 
 @Suite("Mailbox navigation app integration", .timeLimit(.minutes(1)))
@@ -13,9 +14,11 @@ import FiliconAgents
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let scope = UUID(), sender = UUID(), recipient = UUID()
         var messages = (0...510).map { number in
-            AgentMessage(senderID: sender, recipientID: recipient, text: "Message \(number)",
+            AgentMessage(senderID: sender, recipientID: recipient, text: number == 0 ? "" : "Message \(number)",
                 createdAt: Date(timeIntervalSince1970: Double(number)),
-                delivery: .init(chainID: scope, originConversationID: scope, state: .completed))
+                delivery: .init(chainID: scope, originConversationID: scope, state: .completed),
+                images: number == 0 ? [.init(id: String(repeating: "b", count: 64), filename: "reference.png",
+                    mimeType: "image/png", byteCount: 1, kind: .image)] : [])
         }
         let original = try #require(messages.first)
         var publication = RoomMessage(groupID: scope, senderID: recipient,
