@@ -1956,3 +1956,4 @@
 "App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge." = "App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge.";
 "Required app checks" = "Required app checks";
 "Enter up to 50 different app checks as APP_ID:check name, one per line." = "Enter up to 50 different app checks as APP_ID:check name, one per line.";
+"CI route configuration is invalid. Remove and add this route again." = "CI route configuration is invalid. Remove and add this route again.";

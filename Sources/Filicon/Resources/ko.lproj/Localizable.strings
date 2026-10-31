@@ -1956,3 +1956,4 @@
 "App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge." = "앱 검사는 정확한 검사 실행 이름과 숫자로 된 GitHub 앱 ID가 일치해야 합니다. 커밋 상태로는 이 조건을 충족할 수 없습니다. 브랜치 보호를 읽거나 풀 리퀘스트의 병합 가능 여부를 판단하지 않습니다.";
 "Required app checks" = "필수 앱 검사";
 "Enter up to 50 different app checks as APP_ID:check name, one per line." = "APP_ID:검사 이름을 한 줄에 하나씩 중복 없이 최대 50개 입력하세요.";
+"CI route configuration is invalid. Remove and add this route again." = "CI 경로 설정이 올바르지 않습니다. 이 경로를 제거하고 다시 추가하세요.";

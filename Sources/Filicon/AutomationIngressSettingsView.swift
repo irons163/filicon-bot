@@ -229,6 +229,10 @@ struct AutomationIngressSettingsView: View {
                             if let configuration = route.githubCI {
                                 Text(l10n("Verified CI: \(configuration.repository) · \(configuration.branch)"))
                                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                if (try? configuration.validate()) == nil {
+                                    Text(l10n("CI route configuration is invalid. Remove and add this route again."))
+                                        .font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                                }
                                 if !configuration.requiredCheckNames.isEmpty {
                                     Text(l10n("Required check names"))
                                         .font(.caption).foregroundStyle(.secondary)

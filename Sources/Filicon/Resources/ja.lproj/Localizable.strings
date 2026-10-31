@@ -1956,3 +1956,4 @@
 "App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge." = "App チェックには正確なチェック実行名と GitHub App の数値 ID が必要です。コミットステータスでは満たせません。ブランチ保護の読み取りやプルリクエストのマージ可否の判定は行いません。";
 "Required app checks" = "必要な App チェック";
 "Enter up to 50 different app checks as APP_ID:check name, one per line." = "APP_ID:チェック名 を 1 行に 1 件、重複せずに最大 50 件入力してください。";
+"CI route configuration is invalid. Remove and add this route again." = "CI ルートの設定が無効です。このルートを削除して再度追加してください。";

@@ -1,5 +1,21 @@
 # 完成驗收入口（2026-09-27）
 
+## GitHub CI 來源條件的版本相容保護（2026-10-31）
+
+有 App 條件的路由在舊版已知會驗證的名稱欄位保存拒絕標記；
+新版啟動時先持久升級上一版路由，條件被移除但標記仍在的路由
+不會通過新版 CI 驗證。以 `5dd340d`、`103a88f` 的真實設定
+驗證程式編譯測試，兩者均拒絕標記；這不保護已緩存舊設定的
+程序、早於名稱驗證的版本或不協作的並行寫入。
+設定畫面對無效 CI 路由顯示重新建立提示；七語字串核對通過。
+`github-ci-compat-final-20261031.log` 有 69 tests／2 suites 與
+15 tests／2 suites 通過；新增的實際監聽器降級測試與相關案例見
+`github-ci-compat-downgrade-20261031.log` 的 3 tests／1 suite。
+最後設定及相容性聚焦回歸見 `github-ci-compat-ui-final-20261031.log`；
+最終原生及套件驗證見 `github-ci-compat-native-final-20261031.log`
+和 `github-ci-compat-verify-final-20261031.log`。
+未連接真實 GitHub，AUTO-03 維持 partial。
+
 ## GitHub CI 指定檢查來源 App（2026-10-31）
 
 驗證路由可手動指定 check-run 名稱與 GitHub App 數字 ID；不同

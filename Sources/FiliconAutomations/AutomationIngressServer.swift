@@ -92,9 +92,12 @@ public actor AutomationIngressController {
         self.limits = limits; self.now = now; self.sink = sink; self.preflight = preflight
         self.followUpPreflight = followUpPreflight; self.followUpDeliveryStatus = followUpDeliveryStatus; self.githubCI = githubCI
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        let originalState: Data?
         if FileManager.default.fileExists(atPath: stateURL.path) {
-            persistent = try decoder.decode(AutomationIngressPersistentState.self, from: Data(contentsOf: stateURL))
-        } else { persistent = .init() }
+            let bytes = try Data(contentsOf: stateURL)
+            originalState = bytes
+            persistent = try decoder.decode(AutomationIngressPersistentState.self, from: bytes)
+        } else { originalState = nil; persistent = .init() }
         if FileManager.default.fileExists(atPath: auditURL.path) {
             auditEntries = try decoder.decode([AutomationIngressAuditEntry].self, from: Data(contentsOf: auditURL))
         } else { auditEntries = [] }
@@ -106,6 +109,22 @@ public actor AutomationIngressController {
                       && $0.eventID?.range(of: #"^github-ci:[a-f0-9]{64}$"#, options: .regularExpression) != nil)) }),
               Set(pending.map { "\($0.routeID.uuidString):\($0.sha)" }).count == pending.count else {
             throw AutomationIngressError.persistence("Invalid pending CI follow-ups")
+        }
+        var upgraded = false
+        for index in persistent.routes.indices {
+            if let replacement = try persistent.routes[index].githubCI?.addingMissingAppCheckGuard() {
+                persistent.routes[index].githubCI = replacement
+                upgraded = true
+            }
+        }
+        if upgraded, let originalState {
+            // Do not knowingly overwrite a newer snapshot read by another host.
+            // Non-participating processes cannot be made atomic by this check.
+            guard try Data(contentsOf: stateURL) == originalState else {
+                throw AutomationIngressError.persistence("CI route changed during compatibility upgrade")
+            }
+            do { try Self.write(persistent, to: stateURL) }
+            catch { throw AutomationIngressError.persistence("Unable to persist CI compatibility upgrade") }
         }
         runtime.bindMode = persistent.bindMode
         let timestamp = now()

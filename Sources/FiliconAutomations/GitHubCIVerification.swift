@@ -36,21 +36,26 @@ public struct GitHubRequiredAppCheck: Codable, Hashable, Sendable {
 }
 
 public struct GitHubCIConfiguration: Codable, Hashable, Sendable {
+    // Older versions that understand requiredContexts reject control
+    // characters before querying GitHub, instead of ignoring app identity.
+    static let appCheckCompatibilityGuard = "\u{0}filicon-github-app-check-v1"
     public let repository: String
     public let branch: String
     public let tokenReference: String
     // Optional keeps routes saved before this feature readable.
     public let requiredContexts: [String]?
-    public var requiredCheckNames: [String] { requiredContexts ?? [] }
+    public var requiredCheckNames: [String] { (requiredContexts ?? []).filter { $0 != Self.appCheckCompatibilityGuard } }
     public let requiredAppChecks: [GitHubRequiredAppCheck]?
     public var appChecks: [GitHubRequiredAppCheck] { requiredAppChecks ?? [] }
 
     public init(repository: String, branch: String, tokenReference: String, requiredContexts: [String] = [],
                 requiredAppChecks: [GitHubRequiredAppCheck] = []) throws {
+        guard !requiredContexts.contains(Self.appCheckCompatibilityGuard) else { throw GitHubCIVerificationError.requiredNames }
         self.repository = repository.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.branch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
         self.tokenReference = tokenReference
-        self.requiredContexts = requiredContexts.isEmpty ? nil : requiredContexts
+        let guarded = requiredContexts + (requiredAppChecks.isEmpty ? [] : [Self.appCheckCompatibilityGuard])
+        self.requiredContexts = guarded.isEmpty ? nil : guarded
         self.requiredAppChecks = requiredAppChecks.isEmpty ? nil : requiredAppChecks
         try validate()
     }
@@ -71,6 +76,16 @@ public struct GitHubCIConfiguration: Codable, Hashable, Sendable {
                   && $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines)
                   && $0.rangeOfCharacter(from: .controlCharacters) == nil }) else { throw GitHubCIVerificationError.requiredNames }
         try GitHubRequiredAppCheck.validate(appChecks)
+        let guards = (requiredContexts ?? []).filter { $0 == Self.appCheckCompatibilityGuard }.count
+        guard guards == (appChecks.isEmpty ? 0 : 1) else { throw GitHubCIVerificationError.requiredApps }
+    }
+
+    /// The first app-check release did not persist a downgrade guard. Rebuild
+    /// only those routes; already guarded or unrelated routes remain unchanged.
+    func addingMissingAppCheckGuard() throws -> Self? {
+        guard !appChecks.isEmpty, !(requiredContexts ?? []).contains(Self.appCheckCompatibilityGuard) else { return nil }
+        return try .init(repository: repository, branch: branch, tokenReference: tokenReference,
+                         requiredContexts: requiredCheckNames, requiredAppChecks: appChecks)
     }
 }
 

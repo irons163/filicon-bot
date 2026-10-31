@@ -219,6 +219,96 @@ struct GitHubCIVerificationTests {
         }
     }
 
+    @Test func compatibilityGuardBlocksOlderReadersAndMissingAppRequirements() throws {
+        let configuration = try GitHubCIConfiguration(repository: "example/project", branch: "main", tokenReference: "read",
+            requiredContexts: ["build"], requiredAppChecks: [.init(name: "build", appID: 123)])
+        let encoded = try JSONEncoder().encode(configuration)
+        let guardValue = GitHubCIConfiguration.appCheckCompatibilityGuard
+        #expect(configuration.requiredCheckNames == ["build"])
+        #expect(configuration.requiredContexts?.contains(guardValue) == true)
+        // This is the validation used by the previous name-based CI reader.
+        struct OlderReader: Codable {
+            let repository: String
+            let branch: String
+            let tokenReference: String
+            let requiredContexts: [String]?
+            var acceptsNames: Bool {
+                let names = requiredContexts ?? []
+                return names.count <= 50 && Set(names).count == names.count && names.allSatisfy {
+                    !$0.isEmpty && $0.utf8.count <= 200 && $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        && $0.rangeOfCharacter(from: .controlCharacters) == nil
+                }
+            }
+        }
+        let older = try JSONDecoder().decode(OlderReader.self, from: encoded)
+        #expect(!older.acceptsNames)
+        // An old writer loses the new field but preserves the old guard; the
+        // current reader must reject this downgraded record too.
+        let rewritten = try JSONEncoder().encode(older)
+        let downgraded = try JSONDecoder().decode(GitHubCIConfiguration.self, from: rewritten)
+        #expect(throws: GitHubCIVerificationError.requiredApps) { try downgraded.validate() }
+        var withoutGuard = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        withoutGuard["requiredContexts"] = ["build"]
+        let unguarded = try JSONDecoder().decode(GitHubCIConfiguration.self, from: JSONSerialization.data(withJSONObject: withoutGuard))
+        #expect(throws: GitHubCIVerificationError.requiredApps) { try unguarded.validate() }
+        expectNoDifference(try unguarded.addingMissingAppCheckGuard(), configuration)
+    }
+
+    @Test func startupPersistsGuardForRoutesCreatedByTheFirstAppCheckRelease() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-guard-migration-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let state = root.appending(path: "routes.json"), audit = root.appending(path: "audit.json")
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read",
+            requiredContexts: ["build"], requiredAppChecks: [.init(name: "build", appID: 123)])
+        var initial: AutomationIngressController? = try AutomationIngressController(stateURL: state, auditURL: audit,
+            secrets: CISecrets(), now: { now }, githubCI: .init(session: session())) { _ in true }
+        let saved = try #require(try await initial?.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: config)))
+        initial = nil
+        var stored = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
+        var routes = try #require(stored["routes"] as? [[String: Any]])
+        var ci = try #require(routes[0]["githubCI"] as? [String: Any])
+        ci["requiredContexts"] = ["build"] // exact storage written by the initial app-check release
+        routes[0]["githubCI"] = ci; stored["routes"] = routes
+        try JSONSerialization.data(withJSONObject: stored, options: [.sortedKeys]).write(to: state, options: .atomic)
+        let recorder = CIRequestRecorder(), events = CIEventRecorder(); stub(recorder: recorder)
+        let restarted = try AutomationIngressController(stateURL: state, auditURL: audit, secrets: CISecrets(),
+            now: { now }, githubCI: .init(session: session())) { event in await events.append(event); return true }
+        let restoredRoutes = await restarted.routes()
+        let restored = try #require(restoredRoutes.first)
+        expectNoDifference(restored, saved)
+        let upgraded = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
+        let upgradedRoutes = try #require(upgraded["routes"] as? [[String: Any]])
+        let upgradedCI = try #require(upgradedRoutes[0]["githubCI"] as? [String: Any])
+        #expect((upgradedCI["requiredContexts"] as? [String])?.contains(GitHubCIConfiguration.appCheckCompatibilityGuard) == true)
+        let response = await restarted.process(try request(route: restored))
+        #expect(response.status == 202)
+        let recorded = await events.events
+        expectNoDifference(try fields(try #require(recorded.first))["event"] as? String, "ci-passed")
+    }
+
+    @Test func aLegacyRewriteThatDropsAppChecksCannotEmitAWeakenedCIEvent() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-ci-guard-downgrade-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let state = root.appending(path: "routes.json"), audit = root.appending(path: "audit.json")
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read",
+            requiredAppChecks: [.init(name: "build", appID: 123)])
+        let initial = try AutomationIngressController(stateURL: state, auditURL: audit, secrets: CISecrets(), now: { now }) { _ in true }
+        let saved = try await initial.saveRoute(.init(name: "CI", provider: .github, secretReference: "signing", githubCI: config))
+        var stored = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any])
+        var routes = try #require(stored["routes"] as? [[String: Any]])
+        var ci = try #require(routes[0]["githubCI"] as? [String: Any])
+        ci.removeValue(forKey: "requiredAppChecks")
+        routes[0]["githubCI"] = ci; stored["routes"] = routes
+        try JSONSerialization.data(withJSONObject: stored).write(to: state, options: .atomic)
+        let recorder = CIRequestRecorder(), events = CIEventRecorder(); stub(recorder: recorder)
+        let restarted = try AutomationIngressController(stateURL: state, auditURL: audit, secrets: CISecrets(),
+            now: { now }, githubCI: .init(session: session())) { event in await events.append(event); return true }
+        let response = await restarted.process(try request(route: saved))
+        #expect(response.status != 202)
+        #expect(await recorder.requests.isEmpty)
+        #expect(await events.events.isEmpty)
+    }
+
     @Test(arguments: ["pass", "wrong-app", "missing-app", "app-status-forgery", "failed-check"])
     func appChecksRequireExactRunNameAndAppIdentity(mode: String) async throws {
         let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: mode)

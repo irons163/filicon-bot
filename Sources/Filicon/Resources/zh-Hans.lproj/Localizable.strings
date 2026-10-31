@@ -1956,3 +1956,4 @@
 "App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge." = "App 检查必须匹配完整的检查运行名称和 GitHub App 数字 ID；提交状态不能满足这些条件。此功能不读取分支保护，也不判断 Pull Request 能否合并。";
 "Required app checks" = "指定 App 的必要检查";
 "Enter up to 50 different app checks as APP_ID:check name, one per line." = "请每行以 APP_ID:检查名称 输入，最多 50 项且不能重复。";
+"CI route configuration is invalid. Remove and add this route again." = "CI 路由配置无效。请移除此路由并重新创建。";
