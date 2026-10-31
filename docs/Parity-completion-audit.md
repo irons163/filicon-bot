@@ -1,5 +1,19 @@
 # 完成驗收入口（2026-09-27）
 
+## Markdown 表格與程式碼區塊邊界（2026-10-31）
+
+`markdown-block-boundary-red-20261031.log` 重現縮排文字、標題、
+引用與清單誤判為表格，以及縮排圍欄被錯當作真正的開始或結束。
+現在頂層表格檢查標頭的區塊標記與縮排、分隔列縮排；圍欄檢查
+縮排與反引號資訊字串，淺縮排及自動連結標頭仍支援。
+
+`markdown-block-boundary-related-20261031.log` 的 32 tests／2 suites
+和 29 tests／2 suites 通過，涵蓋 Markdown 解析、聊天投影、表格
+連結與行內公式；原生建置與套件簽章見
+`markdown-block-boundary-native-20261031.log` 及
+`markdown-block-boundary-verify-20261031.log`。沒有宣稱支援完整
+巢狀區塊或全部 GFM 語法；真人畫面與最低 macOS 尚待驗收。
+
 ## 一般私聊分支的資料庫交易（2026-10-31）
 
 `ordinary-branch-transaction-red-20261031.log` 的 App 測試重現

@@ -89,22 +89,36 @@ public struct RichMarkdownParser: Sendable {
     }
 
     private func openingFence(_ line: String) -> (marker: String, language: String?)? {
-        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+        let indentation = line.prefix { $0 == " " || $0 == "\t" }
+        guard !indentation.contains("\t"), indentation.count <= 3 else { return nil }
+        let trimmed = line.dropFirst(indentation.count)
         guard trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") else { return nil }
         let char = trimmed.first!
         let marker = String(trimmed.prefix(while: { $0 == char }))
         guard marker.count >= 3 else { return nil }
         let tag = trimmed.dropFirst(marker.count).trimmingCharacters(in: .whitespaces)
+        guard char != "`" || !tag.contains("`") else { return nil }
         return (marker, tag.isEmpty ? nil : String(tag.split(whereSeparator: \.isWhitespace).first!))
     }
 
     private func isClosingFence(_ line: String, marker: String) -> Bool {
+        let indentation = line.prefix { $0 == " " || $0 == "\t" }
+        guard !indentation.contains("\t"), indentation.count <= 3 else { return false }
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         return trimmed.allSatisfy { $0 == marker.first } && trimmed.count >= marker.count
     }
 
     private func parseTable(_ lines: [String], at start: Int) -> (value: MarkdownTable, next: Int)? {
         guard start + 1 < lines.count else { return nil }
+        // Code indentation, headings, lists and quotes cannot be reinterpreted
+        // as a top-level table merely because their text contains pipes.
+        // A leading '<' may instead be an inline autolink in a valid header.
+        let indentation = lines[start].prefix { $0 == " " || $0 == "\t" }
+        let header = lines[start].dropFirst(indentation.count)
+        let separatorIndentation = lines[start + 1].prefix { $0 == " " || $0 == "\t" }
+        guard !indentation.contains("\t"), indentation.count <= 3,
+              (!startsOtherBlock(lines[start]) || header.hasPrefix("<")),
+              !separatorIndentation.contains("\t"), separatorIndentation.count <= 3 else { return nil }
         // A delimiter row without a pipe is a setext heading, not a GFM table.
         guard containsUnescapedPipe(lines[start]) || containsUnescapedPipe(lines[start + 1]) else { return nil }
         let headers = cells(lines[start]), separator = cells(lines[start + 1])

@@ -241,6 +241,14 @@ struct RichMarkdownViewTests {
         ])
     }
 
+    @Test func indentedCodeAndHeadingsReachTranscriptAsTextRatherThanTables() {
+        for source in ["    Name | Value\n    --- | ---\n    x | y", "# Heading | Value\n--- | ---"] {
+            let projection = RichMarkdownProjection.make(source: source)
+            expectNoDifference(projection.blocks, [.prose(source)])
+            #expect(RichMarkdownProseLayout.make(source) != nil)
+        }
+    }
+
     @Test func tableLinkAtStartOfRowRemainsAnExplicitSafeLink() throws {
         let projection = RichMarkdownProjection.make(source: "Site | Status\n--- | ---\n[Docs](https://example.com) | active\n#tag | ready")
         guard case .table(let table) = projection.blocks.first else { Issue.record("Expected table"); return }

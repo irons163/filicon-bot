@@ -40,6 +40,39 @@ struct MarkdownContentTests {
         #expect(parser.parse("~~~~ js\nx()") == [.code(language: "js", source: "x()", isTerminated: false)])
     }
 
+    @Test(arguments: ["    First | Second\n    --- | ---\n    one | two",
+                      "    <https://example.com> | Detail\n    --- | ---",
+                      "\tFirst | Second\n\t--- | ---\n\tone | two",
+                      "# Heading | Detail\n--- | ---",
+                      "> Quote | Detail\n--- | ---",
+                      "- Item | Detail\n--- | ---",
+                      "1. Item | Detail\n--- | ---",
+                      "First | Second\n    --- | ---"])
+    func blockSyntaxDoesNotBecomeATable(source: String) {
+        expectNoDifference(parser.parse(source), [.prose(source)])
+    }
+
+    @Test func fenceIndentationKeepsIndentedCodeAndLiteralFenceText() {
+        let indented = "    ```mermaid\n    graph LR\n    A --> B\n    ```"
+        expectNoDifference(parser.parse(indented), [.prose(indented)])
+        let source = "```swift\nfirst\n    ```\nsecond\n```"
+        expectNoDifference(parser.parse(source), [.code(language: "swift", source: "first\n    ```\nsecond", isTerminated: true)])
+        let invalidInfo = "```swift`extra\nsource\n```"
+        #expect(!parser.parse(invalidInfo).contains { if case .code(language: "swift`extra", _, _) = $0 { true } else { false } })
+    }
+
+    @Test func lightlyIndentedTablesAndFencesStillRender() {
+        for spaces in 0...3 {
+            let indent = String(repeating: " ", count: spaces)
+            let table = "\(indent)Title | Value\n\(indent)--- | ---\nvalue | yes"
+            expectNoDifference(parser.parse(table), [.table(.init(headers: ["Title", "Value"], rows: [["value", "yes"]]))])
+            let fence = "\(indent)```swift\nlet value = 1\n\(indent)```"
+            expectNoDifference(parser.parse(fence), [.code(language: "swift", source: "let value = 1", isTerminated: true)])
+        }
+        let autolink = "<https://example.com> | Value\n--- | ---\nx | y"
+        expectNoDifference(parser.parse(autolink), [.table(.init(headers: ["<https://example.com>", "Value"], rows: [["x", "y"]]))])
+    }
+
     @Test func mermaidFenceUsesNativeParser() {
         let blocks = parser.parse("```mermaid\nflowchart LR\nA[Start] --> B[Done]\n```")
         guard case .mermaid(_, .diagram(let diagram)) = blocks.first else { Issue.record("expected diagram"); return }
