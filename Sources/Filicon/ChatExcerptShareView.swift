@@ -10,6 +10,7 @@ struct ChatExcerptShareView: View {
     @State private var review: AppModel.ChatExcerptReview?
     @State private var request = ""
     @State private var excerptText = ""
+    @State private var addedMessageIDs: Set<UUID> = []
     @State private var loading = false
     @State private var sending = false
     @State private var failure: String?
@@ -23,9 +24,16 @@ struct ChatExcerptShareView: View {
             }
             if loading { ProgressView().controlSize(.small) }
             ScrollView {
-                ChatExcerptReviewContent(sourceTitle: excerpt.content.sourceTitle, role: excerpt.content.role,
-                                         members: review?.members ?? [], omittedMedia: excerpt.content.omittedMedia,
-                                         request: $request, editedText: $excerptText)
+                VStack(alignment: .leading, spacing: 12) {
+                    if !excerpt.earlierMessages.isEmpty {
+                        ChatExcerptEarlierMessages(messages: excerpt.earlierMessages, originalRole: excerpt.content.role,
+                            addedMessageIDs: $addedMessageIDs, editedText: $excerptText)
+                    }
+                    ChatExcerptReviewContent(sourceTitle: excerpt.content.sourceTitle, role: addedMessageIDs.isEmpty ? excerpt.content.role : .user,
+                        members: review?.members ?? [], omittedMedia: excerpt.content.omittedMedia
+                            || excerpt.earlierMessages.contains(where: { addedMessageIDs.contains($0.id) && $0.omittedMedia }),
+                        request: $request, editedText: $excerptText)
+                }
             }
             .frame(maxHeight: 520)
             if let failure { Text(failure).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
@@ -68,16 +76,75 @@ struct ChatExcerptShareView: View {
 
     private func share() {
         guard canSend, let review else { return }
-        let selected = excerptText, currentRequest = request
+        let selected = excerptText, currentRequest = request, addedIDs = addedMessageIDs
         sending = true
         Task {
-            let saved = await model.shareChatExcerpt(review, request: currentRequest, excerptText: selected) { dismiss() }
+            let saved = await model.shareChatExcerpt(review, request: currentRequest, excerptText: selected,
+                additionalMessageIDs: addedIDs) { dismiss() }
             sending = false
             if !saved {
                 failure = l10n("The group or account changed. Choose the group again to review the current audience.")
                 self.review = nil
             }
         }
+    }
+}
+
+struct ChatExcerptEarlierMessages: View {
+    let messages: [AppModel.ChatExcerpt.EarlierMessage]
+    let originalRole: MessageRole
+    @Binding var addedMessageIDs: Set<UUID>
+    @Binding var editedText: String
+    @State private var selected: Set<UUID> = []
+    @State var expanded = false
+
+    var body: some View {
+        DisclosureGroup(l10n("Add earlier messages (optional)"), isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(l10n("Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(messages) { message in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Toggle(isOn: Binding(get: { selected.contains(message.id) }, set: { enabled in
+                                    if enabled { selected.insert(message.id) } else { selected.remove(message.id) }
+                                })) {
+                                    Text(l10n(message.role == .user ? "You" : "Assistant")).font(.caption.bold())
+                                }.disabled(addedMessageIDs.contains(message.id))
+                                Text(verbatim: message.text).textSelection(.enabled).font(.caption)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                if message.omittedMedia {
+                                    Label(l10n("Attachments from this message are not included."), systemImage: "paperclip")
+                                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                }
+                                if addedMessageIDs.contains(message.id) {
+                                    Text(l10n("Added to the editor")).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 200)
+                Button(l10n("Add selected text")) { addSelected() }.disabled(selected.isEmpty)
+            }.padding(.top, 8)
+        }
+    }
+
+    private func addSelected() {
+        let chosen = messages.filter { selected.contains($0.id) && !addedMessageIDs.contains($0.id) }
+        guard !chosen.isEmpty else { return }
+        editedText = Self.inserting(chosen, before: editedText, originalRole: originalRole,
+                                   hasEarlierMessages: !addedMessageIDs.isEmpty)
+        addedMessageIDs.formUnion(chosen.map(\.id))
+        selected.removeAll()
+    }
+
+    static func inserting(_ chosen: [AppModel.ChatExcerpt.EarlierMessage], before text: String,
+                          originalRole: MessageRole, hasEarlierMessages: Bool) -> String {
+        func label(_ role: MessageRole) -> String { l10n(role == .user ? "You" : "Assistant") }
+        let prefix = chosen.map { "\(label($0.role)):\n\($0.text)" }.joined(separator: "\n\n")
+        let previous = hasEarlierMessages ? text : "\(label(originalRole)):\n\(text)"
+        return prefix + "\n\n" + previous
     }
 }
 

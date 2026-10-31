@@ -1957,3 +1957,7 @@
 "Required app checks" = "指定 App 的必要检查";
 "Enter up to 50 different app checks as APP_ID:check name, one per line." = "请每行以 APP_ID:检查名称 输入，最多 50 项且不能重复。";
 "CI route configuration is invalid. Remove and add this route again." = "CI 路由配置无效。请移除此路由并重新创建。";
+"Add earlier messages (optional)" = "加入先前消息（可选）";
+"Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing." = "从最多 20 条已加载的先前消息中选择。只有选中的文字会加入编辑框；分享前请审核和编辑。";
+"Added to the editor" = "已加入编辑框";
+"Add selected text" = "加入选中的文字";

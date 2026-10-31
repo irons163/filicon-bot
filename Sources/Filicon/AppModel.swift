@@ -11249,6 +11249,12 @@ final class AppModel: ObservableObject {
     }
 
     struct ChatExcerpt: Identifiable, Sendable {
+        struct EarlierMessage: Identifiable, Sendable {
+            let id: UUID
+            let role: MessageRole
+            let text: String
+            let omittedMedia: Bool
+        }
         struct Source: Sendable {
             let sourceTitle: String
             let role: MessageRole
@@ -11257,6 +11263,7 @@ final class AppModel: ObservableObject {
         }
         let id = UUID()
         let content: Source
+        let earlierMessages: [EarlierMessage]
         fileprivate let accountID: String
         fileprivate let generation: UInt64
         fileprivate let lease: AgentWorkflowExecutionScope.Lease
@@ -11309,6 +11316,7 @@ final class AppModel: ObservableObject {
               conversation.hiddenAt == nil, !isConversationHidden(conversation),
               conversation.agentBinding == nil || conversation.agentBinding?.accountID == (settings.accountScope ?? "local"),
               conversation.messages.filter({ $0.id == messageID }).count == 1,
+              let index = conversation.messages.firstIndex(where: { $0.id == messageID }),
               let message = conversation.messages.first(where: { $0.id == messageID }),
               message.deliveryStatus == .succeeded, message.transcriptCards.isEmpty,
               !message.isAutomationActivityCardBody,
@@ -11318,7 +11326,20 @@ final class AppModel: ObservableObject {
               let lease = try? workflowExecutionScope.capture() else { return nil }
         let content = ChatExcerpt.Source(sourceTitle: conversation.title, role: message.role, text: message.text,
             omittedMedia: !message.attachments.isEmpty || message.remoteAttachment != nil || message.remoteImages != nil)
-        return .init(content: content, accountID: settings.accountScope ?? "local",
+        let counts = Dictionary(grouping: conversation.messages, by: \.id).mapValues(\.count)
+        var earlier: [ChatExcerpt.EarlierMessage] = [], bytes = 0
+        for item in conversation.messages[..<index].reversed() {
+            guard earlier.count < 20 else { break }
+            guard counts[item.id] == 1, item.deliveryStatus == .succeeded, item.transcriptCards.isEmpty,
+                  !item.isAutomationActivityCardBody, [.user, .assistant].contains(item.role),
+                  (try? GroupChatExcerpt(sourceTitle: "", role: item.role, text: item.text)) != nil else { continue }
+            let size = item.text.utf8.count
+            guard bytes + size <= 64_000 else { continue }
+            bytes += size
+            earlier.append(.init(id: item.id, role: item.role, text: item.text,
+                omittedMedia: !item.attachments.isEmpty || item.remoteAttachment != nil || item.remoteImages != nil))
+        }
+        return .init(content: content, earlierMessages: Array(earlier.reversed()), accountID: settings.accountScope ?? "local",
                      generation: autoReviewAccountGeneration, lease: lease)
     }
 
@@ -11356,6 +11377,7 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func shareChatExcerpt(_ review: ChatExcerptReview, request: String, excerptText: String? = nil,
+                          additionalMessageIDs: Set<UUID> = [],
                           onPosted: @MainActor () -> Void = {}) async -> Bool {
         let request = request.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !request.isEmpty, request.count <= 2_000, request.utf8.count <= 8_000 else {
@@ -11364,9 +11386,12 @@ final class AppModel: ObservableObject {
         }
         let original = review.excerpt.content
         let selected = excerptText ?? original.text
-        guard let content = try? GroupChatExcerpt(sourceTitle: original.sourceTitle, role: original.role,
-            text: selected, editedByUser: !selected.utf8.elementsEqual(original.text.utf8),
-            omittedMedia: original.omittedMedia) else {
+        let additional = review.excerpt.earlierMessages.filter { additionalMessageIDs.contains($0.id) }
+        guard additional.count == additionalMessageIDs.count else { return false }
+        guard let content = try? GroupChatExcerpt(sourceTitle: original.sourceTitle,
+            role: additional.isEmpty ? original.role : .user,
+            text: selected, editedByUser: !additional.isEmpty || !selected.utf8.elementsEqual(original.text.utf8),
+            omittedMedia: original.omittedMedia || additional.contains(where: \.omittedMedia)) else {
             errorMessage = l10n("Enter shared text of up to 4,000 characters and 16,000 bytes.")
             return false
         }

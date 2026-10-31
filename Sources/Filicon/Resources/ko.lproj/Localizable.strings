@@ -1957,3 +1957,7 @@
 "Required app checks" = "필수 앱 검사";
 "Enter up to 50 different app checks as APP_ID:check name, one per line." = "APP_ID:검사 이름을 한 줄에 하나씩 중복 없이 최대 50개 입력하세요.";
 "CI route configuration is invalid. Remove and add this route again." = "CI 경로 설정이 올바르지 않습니다. 이 경로를 제거하고 다시 추가하세요.";
+"Add earlier messages (optional)" = "이전 메시지 추가 (선택 사항)";
+"Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing." = "불러온 이전 메시지 중 최대 20개에서 선택하세요. 선택한 텍스트만 편집기에 추가됩니다. 공유하기 전에 검토하고 편집하세요.";
+"Added to the editor" = "편집기에 추가됨";
+"Add selected text" = "선택한 텍스트 추가";

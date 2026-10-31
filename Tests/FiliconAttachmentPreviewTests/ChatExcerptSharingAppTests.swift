@@ -139,6 +139,69 @@ private struct ExcerptProvider: AIProvider {
         expectNoDifference(reopened.groupMessages[f.group.id]?.first { $0.id == message.id }?.sharedExcerpt, excerpt)
     }
 
+    @Test func selectedEarlierMessagesAreReviewedTogetherWithoutSharingOtherHistory() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let ci = try #require(f.model.conversations.firstIndex { $0.id == f.conversation.id })
+        let targetIndex = try #require(f.model.conversations[ci].messages.firstIndex { $0.id == f.target.id })
+        let image = AttachmentMetadata(id: String(repeating: "b", count: 64), filename: "PRIVATE_EXTRA.png",
+            mimeType: "image/png", byteCount: 1, kind: .image)
+        let chosenUser = ChatMessage(role: .user, text: "SELECTED QUESTION")
+        let chosenAssistant = ChatMessage(role: .assistant, text: "SELECTED ANSWER", attachments: [image])
+        f.model.conversations[ci].messages.insert(contentsOf: [chosenUser, chosenAssistant], at: targetIndex)
+        let currentTarget = try #require(f.model.conversations[ci].messages.firstIndex { $0.id == f.target.id })
+        f.model.conversations[ci].messages[currentTarget].attachments = []
+        let before = f.model.conversations[ci]
+        let snapshot = try #require(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id))
+        expectNoDifference(snapshot.earlierMessages.map(\.text), ["PRIVATE_OLDER_HISTORY", "SELECTED QUESTION", "SELECTED ANSWER"])
+        let selected = snapshot.earlierMessages.filter { [chosenUser.id, chosenAssistant.id].contains($0.id) }
+        let text = ChatExcerptEarlierMessages.inserting(selected, before: snapshot.content.text,
+            originalRole: snapshot.content.role, hasEarlierMessages: false)
+        #expect(text.contains("SELECTED QUESTION") && text.contains("SELECTED ANSWER") && text.contains(f.target.text))
+        let review = try #require(await f.model.reviewChatExcerpt(snapshot, groupID: f.group.id))
+        #expect(await f.model.shareChatExcerpt(review, request: "@Engineer discuss", excerptText: text,
+                                                additionalMessageIDs: Set(selected.map(\.id))))
+        let saved = try #require(f.model.groupMessages[f.group.id]?.first { $0.sharedExcerpt != nil }?.sharedExcerpt)
+        #expect(saved.role == .user && saved.editedByUser && saved.omittedMedia && saved.text == text)
+        let requests = await f.probe.requests
+        let sent = String(reflecting: requests)
+        #expect(sent.contains("SELECTED QUESTION") && sent.contains("SELECTED ANSWER"))
+        for excluded in ["PRIVATE_OLDER_HISTORY", "PRIVATE_LATER_HISTORY", "PRIVATE_EXTRA.png", "PRIVATE_REASONING_NOT_SHARED"] {
+            #expect(!sent.contains(excluded))
+        }
+        #expect(requests.allSatisfy { $0.attachmentsByMessageID.isEmpty })
+        expectNoDifference(f.model.conversations[ci], before)
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.reloadWorkspaceData()
+        expectNoDifference(reopened.groupMessages[f.group.id]?.first { $0.sharedExcerpt != nil }?.sharedExcerpt, saved)
+        await reopened.registry.register(ExcerptProvider(probe: f.probe))
+        await reopened.sendGroupMessage(groupID: f.group.id, text: "@Designer continue")
+        let laterRequests = await f.probe.requests
+        let later = try #require(laterRequests.last)
+        #expect(later.messages.contains { $0.text.contains("SELECTED QUESTION") && $0.text.contains("editedByUser")
+            && $0.text.contains("labels are not proof") })
+        #expect(later.attachmentsByMessageID.isEmpty)
+        #expect(!String(reflecting: later).contains("PRIVATE_OLDER_HISTORY"))
+    }
+
+    @Test func earlierSelectionRejectsUnknownIDsAndNeverIncludesLaterOrUnusableRows() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let ci = try #require(f.model.conversations.firstIndex { $0.id == f.conversation.id })
+        let targetIndex = try #require(f.model.conversations[ci].messages.firstIndex { $0.id == f.target.id })
+        let recent = (0..<25).map { ChatMessage(role: .user, text: "earlier-\($0)") }
+        let secret = ChatMessage(role: .system, text: "PRIVATE SYSTEM")
+        let streaming = ChatMessage(role: .assistant, text: "PRIVATE INCOMPLETE", deliveryStatus: .streaming)
+        let duplicate = ChatMessage(role: .user, text: "DUPLICATED MESSAGE")
+        f.model.conversations[ci].messages.insert(contentsOf: recent + [secret, streaming, duplicate, duplicate], at: targetIndex)
+        let snapshot = try #require(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id))
+        expectNoDifference(snapshot.earlierMessages.map(\.text), (5..<25).map { "earlier-\($0)" })
+        let review = try #require(await f.model.reviewChatExcerpt(snapshot, groupID: f.group.id))
+        #expect(!(await f.model.shareChatExcerpt(review, request: "Discuss", excerptText: "Selected",
+                                                 additionalMessageIDs: [UUID()])))
+        #expect(review.isActive && f.model.groupMessages[f.group.id, default: []].isEmpty)
+        #expect(await f.probe.requests.isEmpty)
+        review.close()
+    }
+
     @Test(arguments: ["none", "local", "remote-file", "remote-gallery"])
     func sharedExcerptReportsOmittedMediaWithoutSharingItsDetails(mode: String) async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
@@ -212,6 +275,7 @@ private struct ExcerptProvider: AIProvider {
     func changedAudienceAndCancelledPreviewsNeverPostOrStartModels(mode: String) async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         let snapshot = try #require(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id))
+        let earlier = try #require(snapshot.earlierMessages.first)
         let review = try #require(await f.model.reviewChatExcerpt(snapshot, groupID: f.group.id))
         if mode == "cancel" { review.close() }
         if mode == "account" {
@@ -230,7 +294,8 @@ private struct ExcerptProvider: AIProvider {
         if mode == "archived-member" { await f.model.archiveAgent(id: f.members[1].id) }
         if mode == "busy" { f.model.runningGroups.insert(f.group.id) }
         let bytes = try Data(contentsOf: f.root.appending(path: "groups.json"))
-        #expect(!(await f.model.shareChatExcerpt(review, request: mode == "invalid-request" ? "" : "Discuss", excerptText: "Edited reviewed text")))
+        #expect(!(await f.model.shareChatExcerpt(review, request: mode == "invalid-request" ? "" : "Discuss",
+                                                 excerptText: "Edited reviewed text", additionalMessageIDs: [earlier.id])))
         if mode == "busy" { f.model.runningGroups.remove(f.group.id) }
         expectNoDifference(try Data(contentsOf: f.root.appending(path: "groups.json")), bytes)
         #expect(f.model.groupMessages[f.group.id, default: []].isEmpty)
@@ -279,6 +344,30 @@ private struct ExcerptProvider: AIProvider {
                     try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
                     let png = try #require(bitmap.representation(using: .png, properties: [:]))
                     try png.write(to: output.appending(path: "chat-excerpt-\(language)-\(dark ? "dark" : "light").png"))
+                }
+            }
+        }
+    }
+
+    @Test(arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
+    func earlierMessagePickerRendersItsFullSelectableText(language: String) async throws {
+        let messages = [AppModel.ChatExcerpt.EarlierMessage(id: UUID(), role: .user, text: "Question / 原始問題", omittedMedia: false),
+                        AppModel.ChatExcerpt.EarlierMessage(id: UUID(), role: .assistant, text: "Answer / 回答內容", omittedMedia: true)]
+        let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
+        for dark in [false, true] {
+            try await withUIRenderTurn(language: language) {
+                let host = NSHostingView(rootView: ChatExcerptEarlierMessages(messages: messages, originalRole: .assistant,
+                    addedMessageIDs: .constant([]), editedText: .constant("Original"), expanded: true)
+                    .padding(20).frame(width: 520).background(FiliconTheme.canvas)
+                    .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light))
+                host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                host.frame = .init(x: 0, y: 0, width: 520, height: 440); host.layoutSubtreeIfNeeded()
+                #expect(host.fittingSize.height <= 440)
+                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                if let output {
+                    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                    try #require(bitmap.representation(using: .png, properties: [:])).write(to: output.appending(path: "chat-context-\(language)-\(dark ? "dark" : "light").png"))
                 }
             }
         }

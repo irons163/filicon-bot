@@ -1957,3 +1957,7 @@
 "Required app checks" = "Comprobaciones de aplicación requeridas";
 "Enter up to 50 different app checks as APP_ID:check name, one per line." = "Introduce hasta 50 comprobaciones distintas como APP_ID:nombre, una por línea.";
 "CI route configuration is invalid. Remove and add this route again." = "La configuración de la ruta de CI no es válida. Elimina esta ruta y vuelve a crearla.";
+"Add earlier messages (optional)" = "Añadir mensajes anteriores (opcional)";
+"Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing." = "Elige entre un máximo de 20 mensajes anteriores cargados. Solo se añade al editor el texto seleccionado; revísalo y edítalo antes de compartirlo.";
+"Added to the editor" = "Añadido al editor";
+"Add selected text" = "Añadir el texto seleccionado";

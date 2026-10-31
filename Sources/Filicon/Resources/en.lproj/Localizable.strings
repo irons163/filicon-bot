@@ -1957,3 +1957,7 @@
 "Required app checks" = "Required app checks";
 "Enter up to 50 different app checks as APP_ID:check name, one per line." = "Enter up to 50 different app checks as APP_ID:check name, one per line.";
 "CI route configuration is invalid. Remove and add this route again." = "CI route configuration is invalid. Remove and add this route again.";
+"Add earlier messages (optional)" = "Add earlier messages (optional)";
+"Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing." = "Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing.";
+"Added to the editor" = "Added to the editor";
+"Add selected text" = "Add selected text";

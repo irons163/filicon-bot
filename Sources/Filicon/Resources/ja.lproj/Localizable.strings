@@ -1957,3 +1957,7 @@
 "Required app checks" = "必要な App チェック";
 "Enter up to 50 different app checks as APP_ID:check name, one per line." = "APP_ID:チェック名 を 1 行に 1 件、重複せずに最大 50 件入力してください。";
 "CI route configuration is invalid. Remove and add this route again." = "CI ルートの設定が無効です。このルートを削除して再度追加してください。";
+"Add earlier messages (optional)" = "以前のメッセージを追加（任意）";
+"Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing." = "読み込み済みの以前のメッセージから最大 20 件を選べます。選択したテキストのみが編集欄に追加されます。共有前に確認・編集してください。";
+"Added to the editor" = "編集欄に追加済み";
+"Add selected text" = "選択したテキストを追加";
