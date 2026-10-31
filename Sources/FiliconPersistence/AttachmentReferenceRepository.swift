@@ -31,6 +31,14 @@ public struct AttachmentIndexReference: Sendable, Equatable, Hashable {
     }
 }
 
+public struct PendingGroupDocumentInput: Sendable, Equatable {
+    public let owner: AttachmentReferenceOwner
+    public let blobIDs: [String]
+    public init(owner: AttachmentReferenceOwner, blobIDs: [String]) {
+        self.owner = owner; self.blobIDs = blobIDs
+    }
+}
+
 /// A small SQLite authority for attachment reachability. File movement is
 /// performed by AttachmentStore; transition states make every movement
 /// replayable after a process or power failure.
@@ -46,6 +54,52 @@ public actor AttachmentReferenceRepository {
         try database.execute("CREATE TABLE IF NOT EXISTS attachment_references(blob_id TEXT NOT NULL REFERENCES attachment_blobs(id) ON DELETE CASCADE, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY(blob_id,conversation_id,message_id)) STRICT", operation: "create attachment references")
         try database.execute("CREATE INDEX IF NOT EXISTS idx_attachment_reference_owner ON attachment_references(conversation_id,message_id)", operation: "index attachment owners")
         try database.execute("CREATE INDEX IF NOT EXISTS idx_attachment_blob_state ON attachment_blobs(state,quarantine_at)", operation: "index attachment states")
+        try database.execute("CREATE TABLE IF NOT EXISTS pending_group_document_inputs(group_id TEXT NOT NULL,message_id TEXT NOT NULL,blob_ids TEXT NOT NULL,PRIMARY KEY(group_id,message_id)) STRICT", operation: "create pending group document inputs")
+    }
+
+    public func beginGroupDocumentInput(_ input: PendingGroupDocumentInput) throws {
+        guard !input.blobIDs.isEmpty, input.blobIDs.count <= 4, Set(input.blobIDs).count == input.blobIDs.count,
+              input.blobIDs.allSatisfy({ $0.utf8.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }) else {
+            throw PersistenceError.invalidData(table: "pending_group_document_inputs", row: input.owner.messageID.uuidString, field: "blob_ids")
+        }
+        try database.transaction("begin group document input") {
+            let count = try database.prepare("SELECT COUNT(*) FROM pending_group_document_inputs", operation: "count pending group document inputs")
+            guard try count.step() == SQLITE_ROW, count.int(0) < 128 else {
+                throw PersistenceError.invalidData(table: "pending_group_document_inputs", row: "capacity", field: "count")
+            }
+            let encoded = try JSONEncoder().encode(input.blobIDs)
+            let statement = try database.prepare("INSERT INTO pending_group_document_inputs(group_id,message_id,blob_ids) VALUES(?,?,?)", operation: "begin group document input")
+            try statement.bind(input.owner.conversationID.uuidString, at: 1)
+            try statement.bind(input.owner.messageID.uuidString, at: 2)
+            try statement.bind(String(decoding: encoded, as: UTF8.self), at: 3)
+            _ = try statement.step()
+        }
+    }
+
+    public func pendingGroupDocumentInputs() throws -> [PendingGroupDocumentInput] {
+        let statement = try database.prepare("SELECT group_id,message_id,blob_ids FROM pending_group_document_inputs ORDER BY group_id,message_id LIMIT 129", operation: "list pending group document inputs")
+        var result: [PendingGroupDocumentInput] = []
+        while try statement.step() == SQLITE_ROW {
+            guard let groupID = UUID(uuidString: statement.text(0)), let messageID = UUID(uuidString: statement.text(1)),
+                  let ids = try? JSONDecoder().decode([String].self, from: Data(statement.text(2).utf8)),
+                  !ids.isEmpty, ids.count <= 4, Set(ids).count == ids.count,
+                  ids.allSatisfy({ $0.utf8.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }) else {
+                throw PersistenceError.corrupt(operation: "decode pending group document input")
+            }
+            result.append(.init(owner: .init(conversationID: groupID, messageID: messageID), blobIDs: ids))
+            guard result.count <= 128 else { throw PersistenceError.corrupt(operation: "too many pending group document inputs") }
+        }
+        return result
+    }
+
+    public func finishGroupDocumentInput(_ input: PendingGroupDocumentInput) throws {
+        let encoded = try JSONEncoder().encode(input.blobIDs)
+        let statement = try database.prepare("DELETE FROM pending_group_document_inputs WHERE group_id=? AND message_id=? AND blob_ids=?", operation: "finish group document input")
+        try statement.bind(input.owner.conversationID.uuidString, at: 1)
+        try statement.bind(input.owner.messageID.uuidString, at: 2)
+        try statement.bind(String(decoding: encoded, as: UTF8.self), at: 3)
+        _ = try statement.step()
+        guard database.changes == 1 else { throw CancellationError() }
     }
 
     public func registerUpload(_ upload: StagedAttachment, stagedAt: Date,

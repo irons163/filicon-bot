@@ -191,6 +191,20 @@ public actor AttachmentLifecycle {
 
     public func usage() async throws -> AttachmentStorageUsage { try await references.usage() }
 
+    public func beginGroupDocumentInput(owner: AttachmentReferenceOwner, documents: [AttachmentMetadata]) async throws -> PendingGroupDocumentInput {
+        let input = PendingGroupDocumentInput(owner: owner, blobIDs: documents.map(\.id))
+        try await references.beginGroupDocumentInput(input)
+        return input
+    }
+
+    public func pendingGroupDocumentInputs() async throws -> [PendingGroupDocumentInput] {
+        try await references.pendingGroupDocumentInputs()
+    }
+
+    public func finishGroupDocumentInput(_ input: PendingGroupDocumentInput) async throws {
+        try await references.finishGroupDocumentInput(input)
+    }
+
     /// Replays every cross-resource transition and adopts unindexed CAS files
     /// into quarantine. Safe to run repeatedly at every startup.
     public func reconcile() async throws -> AttachmentReconciliationReport {

@@ -1766,8 +1766,21 @@ final class AppModel: ObservableObject {
                         }
                     }
                 }
-                _ = try await attachmentLifecycle.reconcile()
-                _ = try await attachmentLifecycle.collectGarbage()
+                if let fence = try? GroupDocumentInputFence.acquire(root: dataRoot) {
+                    defer { fence.close() }
+                    var mayCollect = true
+                    if let groupService {
+                        try await GroupDocumentInputRecovery.recover(fence: fence, lifecycle: attachmentLifecycle, groups: groupService)
+                    } else if try await !attachmentLifecycle.pendingGroupDocumentInputs().isEmpty {
+                        mayCollect = false
+                    }
+                    _ = try await attachmentLifecycle.reconcile()
+                    if mayCollect { _ = try await attachmentLifecycle.collectGarbage() }
+                } else {
+                    // Another host may still be posting or repairing a group
+                    // attachment. Do not permanently collect its bytes.
+                    _ = try await attachmentLifecycle.reconcile()
+                }
             } catch { errorMessage = error.localizedDescription }
         }
         await refreshPersistenceRecoveryStatus()
@@ -11792,8 +11805,11 @@ final class AppModel: ObservableObject {
         let documentOwner = AttachmentReferenceOwner(conversationID: groupID, messageID: userMessageID)
         var referencedDocuments: [AttachmentMetadata] = []
         var postedDocuments = false
+        var documentFence: GroupDocumentInputFence?
+        var documentIntent: PendingGroupDocumentInput?
         var preserveMemorySynthesis = false
         defer {
+            documentFence?.close()
             questionLifetime.close()
             groupQuestionLifetimes[groupID] = nil
             agentMessagingSessions[groupID] = nil
@@ -11848,6 +11864,11 @@ final class AppModel: ObservableObject {
             } else {
                 if !documents.isEmpty {
                     guard let attachmentLifecycle else { throw GroupDocumentError.unavailable }
+                    let fence = try GroupDocumentInputFence.acquire(root: dataRoot)
+                    documentFence = fence
+                    try await GroupDocumentInputRecovery.recover(fence: fence, lifecycle: attachmentLifecycle, groups: groupService)
+                    try documentLease?.check()
+                    documentIntent = try await attachmentLifecycle.beginGroupDocumentInput(owner: documentOwner, documents: documents)
                     for document in documents {
                         referencedDocuments.append(document)
                         try await attachmentLifecycle.addReference(document, owner: documentOwner)
@@ -11865,6 +11886,11 @@ final class AppModel: ObservableObject {
                     })
                 postedDocuments = true
                 if !documents.isEmpty {
+                    if let input = documentIntent {
+                        do { try await attachmentLifecycle?.finishGroupDocumentInput(input); documentIntent = nil }
+                        catch { errorMessage = error.localizedDescription }
+                    }
+                    documentFence?.close(); documentFence = nil
                     let uploads = stagedGroupDocuments.removeValue(forKey: groupID) ?? []
                     groupDocumentDrafts[groupID] = nil
                     groupDocumentScopes.removeValue(forKey: groupID)?.invalidate()
@@ -11914,11 +11940,25 @@ final class AppModel: ObservableObject {
                 preserveMemorySynthesis = true
             }
         } catch is CancellationError {
-            if !postedDocuments { for document in referencedDocuments { try? await attachmentLifecycle?.removeReference(blobID: document.id, owner: documentOwner) } }
+            if !postedDocuments, let attachmentLifecycle {
+                var clean = true
+                for document in referencedDocuments {
+                    do { try await attachmentLifecycle.removeReference(blobID: document.id, owner: documentOwner) }
+                    catch { clean = false }
+                }
+                if clean, let input = documentIntent { try? await attachmentLifecycle.finishGroupDocumentInput(input) }
+            }
             let messages = await groupService.messages(groupID: groupID)
             if generation == autoReviewAccountGeneration { groupMessages[groupID] = messages }
         } catch {
-            if !postedDocuments { for document in referencedDocuments { try? await attachmentLifecycle?.removeReference(blobID: document.id, owner: documentOwner) } }
+            if !postedDocuments, let attachmentLifecycle {
+                var clean = true
+                for document in referencedDocuments {
+                    do { try await attachmentLifecycle.removeReference(blobID: document.id, owner: documentOwner) }
+                    catch { clean = false }
+                }
+                if clean, let input = documentIntent { try? await attachmentLifecycle.finishGroupDocumentInput(input) }
+            }
             let messages = await groupService.messages(groupID: groupID)
             if generation == autoReviewAccountGeneration { groupMessages[groupID] = messages }
             if !stoppingGroups.contains(groupID), !cancelledGroupRuns.contains(groupID), generation == autoReviewAccountGeneration {

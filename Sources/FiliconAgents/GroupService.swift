@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import FiliconDomain
 
 /// Public room identity only. Never include another member's private instructions
@@ -292,6 +293,44 @@ public actor GroupService {
     private struct DurableRoomSnapshot: Decodable, Sendable {
         let groups: [AgentGroup]
         let roomMessages: [RoomMessage]?
+    }
+
+    /// Recovery must read the saved envelope, never this actor's cached state.
+    /// Ambiguous or mismatched IDs preserve references for later inspection.
+    public func durableDocumentInput(owner: AttachmentReferenceOwner, blobIDs: [String]) async throws -> [AttachmentMetadata]? {
+        let url = storeURL
+        return try await Task.detached {
+            let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { throw AgentPublicationError.invalid }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close() }
+            var info = stat()
+            let maximum = 64 * 1_024 * 1_024
+            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_size >= 0, info.st_size <= Int64(maximum) else { throw AgentPublicationError.invalid }
+            var data = Data()
+            while data.count <= maximum {
+                let chunk = try handle.read(upToCount: min(256 * 1_024, maximum + 1 - data.count)) ?? Data()
+                if chunk.isEmpty { break }
+                data.append(chunk)
+            }
+            var after = stat()
+            guard data.count <= maximum, Int64(data.count) == info.st_size, fstat(fd, &after) == 0,
+                  after.st_dev == info.st_dev, after.st_ino == info.st_ino, after.st_size == info.st_size,
+                  after.st_mtimespec.tv_sec == info.st_mtimespec.tv_sec,
+                  after.st_mtimespec.tv_nsec == info.st_mtimespec.tv_nsec else { throw AgentPublicationError.invalid }
+            let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+            let snapshot = try decoder.decode(DurableRoomSnapshot.self, from: data)
+            guard snapshot.groups.filter({ $0.id == owner.conversationID }).count == 1,
+                  let messages = snapshot.roomMessages else { throw AgentPublicationError.invalid }
+            let matches = messages.filter { $0.id == owner.messageID }
+            guard !matches.isEmpty else { return nil }
+            guard matches.count == 1, let message = matches.first, message.groupID == owner.conversationID,
+                  message.senderID == nil, let files = message.files, files.map(\.id) == blobIDs,
+                  files.allSatisfy({ $0.kind == .document && $0.mimeType == "application/pdf" && $0.byteCount > 0 && $0.byteCount <= 5 * 1_024 * 1_024 }),
+                  files.reduce(Int64(0), { $0 + $1.byteCount }) <= 12 * 1_024 * 1_024 else { throw AgentPublicationError.invalid }
+            return files
+        }.value
     }
 
     /// Read the saved room rather than this actor's potentially older cache.

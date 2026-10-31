@@ -8,6 +8,7 @@ import FiliconAgents
 import FiliconAppServices
 import FiliconDomain
 import FiliconProviderKit
+import FiliconPersistence
 @testable import Filicon
 
 private actor GroupPDFProbe {
@@ -287,6 +288,54 @@ struct GroupPDFInputAppTests {
         let retry = try await f.model.importGroupDocuments([f.file], groupID: f.group.id)
         #expect(retry.count == 1)
         f.model.discardGroupDocuments(groupID: f.group.id)
+    }
+
+    @Test(arguments: [false, true])
+    func appStartupRecoversInterruptedDocumentInput(saved: Bool) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let files = try await f.model.importGroupDocuments([f.file], groupID: f.group.id)
+        let file = try #require(files.first)
+        let owner = AttachmentReferenceOwner(conversationID: f.group.id, messageID: UUID())
+        let lifecycle = try AttachmentLifecycle.live(applicationSupportDirectory: f.root)
+        let index = try AttachmentReferenceRepository(databaseURL: f.root.appending(path: "attachment-index.sqlite"))
+        _ = try await lifecycle.beginGroupDocumentInput(owner: owner, documents: files)
+        try await lifecycle.addReference(file, owner: owner)
+        if saved {
+            let agents = try AgentService(storeURL: f.root.appending(path: "agents.json"))
+            let groups = try GroupService(agents: agents, storeURL: f.root.appending(path: "groups.json"))
+            _ = try await groups.postUserMessage("Saved", groupID: f.group.id, files: files, messageID: owner.messageID)
+        }
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.bootstrap(); await reopened.setAutomationRuntimeActive(false)
+        #expect(try await lifecycle.pendingGroupDocumentInputs().isEmpty)
+        let references = try await index.references(owner: owner)
+        #expect(references.map(\.blobID) == (saved ? [file.id] : []))
+        if saved {
+            let restored = try #require(reopened.groupMessages[f.group.id]?.first { $0.id == owner.messageID }?.files?.first)
+            let restoredBytes = try await lifecycle.data(for: restored, owner: owner)
+            expectNoDifference(restoredBytes, f.bytes)
+        }
+    }
+
+    @Test func appStartupSkipsPendingInputWhileAnotherHostHoldsTheFence() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let files = try await f.model.importGroupDocuments([f.file], groupID: f.group.id)
+        let file = try #require(files.first)
+        let owner = AttachmentReferenceOwner(conversationID: f.group.id, messageID: UUID())
+        let lifecycle = try AttachmentLifecycle.live(applicationSupportDirectory: f.root)
+        let index = try AttachmentReferenceRepository(databaseURL: f.root.appending(path: "attachment-index.sqlite"))
+        let fence = try GroupDocumentInputFence.acquire(root: f.root)
+        _ = try await lifecycle.beginGroupDocumentInput(owner: owner, documents: files)
+        try await lifecycle.addReference(file, owner: owner)
+        let other = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await other.bootstrap(); await other.setAutomationRuntimeActive(false)
+        #expect(try await lifecycle.pendingGroupDocumentInputs().count == 1)
+        #expect(try await index.references(owner: owner).count == 1)
+        fence.close()
+        let restarted = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await restarted.bootstrap(); await restarted.setAutomationRuntimeActive(false)
+        #expect(try await lifecycle.pendingGroupDocumentInputs().isEmpty)
+        #expect(try await index.references(owner: owner).isEmpty)
     }
 
     @Test func documentComposerShowsSelectedFileAndAudienceNotice() async throws {
