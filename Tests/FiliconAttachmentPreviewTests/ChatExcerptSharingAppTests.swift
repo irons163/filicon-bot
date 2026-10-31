@@ -83,7 +83,7 @@ private struct ExcerptProvider: AIProvider {
         #expect(posted == 1 && !review.isActive && f.model.runningGroups.isEmpty)
         let history = f.model.groupMessages[f.group.id, default: []]
         let shared = try #require(history.first { $0.senderID == nil })
-        let originalExcerpt = try GroupChatExcerpt(sourceTitle: snapshot.content.sourceTitle, role: snapshot.content.role, text: snapshot.content.text)
+        let originalExcerpt = try GroupChatExcerpt(sourceTitle: snapshot.content.sourceTitle, role: snapshot.content.role, text: snapshot.content.text, omittedMedia: true)
         expectNoDifference(shared.text, request); expectNoDifference(shared.sharedExcerpt, originalExcerpt)
         #expect(shared.images == nil && shared.files == nil && shared.toolActivities.isEmpty && shared.question == nil)
         #expect(!(await f.model.shareChatExcerpt(review, request: request)))
@@ -92,6 +92,7 @@ private struct ExcerptProvider: AIProvider {
         #expect(requests[0].messages.first?.text.contains(f.members[0].id.uuidString) == true)
         #expect(requests[0].messages.last?.text == request)
         #expect(requests[0].messages.contains { $0.text.contains("User-shared chat excerpt") && $0.text.contains(f.target.text) })
+        #expect(requests[0].messages.contains { $0.text.contains("\"omittedMedia\":true") && $0.text.contains("Never claim to see an excluded attachment") })
         #expect(requests[0].attachmentsByMessageID.isEmpty)
         let encoded = String(reflecting: requests[0])
         for hidden in ["PRIVATE_OLDER_HISTORY", "PRIVATE_LATER_HISTORY", "PRIVATE_REASONING_NOT_SHARED", "DO_NOT_READ.png", "OWN_DESIGNER_PERSONA"] {
@@ -112,6 +113,7 @@ private struct ExcerptProvider: AIProvider {
         try #require(later.count == 2)
         #expect(later[1].messages.first?.text.contains(f.members[1].id.uuidString) == true)
         #expect(later[1].messages.contains { $0.text.contains("sharedExcerpt") && $0.text.contains(f.target.text) })
+        #expect(later[1].messages.contains { $0.text.contains("\"omittedMedia\":true") && $0.text.contains("original attachments are unavailable") })
         #expect(later[1].attachmentsByMessageID.isEmpty)
     }
 
@@ -124,7 +126,7 @@ private struct ExcerptProvider: AIProvider {
         let message = try #require(f.model.groupMessages[f.group.id]?.first { $0.sharedExcerpt != nil })
         let excerpt = try #require(message.sharedExcerpt)
         expectNoDifference(excerpt.text, "Reviewed safe portion")
-        #expect(excerpt.editedByUser)
+        #expect(excerpt.editedByUser && excerpt.omittedMedia)
         let requests = await f.probe.requests
         let sent = String(reflecting: requests)
         #expect(sent.contains("Reviewed safe portion") && sent.contains("editedByUser"))
@@ -135,6 +137,30 @@ private struct ExcerptProvider: AIProvider {
         let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
         await reopened.reloadWorkspaceData()
         expectNoDifference(reopened.groupMessages[f.group.id]?.first { $0.id == message.id }?.sharedExcerpt, excerpt)
+    }
+
+    @Test(arguments: ["none", "local", "remote-file", "remote-gallery"])
+    func sharedExcerptReportsOmittedMediaWithoutSharingItsDetails(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let ci = try #require(f.model.conversations.firstIndex { $0.id == f.conversation.id })
+        let mi = try #require(f.model.conversations[ci].messages.firstIndex { $0.id == f.target.id })
+        let remote = try RemoteAttachmentReference(url: "https://example.invalid/PRIVATE_LOCATOR", alt: "PRIVATE_ALT")
+        if mode != "local" { f.model.conversations[ci].messages[mi].attachments = [] }
+        if mode == "remote-file" { f.model.conversations[ci].messages[mi].remoteAttachment = remote }
+        if mode == "remote-gallery" { f.model.conversations[ci].messages[mi].remoteImages = try RemoteImageGallery(images: [remote]) }
+        let snapshot = try #require(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id))
+        #expect(snapshot.content.omittedMedia == (mode != "none"))
+        let review = try #require(await f.model.reviewChatExcerpt(snapshot, groupID: f.group.id))
+        #expect(await f.model.shareChatExcerpt(review, request: "@Engineer discuss"))
+        let message = try #require(f.model.groupMessages[f.group.id]?.first { $0.sharedExcerpt != nil })
+        #expect(message.sharedExcerpt?.omittedMedia == (mode != "none"))
+        let requests = await f.probe.requests
+        let sent = String(reflecting: requests)
+        #expect(!sent.contains("PRIVATE_LOCATOR") && !sent.contains("PRIVATE_ALT") && !sent.contains("DO_NOT_READ.png"))
+        #expect(requests.contains { $0.messages.contains { $0.text.contains("\"omittedMedia\":true") } } == (mode != "none"))
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.reloadWorkspaceData()
+        #expect(reopened.groupMessages[f.group.id]?.first { $0.id == message.id }?.sharedExcerpt?.omittedMedia == (mode != "none"))
     }
 
     @Test(arguments: ["", " \n", String(repeating: "a", count: 4_001), String(repeating: "👨‍👩‍👧‍👦", count: 650)])
@@ -241,7 +267,7 @@ private struct ExcerptProvider: AIProvider {
         for dark in [false, true] {
             try await withUIRenderTurn(language: language) {
                 let host = NSHostingView(rootView: ChatExcerptReviewContent(sourceTitle: excerpt.sourceTitle, role: excerpt.role, members: members,
-                    request: .constant(FiliconLocalization.string("Discuss this excerpt.")), editedText: .constant("EDITED TEXT"))
+                    omittedMedia: true, request: .constant(FiliconLocalization.string("Discuss this excerpt.")), editedText: .constant("EDITED TEXT"))
                     .padding(20).frame(width: 520).background(FiliconTheme.canvas)
                     .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light))
                 host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)

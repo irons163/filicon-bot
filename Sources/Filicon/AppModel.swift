@@ -11253,6 +11253,7 @@ final class AppModel: ObservableObject {
             let sourceTitle: String
             let role: MessageRole
             let text: String
+            let omittedMedia: Bool
         }
         let id = UUID()
         let content: Source
@@ -11315,7 +11316,8 @@ final class AppModel: ObservableObject {
               !conversation.title.contains("\0"), message.text.utf8.count <= 262_144,
               !message.text.contains("\0"), !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let lease = try? workflowExecutionScope.capture() else { return nil }
-        let content = ChatExcerpt.Source(sourceTitle: conversation.title, role: message.role, text: message.text)
+        let content = ChatExcerpt.Source(sourceTitle: conversation.title, role: message.role, text: message.text,
+            omittedMedia: !message.attachments.isEmpty || message.remoteAttachment != nil || message.remoteImages != nil)
         return .init(content: content, accountID: settings.accountScope ?? "local",
                      generation: autoReviewAccountGeneration, lease: lease)
     }
@@ -11363,7 +11365,8 @@ final class AppModel: ObservableObject {
         let original = review.excerpt.content
         let selected = excerptText ?? original.text
         guard let content = try? GroupChatExcerpt(sourceTitle: original.sourceTitle, role: original.role,
-            text: selected, editedByUser: !selected.utf8.elementsEqual(original.text.utf8)) else {
+            text: selected, editedByUser: !selected.utf8.elementsEqual(original.text.utf8),
+            omittedMedia: original.omittedMedia) else {
             errorMessage = l10n("Enter shared text of up to 4,000 characters and 16,000 bytes.")
             return false
         }

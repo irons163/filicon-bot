@@ -24,7 +24,8 @@ struct ChatExcerptShareView: View {
             if loading { ProgressView().controlSize(.small) }
             ScrollView {
                 ChatExcerptReviewContent(sourceTitle: excerpt.content.sourceTitle, role: excerpt.content.role,
-                                         members: review?.members ?? [], request: $request, editedText: $excerptText)
+                                         members: review?.members ?? [], omittedMedia: excerpt.content.omittedMedia,
+                                         request: $request, editedText: $excerptText)
             }
             .frame(maxHeight: 520)
             if let failure { Text(failure).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
@@ -84,6 +85,7 @@ struct ChatExcerptReviewContent: View {
     let sourceTitle: String
     let role: MessageRole
     let members: [AgentProfile]
+    var omittedMedia = false
     @Binding var request: String
     @Binding var editedText: String
 
@@ -91,6 +93,10 @@ struct ChatExcerptReviewContent: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(l10n("Only this text is shared. Attachments, reasoning, tool approvals and private memory are excluded."))
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
+            if omittedMedia {
+                Label(l10n("Attachments from this message are not included."), systemImage: "paperclip")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             VStack(alignment: .leading, spacing: 6) {
                 Text(l10n("Edit the text to share")).font(.headline)
                 Text(verbatim: sourceTitle).font(.caption).foregroundStyle(.secondary)
@@ -131,6 +137,10 @@ struct SharedChatExcerptView: View {
             Text(l10n(excerpt.role == .user ? "You" : "Assistant")).font(.caption.bold())
             if excerpt.editedByUser {
                 Text(l10n("Edited by the user before sharing; this may not match the original."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if excerpt.omittedMedia {
+                Label(l10n("Attachments from this message are not included."), systemImage: "paperclip")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             ScrollView { Text(verbatim: excerpt.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
