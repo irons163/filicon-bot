@@ -138,14 +138,19 @@ struct GitHubCIVerificationTests {
                 "conclusion": mode == "startup-failure" ? "startup_failure" : ["failed-check", "failed-pending"].contains(mode) ? "failure" : "success",
                 "latest_check_runs_count": mode == "suite-count" ? 2 : mode == "startup-failure" ? 0 : 1]
             var check: [String: Any] = ["name": mode == "required-late" && index < 9 || mode == "required-name-change" && index >= 6 || mode == "app-status-forgery" ? "other" : "build", "id": mode == "rerun" || mode == "changed" && index >= 5 ? 3 : 2, "head_sha": sha,
-                "check_suite": ["id": 1], "status": mode == "pending-check" || ["pending-once", "pending-head", "pending-error"].contains(mode) && index < 5 || ["pending-twice", "pending-followup-error-once", "pending-followup-head"].contains(mode) && index < 9 ? "queued" : "completed",
-                "conclusion": ["failed-check", "failed-pending"].contains(mode) ? "failure" : mode == "neutral" ? "neutral" : "success",
+                "check_suite": ["id": 1], "status": ["pending-check", "pr-queued"].contains(mode) || ["pending-once", "pending-head", "pending-error"].contains(mode) && index < 5 || ["pending-twice", "pending-followup-error-once", "pending-followup-head"].contains(mode) && index < 9 ? "queued" : "completed",
+                "conclusion": ["failed-check", "failed-pending", "pr-failed"].contains(mode) ? "failure" : mode == "neutral" ? "neutral" : "success",
                 "app": ["id": mode == "wrong-app" || mode == "app-late" && index < 9 || mode == "app-change" && index >= 6 ? 999 : 123]]
             if mode == "missing-app" { check.removeValue(forKey: "app") }
             if mode == "bad-sha" { check["head_sha"] = String(repeating: "b", count: 40) }
             if mode == "unknown" { check["conclusion"] = "unknown" }
             var value: [String: Any]
-            if path.contains("/git/ref/") {
+            if path.hasSuffix("/pulls/123") {
+                value = ["number": 123, "state": mode == "pr-closed" ? "closed" : "open",
+                    "base": ["ref": mode == "pr-base" ? "wrong" : "feature/ci", "repo": ["full_name": "example/project"]],
+                    "head": ["sha": mode == "pr-moved" && index > 1 ? String(repeating: "b", count: 40) : sha,
+                             "repo": ["full_name": mode == "pr-fork" ? "fork/project" : "example/project"]]]
+            } else if path.contains("/git/ref/") {
                 #expect(path == "/repos/example/project/git/ref/heads/feature/ci")
                 value = ["ref": "refs/heads/feature/ci", "object": ["type": "commit",
                     "sha": mode == "old-head" || ["head-changed", "pending-head"].contains(mode) && index > 1 || mode == "pending-followup-head" && index >= 9 ? String(repeating: "b", count: 40) : sha]]
@@ -217,6 +222,124 @@ struct GitHubCIVerificationTests {
         #expect(throws: GitHubCIVerificationError.requiredApps) {
             try GitHubCIConfiguration(repository: "example/project", branch: "main", tokenReference: "read", requiredAppChecks: [.init(name: "build\nother", appID: 123)])
         }
+    }
+
+    @Test(arguments: ["pr-pass", "pr-failed", "pr-queued", "pr-moved", "pr-closed", "pr-base", "pr-fork"])
+    func pullRequestHeadCIRequiresOpenMatchingSameRepositoryPR(mode: String) async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: mode)
+        defer { CIURLProtocol.respond = nil }
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read",
+            requiredAppChecks: [.init(name: "build", appID: 123)], pullRequestNumber: 123)
+        let route = AutomationIngressRoute(name: "PR CI", provider: .github, secretReference: "signing", githubCI: config)
+        let request = try request(route: route, kind: "status")
+        let event = try AutomationIngressEventNormalizer.event(route: route, request: request, nonce: "fixture", now: now)
+        if ["pr-moved", "pr-closed", "pr-base", "pr-fork"].contains(mode) {
+            await #expect(throws: GitHubCIVerificationError.response) {
+                try await GitHubCIVerifier(session: session()).verification(event: event, request: request, configuration: config, token: "ci-read-fixture")
+            }
+            return
+        }
+        let result = try await GitHubCIVerifier(session: session()).verification(event: event, request: request, configuration: config, token: "ci-read-fixture")
+        let fields = try fields(result.event)
+        expectNoDifference(fields["event"] as? String, mode == "pr-queued" ? "unknown" : mode == "pr-failed" ? "pr-ci-failed" : "pr-ci-passed")
+        #expect(result.pending == (mode == "pr-queued"))
+        if !result.pending {
+            #expect(fields["pullRequestNumber"] as? Int == 123)
+            #expect((fields["ciVerification"] as? [String: Any])?["scope"] as? String == "pr-head-reported-checks")
+            let trigger = PlatformAutomationTrigger.github(try .init(repo: "example/project", events: ["pr-ci-passed", "pr-ci-failed"], ciBranch: "feature/ci", ciPullRequestNumber: 123))
+            #expect(trigger.matches(result.event))
+            let wrongPR = PlatformAutomationTrigger.github(try .init(repo: "example/project", events: ["pr-ci-passed", "pr-ci-failed"], ciBranch: "feature/ci", ciPullRequestNumber: 124))
+            #expect(!wrongPR.matches(result.event))
+            let branch = PlatformAutomationTrigger.github(try .init(repo: "example/project", events: ["ci-passed", "ci-failed"], ciBranch: "feature/ci"))
+            #expect(!branch.matches(result.event))
+        }
+    }
+
+    @Test func pullRequestRouteSurvivesEncodingAndRejectsLegacyReaders() throws {
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "main", tokenReference: "read", pullRequestNumber: 123)
+        #expect(config.requiredCheckNames.isEmpty)
+        #expect(config.requiredContexts?.contains(GitHubCIConfiguration.pullRequestCompatibilityGuard) == true)
+        expectNoDifference(try JSONDecoder().decode(GitHubCIConfiguration.self, from: JSONEncoder().encode(config)), config)
+        for number in [0, -1, 2_147_483_648] {
+            #expect(throws: GitHubCIVerificationError.pullRequest) {
+                try GitHubCIConfiguration(repository: "example/project", branch: "main", tokenReference: "read", pullRequestNumber: number)
+            }
+        }
+        var fields = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(config)) as? [String: Any])
+        fields.removeValue(forKey: "pullRequestNumber")
+        let stale = try JSONDecoder().decode(GitHubCIConfiguration.self, from: JSONSerialization.data(withJSONObject: fields))
+        #expect(throws: GitHubCIVerificationError.pullRequest) { try stale.validate() }
+    }
+
+    @Test(arguments: ["pull_request", "push"])
+    func pullRequestWorkflowNotificationsDoNotBecomeBranchCI(workflowKind: String) async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: "pr-pass")
+        defer { CIURLProtocol.respond = nil }
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read", pullRequestNumber: 123)
+        let route = AutomationIngressRoute(name: "PR CI", provider: .github, secretReference: "signing", githubCI: config)
+        let request = try request(route: route) { body in
+            var workflow = body["workflow_run"] as! [String: Any]
+            workflow["event"] = workflowKind
+            body["workflow_run"] = workflow
+        }
+        let event = try AutomationIngressEventNormalizer.event(route: route, request: request, nonce: "fixture", now: now)
+        let result = try await GitHubCIVerifier(session: session()).verification(event: event, request: request, configuration: config, token: "ci-read-fixture")
+        expectNoDifference(try fields(result.event)["event"] as? String, workflowKind == "pull_request" ? "pr-ci-passed" : "unknown")
+        if workflowKind == "push" { #expect(await recorder.requests.isEmpty) }
+    }
+
+    @Test func pendingPullRequestCheckResumesAfterListenerRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-pr-ci-restart-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let recorder = CIRequestRecorder(), events = CIEventRecorder()
+        stub(recorder: recorder, mode: "pending-twice")
+        let state = root.appending(path: "routes.json"), audit = root.appending(path: "audit.json")
+        var first: AutomationIngressController? = try AutomationIngressController(stateURL: state, auditURL: audit,
+            secrets: CISecrets(), now: { now }, githubCI: .init(session: session())) { event in await events.append(event); return true }
+        try await first?.start()
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read", pullRequestNumber: 123)
+        let route = try #require(try await first?.saveRoute(.init(name: "PR CI", provider: .github, secretReference: "signing", githubCI: config)))
+        await first?.setCIFollowUpDelayForTesting(.seconds(60))
+        let response = try #require(await first?.process(request(route: route, kind: "status")))
+        #expect(response.status == 202)
+        first = nil
+        let restarted = try AutomationIngressController(stateURL: state, auditURL: audit, secrets: CISecrets(),
+            now: { now }, githubCI: .init(session: session())) { event in await events.append(event); return true }
+        await restarted.setCIFollowUpDelayForTesting(.milliseconds(10))
+        try await restarted.restoreIfNeeded(localNetworkOptIn: false)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while await events.events.count < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let received = await events.events
+        #expect(received.count == 2)
+        let final = try fields(try #require(received.last))
+        #expect(final["event"] as? String == "pr-ci-passed" && final["pullRequestNumber"] as? Int == 123)
+        try await restarted.stop()
+    }
+
+    @Test func signedPullRequestCITriggersOnlyTheMatchingRoutine() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "verified-pr-ci-routine-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: "pr-pass")
+        let service = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        func routine(_ name: String, events: [String], pr: Int?) throws -> Automation {
+            .init(agentID: UUID(), name: name, prompt: "Inspect the verified result",
+                trigger: .platform(.github(try .init(repo: "example/project", events: events, ciBranch: "feature/ci", ciPullRequestNumber: pr))))
+        }
+        let matching = try await service.save(routine("matching", events: ["pr-ci-passed"], pr: 123))
+        let foreign = try await service.save(routine("other PR", events: ["pr-ci-passed"], pr: 124))
+        let branch = try await service.save(routine("branch", events: ["ci-passed"], pr: nil))
+        let host = try AutomationIngressController(stateURL: root.appending(path: "routes.json"), auditURL: root.appending(path: "audit.json"),
+            secrets: CISecrets(), now: { now }, githubCI: .init(session: session())) { event in
+                _ = await service.fire(events: [event], executor: CIExecutor(), now: now)
+                return true
+            }
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read", pullRequestNumber: 123)
+        let route = try await host.saveRoute(.init(name: "PR CI", provider: .github, secretReference: "signing", githubCI: config))
+        let response = await host.process(try request(route: route, kind: "status"))
+        #expect(response.status == 202)
+        #expect(await service.history(automationID: matching.id).count == 1)
+        #expect(await service.history(automationID: foreign.id).isEmpty)
+        #expect(await service.history(automationID: branch.id).isEmpty)
     }
 
     @Test func compatibilityGuardBlocksOlderReadersAndMissingAppRequirements() throws {

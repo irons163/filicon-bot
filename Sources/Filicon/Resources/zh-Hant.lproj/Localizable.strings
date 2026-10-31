@@ -1961,3 +1961,12 @@
 "Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing." = "從最多 20 則已載入的先前訊息中選擇。只有選取的文字會加入編輯框；分享前請審閱及編輯。";
 "Added to the editor" = "已加入編輯框";
 "Add selected text" = "加入選取的文字";
+"Pull request number (optional)" = "Pull Request 編號（選填）";
+"For a pull request, the branch is its base branch. Only the current head commit of an open pull request in this repository is checked. Merge-commit checks, forks and mergeability are not evaluated. Pull requests read access is required." = "指定 Pull Request 時，分支是其目標分支。只檢查此儲存庫中開啟的 Pull Request 目前 head 提交；不檢查合併提交、fork 或可合併性。需要 Pull requests 讀取權限。";
+"Pull request head: #{0}" = "Pull Request head：#{0}";
+"Pull request head CI passed" = "Pull Request head CI 通過";
+"Pull request head CI failed" = "Pull Request head CI 失敗";
+"Pull request number (required for PR CI events)" = "Pull Request 編號（PR CI 事件必填）";
+"PR CI events need a matching verified ingress route for the same repository, base branch and pull request number. They report only the PR head commit, not mergeability." = "PR CI 事件需要儲存庫、目標分支與 Pull Request 編號皆相同的已驗證入口路由。事件只報告 PR head 提交，不代表可合併。";
+"Enter a valid pull request number between 1 and 2147483647." = "請輸入 1 到 2147483647 的有效 Pull Request 編號。";
+"PR head CI triggers after that commit's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements." = "PR head CI 會在該提交已回報的檢查與狀態全部結束後觸發。尚在等待、資料不完整或讀取失敗時不產生結果；後續檢查與重新執行可能產生新結果。此功能不驗證分支保護要求。";

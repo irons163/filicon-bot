@@ -56,14 +56,15 @@ public struct GitHubAutomationTrigger: Codable, Hashable, Sendable {
     public static let knownEvents: Set<String> = [
         "pr-opened", "pr-pushed", "pr-merged", "review-requested", "review-approved",
         "review-changes-requested", "review-commented", "pr-comment", "inline-review-comment",
-        "review-thread-resolved", "review-thread-unresolved", "issue-assigned", "ci-passed", "ci-failed",
+        "review-thread-resolved", "review-thread-unresolved", "issue-assigned", "ci-passed", "ci-failed", "pr-ci-passed", "pr-ci-failed",
     ]
     public let repo: String
     public let events: Set<String>
     public let ciBranch: String?
+    public let ciPullRequestNumber: Int?
     public let userAllowlist: [String]
 
-    private enum CodingKeys: String, CodingKey { case repo, events, ciBranch, userAllowlist }
+    private enum CodingKeys: String, CodingKey { case repo, events, ciBranch, userAllowlist, ciPullRequestNumber }
 
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
@@ -71,17 +72,19 @@ public struct GitHubAutomationTrigger: Codable, Hashable, Sendable {
         // Keep storage and before/after approval previews stable across Set seeds.
         try container.encode(events.sorted(), forKey: .events)
         try container.encodeIfPresent(ciBranch, forKey: .ciBranch)
+        try container.encodeIfPresent(ciPullRequestNumber, forKey: .ciPullRequestNumber)
         try container.encode(userAllowlist, forKey: .userAllowlist)
     }
 
-    public init(repo: String, events: [String], ciBranch: String? = nil, userAllowlist: [String] = []) throws {
+    public init(repo: String, events: [String], ciBranch: String? = nil, userAllowlist: [String] = [], ciPullRequestNumber: Int? = nil) throws {
         let repo = repo.trimmingCharacters(in: .whitespacesAndNewlines)
         guard repo.range(of: "^[^\\s/]+/[^\\s/]+$", options: .regularExpression) != nil else { throw AutomationServiceError.invalidDefinition }
         var allowed = Set(events.map { $0.lowercased() }).intersection(Self.knownEvents)
         let branch = ciBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
         if branch?.isEmpty != false || branch?.range(of: #"[\s~^:?*\[\\\]]|^[-/]|/$|\.\.|@\{"#, options: .regularExpression) != nil {
-            allowed.subtract(["ci-passed", "ci-failed"])
+            allowed.subtract(["ci-passed", "ci-failed", "pr-ci-passed", "pr-ci-failed"])
         }
+        if ciPullRequestNumber.map({ !(1...2_147_483_647).contains($0) }) ?? true { allowed.subtract(["pr-ci-passed", "pr-ci-failed"]) }
         guard !allowed.isEmpty else { throw AutomationServiceError.invalidDefinition }
         var seen: Set<String> = []
         self.userAllowlist = userAllowlist.compactMap { raw in
@@ -89,6 +92,7 @@ public struct GitHubAutomationTrigger: Codable, Hashable, Sendable {
             return !value.isEmpty && seen.insert(value).inserted ? value : nil
         }.prefix(50).map { $0 }
         self.repo = repo; self.events = allowed; self.ciBranch = branch?.isEmpty == false ? branch : nil
+        self.ciPullRequestNumber = ciPullRequestNumber
     }
 
     /// Model writes fail closed instead of silently dropping invalid filters.
@@ -107,9 +111,13 @@ public struct GitHubAutomationTrigger: Codable, Hashable, Sendable {
                 throw AutomationStateChangeError.invalidGitHubTrigger
             }
         }
-        if !events.isDisjoint(with: ["ci-passed", "ci-failed"]), ciBranch == nil {
+        if !events.isDisjoint(with: ["ci-passed", "ci-failed", "pr-ci-passed", "pr-ci-failed"]), ciBranch == nil {
             throw AutomationStateChangeError.invalidGitHubTrigger
         }
+        if !events.isDisjoint(with: ["pr-ci-passed", "pr-ci-failed"]), !(ciPullRequestNumber.map { (1...2_147_483_647).contains($0) } ?? false) {
+            throw AutomationStateChangeError.invalidGitHubTrigger
+        }
+        if let number = ciPullRequestNumber, !(1...2_147_483_647).contains(number) { throw AutomationStateChangeError.invalidGitHubTrigger }
     }
 }
 
@@ -374,6 +382,13 @@ public enum PlatformAutomationTrigger: Codable, Hashable, Sendable {
             if kind == "ci-passed" || kind == "ci-failed" {
                 guard let branch = trigger.ciBranch, payload["branch"] as? String == branch else { return false }
                 // CI is branch-scoped, never user-gated in the reference.
+                return true
+            }
+            if kind == "pr-ci-passed" || kind == "pr-ci-failed" {
+                guard let branch = trigger.ciBranch, payload["branch"] as? String == branch,
+                      let number = trigger.ciPullRequestNumber, let actual = payload["pullRequestNumber"] as? NSNumber,
+                      CFGetTypeID(actual) != CFBooleanGetTypeID(), actual.doubleValue == Double(number),
+                      (payload["ciVerification"] as? [String: Any])?["scope"] as? String == "pr-head-reported-checks" else { return false }
                 return true
             }
             if !trigger.userAllowlist.isEmpty {

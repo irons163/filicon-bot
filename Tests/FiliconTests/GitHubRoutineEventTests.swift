@@ -55,14 +55,16 @@ struct GitHubRoutineEventTests {
 
     @Test(arguments: Array(GitHubAutomationTrigger.knownEvents).sorted())
     func userFiltersDistinguishAuthorActorAndBranchCI(kind: String) throws {
+        let isPRCI = ["pr-ci-passed", "pr-ci-failed"].contains(kind)
         let trigger = PlatformAutomationTrigger.github(try .init(repo: "example/project", events: [kind],
-            ciBranch: "main", userAllowlist: ["alice"]))
+            ciBranch: "main", userAllowlist: ["alice"], ciPullRequestNumber: isPRCI ? 123 : nil))
         let prEvents: Set<String> = ["pr-opened", "pr-pushed", "pr-merged", "pr-comment", "inline-review-comment"]
-        let ciEvents: Set<String> = ["ci-passed", "ci-failed"]
+        let ciEvents: Set<String> = ["ci-passed", "ci-failed", "pr-ci-passed", "pr-ci-failed"]
         for author in ["ALICE", "outsider", ""] {
             for actor in ["Alice", "outsider", ""] {
                 let fields: [String: Any] = ["repo": "EXAMPLE/Project", "event": kind, "branch": "main", "prOwner": author,
-                    "actor": actor, "subjectPresent": true]
+                    "actor": actor, "subjectPresent": true, "pullRequestNumber": 123,
+                    "ciVerification": ["scope": "pr-head-reported-checks"]]
                 let expected = ciEvents.contains(kind) || (prEvents.contains(kind) ? author == "ALICE"
                     : kind == "issue-assigned" ? actor == "Alice" : author == "ALICE" && actor == "Alice")
                 expectNoDifference(try trigger.matches(event(fields)), expected)
@@ -71,13 +73,22 @@ struct GitHubRoutineEventTests {
                 if ciEvents.contains(kind) {
                     var wrongBranch = fields; wrongBranch["branch"] = "Main"
                     #expect(try !trigger.matches(event(wrongBranch)))
+                    if isPRCI {
+                        var wrongPR = fields; wrongPR["pullRequestNumber"] = 124
+                        #expect(try !trigger.matches(event(wrongPR)))
+                        wrongPR["pullRequestNumber"] = true
+                        #expect(try !trigger.matches(event(wrongPR)))
+                        wrongPR = fields; wrongPR["ciVerification"] = ["scope": "reported-checks"]
+                        #expect(try !trigger.matches(event(wrongPR)))
+                    }
                     wrongBranch.removeValue(forKey: "branch")
                     #expect(try !trigger.matches(event(wrongBranch)))
                 }
             }
         }
-        let everyone = PlatformAutomationTrigger.github(try .init(repo: "example/project", events: [kind], ciBranch: "main"))
-        #expect(try everyone.matches(event(["repo": "example/project", "event": kind, "branch": "main", "subjectPresent": true])))
+        let everyone = PlatformAutomationTrigger.github(try .init(repo: "example/project", events: [kind], ciBranch: "main", ciPullRequestNumber: isPRCI ? 123 : nil))
+        #expect(try everyone.matches(event(["repo": "example/project", "event": kind, "branch": "main", "subjectPresent": true,
+                                           "pullRequestNumber": 123, "ciVerification": ["scope": "pr-head-reported-checks"]])))
         if !ciEvents.contains(kind) {
             #expect(try !everyone.matches(event(["repo": "example/project", "event": kind, "subjectPresent": false])))
         }

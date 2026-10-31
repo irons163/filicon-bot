@@ -1961,3 +1961,12 @@
 "Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing." = "読み込み済みの以前のメッセージから最大 20 件を選べます。選択したテキストのみが編集欄に追加されます。共有前に確認・編集してください。";
 "Added to the editor" = "編集欄に追加済み";
 "Add selected text" = "選択したテキストを追加";
+"Pull request number (optional)" = "プルリクエスト番号（任意）";
+"For a pull request, the branch is its base branch. Only the current head commit of an open pull request in this repository is checked. Merge-commit checks, forks and mergeability are not evaluated. Pull requests read access is required." = "プルリクエストの場合、ブランチはベースブランチです。このリポジトリで開いている PR の現在の head コミットのみを検査します。マージコミット、フォーク、マージ可否は検査しません。Pull requests の読み取り権限が必要です。";
+"Pull request head: #{0}" = "プルリクエストの head: #{0}";
+"Pull request head CI passed" = "PR head の CI 成功";
+"Pull request head CI failed" = "PR head の CI 失敗";
+"Pull request number (required for PR CI events)" = "プルリクエスト番号（PR CI イベントに必須）";
+"PR CI events need a matching verified ingress route for the same repository, base branch and pull request number. They report only the PR head commit, not mergeability." = "PR CI イベントには、リポジトリ、ベースブランチ、PR 番号が一致する検証済みルートが必要です。PR head のみを報告し、マージ可否を示しません。";
+"Enter a valid pull request number between 1 and 2147483647." = "1 から 2147483647 の有効なプルリクエスト番号を入力してください。";
+"PR head CI triggers after that commit's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements." = "PR head CI は、そのコミットの報告済みチェックとステータスがすべて完了した後に発火します。待機中、不完全、読み取り失敗時は結果を出しません。後続のチェックや再実行で新たな結果が生じる場合があります。ブランチ保護要件は検証しません。";

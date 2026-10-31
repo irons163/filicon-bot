@@ -43,7 +43,7 @@ struct GitHubCIVerificationAppTests {
         #expect(!signingExists && !readExists)
     }
 
-    @Test(arguments: ["repository", "branch", "token", "provider", "checks", "app-checks"])
+    @Test(arguments: ["repository", "branch", "token", "provider", "checks", "app-checks", "pr"])
     func invalidConfigurationDoesNotSaveAnyRoute(mode: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "ci-invalid-settings-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -52,9 +52,28 @@ struct GitHubCIVerificationAppTests {
             secret: "ci-invalid-signing-fixture", githubRepository: mode == "repository" ? "owner/repo?x" : "owner/repo",
             githubBranch: mode == "branch" ? "main..bad" : "main", githubToken: mode == "token" ? "" : "ci-invalid-read-fixture",
             githubRequiredContexts: mode == "checks" ? ["duplicate", "duplicate"] : [],
-            githubRequiredAppChecks: mode == "app-checks" ? "not-an-id:build" : "")
+            githubRequiredAppChecks: mode == "app-checks" ? "not-an-id:build" : "", githubPullRequest: mode == "pr" ? "01" : "")
         #expect(!saved && model.automationIngressRoutes.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: root.appending(path: "automation-ingress.json").path))
+    }
+
+    @Test func pullRequestRoutePersistsAndReloads() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "ci-pr-settings-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        #expect(await model.saveAutomationIngressRoute(name: "PR CI", provider: .github, secret: "pr-signing-fixture",
+            githubRepository: "example/project", githubBranch: "main", githubToken: "pr-read-fixture",
+            githubRequiredAppChecks: "123:build", githubPullRequest: "123"))
+        let route = try #require(model.automationIngressRoutes.first)
+        #expect(route.githubCI?.pullRequestNumber == 123)
+        let controller = try AutomationIngressController(stateURL: root.appending(path: "automation-ingress.json"),
+            auditURL: root.appending(path: "automation-ingress-audit.json"),
+            secrets: ClosureAutomationIngressSecretProvider { _ in Issue.record("Unexpected secret access"); return Data() }) { _ in
+                Issue.record("Unexpected webhook"); return false
+            }
+        let restored = await controller.routes()
+        expectNoDifference(restored, [route])
+        await model.removeAutomationIngressRoute(id: route.id)
     }
 
     @Test(arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
@@ -65,7 +84,7 @@ struct GitHubCIVerificationAppTests {
                 try await withUIRenderTurn(language: language) {
                     let content = GitHubCIVerificationFields(enabled: .constant(true), repository: .constant("example/project"),
                         branch: .constant("feature/ci"), token: .constant(""), requiredContexts: .constant("build\ntest"),
-                        requiredAppChecks: .constant("123:build"))
+                        requiredAppChecks: .constant("123:build"), pullRequest: .constant(""))
                         .padding(20).frame(width: width).background(FiliconTheme.canvas)
                         .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light)
                     let host = NSHostingView(rootView: content)
@@ -79,6 +98,32 @@ struct GitHubCIVerificationAppTests {
                         try #require(bitmap.representation(using: .png, properties: [:])).write(to: output.appending(path:
                             "github-ci-\(language)-\(dark ? "dark" : "light")-\(Int(width)).png"))
                     }
+                }
+            }
+        }
+    }
+
+    @Test(arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
+    func pullRequestVerificationFieldsRenderInSevenLanguages(language: String) async throws {
+        let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
+        for dark in [false, true] {
+            try await withUIRenderTurn(language: language) {
+                let content = GitHubCIVerificationFields(enabled: .constant(true), repository: .constant("example/project"),
+                    branch: .constant("main"), token: .constant(""), requiredContexts: .constant("build"),
+                    requiredAppChecks: .constant("123:build"), pullRequest: .constant("123"))
+                    .padding(20).frame(width: 360).background(FiliconTheme.canvas)
+                    .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light)
+                let host = NSHostingView(rootView: content)
+                host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                let size = host.fittingSize
+                #expect(size.width == 360 && size.height <= 900)
+                host.frame = .init(origin: .zero, size: size); host.layoutSubtreeIfNeeded()
+                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                if let output {
+                    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                    try #require(bitmap.representation(using: .png, properties: [:])).write(to: output.appending(path:
+                        "github-pr-ci-\(language)-\(dark ? "dark" : "light").png"))
                 }
             }
         }

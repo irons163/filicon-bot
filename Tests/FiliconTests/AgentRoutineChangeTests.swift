@@ -1314,7 +1314,8 @@ struct AgentRoutineChangeTests {
         let fields = try #require(specification["properties"] as? [String: Any])
         let events = try #require(fields["events"] as? [String: Any])
         let items = try #require(events["items"] as? [String: Any])
-        expectNoDifference(Set(try #require(items["enum"] as? [String])), GitHubAutomationTrigger.knownEvents)
+        expectNoDifference(Set(try #require(items["enum"] as? [String])),
+            GitHubAutomationTrigger.knownEvents.subtracting(["pr-ci-passed", "pr-ci-failed"]))
     }
 
     @Test func githubUpdatePreservesOmittedFieldsAndCanConvertBackToTime() async throws {
@@ -1357,7 +1358,8 @@ struct AgentRoutineChangeTests {
         for (key, value): (String, Any) in [
             ("type", "slack"), ("type", "anyOf"), ("repo", "https://github.com/owner/repo"), ("repo", "*/repo"), ("repo", "owner/.."),
             ("repo", "owner/" + String(repeating: "a", count: 150)), ("events", []), ("events", ["unknown"]),
-            ("events", ["pr-opened", "unknown"]), ("events", Array(repeating: "pr-opened", count: 15)),
+            ("events", ["pr-opened", "unknown"]), ("events", ["pr-ci-passed"]), ("events", ["pr-ci-failed"]),
+            ("events", Array(repeating: "pr-opened", count: 15)), ("ciPullRequestNumber", 123),
             ("userAllowlist", [" "]), ("userAllowlist", ["*"]), ("userAllowlist", Array(repeating: "alice", count: 51)),
             ("userAllowlist", [String(repeating: "a", count: 81)]), ("userAllowlist", "alice"), ("ciBranch", ""),
             ("ciBranch", "*"), ("ciBranch", "refs//main"), ("ciBranch", "@"), ("ciBranch", "main.lock"), ("ciBranch", ".hidden"),

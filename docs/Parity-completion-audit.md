@@ -1,5 +1,20 @@
 # 完成驗收入口（2026-09-27）
 
+## 指定 Pull Request head 的 GitHub CI（2026-10-31）
+
+已驗證入口可選同儲存庫開啟中 PR 及其目標分支，核對當前 PR
+head 的已回報 checks／statuses，並發出獨立的 PR CI 事件。手動
+例行任務需明確選擇 PR CI、分支及 PR 編號；分支 CI 不會接收。
+保留名稱與 App 來源、待查和重啟恢復；fork、PR 關閉、目標分支
+不符及 head 變動不產生結果。這不涵蓋測試合併提交、合併佇列、
+分支保護或可合併性；未連接真實 GitHub，AUTO-03 維持 partial。
+`github-pr-head-v3-20261031.log` 的 75 tests／2 suites 與
+`github-pr-head-final-v2-20261031.log` 的 12 tests／2 suites、
+18 tests／2 suites 通過（部分測試重疊）。涵蓋本機簽章事件至
+指定例行任務、待查重啟、不同 PR 隔離、模型提案限制與七語
+畫面；最終原生建置和套件簽章見 `github-pr-head-native-final-v2-20261031.log`
+及 `github-pr-head-verify-final-v2-20261031.log`。
+
 ## 挑選多則私聊文字分享至群組（2026-10-31）
 
 使用者可在私聊節錄審閱時，選擇最多 20 則已載入的較早可分享

@@ -1961,3 +1961,12 @@
 "Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing." = "Choisissez parmi les 20 derniers messages chargés. Seul le texte sélectionné est ajouté à l’éditeur ; vérifiez-le et modifiez-le avant le partage.";
 "Added to the editor" = "Ajouté à l’éditeur";
 "Add selected text" = "Ajouter le texte sélectionné";
+"Pull request number (optional)" = "Numéro de pull request (facultatif)";
+"For a pull request, the branch is its base branch. Only the current head commit of an open pull request in this repository is checked. Merge-commit checks, forks and mergeability are not evaluated. Pull requests read access is required." = "Pour une pull request, la branche est sa branche cible. Seul le commit head actuel d’une PR ouverte dans ce dépôt est vérifié. Les commits de fusion, les forks et la possibilité de fusionner ne sont pas évalués. L’accès en lecture aux pull requests est requis.";
+"Pull request head: #{0}" = "Head de la pull request : nº {0}";
+"Pull request head CI passed" = "CI du head de la pull request réussie";
+"Pull request head CI failed" = "CI du head de la pull request échouée";
+"Pull request number (required for PR CI events)" = "Numéro de pull request (requis pour les événements CI de PR)";
+"PR CI events need a matching verified ingress route for the same repository, base branch and pull request number. They report only the PR head commit, not mergeability." = "Les événements CI de PR nécessitent une route vérifiée avec le même dépôt, la même branche cible et le même numéro. Ils portent uniquement sur le head, sans déterminer si la PR peut être fusionnée.";
+"Enter a valid pull request number between 1 and 2147483647." = "Saisissez un numéro de pull request valide entre 1 et 2147483647.";
+"PR head CI triggers after that commit's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements." = "La CI du head de PR se déclenche lorsque tous les contrôles et statuts signalés pour ce commit sont terminés. Les lectures en attente, incomplètes ou échouées ne produisent aucun résultat. Des contrôles ultérieurs ou de nouvelles exécutions peuvent produire un nouveau résultat ; les règles de protection ne sont pas vérifiées.";

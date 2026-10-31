@@ -1961,3 +1961,12 @@
 "Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing." = "Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing.";
 "Added to the editor" = "Added to the editor";
 "Add selected text" = "Add selected text";
+"Pull request number (optional)" = "Pull request number (optional)";
+"For a pull request, the branch is its base branch. Only the current head commit of an open pull request in this repository is checked. Merge-commit checks, forks and mergeability are not evaluated. Pull requests read access is required." = "For a pull request, the branch is its base branch. Only the current head commit of an open pull request in this repository is checked. Merge-commit checks, forks and mergeability are not evaluated. Pull requests read access is required.";
+"Pull request head: #{0}" = "Pull request head: #{0}";
+"Pull request head CI passed" = "Pull request head CI passed";
+"Pull request head CI failed" = "Pull request head CI failed";
+"Pull request number (required for PR CI events)" = "Pull request number (required for PR CI events)";
+"PR CI events need a matching verified ingress route for the same repository, base branch and pull request number. They report only the PR head commit, not mergeability." = "PR CI events need a matching verified ingress route for the same repository, base branch and pull request number. They report only the PR head commit, not mergeability.";
+"Enter a valid pull request number between 1 and 2147483647." = "Enter a valid pull request number between 1 and 2147483647.";
+"PR head CI triggers after that commit's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements." = "PR head CI triggers after that commit's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements.";

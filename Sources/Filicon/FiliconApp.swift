@@ -2412,6 +2412,7 @@ struct RoutineEditDraft: Equatable {
             draft.kind = .github; draft.primary = value.repo
             draft.secondary = value.events.sorted().joined(separator: ", ")
             draft.tertiary = value.ciBranch ?? ""; draft.quaternary = value.userAllowlist.joined(separator: ", ")
+            draft.githubPullRequest = value.ciPullRequestNumber.map(String.init) ?? ""
         case .platform(.slack(let value)):
             draft.kind = .slack; draft.primary = value.channel
             switch value.match {
@@ -2602,6 +2603,7 @@ enum GitHubRoutineEvent: String, CaseIterable, Identifiable {
     case prComment = "pr-comment", inlineReviewComment = "inline-review-comment"
     case reviewThreadResolved = "review-thread-resolved", reviewThreadUnresolved = "review-thread-unresolved"
     case issueAssigned = "issue-assigned", ciPassed = "ci-passed", ciFailed = "ci-failed"
+    case prCIPassed = "pr-ci-passed", prCIFailed = "pr-ci-failed"
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -2619,6 +2621,8 @@ enum GitHubRoutineEvent: String, CaseIterable, Identifiable {
         case .issueAssigned: "GitHub issue assigned"
         case .ciPassed: "CI passed"
         case .ciFailed: "CI failed"
+        case .prCIPassed: "Pull request head CI passed"
+        case .prCIFailed: "Pull request head CI failed"
         }
     }
 }
@@ -2634,6 +2638,7 @@ struct AutomationListenerDraft: Identifiable, Equatable {
     var statusIDs = ""
     var cycleIDs = ""
     var slackEmoji = ""
+    var githubPullRequest = ""
 
     // Binding's dynamic-member lookup reaches this value subscript. Keep raw
     // unknown tokens so a checkbox cannot silently repair a malformed draft.
@@ -2689,15 +2694,18 @@ struct AutomationListenerDraft: Identifiable, Equatable {
 
     private func githubTrigger() throws -> AutomationTrigger {
         let error = AutomationStateChangeError.invalidGitHubTrigger
-        let events = try ids(secondary, limit: 14, error: error) { GitHubAutomationTrigger.knownEvents.contains($0) ? $0 : nil }
+        let events = try ids(secondary, limit: 16, error: error) { GitHubAutomationTrigger.knownEvents.contains($0) ? $0 : nil }
         let users = try ids(quaternary, error: error) { token in
             let login = token.drop(while: { $0 == "@" }).lowercased()
             return login.isEmpty ? nil : login
         }.sorted()
         let repo = primary.trimmingCharacters(in: .whitespacesAndNewlines)
         let branch = tertiary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawPR = githubPullRequest.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prNumber = Int(rawPR)
+        guard rawPR.isEmpty || (rawPR.utf8.allSatisfy { (48...57).contains($0) } && rawPR.first != "0" && prNumber != nil) else { throw error }
         let value: GitHubAutomationTrigger
-        do { value = try .init(repo: repo, events: events.sorted(), ciBranch: branch.isEmpty ? nil : branch, userAllowlist: users) }
+        do { value = try .init(repo: repo, events: events.sorted(), ciBranch: branch.isEmpty ? nil : branch, userAllowlist: users, ciPullRequestNumber: prNumber) }
         catch { throw AutomationStateChangeError.invalidGitHubTrigger }
         guard value.events == events, value.userAllowlist == users,
               value.ciBranch == (branch.isEmpty ? nil : branch) else { throw error }
@@ -2877,6 +2885,10 @@ struct AutomationListenerEditor: View {
                 }
             }
             idField("CI branch (required for CI events)", text: $listener.tertiary)
+            if listener[gitHubEvent: .prCIPassed] || listener[gitHubEvent: .prCIFailed] || !listener.githubPullRequest.isEmpty {
+                idField("Pull request number (required for PR CI events)", text: $listener.githubPullRequest)
+                notice("PR CI events need a matching verified ingress route for the same repository, base branch and pull request number. They report only the PR head commit, not mergeability.")
+            }
             idField("Allowed users, comma-separated (optional)", text: $listener.quaternary)
             notice(Self.githubNotice)
             notice(Self.ingressNotice)

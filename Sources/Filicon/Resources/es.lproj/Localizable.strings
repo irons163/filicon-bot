@@ -1961,3 +1961,12 @@
 "Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing." = "Elige entre un máximo de 20 mensajes anteriores cargados. Solo se añade al editor el texto seleccionado; revísalo y edítalo antes de compartirlo.";
 "Added to the editor" = "Añadido al editor";
 "Add selected text" = "Añadir el texto seleccionado";
+"Pull request number (optional)" = "Número de pull request (opcional)";
+"For a pull request, the branch is its base branch. Only the current head commit of an open pull request in this repository is checked. Merge-commit checks, forks and mergeability are not evaluated. Pull requests read access is required." = "Para una pull request, la rama es su rama base. Solo se comprueba el commit head actual de una PR abierta en este repositorio. No se evalúan commits de fusión, forks ni la posibilidad de fusionar. Se requiere acceso de lectura a pull requests.";
+"Pull request head: #{0}" = "Head de pull request: n.º {0}";
+"Pull request head CI passed" = "CI del head de pull request correcta";
+"Pull request head CI failed" = "CI del head de pull request fallida";
+"Pull request number (required for PR CI events)" = "Número de pull request (obligatorio para eventos CI de PR)";
+"PR CI events need a matching verified ingress route for the same repository, base branch and pull request number. They report only the PR head commit, not mergeability." = "Los eventos CI de PR requieren una ruta verificada con el mismo repositorio, rama base y número de PR. Solo informan del head, no de si se puede fusionar.";
+"Enter a valid pull request number between 1 and 2147483647." = "Introduce un número de pull request válido entre 1 y 2147483647.";
+"PR head CI triggers after that commit's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements." = "La CI del head de la PR se activa cuando terminan todas las comprobaciones y estados notificados para ese commit. Las lecturas pendientes, incompletas o fallidas no producen resultados. Las comprobaciones o ejecuciones posteriores pueden producir un resultado nuevo; no se verifican las reglas de protección de la rama.";

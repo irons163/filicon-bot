@@ -31,7 +31,7 @@ struct GitHubSlackRoutineEditorTests {
             ("pr-opened,ci-failed", "", ""), ("pr-opened,ci-passed", "bad branch", ""),
             ("pr-opened", "", ","), ("pr-opened", "", "alice,"),
             ("pr-opened", "", "@"), ("pr-opened", "", "a b"),
-            (Array(repeating: "pr-opened", count: 15).joined(separator: ","), "", ""),
+            (Array(repeating: "pr-opened", count: 17).joined(separator: ","), "", ""),
             ("pr-opened", "", Array(repeating: "alice", count: 51).joined(separator: ","))
         ] {
             var draft = github(); draft.secondary = events; draft.tertiary = branch; draft.quaternary = users
@@ -85,9 +85,10 @@ struct GitHubSlackRoutineEditorTests {
         expectNoDifference(Set(GitHubRoutineEvent.allCases.map(\.rawValue)), GitHubAutomationTrigger.knownEvents)
         for event in GitHubRoutineEvent.allCases {
             var draft = github(); draft.secondary = ""; draft.tertiary = "main"
+            if event == .prCIPassed || event == .prCIFailed { draft.githubPullRequest = "123" }
             draft[gitHubEvent: event] = true
             #expect(draft[gitHubEvent: event])
-            expectNoDifference(try draft.trigger, .platform(.github(try .init(repo: "Example/Repo", events: [event.rawValue], ciBranch: "main"))))
+            expectNoDifference(try draft.trigger, .platform(.github(try .init(repo: "Example/Repo", events: [event.rawValue], ciBranch: "main", ciPullRequestNumber: draft.githubPullRequest.isEmpty ? nil : 123))))
             draft[gitHubEvent: event] = false
             #expect(!draft[gitHubEvent: event])
             #expect(draft.validationMessage != nil)
@@ -97,6 +98,24 @@ struct GitHubSlackRoutineEditorTests {
         draft[gitHubEvent: .ciFailed] = true
         expectNoDifference(draft.secondary, "unknown,,ci-failed")
         #expect(throws: AutomationStateChangeError.invalidGitHubTrigger) { try draft.trigger }
+    }
+
+    @Test func pullRequestCIRequiresExactNumberAndRoundTripsThroughEditor() throws {
+        var draft = github(); draft.secondary = "pr-ci-passed"; draft.tertiary = "main"
+        for number in ["", "0", "01", "1x", "2147483648"] {
+            draft.githubPullRequest = number
+            #expect(throws: AutomationStateChangeError.invalidGitHubTrigger) { try draft.trigger }
+        }
+        draft.githubPullRequest = "123"
+        let trigger = try draft.trigger
+        let original = Automation(id: id, agentID: id, name: "PR CI", prompt: "Inspect result", trigger: trigger, createdAt: now)
+        var edited = RoutineEditDraft(original)
+        #expect(edited.canEditConditions)
+        edited.listeners[0].primary = "example/other"
+        guard case .platform(.github(let updated)) = try edited.change.automation.trigger else {
+            Issue.record("Expected GitHub trigger"); return
+        }
+        #expect(updated.ciPullRequestNumber == 123 && updated.events == ["pr-ci-passed"])
     }
 
     @Test func githubNormalizesOnlyExplicitlySupportedInputAndEnforcesBoundaries() throws {
@@ -237,7 +256,7 @@ struct GitHubSlackRoutineEditorTests {
             (.ciPassed, "workflow_run", "completed", ["workflow_run": ["event": "push", "status": "completed", "conclusion": "success", "head_branch": "main", "head_repository": ["full_name": "Example/Repo"]]]),
             (.ciFailed, "workflow_run", "completed", ["workflow_run": ["event": "push", "status": "completed", "conclusion": "failure", "head_branch": "main", "head_repository": ["full_name": "Example/Repo"]]])
         ]
-        expectNoDifference(Set(vectors.map { $0.0 }), Set(GitHubRoutineEvent.allCases))
+        expectNoDifference(Set(vectors.map { $0.0 }), Set(GitHubRoutineEvent.allCases).subtracting([.prCIPassed, .prCIFailed]))
         for (option, header, action, extra) in vectors {
             var draft = github(); draft.secondary = ""; draft[gitHubEvent: option] = true
             draft.tertiary = "main"; draft.quaternary = "alice"

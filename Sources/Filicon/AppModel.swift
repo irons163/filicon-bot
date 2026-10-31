@@ -14755,7 +14755,7 @@ final class AppModel: ObservableObject {
     @discardableResult
     func saveAutomationIngressRoute(name: String, provider: AutomationIngressProvider, secret: String,
                                    githubRepository: String? = nil, githubBranch: String? = nil, githubToken: String? = nil,
-                                   githubRequiredContexts: [String] = [], githubRequiredAppChecks: String = "") async -> Bool {
+                                   githubRequiredContexts: [String] = [], githubRequiredAppChecks: String = "", githubPullRequest: String = "") async -> Bool {
         guard let automationIngress else { errorMessage = l10n("Automation webhook ingress is unavailable."); return false }
         let id = UUID(), reference = "route.\(id.uuidString.lowercased()).secret"
         let tokenReference = "route.\(id.uuidString.lowercased()).github-read"
@@ -14764,16 +14764,19 @@ final class AppModel: ObservableObject {
             let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { throw AutomationIngressError.missingSecret }
             var configuration: GitHubCIConfiguration?
-            if githubRepository != nil || githubBranch != nil || githubToken != nil || !githubRequiredContexts.isEmpty || !githubRequiredAppChecks.isEmpty {
+            if githubRepository != nil || githubBranch != nil || githubToken != nil || !githubRequiredContexts.isEmpty || !githubRequiredAppChecks.isEmpty || !githubPullRequest.isEmpty {
                 guard provider == .github, let repository = githubRepository, let branch = githubBranch,
                       let token = githubToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty,
                       token.utf8.count <= 4_096,
                       token.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else {
                     throw GitHubCIVerificationError.configuration
                 }
+                let prText = githubPullRequest.trimmingCharacters(in: .whitespacesAndNewlines)
+                let prNumber = Int(prText)
+                guard prText.isEmpty || (prText.utf8.allSatisfy { (48...57).contains($0) } && prText.first != "0" && prNumber != nil) else { throw GitHubCIVerificationError.pullRequest }
                 configuration = try .init(repository: repository, branch: branch, tokenReference: tokenReference,
                                           requiredContexts: githubRequiredContexts,
-                                          requiredAppChecks: GitHubRequiredAppCheck.parse(githubRequiredAppChecks))
+                                          requiredAppChecks: GitHubRequiredAppCheck.parse(githubRequiredAppChecks), pullRequestNumber: prNumber)
                 try await credentials.set(token, for: CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(tokenReference)")))
                 savedReferences.append(tokenReference)
             }

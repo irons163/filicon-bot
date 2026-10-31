@@ -39,24 +39,29 @@ public struct GitHubCIConfiguration: Codable, Hashable, Sendable {
     // Older versions that understand requiredContexts reject control
     // characters before querying GitHub, instead of ignoring app identity.
     static let appCheckCompatibilityGuard = "\u{0}filicon-github-app-check-v1"
+    static let pullRequestCompatibilityGuard = "\u{0}filicon-github-pr-ci-v1"
     public let repository: String
     public let branch: String
     public let tokenReference: String
     // Optional keeps routes saved before this feature readable.
     public let requiredContexts: [String]?
-    public var requiredCheckNames: [String] { (requiredContexts ?? []).filter { $0 != Self.appCheckCompatibilityGuard } }
+    public var requiredCheckNames: [String] { (requiredContexts ?? []).filter { $0 != Self.appCheckCompatibilityGuard && $0 != Self.pullRequestCompatibilityGuard } }
     public let requiredAppChecks: [GitHubRequiredAppCheck]?
     public var appChecks: [GitHubRequiredAppCheck] { requiredAppChecks ?? [] }
+    /// Nil monitors a branch head; a value monitors only this PR's head.
+    public let pullRequestNumber: Int?
 
     public init(repository: String, branch: String, tokenReference: String, requiredContexts: [String] = [],
-                requiredAppChecks: [GitHubRequiredAppCheck] = []) throws {
-        guard !requiredContexts.contains(Self.appCheckCompatibilityGuard) else { throw GitHubCIVerificationError.requiredNames }
+                requiredAppChecks: [GitHubRequiredAppCheck] = [], pullRequestNumber: Int? = nil) throws {
+        guard !requiredContexts.contains(Self.appCheckCompatibilityGuard), !requiredContexts.contains(Self.pullRequestCompatibilityGuard) else { throw GitHubCIVerificationError.requiredNames }
         self.repository = repository.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.branch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
         self.tokenReference = tokenReference
         let guarded = requiredContexts + (requiredAppChecks.isEmpty ? [] : [Self.appCheckCompatibilityGuard])
+            + (pullRequestNumber == nil ? [] : [Self.pullRequestCompatibilityGuard])
         self.requiredContexts = guarded.isEmpty ? nil : guarded
         self.requiredAppChecks = requiredAppChecks.isEmpty ? nil : requiredAppChecks
+        self.pullRequestNumber = pullRequestNumber
         try validate()
     }
 
@@ -78,6 +83,9 @@ public struct GitHubCIConfiguration: Codable, Hashable, Sendable {
         try GitHubRequiredAppCheck.validate(appChecks)
         let guards = (requiredContexts ?? []).filter { $0 == Self.appCheckCompatibilityGuard }.count
         guard guards == (appChecks.isEmpty ? 0 : 1) else { throw GitHubCIVerificationError.requiredApps }
+        let prGuards = (requiredContexts ?? []).filter { $0 == Self.pullRequestCompatibilityGuard }.count
+        guard prGuards == (pullRequestNumber == nil ? 0 : 1),
+              pullRequestNumber.map({ (1...2_147_483_647).contains($0) }) ?? true else { throw GitHubCIVerificationError.pullRequest }
     }
 
     /// The first app-check release did not persist a downgrade guard. Rebuild
@@ -85,7 +93,7 @@ public struct GitHubCIConfiguration: Codable, Hashable, Sendable {
     func addingMissingAppCheckGuard() throws -> Self? {
         guard !appChecks.isEmpty, !(requiredContexts ?? []).contains(Self.appCheckCompatibilityGuard) else { return nil }
         return try .init(repository: repository, branch: branch, tokenReference: tokenReference,
-                         requiredContexts: requiredCheckNames, requiredAppChecks: appChecks)
+                         requiredContexts: requiredCheckNames, requiredAppChecks: appChecks, pullRequestNumber: pullRequestNumber)
     }
 }
 
@@ -93,6 +101,7 @@ public enum GitHubCIVerificationError: String, LocalizedError, Sendable {
     case configuration = "Enter a GitHub repository, exact branch and read token for CI verification."
     case requiredNames = "Enter up to 50 different check names, each at most 200 UTF-8 bytes, without control characters."
     case requiredApps = "Enter up to 50 different app checks as APP_ID:check name, one per line."
+    case pullRequest = "Enter a valid pull request number between 1 and 2147483647."
     case unavailable = "GitHub CI verification is unavailable. No CI event was emitted."
     case response = "GitHub CI verification could not read a complete, consistent snapshot. No CI event was emitted."
     public var errorDescription: String? { rawValue }
@@ -162,14 +171,18 @@ public struct GitHubCIVerifier: Sendable {
         }
         guard try await api.head() == sha else { throw GitHubCIVerificationError.response }
         guard first.count > 0 else { return try result() }
-        payload["event"] = first.failed ? "ci-failed" : "ci-passed"
+        payload["event"] = configuration.pullRequestNumber == nil
+            ? (first.failed ? "ci-failed" : "ci-passed") : (first.failed ? "pr-ci-failed" : "pr-ci-passed")
         payload["branch"] = configuration.branch
         payload["subjectPresent"] = true
-        payload["ciVerification"] = ["headSHA": sha, "checkCount": first.count, "scope": "reported-checks"]
+        payload["ciVerification"] = ["headSHA": sha, "checkCount": first.count,
+            "scope": configuration.pullRequestNumber == nil ? "reported-checks" : "pr-head-reported-checks"]
+        if let number = configuration.pullRequestNumber { payload["pullRequestNumber"] = number }
         let identity = [configuration.repository, configuration.branch, sha] + first.identities
             + configuration.requiredCheckNames.sorted().map { "required:" + $0 }
             + configuration.appChecks.sorted { ($0.name, $0.appID) < ($1.name, $1.appID) }
                 .map { "required-app:\($0.appID):\($0.name)" }
+            + (configuration.pullRequestNumber.map { ["pull-request:\($0)"] } ?? [])
         let encoded = try JSONEncoder().encode(identity)
         let digest = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
         return try result("github-ci:" + digest, verifiedSHA: sha)
@@ -184,7 +197,9 @@ public struct GitHubCIVerifier: Sendable {
             guard object["action"] as? String == "completed", let source = object[kind] as? [String: Any],
                   source["status"] as? String == "completed" else { return nil }
             if kind == "workflow_run" {
-                guard source["event"] as? String == "push", source["head_branch"] as? String == configuration.branch,
+                let expectedEvent = configuration.pullRequestNumber == nil ? "push" : "pull_request"
+                guard source["event"] as? String == expectedEvent,
+                      configuration.pullRequestNumber != nil || source["head_branch"] as? String == configuration.branch,
                       ((source["head_repository"] as? [String: Any])?["full_name"] as? String)?.lowercased()
                         == configuration.repository else { return nil }
             }
@@ -208,6 +223,18 @@ private struct GitHubCIReader {
     let token: String
 
     func head() async throws -> String {
+        if let number = configuration.pullRequestNumber {
+            let object = try await get("pulls/\(number)")
+            guard integer(object["number"]) == number, object["state"] as? String == "open",
+                  let base = object["base"] as? [String: Any], base["ref"] as? String == configuration.branch,
+                  ((base["repo"] as? [String: Any])?["full_name"] as? String)?.lowercased() == configuration.repository,
+                  let head = object["head"] as? [String: Any],
+                  ((head["repo"] as? [String: Any])?["full_name"] as? String)?.lowercased() == configuration.repository,
+                  let sha = head["sha"] as? String, sha.range(of: #"^[a-f0-9]{40}$"#, options: .regularExpression) != nil else {
+                throw GitHubCIVerificationError.response
+            }
+            return sha
+        }
         let object = try await get("git/ref/heads/" + configuration.branch)
         guard object["ref"] as? String == "refs/heads/" + configuration.branch,
               let commit = object["object"] as? [String: Any], commit["type"] as? String == "commit",

@@ -1961,3 +1961,12 @@
 "Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing." = "从最多 20 条已加载的先前消息中选择。只有选中的文字会加入编辑框；分享前请审核和编辑。";
 "Added to the editor" = "已加入编辑框";
 "Add selected text" = "加入选中的文字";
+"Pull request number (optional)" = "Pull Request 编号（可选）";
+"For a pull request, the branch is its base branch. Only the current head commit of an open pull request in this repository is checked. Merge-commit checks, forks and mergeability are not evaluated. Pull requests read access is required." = "指定 Pull Request 时，分支是其目标分支。只检查此仓库中打开的 Pull Request 当前 head 提交；不检查合并提交、fork 或可合并性。需要 Pull requests 读取权限。";
+"Pull request head: #{0}" = "Pull Request head：#{0}";
+"Pull request head CI passed" = "Pull Request head CI 通过";
+"Pull request head CI failed" = "Pull Request head CI 失败";
+"Pull request number (required for PR CI events)" = "Pull Request 编号（PR CI 事件必填）";
+"PR CI events need a matching verified ingress route for the same repository, base branch and pull request number. They report only the PR head commit, not mergeability." = "PR CI 事件需要仓库、目标分支和 Pull Request 编号均相同的已验证入口路由。事件仅报告 PR head 提交，不代表可合并。";
+"Enter a valid pull request number between 1 and 2147483647." = "请输入 1 到 2147483647 的有效 Pull Request 编号。";
+"PR head CI triggers after that commit's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements." = "PR head CI 会在该提交已报告的检查和状态全部结束后触发。等待、数据不完整或读取失败时不产生结果；后续检查和重新运行可能产生新结果。此功能不验证分支保护要求。";
