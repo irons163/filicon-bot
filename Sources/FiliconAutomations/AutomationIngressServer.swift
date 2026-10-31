@@ -6,6 +6,12 @@ private struct CIPendingFollowUp: Codable, Sendable {
     let sha: String
     let createdAt: Date
     var attempts: Int
+    // Opaque digest of a verified result, never webhook content or credentials.
+    var eventID: String? = nil
+}
+
+public enum CIFollowUpDeliveryState: Sendable {
+    case missing, retained, consumed
 }
 
 private struct AutomationIngressPersistentState: Codable, Sendable {
@@ -37,6 +43,7 @@ public actor AutomationIngressController {
     public typealias EventSink = @Sendable (AutomationEvent) async -> Bool
     public typealias EventPreflight = @Sendable (AutomationEvent) async -> Bool
     public typealias FollowUpPreflight = @Sendable () async -> Bool
+    public typealias FollowUpDeliveryStatus = @Sendable (_ routeID: UUID, _ eventID: String) async -> CIFollowUpDeliveryState
     public static let maximumAuditEntries = 1_000
 
     private let stateURL: URL
@@ -45,6 +52,7 @@ public actor AutomationIngressController {
     private let sink: EventSink
     private let preflight: EventPreflight
     private let followUpPreflight: FollowUpPreflight
+    private let followUpDeliveryStatus: FollowUpDeliveryStatus?
     private let limits: AutomationIngressLimits
     private let now: @Sendable () -> Date
     private let githubCI: GitHubCIVerifier
@@ -60,6 +68,8 @@ public actor AutomationIngressController {
     private struct CIFollowUpKey: Hashable { let routeID: UUID; let sha: String }
     private struct CIFollowUp { let id: UUID; let task: Task<Void, Never> }
     private enum CIAttemptClaim { case allowed, expired, persistenceFailed }
+    private enum CIDeliveryProbe { case missing, waiting, consumed, expired, cancelled }
+    private enum CIFollowUpOutcome { case retry, done, retainForRestart }
     private var ciFollowUps: [CIFollowUpKey: CIFollowUp] = [:]
     // Multiple signed deliveries can be awaiting different sink outcomes for
     // the same branch head. A rejection must not remove another admission.
@@ -76,10 +86,11 @@ public actor AutomationIngressController {
                 githubCI: GitHubCIVerifier = .init(),
                 preflight: @escaping EventPreflight = { _ in true },
                 followUpPreflight: @escaping FollowUpPreflight = { true },
+                followUpDeliveryStatus: FollowUpDeliveryStatus? = nil,
                 sink: @escaping EventSink) throws {
         self.stateURL = stateURL; self.auditURL = auditURL; self.secrets = secrets
         self.limits = limits; self.now = now; self.sink = sink; self.preflight = preflight
-        self.followUpPreflight = followUpPreflight; self.githubCI = githubCI
+        self.followUpPreflight = followUpPreflight; self.followUpDeliveryStatus = followUpDeliveryStatus; self.githubCI = githubCI
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         if FileManager.default.fileExists(atPath: stateURL.path) {
             persistent = try decoder.decode(AutomationIngressPersistentState.self, from: Data(contentsOf: stateURL))
@@ -90,7 +101,9 @@ public actor AutomationIngressController {
         let pending = persistent.ciFollowUps ?? []
         guard pending.count <= Self.maximumCIFollowUps,
               pending.allSatisfy({ $0.attempts >= 0 && $0.attempts <= Self.maximumCIFollowUpAttempts
-                  && $0.sha.range(of: #"^[a-f0-9]{40}$"#, options: .regularExpression) != nil }),
+                  && $0.sha.range(of: #"^[a-f0-9]{40}$"#, options: .regularExpression) != nil
+                  && ($0.eventID == nil || ($0.eventID?.utf8.count == 74
+                      && $0.eventID?.range(of: #"^github-ci:[a-f0-9]{64}$"#, options: .regularExpression) != nil)) }),
               Set(pending.map { "\($0.routeID.uuidString):\($0.sha)" }).count == pending.count else {
             throw AutomationIngressError.persistence("Invalid pending CI follow-ups")
         }
@@ -412,16 +425,23 @@ public actor AutomationIngressController {
         let id = UUID(), delay = ciFollowUpDelay
         let task = Task { [weak self] in
             var exhausted = true, retainForRestart = false
-            for _ in 0..<Self.maximumCIFollowUpAttempts {
+            while !Task.isCancelled {
                 do { try await Task.sleep(for: delay) } catch { exhausted = false; break }
                 guard !Task.isCancelled else { exhausted = false; break }
+                // A terminal probe exits the loop; a retained copy only waits
+                // and does not spend another GitHub verification attempt.
+                let probe = await self?.probeCIFollowUpDelivery(key: key, id: id, route: route, generation: generation, revision: revision) ?? .cancelled
+                if probe == .consumed || probe == .cancelled { exhausted = false; break }
+                if probe == .expired { break }
+                if probe == .waiting { continue }
                 let claim = await self?.claimCIFollowUpAttempt(key: key, id: id)
                 if claim == .persistenceFailed { exhausted = false; retainForRestart = true; break }
                 guard claim == .allowed else { break }
-                let again = await self?.checkCIFollowUp(key: key, id: id, request: request, event: event,
-                                                       route: route, configuration: configuration,
-                                                       generation: generation, revision: revision) ?? false
-                if !again { exhausted = false; break }
+                let outcome = await self?.checkCIFollowUp(key: key, id: id, request: request, event: event,
+                                                          route: route, configuration: configuration,
+                                                          generation: generation, revision: revision) ?? .done
+                if outcome == .done { exhausted = false; break }
+                if outcome == .retainForRestart { exhausted = false; retainForRestart = true; break }
             }
             await self?.finishCIFollowUp(key: key, id: id, route: route, exhausted: exhausted, retainForRestart: retainForRestart)
         }
@@ -454,6 +474,32 @@ public actor AutomationIngressController {
         catch { persistent.ciFollowUps?[index] = item; return .persistenceFailed }
     }
 
+    private func probeCIFollowUpDelivery(key: CIFollowUpKey, id: UUID, route: AutomationIngressRoute,
+                                         generation: UInt64, revision: UInt64) async -> CIDeliveryProbe {
+        func currentItem() -> CIPendingFollowUp? {
+            guard !Task.isCancelled, ciFollowUps[key]?.id == id, generation == listenerGeneration,
+                  revision == routeRevisions[route.id, default: 0], route.enabled, persistent.routes.contains(route) else { return nil }
+            return persistent.ciFollowUps?.first { $0.routeID == key.routeID && $0.sha == key.sha }
+        }
+        guard let item = currentItem() else { return .cancelled }
+        let age = now().timeIntervalSince(item.createdAt)
+        guard let status = followUpDeliveryStatus, let eventID = item.eventID else {
+            return age >= 0 && age <= Self.maximumCIFollowUpAge ? .missing : .expired
+        }
+        let delivery = await status(route.id, eventID)
+        guard let current = currentItem(), current.eventID == eventID else { return .cancelled }
+        // A durable claim remains an acknowledgement even if polling resumed
+        // after the deadline; expiry must only block new delivery attempts.
+        if case .consumed = delivery { return .consumed }
+        let currentAge = now().timeIntervalSince(current.createdAt)
+        guard currentAge >= 0, currentAge <= Self.maximumCIFollowUpAge else { return .expired }
+        switch delivery {
+        case .missing: return .missing
+        case .retained: return .waiting
+        case .consumed: return .consumed
+        }
+    }
+
     /// Reconstruct only the fields needed for a fresh branch-head verification;
     /// the signed webhook body, headers and credentials are never persisted here.
     private func restoreCIFollowUps(generation: UInt64) {
@@ -463,7 +509,7 @@ public actor AutomationIngressController {
             if ciUnacceptedAdmissions.contains(.init(routeID: item.routeID, sha: item.sha)) { continue }
             guard let route = persistent.routes.first(where: { $0.id == item.routeID && $0.enabled && $0.provider == .github }),
                   let configuration = route.githubCI,
-                  item.attempts < Self.maximumCIFollowUpAttempts,
+                  (item.attempts < Self.maximumCIFollowUpAttempts || (followUpDeliveryStatus != nil && item.eventID != nil)),
                   now().timeIntervalSince(item.createdAt) >= 0,
                   now().timeIntervalSince(item.createdAt) <= Self.maximumCIFollowUpAge,
                   let body = try? JSONSerialization.data(withJSONObject: ["repository": ["full_name": configuration.repository],
@@ -484,7 +530,7 @@ public actor AutomationIngressController {
 
     private func checkCIFollowUp(key: CIFollowUpKey, id: UUID, request: AutomationHTTPRequest, event: AutomationEvent,
                                  route: AutomationIngressRoute, configuration: GitHubCIConfiguration,
-                                 generation: UInt64, revision: UInt64) async -> Bool {
+                                 generation: UInt64, revision: UInt64) async -> CIFollowUpOutcome {
         func current() -> Bool {
             !Task.isCancelled && ciFollowUps[key]?.id == id && generation == listenerGeneration
                 && revision == routeRevisions[route.id, default: 0] && route.enabled && persistent.routes.contains(route)
@@ -499,28 +545,36 @@ public actor AutomationIngressController {
             }
             return true
         }
-        guard current() else { return false }
+        guard current() else { return .done }
         do {
             // Resolve consent before reading GitHub so a slow lookup never
             // turns a previously verified branch snapshot into a late result.
             let admissible = await followUpPreflight()
-            guard current(), withinAge() else { return false }
-            guard admissible else { return true }
+            guard current(), withinAge() else { return .done }
+            guard admissible else { return .retry }
             let token = try await secrets.secret(for: configuration.tokenReference)
-            guard current() else { return false }
-            guard let text = String(data: token, encoding: .utf8) else { return true }
+            guard current() else { return .done }
+            guard let text = String(data: token, encoding: .utf8) else { return .retry }
             let result = try await githubCI.verification(event: event, request: request, configuration: configuration, token: text)
-            guard current(), withinAge() else { return false }
-            if result.pending { return true }
+            guard current(), withinAge() else { return .done }
+            if result.pending { return .retry }
             // A changed branch head or an empty snapshot is not a CI result.
-            guard result.verified else { return false }
+            guard result.verified else { return .done }
+            if followUpDeliveryStatus != nil {
+                guard let index = persistent.ciFollowUps?.firstIndex(where: { $0.routeID == key.routeID && $0.sha == key.sha }),
+                      let previous = persistent.ciFollowUps?[index] else { return .done }
+                persistent.ciFollowUps?[index].eventID = result.event.externalEventID
+                do { try saveState() }
+                catch { persistent.ciFollowUps?[index] = previous; return .retainForRestart }
+            }
             let retained = await sink(result.event)
             if retained {
                 try? record(.init(routeID: route.id, provider: route.provider, receivedAt: now(),
                                   disposition: .accepted, reason: "queued CI follow-up", externalEventID: result.event.externalEventID))
             }
-            return !retained && current()
-        } catch { return current() }
+            guard current() else { return .done }
+            return retained && followUpDeliveryStatus == nil ? .done : .retry
+        } catch { return current() ? .retry : .done }
     }
 
     private func allowRate(_ id: UUID, now: Date) -> Bool {

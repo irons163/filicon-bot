@@ -135,6 +135,14 @@ public actor AutomationTriggerHub {
         catch { return false }
     }
 
+    /// Only the locally persisted event claim acknowledges a CI handoff.
+    public func ciFollowUpDeliveryState(routeID: UUID, eventID: String) async -> CIFollowUpDeliveryState {
+        let event = AutomationEvent(connectorID: routeID, kind: "github", externalEventID: eventID, payloadJSON: Data())
+        if await service.hasConsumedEvent(event) { return .consumed }
+        if await batcher.containsRetained(event, automationID: Self.queueIdentifier) { return .retained }
+        return .missing
+    }
+
     @discardableResult
     public func ingest(_ event: AutomationEvent) async -> Bool {
         // A re-signed delivery already waiting in this connector's queue is admitted,

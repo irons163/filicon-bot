@@ -1,5 +1,21 @@
 # 完成驗收入口（2026-09-27）
 
+## 背景 GitHub CI 結果的佇列交接恢復（2026-10-31）
+
+背景待查得到驗證結果時，先保存其有界 `github-ci:` 摘要，再交給
+事件 hub。已排隊的結果不消耗額外 GitHub 嘗試，只有本機持久
+event claim 才結束工作；若佇列在重啟後消失，仍須在原有六次及
+十分鐘上限內重新核對分支與 CI。摘要儲存失敗不交付；撤銷路由
+後不重送。沒有新增 webhook 原文或憑證儲存。
+
+`ci-receipt-related-final-20261031.log` 的 102 tests／3 suites 及
+23 tests／2 suites 通過；最後 4 tests／1 suite 記於
+`ci-receipt-focused-final-20261031.log`。原生建置及套件簽章驗證分別記於
+`ci-receipt-native-final-20261031.log` 與 `ci-receipt-verify-final-20261031.log`。
+待查上限仍為 16 筆；立即完成的 CI 通知不屬此背景恢復。本機
+event claim 先於執行，不能保證已執行或所有匹配任務均完成；
+此功能不構成完整持久佇列，亦未使用真實 GitHub 或模型。
+
 ## 背景 GitHub CI 的執行脈絡檢查（2026-10-31）
 
 `ci-followup-preflight-red-20261031.log` 重現背景結果略過脈絡
