@@ -1973,3 +1973,5 @@
 "Choose earlier messages and add only selected text to the editor. Review and edit it before sharing. You can load up to 100 messages." = "Elige mensajes anteriores y añade solo el texto seleccionado al editor. Revísalo y edítalo antes de compartirlo. Puedes cargar hasta 100 mensajes.";
 "Load more earlier messages" = "Cargar más mensajes anteriores";
 "Earlier messages could not be loaded. Reopen the share preview and try again." = "No se pudieron cargar los mensajes anteriores. Vuelve a abrir la vista previa y inténtalo de nuevo.";
+
+"Review group again" = "Revisar el grupo de nuevo";

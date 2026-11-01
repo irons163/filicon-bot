@@ -16,10 +16,11 @@ struct ChatExcerptShareView: View {
     @State private var failure: String?
     @State private var loadingEarlier = false
     @State private var isOpen = false
+    @State private var reviewAttempt: UInt = 0
 
     init(excerpt: AppModel.ChatExcerpt) { _excerpt = State(initialValue: excerpt) }
 
-    private struct ReviewKey: Hashable { let groupID: UUID?; let excerptID: UUID }
+    private struct ReviewKey: Hashable { let groupID: UUID?; let excerptID: UUID; let attempt: UInt }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -48,6 +49,10 @@ struct ChatExcerptShareView: View {
                 Text(l10n("The group or account changed. Choose the group again to review the current audience."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            if groupID != nil, !loading, review == nil || review.map({ !model.canShareChatExcerpt($0) }) == true {
+                Button(l10n("Review group again")) { reviewAttempt &+= 1 }
+                    .disabled(loadingEarlier || sending)
+            }
             HStack {
                 Button(l10n("Cancel")) { review?.close(); dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
@@ -60,7 +65,7 @@ struct ChatExcerptShareView: View {
         .frame(width: 560)
         .disabled(sending)
         .task { request = l10n("Discuss this excerpt."); excerptText = excerpt.content.text }
-        .task(id: ReviewKey(groupID: groupID, excerptID: excerpt.id)) {
+        .task(id: ReviewKey(groupID: groupID, excerptID: excerpt.id, attempt: reviewAttempt)) {
             review?.close(); review = nil; failure = nil
             guard let selected = groupID else { loading = false; return }
             let excerptID = excerpt.id

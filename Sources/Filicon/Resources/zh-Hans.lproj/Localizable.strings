@@ -1973,3 +1973,5 @@
 "Choose earlier messages and add only selected text to the editor. Review and edit it before sharing. You can load up to 100 messages." = "选择先前消息，只将选中的文字加入编辑框；分享前请审核和编辑。最多可加载 100 条消息。";
 "Load more earlier messages" = "加载更多先前消息";
 "Earlier messages could not be loaded. Reopen the share preview and try again." = "无法加载先前消息。请重新打开分享预览后重试。";
+
+"Review group again" = "重新审核群组";

@@ -1973,3 +1973,5 @@
 "Choose earlier messages and add only selected text to the editor. Review and edit it before sharing. You can load up to 100 messages." = "以前のメッセージを選び、選択したテキストだけを編集欄に追加します。共有前に確認・編集してください。最大 100 件を読み込めます。";
 "Load more earlier messages" = "以前のメッセージをさらに読み込む";
 "Earlier messages could not be loaded. Reopen the share preview and try again." = "以前のメッセージを読み込めませんでした。共有プレビューを開き直して再試行してください。";
+
+"Review group again" = "グループを再確認";

@@ -67,6 +67,27 @@ private struct ExcerptProvider: AIProvider {
         return .init(root: root, model: model, conversation: conversation, target: target, group: group, members: [one, two], probe: probe)
     }
 
+    @Test func changedAudienceCanBeReviewedAgainForTheSameGroup() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let excerpt = try #require(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id))
+        let oldReview = try #require(await f.model.reviewChatExcerpt(excerpt, groupID: f.group.id))
+        #expect(f.model.canShareChatExcerpt(oldReview))
+        #expect(await f.model.saveGroupSettings(groupID: f.group.id, name: f.group.name,
+                                               summary: f.group.summary, memberIDs: [f.members[1].id]))
+        #expect(!f.model.canShareChatExcerpt(oldReview))
+        #expect(!(await f.model.shareChatExcerpt(oldReview, request: "Discuss", excerptText: "Reviewed draft")))
+        #expect(await f.probe.requests.isEmpty)
+        oldReview.close()
+        let newReview = try #require(await f.model.reviewChatExcerpt(excerpt, groupID: f.group.id))
+        expectNoDifference(newReview.members.map(\.id), [f.members[1].id])
+        #expect(f.model.canShareChatExcerpt(newReview))
+        #expect(await f.model.shareChatExcerpt(newReview, request: "Discuss", excerptText: "Reviewed draft"))
+        let shared = try #require(f.model.groupMessages[f.group.id]?.first { $0.sharedExcerpt != nil }?.sharedExcerpt)
+        expectNoDifference(shared.text, "Reviewed draft")
+        let sent = await f.probe.requests
+        #expect(sent.count == 1 && sent.first?.messages.first?.text.contains(f.members[1].id.uuidString) == true)
+    }
+
     @Test func selectedTextIsReviewedOnceSavedAndSharedWithoutBorrowingPrivateHistoryOrMentionRouting() async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         let original = try #require(f.model.conversations.first { $0.id == f.conversation.id })

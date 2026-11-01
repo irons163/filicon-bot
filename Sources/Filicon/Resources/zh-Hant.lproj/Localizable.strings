@@ -1973,3 +1973,5 @@
 "Choose earlier messages and add only selected text to the editor. Review and edit it before sharing. You can load up to 100 messages." = "選擇先前訊息，只將選取的文字加入編輯框；分享前請審閱及編輯。最多可載入 100 則訊息。";
 "Load more earlier messages" = "載入更多先前訊息";
 "Earlier messages could not be loaded. Reopen the share preview and try again." = "無法載入先前訊息。請重新開啟分享預覽後再試。";
+
+"Review group again" = "重新審閱群組";

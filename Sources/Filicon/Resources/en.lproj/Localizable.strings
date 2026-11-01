@@ -1973,3 +1973,5 @@
 "Choose earlier messages and add only selected text to the editor. Review and edit it before sharing. You can load up to 100 messages." = "Choose earlier messages and add only selected text to the editor. Review and edit it before sharing. You can load up to 100 messages.";
 "Load more earlier messages" = "Load more earlier messages";
 "Earlier messages could not be loaded. Reopen the share preview and try again." = "Earlier messages could not be loaded. Reopen the share preview and try again.";
+
+"Review group again" = "Review group again";
