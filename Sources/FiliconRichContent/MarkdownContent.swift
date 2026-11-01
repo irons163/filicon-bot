@@ -106,14 +106,22 @@ public enum MarkdownCodeBlockRanges {
             guard marker != "`" || !info.contains("`") else { return nil }
             return (indentation.count, marker, count, info)
         }
+        func listFence(_ line: String) -> (indent: Int, marker: Character, count: Int, info: String)? {
+            guard let prefix = line.range(of: #"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4}(?=[`~]{3})"#,
+                                          options: .regularExpression),
+                  let value = fence(String(line[prefix.upperBound...])) else { return nil }
+            return (line[prefix].count + value.indent, value.marker, value.count, value.info)
+        }
         var probeLines: [String] = [], originalLine: [Int] = [], inserted: [Int: Int] = [:]
         var index = 0
         let token = "FILICONEMPTYFENCE" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         while index < lines.count {
             probeLines.append(lines[index]); originalLine.append(index)
+            let listOpening = listFence(lines[index])
             if index + 1 < lines.count, !covered[index], !covered[index + 1],
-               let open = fence(lines[index]), let close = fence(lines[index + 1]),
-               open.marker == close.marker, close.count >= open.count, close.info.isEmpty {
+               let open = fence(lines[index]) ?? listOpening, let close = fence(lines[index + 1]),
+               open.marker == close.marker, close.count >= open.count, close.info.isEmpty,
+               listOpening.map({ close.indent >= $0.indent }) ?? true {
                 inserted[probeLines.count] = index
                 probeLines.append(String(repeating: " ", count: open.indent) + token)
                 originalLine.append(index)

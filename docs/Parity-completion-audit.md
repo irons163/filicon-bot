@@ -1,5 +1,16 @@
 # 完成驗收入口（2026-09-27）
 
+## 清單項目開頭的空圍欄（2026-11-01）
+
+空圍欄可直接跟在無序及有序清單標記後，保留後續項目與
+頂層公式；退回頂層的圍欄維持獨立解析。`list-start-empty-fence-red-20261101.log`
+重現五種標記的缺陷；`list-start-outdent-v2-20261101.log` 重現
+無後續內容時的退回頂層邊界。修正後
+`list-start-empty-fence-final-20261101.log` 的 60 tests／4 suites
+和 32 tests／3 suites 通過，包含聊天連結與相關圖表、公式回歸。
+原生建置與套件簽章見 `list-start-empty-fence-native-20261101.log`
+及 `list-start-empty-fence-verify-20261101.log`；UI-04 維持 partial。
+
 ## 清單中的空程式碼圍欄（2026-11-01）
 
 對相鄰開閉的空圍欄，以加入臨時內容的記憶體副本交由 Foundation

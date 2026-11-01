@@ -114,6 +114,25 @@ struct MarkdownContentTests {
             .prose("\n- List\n  ~~~\n  ~~~\n- Next\n"), .code(language: "text", source: "", isTerminated: true)])
     }
 
+    @Test(arguments: ["-", "+", "*", "1.", "2)"])
+    func emptyFenceAsFirstListItemRetainsFollowingContent(marker: String) {
+        let indentation = String(repeating: " ", count: marker.count + 1)
+        let next = marker == "1." ? "2." : marker == "2)" ? "3)" : marker
+        let source = "\(marker) ```swift\n\(indentation)```\n\(next) Next \\(visible\\)\n\n$$\nx+y\n$$"
+        expectNoDifference(parser.parse(source), [.prose("\(marker) ```swift\n\(indentation)```\n\(next) Next \\(visible\\)\n"),
+            .math(source: "x+y", mode: .display)])
+        #expect(MarkdownCodeBlockRanges.find(in: source)?.contains { $0.start == 0 && $0.end == 2 && $0.nested } == true)
+        expectNoDifference(MarkdownInlineMath.protect(source)?.formulas.map(\.source), ["visible"])
+    }
+
+    @Test func outdentedFenceAfterEmptyListItemStartsTopLevelCode() {
+        let source = "- ```swift\n```\nOutside\n```"
+        expectNoDifference(parser.parse(source), [.prose("- ```swift"), .code(language: nil, source: "Outside", isTerminated: true)])
+        #expect(MarkdownCodeBlockRanges.find(in: source)?.contains { $0.start == 0 && $0.end == 2 && $0.nested } == false)
+        let ending = "- ```swift\n```"
+        expectNoDifference(parser.parse(ending), [.prose("- ```swift"), .code(language: nil, source: "", isTerminated: false)])
+    }
+
     @Test func singleDollarAndEscapedDelimiterStayProse() {
         #expect(parser.parse("It costs $5 and $x$ stays literal") == [.prose("It costs $5 and $x$ stays literal")])
         #expect(parser.parse(#"literal \\(not math\\)"#) == [.prose(#"literal \\(not math\\)"#)])
