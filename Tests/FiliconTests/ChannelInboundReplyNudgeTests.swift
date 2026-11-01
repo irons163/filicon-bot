@@ -98,6 +98,38 @@ struct ChannelInboundReplyNudgeTests {
         }
     }
 
+    @Test(arguments: ["eligible", "without-send", "read-first", "two-sends", "failed-read", "unknown-tool", "channel", "image", "private-draft", "pass", "oversized"])
+    func closingReminderRequiresOneLocalTextPublicationThenSilentSuccessfulInspection(mode: String) async throws {
+        let trace = ChannelInboundReplyNudge(createdAt: date, maximumDraftBytes: 128)
+        func append(_ call: NormalizedToolCall, isError: Bool = false, result: String = "ok") async {
+            await trace.record(.toolCallStarted(id: call.id, name: call.name))
+            await trace.record(.toolCallCompleted(call))
+            await trace.record(.toolResult(.init(callID: call.id, content: [.text(result)], isError: isError)))
+        }
+        let sendJSON = mode == "channel" ? #"{"type":"text","content":"Progress","channel":"slack:C"}"#
+            : mode == "image" ? #"{"text":"Progress","images":["id"]}"# : #"{"text":"Progress"}"#
+        let send = try NormalizedToolCall(id: "send", name: "SendMessage", argumentsJSON: Data(sendJSON.utf8))
+        let read = try NormalizedToolCall(id: "read", name: mode == "unknown-tool" ? "write" : "SearchMemory", argumentsJSON: Data("{}".utf8))
+        if mode == "read-first" { await append(read) }
+        if mode != "without-send" { await append(send) }
+        if mode == "two-sends" {
+            let other = try NormalizedToolCall(id: "other", name: "SendMessage", argumentsJSON: Data(#"{"text":"Second"}"#.utf8))
+            await append(other)
+        }
+        if mode != "read-first" {
+            await append(read, isError: mode == "failed-read", result: mode == "oversized" ? String(repeating: "x", count: 129) : "result")
+        }
+        if mode == "private-draft" { await trace.record(.textDelta("draft after read")) }
+        if mode == "pass" { await trace.record(.textDelta("PASS")) }
+        #expect(await trace.canCloseAfterInspection(allowingInspectionNames: ["SearchMemory"], publishedCount: mode == "two-sends" ? 2 : 1) == (mode == "eligible"))
+        if mode != "without-send" { #expect(!(await trace.canRemind(allowingInspectionNames: ["SearchMemory"]))) }
+        if mode == "eligible" {
+            let request = try await trace.request(after: .init(conversationID: id, modelID: "fixture", messages: []), instructions: "closing")
+            #expect(request.messages.last?.text == "closing")
+            #expect(request.toolExchanges.flatMap(\.calls).map(\.name) == ["SendMessage", "SearchMemory"])
+        }
+    }
+
     @Test func unfinishedOrUnpairedToolWorkCannotBecomeRetryContext() async throws {
         let trace = ChannelInboundReplyNudge(reminderID: reminderID, createdAt: date)
         let call = try NormalizedToolCall(id: "read", name: "read", argumentsJSON: Data("{}".utf8))

@@ -28,8 +28,23 @@ public actor ChannelInboundReplyNudge {
     /// may be supplied as context. This never grants the reminder those tools.
     public func canRemind(allowingInspectionNames names: Set<String>) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard !draftExceededLimit, !invalidCallTrace, calls.isEmpty, results.isEmpty,
-              !["PASS", "(PASS)"].contains(trimmed) else { return false }
+        guard !["PASS", "(PASS)"].contains(trimmed) else { return false }
+        return validEvidence(allowingInspectionNames: names, allowTextPublication: false)
+    }
+
+    /// A single saved text update followed by a successful inspection may need
+    /// a result. Never treat an image, channel send, question or other effect as
+    /// an acknowledgement, and never replay any tool in the closing pass.
+    public func canCloseAfterInspection(allowingInspectionNames names: Set<String>, publishedCount: Int) -> Bool {
+        guard publishedCount == 1, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let last = exchanges.last, !last.calls.isEmpty,
+              last.calls.allSatisfy({ names.contains($0.name.rawValue) }),
+              exchanges.flatMap(\.calls).filter({ $0.name == "SendMessage" }).count == 1 else { return false }
+        return validEvidence(allowingInspectionNames: names, allowTextPublication: true)
+    }
+
+    private func validEvidence(allowingInspectionNames names: Set<String>, allowTextPublication: Bool) -> Bool {
+        guard !draftExceededLimit, !invalidCallTrace, calls.isEmpty, results.isEmpty else { return false }
         var remaining = maximumDraftBytes ?? 32_000
         func take(_ bytes: Int) -> Bool {
             guard bytes >= 0, remaining >= bytes else { return false }
@@ -43,7 +58,8 @@ public actor ChannelInboundReplyNudge {
                   Set(exchange.calls.map(\.id)) == Set(exchange.results.map(\.callID)),
                   exchange.results.allSatisfy({ !$0.isError }) else { return false }
             for call in exchange.calls {
-                guard names.contains(call.name.rawValue), startedCalls[call.id] == call.name,
+                let allowed = names.contains(call.name.rawValue) || (allowTextPublication && Self.isLocalTextPublication(call))
+                guard allowed, startedCalls[call.id] == call.name,
                       completed.insert(call.id).inserted, take(call.argumentsJSON.count) else { return false }
             }
             for result in exchange.results {
@@ -57,6 +73,16 @@ public actor ChannelInboundReplyNudge {
             }
         }
         return completed == Set(startedCalls.keys) && (observedToolCall == !completed.isEmpty)
+    }
+
+    private static func isLocalTextPublication(_ call: NormalizedToolCall) -> Bool {
+        guard call.name == "SendMessage",
+              let value = (try? JSONSerialization.jsonObject(with: call.argumentsJSON)) as? [String: Any],
+              Set(value.keys).isSubset(of: ["text", "type", "content", "reply_to"]) else { return false }
+        if let type = value["type"] as? String {
+            return type == "text" && value["text"] == nil && (value["content"] as? String)?.isEmpty == false
+        }
+        return value["content"] == nil && (value["text"] as? String)?.isEmpty == false
     }
 
     public init(reminderID: UUID = UUID(), createdAt: Date, instructions: String = ChannelInboundPrompt.replyNudgeInstructions,
@@ -97,13 +123,13 @@ public actor ChannelInboundReplyNudge {
 
     /// The caller must first prove successful completion, no publication, and
     /// the still-live original native scope. This object conveys no authority.
-    public func request(after original: InferenceRequest) throws -> InferenceRequest {
+    public func request(after original: InferenceRequest, instructions override: String? = nil) throws -> InferenceRequest {
         guard !used, !draftExceededLimit, calls.isEmpty, results.isEmpty else { throw CancellationError() }
         used = true
         let tail: [ToolExchange] = text.isEmpty ? [] : [.init(assistantText: text, calls: [], results: [])]
         return .init(conversationID: original.conversationID, modelID: original.modelID,
             messages: original.messages + [.init(id: reminderID, role: .system,
-                text: instructions, createdAt: createdAt)],
+                text: override ?? instructions, createdAt: createdAt)],
             tools: original.tools, toolExchanges: original.toolExchanges + exchanges + tail,
             attachmentsByMessageID: original.attachmentsByMessageID, reasoningEffort: original.reasoningEffort)
     }

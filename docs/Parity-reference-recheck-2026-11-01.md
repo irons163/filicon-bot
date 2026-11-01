@@ -64,6 +64,10 @@ Filicon 的 [原生投影](../Sources/Filicon/DirectThreadProjection.swift)
 發送檢查。明確 PASS、可能有副作用的工具、其他未涵蓋的背景
 來源不因空白而重試。這不是參考版完整共用 runtime 或三次重試。
 
+私聊另涵蓋已送出一則本地文字、隨後成功完成內建唯讀查詢但
+沒有結尾回覆的情況，提醒最多一次且不重跑查詢；外部送件、
+附件、其他工具或已用完兩則上限不納入，並非完整 closing nudge。
+
 ## 後續順序
 
 1. 繼續核對 AGENT-02 的完整資料庫 thread 分頁計數、獨立 composer
