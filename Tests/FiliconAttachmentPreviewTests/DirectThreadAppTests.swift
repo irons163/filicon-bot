@@ -15,6 +15,61 @@ private actor DirectThreadProbe {
     func record(_ result: NormalizedToolResult) { errors.append(result.isError) }
 }
 
+private actor ThreadStreamingGate {
+    private(set) var entered = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+    func wait() async {
+        entered = true
+        if released { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+private struct ControlledThreadProvider: AIProvider {
+    let gate: ThreadStreamingGate
+    let descriptor = ProviderDescriptor(id: "thread-controlled", displayName: "Controlled thread", requiresAPIKey: false, supportsToolCalling: false)
+    func models() async throws -> [AIModel] { [.init(id: "test")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await gate.wait()
+                guard !Task.isCancelled else { continuation.finish(); return }
+                continuation.yield(.textDelta("STREAMED ANSWER"))
+                continuation.yield(.completed(.stop))
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+private struct ControlledThreadToolProvider: InteractiveToolProvider {
+    let gate: ThreadStreamingGate
+    let descriptor = ProviderDescriptor(id: "thread-controlled", displayName: "Controlled thread", requiresAPIKey: false, supportsToolCalling: true)
+    func models() async throws -> [AIModel] { [.init(id: "test")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> { AsyncThrowingStream { $0.finish() } }
+    func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await gate.wait()
+                do {
+                    let arguments = try JSONEncoder().encode(["text": "STREAMED ANSWER"])
+                    _ = try await executeTool(.init(id: ToolCallID(rawValue: "controlled-thread-send"), name: "SendMessage", argumentsJSON: arguments))
+                    continuation.yield(.completed(.stop))
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
 private final class DirectThreadCommitFault: @unchecked Sendable {
     private let lock = NSLock()
     private var armed = false
@@ -63,6 +118,63 @@ private struct DirectThreadProvider: InteractiveToolProvider {
             try await Task.sleep(for: .milliseconds(10))
         }
         Issue.record("Direct turn did not finish")
+    }
+
+    @Test(arguments: ["root", "reply", "delete", "tool", "localReaction"])
+    func streamingThreadPreservesConcurrentEdits(change: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "filicon-thread-stream-conflict-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = ChatMessage(role: .user, text: "ROOT")
+        let previous = ChatMessage(role: .assistant, text: "Previous reply", replyToMessageID: root.id, branched: true)
+        let conversation = Conversation(providerID: "thread-controlled", modelID: "test", messages: [root, previous])
+        let external = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await external.save([conversation])
+        let gate = ThreadStreamingGate()
+        defer { Task { await gate.release() } }
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        if change == "tool" { await model.registry.register(ControlledThreadToolProvider(gate: gate)) }
+        else { await model.registry.register(ControlledThreadProvider(gate: gate)) }
+        await model.bootstrap(); await model.refreshModels()
+        #expect(model.selection == conversation.id)
+        await model.loadDirectThreadDraft(conversationID: conversation.id, rootID: root.id, generation: model.directReferenceGeneration)
+        model.setDirectThreadDraft("THREAD REQUEST", conversationID: conversation.id, rootID: root.id)
+        model.sendDirectThreadMessage(conversationID: conversation.id, rootID: root.id)
+        let deadline = ContinuousClock.now + .seconds(10)
+        while await !gate.entered, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(await gate.entered)
+        if change == "localReaction" {
+            model.toggleReaction(messageID: root.id, emoji: "👍")
+            while ContinuousClock.now < deadline {
+                if try await external.conversation(id: conversation.id)?.messages.first(where: { $0.id == root.id })?.reactions.isEmpty == false { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(try await external.conversation(id: conversation.id)?.messages.first(where: { $0.id == root.id })?.reactions.isEmpty == false)
+        } else {
+            var updated = try #require(try await external.conversation(id: conversation.id))
+            let loadedIDs = Set(updated.messages.map(\.id))
+            if change == "delete" { _ = updated.deleteMessage(id: previous.id) }
+            else {
+                let target = change == "root" ? root.id : previous.id
+                updated.messages[try #require(updated.messages.firstIndex { $0.id == target })].text = "EXTERNAL EDIT"
+            }
+            try await external.upsert(updated, replacingLoadedMessageIDs: loadedIDs, historyComplete: true)
+        }
+        await gate.release(); try await finish(model, id: conversation.id)
+        let saved = try #require(try await external.conversation(id: conversation.id))
+        if change == "localReaction" {
+            #expect(saved.messages.contains { $0.text == "STREAMED ANSWER" }, "Error: \(model.errorMessage ?? "none"); saved: \(saved.messages.map(\.text)); live: \(model.selectedConversation?.messages.map(\.text) ?? [])")
+            #expect(saved.messages.first(where: { $0.id == root.id })?.reactions.isEmpty == false)
+        } else {
+            #expect(!saved.messages.contains { $0.text == "STREAMED ANSWER" })
+            if change == "delete" { #expect(!saved.messages.contains { $0.id == previous.id }) }
+            else { #expect(saved.messages.contains { $0.text == "EXTERNAL EDIT" }) }
+            #expect(model.errorMessage != nil)
+            model.toggleReaction(messageID: root.id, emoji: "👍")
+            try await Task.sleep(for: .milliseconds(100))
+            let later = try #require(try await external.conversation(id: conversation.id))
+            if change == "delete" { #expect(!later.messages.contains { $0.id == previous.id }) }
+            else { #expect(later.messages.contains { $0.text == "EXTERNAL EDIT" }) }
+        }
     }
 
     @Test func threadAttachmentDraftSurvivesReopening() async throws {

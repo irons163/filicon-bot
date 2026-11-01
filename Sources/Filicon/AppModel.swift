@@ -1274,6 +1274,12 @@ final class AppModel: ObservableObject {
     private lazy var coordinator = TurnCoordinator(registry: registry, toolCatalog: toolCatalog, agentScheduler: agentExecutionScheduler)
     private var modelRefreshGuard = ModelRefreshGuard()
     private var turnTasks: [UUID: Task<Void, Never>] = [:]
+    private struct ThreadTurnSnapshot {
+        let assistantID: UUID
+        var messages: [ChatMessage]
+        var blocked = false
+    }
+    private var threadTurnSnapshots: [UUID: ThreadTurnSnapshot] = [:]
     private var directPublicationIDs: [UUID: [UUID]] = [:]
     private var directChannelLifetimes: [UUID: ChannelPublicationLifetime] = [:]
     private var directReactionScopes: [UUID: AgentWorkflowExecutionScope] = [:]
@@ -2345,6 +2351,7 @@ final class AppModel: ObservableObject {
         draftCache.removeValue(forKey: id)
         directThreadDrafts.removeValue(forKey: id)
         directThreadBranchEdges.removeValue(forKey: id)
+        threadTurnSnapshots.removeValue(forKey: id)
         detachThreadAttachments(conversationID: id)
         let previousDraftSave = draftSaveTask
         draftSaveTask = Task { [draftStore] in
@@ -3156,6 +3163,11 @@ final class AppModel: ObservableObject {
                     stagedTitle = (conversations[hydratedIndex].title, String(text.prefix(40)))
                     conversations[hydratedIndex].title = String(text.prefix(40))
                 }
+                let threadTurnBaseline: [ChatMessage]?
+                if threadDraftRootID != nil {
+                    if completeMessageHistories.contains(id) { DirectMessageAddressing.assignMissing(in: &conversations[hydratedIndex]) }
+                    threadTurnBaseline = conversations[hydratedIndex].messages
+                } else { threadTurnBaseline = nil }
                 // The transcript must be durable before its CAS reachability records are added.
                 let receipt = DirectInputCommitReceipt()
                 do {
@@ -3230,6 +3242,9 @@ final class AppModel: ObservableObject {
                       stagedInputIDs.isSubset(of: Set(current.messages.map(\.id))) else { throw CancellationError() }
                 let requestMessages = current.messages.filter { $0.id != assistantMessage.id }
                 let inputScope = humanTurn?.scope
+                if let threadTurnBaseline {
+                    threadTurnSnapshots[id] = .init(assistantID: assistantMessage.id, messages: threadTurnBaseline)
+                }
                 // Inference and its native cards acquire their own save permits.
                 // Only input staging, CAS completion and rollback share this one.
                 releaseConversationPersistence(id, permit: permit)
@@ -4280,6 +4295,9 @@ final class AppModel: ObservableObject {
             var channelBindingLease: ConversationBindingLease?
             var priorPassUsage: Usage?
             defer {
+                if let snapshot = threadTurnSnapshots[id], snapshot.assistantID == assistantID, !snapshot.blocked {
+                    threadTurnSnapshots.removeValue(forKey: id)
+                }
                 if let linked = linkedGroupTurns[id], linked.turnID == assistantID {
                     linked.membership.close(); linked.binding.close(); linkedGroupTurns[id] = nil
                 }
@@ -5862,10 +5880,13 @@ final class AppModel: ObservableObject {
         defer { if persistencePermit == nil { releaseConversationPersistence(conversationID, permit: permit) } }
         guard !deletedConversationIDs.contains(conversationID),
               let ci = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        let threadTurnSnapshot = threadTurnSnapshots[conversationID]
+        if threadTurnSnapshot?.blocked == true { throw ConversationSnapshotConflict.changed }
         if completeMessageHistories.contains(conversationID) {
             DirectMessageAddressing.assignMissing(in: &conversations[ci])
         }
         let conversation = conversations[ci]
+        let guardedThreadMessages = expectedThreadMessages ?? threadTurnSnapshot?.messages
         let loadedIDs = loadedMessageIDs[conversation.id] ?? []
         let historyComplete = completeMessageHistories.contains(conversation.id)
         let routine = backgroundDirectExecutions[conversation.id]
@@ -5884,19 +5905,33 @@ final class AppModel: ObservableObject {
         // The repository owns the binding-lease lock around its storage-only
         // commit. Wrapping its general save in the same lock re-enters lease
         // cleanup and deadlocks; credential writes use a separate fence below.
-        let operation: @Sendable () async throws -> Void = { [store, conversation, loadedIDs, historyComplete, lease, expectedBinding, bindingLease, requiredThreadRootID, expectedThreadMessages, commit] in
+        let operation: @Sendable () async throws -> Void = { [store, conversation, loadedIDs, historyComplete, lease, expectedBinding, bindingLease, requiredThreadRootID, guardedThreadMessages, commit] in
             try await store.upsert(conversation, replacingLoadedMessageIDs: loadedIDs, historyComplete: historyComplete,
                 expectedBinding: expectedBinding, bindingLease: bindingLease, protectAgainstUnseenChanges: true,
-                requiredThreadRootID: requiredThreadRootID, expectedThreadMessages: expectedThreadMessages, commit: { write in
+                requiredThreadRootID: requiredThreadRootID, expectedThreadMessages: guardedThreadMessages, commit: { write in
                     if let lease { try lease.commit { try commit(write) } } else { try commit(write) }
                 })
         }
-        if let quotaWriter {
-            let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .secondsSince1970
-            _ = try await quotaWriter.perform(scope: "conversation", key: conversation.id.uuidString, data: encoder.encode(conversation), operation: operation)
-            if let quotaLedger { quotaUsage = await quotaLedger.usage() }
-        } else {
-            throw StorageQuotaError.corruptLedger
+        do {
+            if let quotaWriter {
+                let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .secondsSince1970
+                _ = try await quotaWriter.perform(scope: "conversation", key: conversation.id.uuidString, data: encoder.encode(conversation), operation: operation)
+                if let quotaLedger { quotaUsage = await quotaLedger.usage() }
+            } else {
+                throw StorageQuotaError.corruptLedger
+            }
+        } catch {
+            if error is ConversationSnapshotConflict, let threadTurnSnapshot,
+               threadTurnSnapshots[conversationID]?.assistantID == threadTurnSnapshot.assistantID {
+                threadTurnSnapshots[conversationID]?.blocked = true
+                turnTasks[conversationID]?.cancel()
+                Task { await coordinator.cancel(conversationID: conversationID) }
+            }
+            throw error
+        }
+        if let threadTurnSnapshot, threadTurnSnapshots[conversationID]?.assistantID == threadTurnSnapshot.assistantID,
+           threadTurnSnapshots[conversationID]?.blocked == false {
+            threadTurnSnapshots[conversationID]?.messages = conversation.messages
         }
         deletionReplacementIDs.remove(conversation.id)
         await reloadConversationUnreadState(id: conversation.id)
