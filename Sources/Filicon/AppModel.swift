@@ -1277,9 +1277,11 @@ final class AppModel: ObservableObject {
     private struct ThreadTurnSnapshot {
         let assistantID: UUID
         var messages: [ChatMessage]
+        var uncertainMessages: [ChatMessage]?
         var blocked = false
     }
     private var threadTurnSnapshots: [UUID: ThreadTurnSnapshot] = [:]
+    private var pendingPublicationRollbacks: [UUID: [UUID: ChatMessage]] = [:]
     private var directPublicationIDs: [UUID: [UUID]] = [:]
     private var directChannelLifetimes: [UUID: ChannelPublicationLifetime] = [:]
     private var directReactionScopes: [UUID: AgentWorkflowExecutionScope] = [:]
@@ -2352,6 +2354,7 @@ final class AppModel: ObservableObject {
         directThreadDrafts.removeValue(forKey: id)
         directThreadBranchEdges.removeValue(forKey: id)
         threadTurnSnapshots.removeValue(forKey: id)
+        pendingPublicationRollbacks.removeValue(forKey: id)
         detachThreadAttachments(conversationID: id)
         let previousDraftSave = draftSaveTask
         draftSaveTask = Task { [draftStore] in
@@ -5723,11 +5726,21 @@ final class AppModel: ObservableObject {
             if let ci = conversations.firstIndex(where: { $0.id == conversationID }) {
                 if messageID == assistantID,
                    let mi = conversations[ci].messages.firstIndex(where: { $0.id == messageID }) {
+                    if generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                       threadTurnSnapshots[conversationID]?.assistantID == assistantID {
+                        pendingPublicationRollbacks[conversationID, default: [:]][messageID] = conversations[ci].messages[mi]
+                    }
                     conversations[ci].messages[mi].text = ""
                     conversations[ci].messages[mi].replyToMessageID = previousReply
                     conversations[ci].messages[mi].transcriptCards = previousCards
                     conversations[ci].messages[mi].attachments = previousAttachments
-                } else { conversations[ci].messages.removeAll { $0.id == messageID } }
+                } else {
+                    if generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                       let staged = conversations[ci].messages.first(where: { $0.id == messageID }) {
+                        pendingPublicationRollbacks[conversationID, default: [:]][messageID] = staged
+                    }
+                    conversations[ci].messages.removeAll { $0.id == messageID }
+                }
             }
             if !images.isEmpty {
                 // Keep reachability until the rolled-back transcript is durable.
@@ -5739,6 +5752,9 @@ final class AppModel: ObservableObject {
             throw error
         }
         directPublicationIDs[assistantID]?.append(messageID)
+        if generation == autoReviewAccountGeneration, !agentMessagingAccountTransition {
+            loadedMessageIDs[conversationID, default: []].insert(messageID)
+        }
         var receipt = RoomMessage(id: messageID, groupID: conversationID, senderID: conversationID, text: text)
         receipt.replyToMessageID = replyTo
         receipt.cursorAgent = cursorAgent
@@ -5887,7 +5903,9 @@ final class AppModel: ObservableObject {
         }
         let conversation = conversations[ci]
         let guardedThreadMessages = expectedThreadMessages ?? threadTurnSnapshot?.messages
-        let loadedIDs = loadedMessageIDs[conversation.id] ?? []
+        let alternateThreadMessages = threadTurnSnapshot?.uncertainMessages
+        let rollbacks = Array((pendingPublicationRollbacks[conversation.id] ?? [:]).values)
+        let loadedIDs = (loadedMessageIDs[conversation.id] ?? []).union(rollbacks.map(\.id))
         let historyComplete = completeMessageHistories.contains(conversation.id)
         let routine = backgroundDirectExecutions[conversation.id]
         let cardContinuation = directChannelCardScopes[conversation.id]
@@ -5896,19 +5914,24 @@ final class AppModel: ObservableObject {
             ?? cardContinuation?.lease ?? humanTurn?.lease
         // Combine tickets before locking; nesting commit guards can re-enter
         // the same account scope lock when a native continuation owns it too.
-        let lease: AgentWorkflowExecutionScope.Lease?
+        var lease: AgentWorkflowExecutionScope.Lease?
         if let accountLease { lease = try contextLease?.inheriting(accountLease) ?? accountLease }
         else { lease = contextLease }
+        if !rollbacks.isEmpty {
+            let accountFence = try workflowExecutionScope.capture()
+            lease = try lease?.inheriting(accountFence) ?? accountFence
+        }
         let bindingLease = peerRecoveryBindingLease ?? routine?.boundWake?.bindingLease ?? cardContinuation?.bindingLease ?? humanTurn?.bindingLease
         let expectedBinding = peerRecoveryBindingLease?.binding
             ?? (routine == nil && cardContinuation == nil && humanTurn == nil ? nil : conversation.agentBinding)
         // The repository owns the binding-lease lock around its storage-only
         // commit. Wrapping its general save in the same lock re-enters lease
         // cleanup and deadlocks; credential writes use a separate fence below.
-        let operation: @Sendable () async throws -> Void = { [store, conversation, loadedIDs, historyComplete, lease, expectedBinding, bindingLease, requiredThreadRootID, guardedThreadMessages, commit] in
+        let operation: @Sendable () async throws -> Void = { [store, conversation, loadedIDs, historyComplete, lease, expectedBinding, bindingLease, requiredThreadRootID, guardedThreadMessages, alternateThreadMessages, rollbacks, commit] in
             try await store.upsert(conversation, replacingLoadedMessageIDs: loadedIDs, historyComplete: historyComplete,
                 expectedBinding: expectedBinding, bindingLease: bindingLease, protectAgainstUnseenChanges: true,
-                requiredThreadRootID: requiredThreadRootID, expectedThreadMessages: guardedThreadMessages, commit: { write in
+                requiredThreadRootID: requiredThreadRootID, expectedThreadMessages: guardedThreadMessages,
+                alternateThreadMessages: alternateThreadMessages, expectedPublicationRollbacks: rollbacks, commit: { write in
                     if let lease { try lease.commit { try commit(write) } } else { try commit(write) }
                 })
         }
@@ -5926,12 +5949,23 @@ final class AppModel: ObservableObject {
                 threadTurnSnapshots[conversationID]?.blocked = true
                 turnTasks[conversationID]?.cancel()
                 Task { await coordinator.cancel(conversationID: conversationID) }
+            } else if let threadTurnSnapshot,
+                      threadTurnSnapshots[conversationID]?.assistantID == threadTurnSnapshot.assistantID,
+                      threadTurnSnapshots[conversationID]?.blocked == false {
+                // Quota accounting may fail after the SQL save. Retain the
+                // exact attempted snapshot until a later write can prove
+                // whether that transaction became durable.
+                threadTurnSnapshots[conversationID]?.uncertainMessages = conversation.messages
             }
             throw error
         }
         if let threadTurnSnapshot, threadTurnSnapshots[conversationID]?.assistantID == threadTurnSnapshot.assistantID,
            threadTurnSnapshots[conversationID]?.blocked == false {
             threadTurnSnapshots[conversationID]?.messages = conversation.messages
+            threadTurnSnapshots[conversationID]?.uncertainMessages = nil
+        }
+        for rollback in rollbacks where pendingPublicationRollbacks[conversationID]?[rollback.id] == rollback {
+            pendingPublicationRollbacks[conversationID]?.removeValue(forKey: rollback.id)
         }
         deletionReplacementIDs.remove(conversation.id)
         await reloadConversationUnreadState(id: conversation.id)
@@ -16450,6 +16484,7 @@ final class AppModel: ObservableObject {
         agentMemorySuggestionUILifetime = AgentMemorySuggestionLifetime()
         for session in agentMessagingSessions.values { session.revokeProfileChanges() }
         autoReviewAccountGeneration &+= 1
+        pendingPublicationRollbacks.removeAll()
         directThreadDrafts.removeAll()
         defer { agentMessagingAccountTransition = false; workflowExecutionScope.resume() }
         await oldMemoryWorker?.shutdown()

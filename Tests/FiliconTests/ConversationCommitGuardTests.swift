@@ -19,6 +19,141 @@ private final class BranchCommitGate: @unchecked Sendable {
 
 @Suite("Conversation final commit guards")
 struct ConversationCommitGuardTests {
+    @Test(.serialized)
+    func accountTransitionRejectsPendingPublicationRollbackAtCommit() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "publication-rollback-account-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let first = ChatMessage(role: .user, text: "Root")
+        let failed = ChatMessage(role: .assistant, text: "Unacknowledged")
+        let original = Conversation(messages: [first, failed])
+        try await store.save([original])
+        var retry = original
+        _ = retry.deleteMessage(id: failed.id)
+        retry.messages.append(.init(role: .assistant, text: "Retry"))
+        let scope = AgentWorkflowExecutionScope(), lease = try scope.capture(), gate = BranchCommitGate()
+        let proposal = retry
+        let task = Task.detached {
+            try await store.upsert(proposal, replacingLoadedMessageIDs: [first.id, failed.id], historyComplete: true,
+                protectAgainstUnseenChanges: true, expectedPublicationRollbacks: [failed], commit: { write in
+                    try gate.commit { try lease.commit(write) }
+                })
+        }
+        defer { gate.proceed.signal() }
+        let entered = await Task.detached { gate.waitUntilEntered() }.value
+        #expect(entered)
+        guard entered else { _ = try? await task.value; return }
+        scope.suspend()
+        gate.proceed.signal()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        let saved = try #require(try await store.conversation(id: original.id))
+        expectNoDifference(saved.messages.map(\.id), original.messages.map(\.id))
+        #expect(saved.messages.contains { $0.text == "Unacknowledged" })
+    }
+
+    @Test(arguments: ["committed", "notCommitted", "edited"])
+    func uncertainThreadPublicationRequiresOneWholeRecognizedSnapshot(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "thread-uncertain-save-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "conversations.json")
+        let store = ConversationStore(fileURL: url), other = ConversationStore(fileURL: url)
+        let first = ChatMessage(role: .user, text: "Root")
+        let progress = ChatMessage(role: .assistant, text: "Progress", replyToMessageID: first.id, branched: true)
+        let failed = ChatMessage(role: .assistant, text: "Unacknowledged", replyToMessageID: first.id, branched: true)
+        let baseline = Conversation(messages: [first, progress])
+        var attempted = baseline
+        attempted.messages[1].reasoningText = "Tool activity from this attempt"
+        attempted.messages.append(failed)
+        var canonical = mode == "notCommitted" ? baseline : attempted
+        if mode == "edited" { canonical.messages[1].text = "Edited by another window" }
+        try await store.save([canonical])
+        var retry = attempted
+        retry.messages.removeAll { $0.id == failed.id }
+        retry.messages.append(.init(role: .assistant, text: "Retry", replyToMessageID: first.id, branched: true))
+        if mode == "edited" {
+            await #expect(throws: ConversationSnapshotConflict.self) {
+                try await store.upsert(retry, replacingLoadedMessageIDs: [first.id, progress.id, failed.id], historyComplete: true,
+                    protectAgainstUnseenChanges: true, expectedThreadMessages: baseline.messages,
+                    alternateThreadMessages: attempted.messages, expectedPublicationRollbacks: [failed])
+            }
+            let saved = try #require(try await other.conversation(id: baseline.id))
+            #expect(saved.messages[1].text == "Edited by another window")
+        } else {
+            try await store.upsert(retry, replacingLoadedMessageIDs: [first.id, progress.id, failed.id], historyComplete: true,
+                protectAgainstUnseenChanges: true, expectedThreadMessages: baseline.messages,
+                alternateThreadMessages: attempted.messages, expectedPublicationRollbacks: [failed])
+            let saved = try #require(try await other.conversation(id: baseline.id))
+            #expect(!saved.messages.contains { $0.id == failed.id })
+            #expect(saved.messages.contains { $0.text == "Retry" })
+        }
+    }
+
+    @Test(arguments: ["committed", "notCommitted", "edited"])
+    func threadPlaceholderRollbackChecksTheExactEarlierWrite(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "thread-placeholder-rollback-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "conversations.json")
+        let store = ConversationStore(fileURL: url), other = ConversationStore(fileURL: url)
+        let first = ChatMessage(role: .user, text: "Root")
+        let placeholder = ChatMessage(role: .assistant, text: "", deliveryStatus: .queued, replyToMessageID: first.id, branched: true)
+        let original = Conversation(messages: [first, placeholder])
+        var failed = placeholder; failed.text = "Unacknowledged"
+        var canonical = original
+        if mode != "notCommitted" { canonical.messages[1] = failed }
+        if mode == "edited" { canonical.messages[1].text = "Edited by another window" }
+        try await store.save([canonical])
+        var retry = original; retry.messages[1].text = "Retry"
+        if mode == "edited" {
+            await #expect(throws: ConversationSnapshotConflict.self) {
+                try await store.upsert(retry, replacingLoadedMessageIDs: [first.id, placeholder.id], historyComplete: true,
+                    protectAgainstUnseenChanges: true, expectedThreadMessages: original.messages, expectedPublicationRollbacks: [failed])
+            }
+            let saved = try #require(try await other.conversation(id: original.id))
+            #expect(saved.messages[1].text == "Edited by another window")
+        } else {
+            try await store.upsert(retry, replacingLoadedMessageIDs: [first.id, placeholder.id], historyComplete: true,
+                protectAgainstUnseenChanges: true, expectedThreadMessages: original.messages, expectedPublicationRollbacks: [failed])
+            let saved = try #require(try await other.conversation(id: original.id))
+            #expect(saved.messages[1].text == "Retry")
+        }
+    }
+
+    @Test(arguments: ["exact", "changed", "absent"])
+    func failedPublicationRollbackOnlyRemovesItsExactSavedMessage(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "publication-rollback-cas-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "conversations.json")
+        let store = ConversationStore(fileURL: url), other = ConversationStore(fileURL: url)
+        let first = ChatMessage(role: .user, text: "Root")
+        let failed = ChatMessage(role: .assistant, text: "Unacknowledged publication")
+        let original = Conversation(messages: [first, failed])
+        try await store.save([original])
+        if mode != "exact" {
+            var changed = original
+            if mode == "changed" { changed.messages[1].text = "Edited in another window" }
+            else { _ = changed.deleteMessage(id: failed.id) }
+            try await other.upsert(changed, replacingLoadedMessageIDs: [first.id, failed.id], historyComplete: true)
+        }
+        var proposed = original
+        _ = proposed.deleteMessage(id: failed.id)
+        proposed.messages.append(.init(role: .assistant, text: "Retry"))
+        if mode == "changed" {
+            await #expect(throws: ConversationSnapshotConflict.self) {
+                try await store.upsert(proposed, replacingLoadedMessageIDs: [first.id, failed.id], historyComplete: true,
+                    protectAgainstUnseenChanges: true, expectedPublicationRollbacks: [failed])
+            }
+            let saved = try #require(try await other.conversation(id: original.id))
+            #expect(saved.messages.contains { $0.text == "Edited in another window" })
+            #expect(!saved.messages.contains { $0.text == "Retry" })
+        } else {
+            try await store.upsert(proposed, replacingLoadedMessageIDs: [first.id, failed.id], historyComplete: true,
+                protectAgainstUnseenChanges: true, expectedPublicationRollbacks: [failed])
+            let saved = try #require(try await other.conversation(id: original.id))
+            #expect(!saved.messages.contains { $0.id == failed.id })
+            #expect(saved.messages.contains { $0.text == "Retry" })
+        }
+    }
+
     @Test(arguments: [false, true])
     func threadMessageSnapshotProtectsAllLoadedContent(changed: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "thread-snapshot-content-\(UUID())")

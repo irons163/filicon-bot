@@ -305,16 +305,56 @@ public actor ConversationRepository {
                        protectAgainstUnseenChanges: Bool = false,
                        requiredThreadRootID: UUID? = nil,
                        expectedThreadMessages: [ChatMessage]? = nil,
+                       alternateThreadMessages: [ChatMessage]? = nil,
+                       expectedPublicationRollbacks: [ChatMessage] = [],
                        commit: ConversationCommitGuard = { try $0() }) throws {
         let dataVersion = protectAgainstUnseenChanges ? try database.dataVersion() : nil
         var values = try load()
+        let rollbacksByID = Dictionary(grouping: expectedPublicationRollbacks, by: \.id)
+        guard rollbacksByID.values.allSatisfy({ $0.count == 1 }) else { throw ConversationSnapshotConflict.changed }
         if let expectedThreadMessages {
             guard protectAgainstUnseenChanges,
                   let canonical = values.first(where: { $0.id == conversation.id }) else { throw ConversationSnapshotConflict.changed }
             let saved = Dictionary(grouping: canonical.messages, by: \.id)
+            var baselineMatches = true
             for expected in expectedThreadMessages {
-                guard let matches = saved[expected.id], matches.count == 1,
-                      try ConversationMessageSnapshot.matches(expected, matches[0]) else { throw ConversationSnapshotConflict.changed }
+                guard let matches = saved[expected.id], matches.count == 1 else { baselineMatches = false; break }
+                let matchesExpected = try ConversationMessageSnapshot.matches(expected, matches[0])
+                let matchesRollback: Bool
+                if let rollback = rollbacksByID[expected.id]?.first { matchesRollback = try ConversationMessageSnapshot.matches(rollback, matches[0]) }
+                else { matchesRollback = false }
+                if !matchesExpected && !matchesRollback { baselineMatches = false; break }
+            }
+            if !baselineMatches, let alternateThreadMessages {
+                let alternateIDs = Set(alternateThreadMessages.map(\.id))
+                guard alternateIDs.count == alternateThreadMessages.count,
+                      Set(expectedThreadMessages.map(\.id)).isSubset(of: alternateIDs) else { throw ConversationSnapshotConflict.changed }
+                var alternateMatches = true
+                for expected in alternateThreadMessages {
+                    guard let matches = saved[expected.id], matches.count == 1,
+                          try ConversationMessageSnapshot.matches(expected, matches[0]) else { alternateMatches = false; break }
+                }
+                guard alternateMatches else { throw ConversationSnapshotConflict.changed }
+            } else if !baselineMatches {
+                throw ConversationSnapshotConflict.changed
+            }
+        }
+        if !expectedPublicationRollbacks.isEmpty {
+            guard protectAgainstUnseenChanges, let loaded = replacingLoadedMessageIDs,
+                  let canonical = values.first(where: { $0.id == conversation.id }) else { throw ConversationSnapshotConflict.changed }
+            let proposedIDs = Set(conversation.messages.map(\.id))
+            let saved = Dictionary(grouping: canonical.messages, by: \.id)
+            let threadBaseline = Dictionary(grouping: expectedThreadMessages ?? [], by: \.id)
+            for expected in expectedPublicationRollbacks {
+                guard loaded.contains(expected.id), !proposedIDs.contains(expected.id) || threadBaseline[expected.id]?.count == 1 else { throw ConversationSnapshotConflict.changed }
+                if let matches = saved[expected.id] {
+                    guard matches.count == 1 else { throw ConversationSnapshotConflict.changed }
+                    let matchesRollback = try ConversationMessageSnapshot.matches(expected, matches[0])
+                    let matchesBaseline: Bool
+                    if let baseline = threadBaseline[expected.id]?.first { matchesBaseline = try ConversationMessageSnapshot.matches(baseline, matches[0]) }
+                    else { matchesBaseline = false }
+                    guard matchesRollback || matchesBaseline else { throw ConversationSnapshotConflict.changed }
+                }
             }
         }
         var conversation = conversation

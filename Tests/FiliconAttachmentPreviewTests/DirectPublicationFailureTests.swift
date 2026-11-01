@@ -507,6 +507,40 @@ struct DirectPublicationFailureTests {
         try await checkRetry(point: point, failSecond: failSecond, cloud: true)
     }
 
+    @Test(arguments: [false, true], [false, true])
+    @MainActor func failedThreadPublicationCanRetryAfterCommit(cloud: Bool, failSecond: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-thread-publication-retry-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = ChatMessage(role: .user, text: "Thread root")
+        let chat = Conversation(providerID: "publication-failure", modelID: "test", messages: [original])
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let fault = PublicationSaveFault(.afterCommitPersist)
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, quotaFaultInjector: { try fault.inject($0) })
+        await model.registry.register(RetryingPublicationProvider(fault: fault, failSecond: failSecond, cloud: cloud))
+        await model.bootstrap(); await model.refreshModels()
+        await model.loadDirectThreadDraft(conversationID: chat.id, rootID: original.id, generation: model.directReferenceGeneration)
+        model.setDirectThreadDraft("Please answer", conversationID: chat.id, rootID: original.id)
+        model.sendDirectThreadMessage(conversationID: chat.id, rootID: original.id)
+        let deadline = ContinuousClock.now + .seconds(10)
+        while model.running.contains(chat.id), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!model.running.contains(chat.id))
+        let saved = try #require(try await store.conversation(id: chat.id))
+        let answer = cloud ? try CursorAgentReference(bcID: "retry-cloud").summary : "Retry-safe answer"
+        expectNoDifference(saved.messages.filter { $0.role == .assistant }.map(\.text), failSecond ? ["Progress", answer] : [answer])
+        #expect(saved.messages.filter { $0.role == .assistant }.allSatisfy { $0.branched })
+        let answerID = try #require(saved.messages.first { $0.text == answer }?.id)
+        #expect(model.selectedConversation?.messages.contains { $0.id == answerID } == true)
+        let beforeDeleteError = model.errorMessage
+        model.deleteMessage(id: answerID)
+        while ContinuousClock.now < deadline {
+            if try await store.conversation(id: chat.id)?.messages.contains(where: { $0.id == answerID }) == false { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(try await store.conversation(id: chat.id)?.messages.contains(where: { $0.id == answerID }) == false,
+            "Before delete: \(beforeDeleteError ?? "none"); delete error: \(model.errorMessage ?? "none")")
+    }
+
     @MainActor private func checkRetry(point: StorageQuotaFaultPoint, failSecond: Bool, cloud: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-save-failure-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
