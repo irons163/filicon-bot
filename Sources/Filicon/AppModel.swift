@@ -9714,6 +9714,15 @@ final class AppModel: ObservableObject {
                         "agentRoutinePrompt": change.automation.prompt, "agentRoutineTrigger": try change.triggerJSON]
         if [.create, .update, .resume].contains(change.operation), change.automation.trigger.platformSources.contains("github") {
             metadata["agentRoutineGitHubTrigger"] = "true"
+            func containsPRCI(_ trigger: AutomationTrigger) -> Bool {
+                switch trigger {
+                case .platform(.github(let github)):
+                    return !github.events.isDisjoint(with: ["pr-ci-passed", "pr-ci-failed"])
+                case .anyOf(let members): return members.contains(where: containsPRCI)
+                default: return false
+                }
+            }
+            if containsPRCI(change.automation.trigger) { metadata["agentRoutineGitHubPRCITrigger"] = "true" }
         }
         if [.create, .update, .resume].contains(change.operation), change.automation.trigger.platformSources.contains("slack") {
             metadata["agentRoutineSlackTrigger"] = "true"

@@ -1377,6 +1377,10 @@ struct AgentRoutineApprovalDetails: View {
                 Text(l10n("GitHub events require an existing authenticated connection. This does not install or start a webhook. Queued events may trigger after approval. An empty user list allows everyone; PR events filter authors, review events require both author and actor. CI ignores the user list and watches one branch. Standard routes report each completed push workflow; optional verified CI routes aggregate reported checks. Future runs may incur model costs."))
                     .font(.caption).foregroundStyle(FiliconTheme.textSecondary)
             }
+            if metadata["agentRoutineGitHubPRCITrigger"] == "true" {
+                Text(l10n("PR CI events need a matching verified ingress route for the same repository, base branch and pull request number. They report only the PR head commit, not mergeability."))
+                    .font(.caption).foregroundStyle(FiliconTheme.textSecondary)
+            }
             if metadata["agentRoutineSlackTrigger"] == "true" {
                 if let raw = metadata["agentRoutineSlackNameResolutions"],
                    let resolutions = try? JSONDecoder().decode([AutomationSlackNameResolution].self, from: Data(raw.utf8)),

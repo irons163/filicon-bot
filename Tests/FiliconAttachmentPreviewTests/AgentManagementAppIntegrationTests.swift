@@ -2160,10 +2160,11 @@ private actor ManagementSettingsCallGate {
         expectNoDifference(model.agentMessages.first?.delivery?.state, .completed)
     }
 
-    @Test(arguments: ["approve", "deny", "stop", "account"], ["create", "update", "create-github", "update-github", "create-slack", "update-slack", "create-group", "update-group", "create-mixed", "update-mixed", "create-linear", "update-linear", "create-cycle", "update-cycle", "create-sentry", "update-sentry", "create-pagerduty", "update-pagerduty", "create-teams", "update-teams"])
+    @Test(arguments: ["approve", "deny", "stop", "account"], ["create", "update", "create-github", "update-github", "create-pr-ci", "update-pr-ci", "create-slack", "update-slack", "create-group", "update-group", "create-mixed", "update-mixed", "create-linear", "update-linear", "create-cycle", "update-cycle", "create-sentry", "update-sentry", "create-pagerduty", "update-pagerduty", "create-teams", "update-teams"])
     func routineWritesShowCompleteReviewAndRespectLifecycle(mode: String, scenario: String) async throws {
         let action = scenario.hasPrefix("create") ? "create" : "update"
-        let github = scenario.hasSuffix("github"), slack = scenario.hasSuffix("slack"), linear = scenario.hasSuffix("linear"), cycle = scenario.hasSuffix("cycle"), sentry = scenario.hasSuffix("sentry"), pagerDuty = scenario.hasSuffix("pagerduty"), teams = scenario.hasSuffix("teams")
+        let prCI = scenario.hasSuffix("pr-ci")
+        let github = scenario.hasSuffix("github") || prCI, slack = scenario.hasSuffix("slack"), linear = scenario.hasSuffix("linear"), cycle = scenario.hasSuffix("cycle"), sentry = scenario.hasSuffix("sentry"), pagerDuty = scenario.hasSuffix("pagerduty"), teams = scenario.hasSuffix("teams")
         let mixed = scenario.hasSuffix("mixed")
         let group = scenario.hasSuffix("group") || mixed
         let (root, model, groupID, owner, peer) = try await fixture()
@@ -2183,6 +2184,7 @@ private actor ManagementSettingsCallGate {
             fields.removeValue(forKey: "schedule")
             fields["trigger"] = ["type": "github", "repo": "example/project", "events": ["review-approved", "ci-failed"],
                 "ciBranch": "main", "userAllowlist": ["author", "reviewer"]]
+            if prCI { fields["trigger"] = ["type": "github", "repo": "example/project", "events": ["pr-ci-passed"], "ciBranch": "main", "ciPullRequestNumber": 123] }
         }
         if slack {
             fields.removeValue(forKey: "schedule")
@@ -2211,6 +2213,7 @@ private actor ManagementSettingsCallGate {
         expectNoDifference(metadata["agentRoutinePrompt"], proposedPrompt)
         expectNoDifference(metadata["agentRoutineEnabled"], action == "create" ? "true" : "false")
         expectNoDifference(metadata["agentRoutineGitHubTrigger"], github || group ? "true" : nil)
+        expectNoDifference(metadata["agentRoutineGitHubPRCITrigger"], prCI ? "true" : nil)
         expectNoDifference(metadata["agentRoutineSlackTrigger"], slack || group ? "true" : nil)
         expectNoDifference(metadata["agentRoutineLinearTrigger"], linear || cycle || group ? "true" : nil)
         expectNoDifference(metadata["agentRoutineSentryTrigger"], sentry || group ? "true" : nil)
@@ -2218,7 +2221,7 @@ private actor ManagementSettingsCallGate {
         expectNoDifference(metadata["agentRoutineTeamsTrigger"], teams ? "true" : nil)
         expectNoDifference(metadata["agentRoutineAnyOfTrigger"], group ? "true" : nil)
         expectNoDifference(metadata["agentRoutineTimeGroupTrigger"], mixed ? "true" : nil)
-        let trigger: AutomationTrigger = teams ? try teamsRoutineTrigger() : cycle ? try cycleRoutineTrigger() : pagerDuty ? try pagerDutyRoutineTrigger() : sentry ? try sentryRoutineTrigger() : linear ? try linearRoutineTrigger() : group ? try (mixed ? mixedGroupTrigger() : eventGroupTrigger()) : github ? .platform(.github(try .init(repo: "example/project", events: ["review-approved", "ci-failed"],
+        let trigger: AutomationTrigger = prCI ? .platform(.github(try .init(repo: "example/project", events: ["pr-ci-passed"], ciBranch: "main", ciPullRequestNumber: 123))) : teams ? try teamsRoutineTrigger() : cycle ? try cycleRoutineTrigger() : pagerDuty ? try pagerDutyRoutineTrigger() : sentry ? try sentryRoutineTrigger() : linear ? try linearRoutineTrigger() : group ? try (mixed ? mixedGroupTrigger() : eventGroupTrigger()) : github ? .platform(.github(try .init(repo: "example/project", events: ["review-approved", "ci-failed"],
             ciBranch: "main", userAllowlist: ["author", "reviewer"]))) : slack ? .platform(.slack(try .init(channel: "*", match: .reaction(emoji: ["eyes"], bySelf: false)))) : .cron(expression: "@every 2h", timeZoneIdentifier: "Asia/Taipei")
         let proposed = Automation(id: id, agentID: owner.id, name: "Approved review", prompt: proposedPrompt, trigger: trigger)
         expectNoDifference(metadata["agentRoutineTrigger"], try AutomationStateChange(operation: .create, automation: proposed).triggerJSON)
@@ -2316,13 +2319,14 @@ private actor ManagementSettingsCallGate {
     }
 
     @Test(.serialized, arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"],
-          ["pause", "resume", "delete", "create", "update", "create-github", "update-github", "create-slack", "update-slack", "create-group", "update-group", "create-mixed", "update-mixed", "create-linear", "update-linear", "create-cycle", "update-cycle", "create-sentry", "update-sentry", "create-pagerduty", "update-pagerduty", "create-teams", "update-teams"])
+          ["pause", "resume", "delete", "create", "update", "create-github", "update-github", "create-pr-ci", "update-pr-ci", "create-slack", "update-slack", "create-group", "update-group", "create-mixed", "update-mixed", "create-linear", "update-linear", "create-cycle", "update-cycle", "create-sentry", "update-sentry", "create-pagerduty", "update-pagerduty", "create-teams", "update-teams"])
     func routinePreviewRendersInSevenLanguages(language: String, scenario: String) async throws {
         let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
-        let github = scenario.hasSuffix("github"), slack = scenario.hasSuffix("slack"), linear = scenario.hasSuffix("linear"), cycle = scenario.hasSuffix("cycle"), sentry = scenario.hasSuffix("sentry"), pagerDuty = scenario.hasSuffix("pagerduty"), teams = scenario.hasSuffix("teams")
+        let prCI = scenario.hasSuffix("pr-ci")
+        let github = scenario.hasSuffix("github") || prCI, slack = scenario.hasSuffix("slack"), linear = scenario.hasSuffix("linear"), cycle = scenario.hasSuffix("cycle"), sentry = scenario.hasSuffix("sentry"), pagerDuty = scenario.hasSuffix("pagerduty"), teams = scenario.hasSuffix("teams")
         let mixed = scenario.hasSuffix("mixed")
         let group = scenario.hasSuffix("group") || mixed
-        let action = scenario.replacingOccurrences(of: "-github", with: "").replacingOccurrences(of: "-slack", with: "").replacingOccurrences(of: "-group", with: "").replacingOccurrences(of: "-mixed", with: "").replacingOccurrences(of: "-linear", with: "").replacingOccurrences(of: "-cycle", with: "").replacingOccurrences(of: "-sentry", with: "").replacingOccurrences(of: "-pagerduty", with: "").replacingOccurrences(of: "-teams", with: "")
+        let action = scenario.replacingOccurrences(of: "-pr-ci", with: "").replacingOccurrences(of: "-github", with: "").replacingOccurrences(of: "-slack", with: "").replacingOccurrences(of: "-group", with: "").replacingOccurrences(of: "-mixed", with: "").replacingOccurrences(of: "-linear", with: "").replacingOccurrences(of: "-cycle", with: "").replacingOccurrences(of: "-sentry", with: "").replacingOccurrences(of: "-pagerduty", with: "").replacingOccurrences(of: "-teams", with: "")
         try await withUIRenderTurn(language: language) {
             let titles = ["pause": "Pause own routine", "resume": "Resume own routine", "delete": "Delete own routine",
                           "create": "Create own routine", "update": "Update own routine"]
@@ -2341,8 +2345,10 @@ private actor ManagementSettingsCallGate {
             }
             if github {
                 metadata["agentRoutineGitHubTrigger"] = "true"
-                let trigger = AutomationTrigger.platform(.github(try .init(repo: "example/project", events: ["review-approved", "ci-failed"],
-                    ciBranch: "main", userAllowlist: ["author", "reviewer"])))
+                if prCI { metadata["agentRoutineGitHubPRCITrigger"] = "true" }
+                let trigger = AutomationTrigger.platform(.github(try (prCI
+                    ? .init(repo: "example/project", events: ["pr-ci-passed"], ciBranch: "main", ciPullRequestNumber: 123)
+                    : .init(repo: "example/project", events: ["review-approved", "ci-failed"], ciBranch: "main", userAllowlist: ["author", "reviewer"]))))
                 metadata["agentRoutineTrigger"] = try AutomationStateChange(operation: .create, automation: .init(agentID: UUID(),
                     name: "Review", prompt: "Review contrast", trigger: trigger)).triggerJSON
             }

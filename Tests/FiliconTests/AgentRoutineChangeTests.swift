@@ -1315,7 +1315,7 @@ struct AgentRoutineChangeTests {
         let events = try #require(fields["events"] as? [String: Any])
         let items = try #require(events["items"] as? [String: Any])
         expectNoDifference(Set(try #require(items["enum"] as? [String])),
-            GitHubAutomationTrigger.knownEvents.subtracting(["pr-ci-passed", "pr-ci-failed"]))
+            GitHubAutomationTrigger.knownEvents)
     }
 
     @Test func githubUpdatePreservesOmittedFieldsAndCanConvertBackToTime() async throws {
@@ -1349,6 +1349,37 @@ struct AgentRoutineChangeTests {
         expectNoDifference(githubRoutine, expected); expectNoDifference(finalHistory, history)
     }
 
+    @Test(arguments: ["create", "update"], [false, true])
+    func githubPRCIProposalPreservesExactReviewAndStorage(action: String, grouped: Bool) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let id = UUID(uuidString: "00000000-0000-0000-0000-000000000099")!
+        let github = AutomationTrigger.platform(.github(try .init(repo: "example/project", events: ["pr-ci-passed", "pr-ci-failed"],
+            ciBranch: "main", ciPullRequestNumber: 123)))
+        let expected: AutomationTrigger = grouped ? .anyOf([.cron(expression: "@daily", timeZoneIdentifier: "Asia/Taipei"), github]) : github
+        let session = f.session(authorize: { _, change, _, _ in
+            expectNoDifference(change.automation.trigger, expected)
+            let preview = try change.triggerJSON
+            #expect(preview.contains("ciPullRequestNumber") && preview.contains("123") && preview.contains("pr-ci-passed"))
+            #expect((await f.automations.list()).count == 2)
+        }, makeID: { id })
+        defer { session.close() }
+        let raw: [String: Any] = ["type": "github", "repo": "Example/Project", "events": ["pr-ci-passed", "pr-ci-failed"],
+                                  "ciBranch": "main", "ciPullRequestNumber": 123]
+        let trigger: Any = grouped ? ["type": "group", "listeners": [["type": "cron", "schedule": "@daily"], raw]] : raw
+        var fields: [String: Any] = ["target": "routine", "action": action, "trigger": trigger]
+        if action == "create" { fields["name"] = "PR checks"; fields["prompt"] = "Review checks" }
+        else { fields["id"] = f.routine.id.uuidString }
+        let tool = session.tools(for: f.owner.id)[2]
+        _ = try await tool.execute(writeCall(fields), context: f.context)
+        let savedID = action == "create" ? id : f.routine.id
+        let saved = try #require(await f.automations.list().first { $0.id == savedID })
+        expectNoDifference(saved.trigger, expected)
+        let reopened = try AutomationService(storeURL: f.file)
+        let restored = await reopened.list().first { $0.id == savedID }?.trigger
+        expectNoDifference(restored, expected)
+        #expect(await reopened.history(automationID: savedID).isEmpty)
+    }
+
     @Test func githubRejectsMalformedOrSilentlyBroadenedTriggersBeforeApproval() async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         let session = f.session(authorize: { _, _, _, _ in Issue.record("Invalid trigger reached approval") })
@@ -1359,7 +1390,9 @@ struct AgentRoutineChangeTests {
             ("type", "slack"), ("type", "anyOf"), ("repo", "https://github.com/owner/repo"), ("repo", "*/repo"), ("repo", "owner/.."),
             ("repo", "owner/" + String(repeating: "a", count: 150)), ("events", []), ("events", ["unknown"]),
             ("events", ["pr-opened", "unknown"]), ("events", ["pr-ci-passed"]), ("events", ["pr-ci-failed"]),
-            ("events", Array(repeating: "pr-opened", count: 15)), ("ciPullRequestNumber", 123),
+            ("events", Array(repeating: "pr-opened", count: 17)), ("ciPullRequestNumber", 0),
+            ("ciPullRequestNumber", -1), ("ciPullRequestNumber", 2_147_483_648), ("ciPullRequestNumber", true),
+            ("ciPullRequestNumber", "123"), ("ciPullRequestNumber", NSNull()),
             ("userAllowlist", [" "]), ("userAllowlist", ["*"]), ("userAllowlist", Array(repeating: "alice", count: 51)),
             ("userAllowlist", [String(repeating: "a", count: 81)]), ("userAllowlist", "alice"), ("ciBranch", ""),
             ("ciBranch", "*"), ("ciBranch", "refs//main"), ("ciBranch", "@"), ("ciBranch", "main.lock"), ("ciBranch", ".hidden"),
