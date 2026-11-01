@@ -5403,7 +5403,7 @@ final class AppModel: ObservableObject {
                 throw error
             }
         }
-        directPublicationIDs[assistantID]?.append(messageID)
+        recordDirectPublication(messageID: messageID, conversationID: id, assistantID: assistantID, account: account, generation: generation)
         var receipt = RoomMessage(id: messageID, groupID: id, senderID: id, text: review.text,
             images: localMetadata, remoteImages: review.gallery, imageGalleryLayout: review.layout)
         receipt.replyToMessageID = review.replyTo
@@ -5519,7 +5519,7 @@ final class AppModel: ObservableObject {
                 throw error
             }
         }
-        directPublicationIDs[assistantID]?.append(message.id)
+        recordDirectPublication(messageID: message.id, conversationID: id, assistantID: assistantID, account: account, generation: generation)
         var receipt = RoomMessage(id: message.id, groupID: id, senderID: id, text: "", remoteAttachment: review.reference)
         receipt.replyToMessageID = review.replyTo
         receipt.shortAddress = conversations.first(where: { $0.id == id })?.messages.first(where: { $0.id == message.id })?.shortAddress
@@ -5624,7 +5624,7 @@ final class AppModel: ObservableObject {
             }
             if let metadata, let saved = durable?.messages.first(where: { $0.id == messageID }),
                saved.role == .assistant, saved.attachments == [metadata], saved.replyToMessageID == review.replyTo {
-                directPublicationIDs[assistantID]?.append(messageID)
+                recordDirectPublication(messageID: messageID, conversationID: id, assistantID: assistantID, account: account, generation: generation)
                 var receipt = RoomMessage(id: messageID, groupID: id, senderID: id, text: "", files: [metadata])
                 receipt.replyToMessageID = review.replyTo; receipt.shortAddress = saved.shortAddress
                 return receipt
@@ -5637,7 +5637,7 @@ final class AppModel: ObservableObject {
             throw error
         }
         guard let metadata else { throw AgentFilePublicationError.invalidReceipt }
-        directPublicationIDs[assistantID]?.append(messageID)
+        recordDirectPublication(messageID: messageID, conversationID: id, assistantID: assistantID, account: account, generation: generation)
         var receipt = RoomMessage(id: messageID, groupID: id, senderID: id, text: "", files: [metadata])
         receipt.replyToMessageID = review.replyTo
         receipt.shortAddress = conversations.first(where: { $0.id == id })?.messages.first(where: { $0.id == messageID })?.shortAddress
@@ -5751,10 +5751,8 @@ final class AppModel: ObservableObject {
             }
             throw error
         }
-        directPublicationIDs[assistantID]?.append(messageID)
-        if generation == autoReviewAccountGeneration, !agentMessagingAccountTransition {
-            loadedMessageIDs[conversationID, default: []].insert(messageID)
-        }
+        recordDirectPublication(messageID: messageID, conversationID: conversationID, assistantID: assistantID,
+            account: accountScope, generation: generation)
         var receipt = RoomMessage(id: messageID, groupID: conversationID, senderID: conversationID, text: text)
         receipt.replyToMessageID = replyTo
         receipt.cursorAgent = cursorAgent
@@ -5762,6 +5760,18 @@ final class AppModel: ObservableObject {
         receipt.images = images.isEmpty ? nil : images
         receipt.shortAddress = conversations.first(where: { $0.id == conversationID })?.messages.first(where: { $0.id == messageID })?.shortAddress
         return receipt
+    }
+
+    /// A durably published row is part of this host's loaded window. This is
+    /// also the authority used to distinguish a local deletion from an unseen
+    /// message inserted by another host.
+    private func recordDirectPublication(messageID: UUID, conversationID: UUID, assistantID: UUID,
+                                         account: String, generation: UInt64) {
+        guard !agentMessagingAccountTransition, generation == autoReviewAccountGeneration,
+              account == (settings.accountScope ?? "local"), directPublicationIDs[assistantID] != nil,
+              conversations.first(where: { $0.id == conversationID })?.messages.contains(where: { $0.id == messageID }) == true else { return }
+        directPublicationIDs[assistantID]?.append(messageID)
+        loadedMessageIDs[conversationID, default: []].insert(messageID)
     }
 
     private actor DirectReactionCommitReceipt {

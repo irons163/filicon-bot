@@ -138,6 +138,39 @@ private struct GroupFileAppProvider: AIProvider {
 
 @Suite("App group file publication", .timeLimit(.minutes(1)))
 @MainActor struct GroupFilePublicationAppTests {
+    @Test(arguments: [false, true], [false, true])
+    func directRemotePublicationCanBeDeletedAfterSaving(gallery: Bool, lateFailure: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-publication-delete-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fault = GroupFileQuotaFault(groupsURL: root.appending(path: "unused.json"), directCheckpointTarget: 1)
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, quotaFaultInjector: { try fault.inject($0) })
+        await model.bootstrap()
+        let url = "https://example.com/report?sig=a%2Bb"
+        await model.registry.register(GroupFileAppProvider(url: url, expectedFileSuccess: true, gallery: gallery))
+        let id = try #require(model.selection)
+        let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[ci].providerID = "group-file-app"; model.conversations[ci].modelID = "test"
+        await model.refreshModels()
+        model.draft = "Publish report"; model.send()
+        let approval = try await pending(model)
+        if lateFailure { fault.arm("direct-message-late") }
+        model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+        let deadline = ContinuousClock.now + .seconds(10)
+        while model.running.contains(id), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!model.running.contains(id))
+        if lateFailure { #expect(fault.didTrigger) }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let saved = try #require(try await store.conversation(id: id))
+        let publication = try #require(saved.messages.first { gallery ? $0.remoteImages != nil : $0.remoteAttachment != nil })
+        model.deleteMessage(id: publication.id)
+        while ContinuousClock.now < deadline {
+            if try await store.conversation(id: id)?.messages.contains(where: { $0.id == publication.id }) == false { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(try await store.conversation(id: id)?.messages.contains(where: { $0.id == publication.id }) == false,
+            "Delete error: \(model.errorMessage ?? "none")")
+    }
+
     @Test(arguments: ["remote", "gallery", "file"], ["reservation", "late", "success"])
     func cardSaveWaitsForPublicationOutcome(kind: String, outcome: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-publication-card-race-\(UUID())")
