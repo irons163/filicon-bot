@@ -792,6 +792,67 @@ private struct ThreadWindowHost: View {
         }
     }
 
+    @Test func openThreadPanelFollowsExternalRepliesUntilClosed() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-follow-window-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("ORIGINAL_ROOT_TEXT"), reply = row("BRANCH_TEXT", reply: root.id, branched: true)
+        let chat = Conversation(title: "Thread window", messages: [root, reply])
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        try await withUIAsyncRenderTurn(language: "en") {
+            let host = NSHostingView(rootView: ThreadWindowHost(model: model, id: chat.id).environment(\.locale, Locale(identifier: "en")))
+            host.frame = .init(x: 0, y: 0, width: 960, height: 720)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host; window.makeKeyAndOrderFront(nil)
+            defer { window.contentView = nil; window.close() }
+            @MainActor func click(_ point: NSPoint) throws {
+                for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                    let event = try #require(NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                    window.sendEvent(event)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(500))
+            try click(.init(x: 740, y: 592))
+            try await Task.sleep(for: .milliseconds(500))
+            model.setDirectThreadDraft("Keep thread draft", conversationID: chat.id, rootID: root.id)
+            let chatIndex = try #require(model.conversations.firstIndex { $0.id == chat.id })
+            let replyIndex = try #require(model.conversations[chatIndex].messages.firstIndex { $0.id == reply.id })
+            model.conversations[chatIndex].messages[replyIndex].text = "Local edit"
+            var external = try #require(try await store.conversation(id: chat.id))
+            let loaded = Set(external.messages.map(\.id))
+            let incoming = row("EXTERNAL_WHILE_OPEN", reply: reply.id, branched: true)
+            external.messages.append(incoming)
+            try await store.upsert(external, replacingLoadedMessageIDs: loaded, historyComplete: true)
+            let deadline = ContinuousClock.now + .seconds(4)
+            while model.selectedConversation?.messages.contains(where: { $0.id == incoming.id }) != true,
+                  ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            #expect(model.selectedConversation?.messages.contains { $0.id == incoming.id } == true)
+            #expect(model.selectedConversation?.messages.first { $0.id == reply.id }?.text == "Local edit")
+            #expect(model.directThreadDrafts[chat.id]?[root.id] == "Keep thread draft")
+            let secondLoaded = Set(external.messages.map(\.id))
+            let second = row("SECOND_EXTERNAL_WHILE_OPEN", reply: incoming.id, branched: true)
+            external.messages.append(second)
+            try await store.upsert(external, replacingLoadedMessageIDs: secondLoaded, historyComplete: true)
+            let secondDeadline = ContinuousClock.now + .seconds(4)
+            while model.selectedConversation?.messages.contains(where: { $0.id == second.id }) != true,
+                  ContinuousClock.now < secondDeadline { try await Task.sleep(for: .milliseconds(20)) }
+            #expect(model.selectedConversation?.messages.contains { $0.id == second.id } == true)
+            try click(.init(x: 933, y: 642))
+            try await Task.sleep(for: .milliseconds(250))
+            let loadedAfterClose = Set(external.messages.map(\.id))
+            let afterClose = row("EXTERNAL_AFTER_CLOSE", reply: second.id, branched: true)
+            external.messages.append(afterClose)
+            try await store.upsert(external, replacingLoadedMessageIDs: loadedAfterClose, historyComplete: true)
+            try await Task.sleep(for: .milliseconds(1500))
+            #expect(model.selectedConversation?.messages.contains { $0.id == afterClose.id } == false)
+        }
+    }
+
     @Test(arguments: [false, true], ["summary", "search-live", "search-before"]) func windowSendsConsecutiveMessagesIntoTheOpenThread(compact: Bool, entry: String) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-window-send-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }

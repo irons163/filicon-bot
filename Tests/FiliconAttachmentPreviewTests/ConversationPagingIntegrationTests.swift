@@ -7,6 +7,27 @@ import CSQLite
 
 @Suite("ConversationStore paged app integration")
 struct ConversationPagingIntegrationTests {
+    @Test func changeVersionDetectsAnotherProcessCommit() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "FiliconExternalVersion-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let chat = Conversation(title: "Before", messages: [.init(role: .user, text: "Root")])
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let before = try await store.externalChangeVersion()
+        #expect(try await store.externalChangeVersion() == before)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        process.arguments = [root.appending(path: "conversations.sqlite3").path,
+            "UPDATE conversations SET title='External' WHERE id='\(chat.id.uuidString)' AND title='Before';"]
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+        let after = try await store.externalChangeVersion()
+        #expect(after != before)
+        #expect(try await store.externalChangeVersion() == after)
+        #expect(try await store.conversation(id: chat.id)?.title == "External")
+    }
+
     @Test func branchIndexReadsOnlySelectedConversationStructuralFields() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "FiliconBranchIndex-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

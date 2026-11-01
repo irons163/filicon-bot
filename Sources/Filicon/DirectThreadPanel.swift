@@ -128,6 +128,9 @@ struct DirectThreadPanel: View {
         }
         .background(FiliconTheme.surface)
         .accessibilityIdentifier("direct-thread-panel")
+        .task(id: "\(conversation.id):\(rootID):\(referenceGeneration)") {
+            await model.followDirectThreadReplies(for: conversation.id, rootID: rootID, generation: referenceGeneration)
+        }
     }
 
     private func row(_ message: ChatMessage, proxy: ScrollViewProxy) -> some View {

@@ -2639,15 +2639,36 @@ final class AppModel: ObservableObject {
             try await hydrateDirectThread(for: conversationID, rootID: rootID, initial: initial,
                 generation: generation, includeRoot: false, requiredMessageID: nil)
         }
-        try await refreshDirectThreadReplies(for: conversationID, rootID: rootID, generation: generation)
+        _ = try await refreshDirectThreadReplies(for: conversationID, rootID: rootID, generation: generation)
     }
 
-    /// On opening a thread, add newly persisted replies without replacing the
+    /// While the panel is visible, retry a skipped merge and avoid rescanning
+    /// the branch graph until another connection changes the database.
+    func followDirectThreadReplies(for conversationID: UUID, rootID: UUID, generation: UInt64) async {
+        var observedVersion: Int?
+        while !Task.isCancelled, selection == conversationID, generation == autoReviewAccountGeneration,
+              !agentMessagingAccountTransition {
+            do {
+                let version = try await store.externalChangeVersion()
+                if observedVersion != version,
+                   try await refreshDirectThreadReplies(for: conversationID, rootID: rootID, generation: generation) {
+                    observedVersion = version
+                }
+                try await Task.sleep(for: .seconds(1))
+            } catch is CancellationError { return }
+            catch {
+                do { try await Task.sleep(for: .seconds(1)) }
+                catch { return }
+            }
+        }
+    }
+
+    /// Add newly persisted replies without replacing the
     /// live window. Existing rows and local deletions remain locally owned.
-    private func refreshDirectThreadReplies(for conversationID: UUID, rootID: UUID, generation: UInt64) async throws {
+    private func refreshDirectThreadReplies(for conversationID: UUID, rootID: UUID, generation: UInt64) async throws -> Bool {
         guard selection == conversationID, generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
               !loadingMessageHistory.contains(conversationID), let initial = selectedConversation,
-              let knownIDs = loadedMessageIDs[conversationID] else { return }
+              let knownIDs = loadedMessageIDs[conversationID] else { return false }
         let navigation = workspaceNavigationGeneration
         let wasComplete = completeMessageHistories.contains(conversationID)
         let edges = try await store.messageBranchEdges(conversationID: conversationID)
@@ -2664,7 +2685,7 @@ final class AppModel: ObservableObject {
                   let index = conversations.firstIndex(where: { $0.id == conversationID }),
                   conversations[index].messages == initial.messages,
                   !wasComplete || slice.isComplete,
-                  let merged = ConversationPageMerge.ordered(slice.messages, into: initial.messages, ordinals: slice.ordinals) else { return }
+                  let merged = ConversationPageMerge.ordered(slice.messages, into: initial.messages, ordinals: slice.ordinals) else { return false }
             conversations[index].messages = merged
             loadedMessageIDs[conversationID, default: []].formUnion(slice.messages.map(\.id))
             if slice.isComplete {
@@ -2676,9 +2697,11 @@ final class AppModel: ObservableObject {
                 directThreadBranchEdges[conversationID] = edges
                 if !slice.messages.isEmpty { sparseThreadHistories.insert(conversationID) }
             }
+            return true
         } catch is MessageThreadSliceError {
             // Another writer changed the graph or root during the read. Leave
-            // the live window untouched and retry the next time it is opened.
+            // the live window untouched and retry while the panel remains open.
+            return false
         }
     }
 

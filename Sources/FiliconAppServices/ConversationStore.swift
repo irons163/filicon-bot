@@ -53,6 +53,13 @@ public actor ConversationStore {
         return values
     }
 
+    /// An opaque change token scoped to this store's repository connection.
+    public func externalChangeVersion() async throws -> Int {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        return try await repository.externalChangeVersion()
+    }
+
     /// Loads metadata only. A continuation preserves the repository keyset
     /// fence, so callers never have to manufacture or decode persistence cursors.
     public func conversationPage(

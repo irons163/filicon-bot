@@ -46,6 +46,10 @@ public actor ConversationRepository {
         return try statement.step() == SQLITE_ROW ? statement.int(0) : 0
     }
 
+    /// Compare only values read from this repository connection. SQLite
+    /// advances this token when another connection commits a change.
+    public func externalChangeVersion() throws -> Int { try database.dataVersion() }
+
     public func load() throws -> [Conversation] {
         let conversations = try database.prepare("SELECT id, title, provider_id, model_id, updated_at, hidden_at, reasoning_effort, message_addresses_json, agent_binding_json FROM conversations ORDER BY updated_at DESC, id DESC", operation: "load conversations")
         let messages = try database.prepare("SELECT id, role, text, created_at, attachments_json, delivery_status, delivery_error, reasoning_text, tool_activities_json, reply_to_message_id, reactions_json, transcript_cards_json, short_address, agent_message_source_json, remote_attachment_json, remote_images_json, image_gallery_layout_json, external_channel_source_json, branched FROM messages WHERE conversation_id = ? ORDER BY ordinal", operation: "load messages")
