@@ -4738,7 +4738,7 @@ final class AppModel: ObservableObject {
                     var closingReminder = false
                     try Task.checkCancellation()
                     if let routine {
-                        guard published.isEmpty, await replyNudge.isDraftWithinLimit else { break }
+                        guard published.isEmpty, await replyNudge.isContextWithinLimit else { break }
                         try await validateBackgroundDirectExecution(routine)
                     }
                     else {

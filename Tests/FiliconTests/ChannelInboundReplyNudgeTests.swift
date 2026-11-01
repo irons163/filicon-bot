@@ -75,10 +75,10 @@ struct ChannelInboundReplyNudgeTests {
         #expect(await unicode.canRemindWithoutToolCalls)
         await unicode.record(.textDelta("x"))
         #expect(!(await unicode.canRemindWithoutToolCalls))
-        let segmented = ChannelInboundReplyNudge(createdAt: date, maximumDraftBytes: 8)
+        let segmented = ChannelInboundReplyNudge(createdAt: date, maximumDraftBytes: 10)
         await segmented.record(.textDelta("12345"))
         await segmented.record(.toolCallCompleted(call))
-        await segmented.record(.toolResult(.init(callID: call.id, content: [.text("result")])))
+        await segmented.record(.toolResult(.init(callID: call.id, content: [])))
         await segmented.record(.textDelta("6789"))
         #expect(!(await segmented.isDraftWithinLimit))
         await #expect(throws: CancellationError.self) {
@@ -104,6 +104,27 @@ struct ChannelInboundReplyNudgeTests {
             #expect(request.toolExchanges.count == 2)
             #expect(request.toolExchanges.first?.calls == [call])
             #expect(request.toolExchanges.last?.assistantText == "private draft")
+        }
+    }
+
+    @Test(arguments: ["arguments", "result", "resource", "combined", "boundary"])
+    func reminderBoundsToolContextDuringCapture(mode: String) async throws {
+        let trace = ChannelInboundReplyNudge(createdAt: date, maximumDraftBytes: 8)
+        let arguments = mode == "arguments" ? "{\"x\":123}" : "{}"
+        let call = try NormalizedToolCall(id: "read", name: "read", argumentsJSON: Data(arguments.utf8))
+        await trace.record(.toolCallStarted(id: call.id, name: call.name))
+        await trace.record(.toolCallCompleted(call))
+        let content: [ToolResultContent] = mode == "resource" ? [.resource(uri: "a", mimeType: nil)] :
+            [.text(mode == "result" ? "1234567" : mode == "combined" ? "1234" : "123456")]
+        await trace.record(.toolResult(.init(callID: call.id, content: content)))
+        if mode == "combined" { await trace.record(.textDelta("123")) }
+        #expect(await trace.isContextWithinLimit == (mode == "boundary"))
+        if mode == "boundary" {
+            _ = try await trace.request(after: .init(conversationID: id, modelID: "fixture", messages: []))
+        } else {
+            await #expect(throws: CancellationError.self) {
+                _ = try await trace.request(after: .init(conversationID: id, modelID: "fixture", messages: []))
+            }
         }
     }
 

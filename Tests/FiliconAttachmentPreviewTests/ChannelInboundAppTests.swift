@@ -502,7 +502,7 @@ private struct AppInboundProvider: InteractiveToolProvider {
                             }
                             if mode.hasSuffix("-rejected") {
                                 await probe.result(try await executeTool(.init(id: "incoming-nudge-rejected", name: "SendMessage",
-                                    argumentsJSON: JSONSerialization.data(withJSONObject: ["type": "text", "content": "  "], options: .sortedKeys))))
+                                    argumentsJSON: JSONSerialization.data(withJSONObject: ["type": "text", "content": mode == "nudge-oversized-rejected" ? String(repeating: " ", count: 32_001) : "  "], options: .sortedKeys))))
                             }
                             let usage = Usage(inputTokens: 14, outputTokens: 8, cacheReadTokens: 6, cacheWriteTokens: 2, costMicros: 50)
                             continuation.yield(.textDelta(mode == "nudge-oversized" ? String(repeating: "x", count: 32_001) : "PRIVATE_FIRST_INBOUND_RESULT"))
@@ -4611,8 +4611,9 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         expectNoDifference(f.model.pendingAutoReviewApprovals, [])
     }
 
-    @Test func oversizedIncomingDraftDoesNotStartAReminder() async throws {
-        let f = try await fixture(mode: "nudge-oversized")
+    @Test(arguments: ["nudge-oversized", "nudge-oversized-rejected"])
+    func oversizedIncomingContextDoesNotStartAReminder(mode: String) async throws {
+        let f = try await fixture(mode: mode)
         defer { f.feed.finish(); try? FileManager.default.removeItem(at: f.root) }
         f.feed.emit(event(f))
         let finished = try await settle(f)

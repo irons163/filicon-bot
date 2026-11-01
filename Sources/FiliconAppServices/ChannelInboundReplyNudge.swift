@@ -19,7 +19,9 @@ public actor ChannelInboundReplyNudge {
     private var draftExceededLimit = false
     private var draftBytes = 0
     private(set) public var publicationDenied = false
+    /// Includes the captured draft and tool payloads when a limit is configured.
     public var isDraftWithinLimit: Bool { !draftExceededLimit }
+    public var isContextWithinLimit: Bool { !draftExceededLimit }
     public var canRemindWithoutToolCalls: Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         return !observedToolCall && !draftExceededLimit && !["PASS", "(PASS)"].contains(trimmed)
@@ -93,23 +95,27 @@ public actor ChannelInboundReplyNudge {
     }
 
     public func record(_ event: InferenceEvent) {
-        guard !used else { return }
+        guard !used, !draftExceededLimit else { return }
         switch event {
         case .textDelta(let delta):
-            guard !draftExceededLimit else { return }
-            if let limit = maximumDraftBytes {
-                let bytes = delta.utf8.count
-                guard limit >= 0, draftBytes <= limit, bytes <= limit - draftBytes else {
-                    draftExceededLimit = true; text = ""; draftBytes = 0; return
-                }
-                draftBytes += bytes
-            }
+            guard capture(delta.utf8.count) else { return }
             text += delta
         case .toolCallStarted(let id, let name):
             observedToolCall = true
             if startedCalls.updateValue(name, forKey: id) != nil { invalidCallTrace = true }
-        case .toolCallCompleted(let call): observedToolCall = true; calls.append(call)
+        case .toolCallCompleted(let call):
+            observedToolCall = true
+            guard capture(call.argumentsJSON.count) else { return }
+            calls.append(call)
         case .toolResult(let result):
+            for content in result.content {
+                switch content {
+                case .text(let value):
+                    guard capture(value.utf8.count) else { return }
+                case .resource(let uri, let mime):
+                    guard capture(uri.utf8.count), capture(mime?.utf8.count ?? 0), capture(16) else { return }
+                }
+            }
             results.append(result)
             if !calls.isEmpty, results.count == calls.count, Set(results.map(\.callID)) == Set(calls.map(\.id)) {
                 exchanges.append(.init(assistantText: text, calls: calls, results: results))
@@ -117,6 +123,18 @@ public actor ChannelInboundReplyNudge {
             }
         default: break
         }
+    }
+
+    /// Discard already captured context on overflow so it cannot be forwarded.
+    private func capture(_ bytes: Int) -> Bool {
+        guard let limit = maximumDraftBytes else { return true }
+        guard limit >= 0, bytes >= 0, draftBytes <= limit, bytes <= limit - draftBytes else {
+            draftExceededLimit = true
+            text = ""; calls = []; results = []; exchanges = []; startedCalls = [:]; draftBytes = 0
+            return false
+        }
+        draftBytes += bytes
+        return true
     }
 
     /// Explicit human refusal is distinct from a malformed or failed tool call.
