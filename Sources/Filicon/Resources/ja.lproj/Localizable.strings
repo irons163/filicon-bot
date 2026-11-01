@@ -1975,3 +1975,6 @@
 "Earlier messages could not be loaded. Reopen the share preview and try again." = "以前のメッセージを読み込めませんでした。共有プレビューを開き直して再試行してください。";
 
 "Review group again" = "グループを再確認";
+
+"Start a thread" = "スレッドを開始";
+"Thread message" = "スレッドのメッセージ";

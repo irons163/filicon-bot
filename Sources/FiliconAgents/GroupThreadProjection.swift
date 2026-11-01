@@ -84,6 +84,11 @@ public struct GroupThreadPresentationState: Equatable, Sendable {
         pendingMessageID = messageID
     }
 
+    public mutating func expand(containing messageID: UUID, in projection: GroupThreadProjection) {
+        guard let rootID = projection.root(containing: messageID) else { return }
+        expandedRootIDs.insert(rootID)
+    }
+
     public mutating func didReveal(_ messageID: UUID) {
         if pendingMessageID == messageID { pendingMessageID = nil }
     }

@@ -100,8 +100,9 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
 
 @Suite("Group reply app integration", .timeLimit(.minutes(1)))
 @MainActor struct GroupReplyAppTests {
-    @Test(arguments: [false, true], [false, true])
-    func humanReplyKeepsMentionsReceiptsAndQuestionSuspension(imageInput: Bool, question: Bool) async throws {
+    @Test(arguments: [(false, false), (false, true), (true, false), (true, true)], [false, true])
+    func humanReplyKeepsMentionsReceiptsAndQuestionSuspension(input: (Bool, Bool), branched: Bool) async throws {
+        let (imageInput, question) = input
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-human-reply-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
@@ -142,12 +143,13 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
             return "Must not duplicate the published text"
         })
         var posted = false
-        await model.sendGroupMessage(groupID: group.id, text: "@Engineer review this", images: images, replyToMessageID: original.id) { posted = true }
+        await model.sendGroupMessage(groupID: group.id, text: "@Engineer review this", images: images, replyToMessageID: original.id, branched: branched) { posted = true }
         #expect(posted && model.errorMessage == nil && model.runningGroups.isEmpty)
         #expect(model.pendingAutoReviewApprovals.isEmpty)
         let history = model.groupMessages[group.id, default: []]
         let human = try #require(history.last { $0.senderID == nil })
         expectNoDifference(human.replyToMessageID, original.id)
+        expectNoDifference(human.branched, branched ? true : nil)
         #expect(human.questionReplyTo == nil)
         let receipts = await probe.receipts
         let saved = try #require(history.first { $0.id == receipts.first?.messageID })
@@ -161,6 +163,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
         let restored = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await restored.reloadWorkspaceData()
         expectNoDifference(restored.groupMessages[group.id, default: []].map(\.replyToMessageID), history.map(\.replyToMessageID))
+        expectNoDifference(restored.groupMessages[group.id, default: []].map(\.branched), history.map(\.branched))
         let count = restored.groupMessages[group.id, default: []].count
         var invalidPosted = false
         await restored.sendGroupMessage(groupID: group.id, text: "Must remain a draft", replyToMessageID: UUID()) { invalidPosted = true }
@@ -210,14 +213,14 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
         for dark in [false, true] {
             try await withUIRenderTurn(language: language) {
                 if language != "en" {
-                    for key in ["Cancel reply", "Replies stay in this group. @mentions choose responders; replying is not tool approval."] {
+                    for key in ["Cancel reply", "Start a thread", "Thread message", "Replies stay in this group. @mentions choose responders; replying is not tool approval."] {
                         #expect(FiliconLocalization.string(key) != key)
                     }
                 }
                 let original = RoomMessage(groupID: UUID(), senderID: UUID(), text: "Proposal with a long name and enough content to wrap onto multiple lines for review.")
                 let host = NSHostingView(rootView: VStack(spacing: 20) {
                     GroupReplyComposerPreview(original: original, author: "Designer", onOpen: {}, onCancel: {})
-                    GroupReplyComposerPreview(original: nil, author: "Designer", onOpen: {}, onCancel: {})
+                    GroupReplyComposerPreview(original: nil, author: "Designer", isThread: true, onOpen: {}, onCancel: {})
                 }.padding(16).frame(width: 380).background(FiliconTheme.canvas)
                     .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light))
                 host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)

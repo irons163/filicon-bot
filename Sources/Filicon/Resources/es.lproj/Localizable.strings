@@ -1975,3 +1975,6 @@
 "Earlier messages could not be loaded. Reopen the share preview and try again." = "No se pudieron cargar los mensajes anteriores. Vuelve a abrir la vista previa y inténtalo de nuevo.";
 
 "Review group again" = "Revisar el grupo de nuevo";
+
+"Start a thread" = "Iniciar un hilo";
+"Thread message" = "Mensaje del hilo";

@@ -146,6 +146,25 @@ struct GroupPDFInputAppTests {
         #expect(later.messages.contains { $0.text.contains("omittedFileCount") })
     }
 
+    @Test func threadPDFIsStoredAndForwardedWithTheSameGroupReply() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        await f.model.sendGroupMessage(groupID: f.group.id, text: "@Reader propose a layout")
+        let original = try #require(f.model.groupMessages[f.group.id]?.first { $0.senderID == nil })
+        let files = try await f.model.importGroupDocuments([f.file], groupID: f.group.id)
+        var posted = false
+        await f.model.sendGroupMessage(groupID: f.group.id, text: "@Reader review this", documents: files,
+            replyToMessageID: original.id, branched: true) { posted = true }
+        #expect(posted)
+        let branch = try #require(f.model.groupMessages[f.group.id]?.last { $0.senderID == nil })
+        #expect(branch.branched == true && branch.replyToMessageID == original.id && branch.files == files)
+        let requests = await f.probe.requests
+        #expect(requests.contains { $0.attachmentsByMessageID[branch.id]?.map(\.data) == [f.bytes] })
+        let reopened = AppModel(applicationSupportRoot: f.root, bootstrapImmediately: false)
+        await reopened.reloadWorkspaceData()
+        let restored = try #require(reopened.groupMessages[f.group.id]?.first { $0.id == branch.id })
+        #expect(restored.branched == true && restored.replyToMessageID == original.id && restored.files?.map(\.id) == files.map(\.id))
+    }
+
     @Test func unsupportedModelLeavesTheDocumentDraftAvailableForRetry() async throws {
         let f = try await fixture(supportsDocuments: false); defer { try? FileManager.default.removeItem(at: f.root) }
         let files = try await f.model.importGroupDocuments([f.file], groupID: f.group.id)
@@ -358,7 +377,7 @@ struct GroupPDFInputAppTests {
         defer { f.model.discardGroupDocuments(groupID: f.group.id) }
         try await withUIRenderTurn(language: "zh-Hant") {
             let view = GroupConversationView(group: f.group, draft: .constant("請閱讀文件"), images: .constant([]),
-                documents: .constant(files), replyTargetID: .constant(nil)).environmentObject(f.model)
+                documents: .constant(files), replyTargetID: .constant(nil), threadFork: .constant(false)).environmentObject(f.model)
                 .environment(\.locale, Locale(identifier: "zh-Hant")).environment(\.colorScheme, .light)
             let host = NSHostingView(rootView: view)
             host.appearance = NSAppearance(named: .aqua)

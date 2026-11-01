@@ -11872,6 +11872,7 @@ final class AppModel: ObservableObject {
     func sendGroupMessage(groupID: UUID, text: String, images: [AttachmentMetadata] = [],
                           documents: [AttachmentMetadata] = [],
                           replyToMessageID: UUID? = nil,
+                          branched: Bool = false,
                           questionReply: (UUID, AgentQuestionAnswer)? = nil,
                           sharedExcerpt: GroupChatExcerpt? = nil,
                           excerptReview: ChatExcerptReview? = nil,
@@ -11883,7 +11884,8 @@ final class AppModel: ObservableObject {
         guard !text.isEmpty || !images.isEmpty || !documents.isEmpty || questionReply != nil,
               let group = groups.first(where: { $0.id == groupID }), !group.memberIDs.isEmpty else { return }
         guard questionReply == nil || (images.isEmpty && documents.isEmpty && replyToMessageID == nil && sharedExcerpt == nil),
-              sharedExcerpt == nil || documents.isEmpty else { return }
+              sharedExcerpt == nil || documents.isEmpty,
+              !branched || (replyToMessageID != nil && questionReply == nil && sharedExcerpt == nil) else { return }
         let documentLease: AgentWorkflowExecutionScope.Lease?
         if documents.isEmpty { documentLease = nil }
         else {
@@ -11985,6 +11987,7 @@ final class AppModel: ObservableObject {
                 posted = try await groupService.postUserMessage(text, groupID: groupID, images: images,
                     files: documents, messageID: userMessageID,
                     expectedMemberIDs: group.memberIDs, replyToMessageID: replyToMessageID,
+                    branched: branched,
                     sharedExcerpt: sharedExcerpt, commit: { operation in
                         if let documentLease { try documentLease.commit(operation) }
                         else if let excerptReview { try excerptReview.commit(operation) }

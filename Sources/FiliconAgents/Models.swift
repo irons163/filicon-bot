@@ -431,6 +431,8 @@ public struct RoomMessage: Identifiable, Codable, Hashable, Sendable {
     public var cursorAgent: CursorAgentReference?
     public var questionReplyTo: UUID?
     public var replyToMessageID: UUID?
+    /// Marks a human submission made from the in-room thread composer.
+    public internal(set) var branched: Bool?
     /// Host-assigned, group-local address. Never recomputed from a bounded prompt.
     public var shortAddress: String?
     public internal(set) var routineWake: GroupRoutineWake?
@@ -448,7 +450,7 @@ public struct RoomMessage: Identifiable, Codable, Hashable, Sendable {
         self.externalPublication = externalPublication
     }
 
-    private enum CodingKeys: String, CodingKey { case id, groupID, senderID, text, createdAt, toolActivities, memberOutcome, images, files, remoteAttachment, remoteImages, imageGalleryLayout, question, secretRequest, cursorAgent, questionReplyTo, replyToMessageID, shortAddress, routineWake, externalPublication, sharedExcerpt }
+    private enum CodingKeys: String, CodingKey { case id, groupID, senderID, text, createdAt, toolActivities, memberOutcome, images, files, remoteAttachment, remoteImages, imageGalleryLayout, question, secretRequest, cursorAgent, questionReplyTo, replyToMessageID, branched, shortAddress, routineWake, externalPublication, sharedExcerpt }
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decode(UUID.self, forKey: .id)
@@ -472,6 +474,7 @@ public struct RoomMessage: Identifiable, Codable, Hashable, Sendable {
         cursorAgent = try values.decodeIfPresent(CursorAgentReference.self, forKey: .cursorAgent)
         questionReplyTo = try values.decodeIfPresent(UUID.self, forKey: .questionReplyTo)
         replyToMessageID = try values.decodeIfPresent(UUID.self, forKey: .replyToMessageID)
+        branched = try values.decodeIfPresent(Bool.self, forKey: .branched)
         shortAddress = try values.decodeIfPresent(String.self, forKey: .shortAddress)
         routineWake = try values.decodeIfPresent(GroupRoutineWake.self, forKey: .routineWake)
         externalPublication = try values.decodeIfPresent(ExternalChannelTranscriptPublication.self, forKey: .externalPublication)

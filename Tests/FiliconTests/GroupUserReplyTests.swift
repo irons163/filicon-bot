@@ -82,6 +82,42 @@ struct GroupUserReplyTests {
         expectNoDifference(after, before)
     }
 
+    @Test func threadSubmissionsPersistWithAttachmentsAndRejectInvalidTargets() async throws {
+        let (root, agents, groups, group) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try await groups.postUserMessage("Original", groupID: group.id)
+        let other = try await groups.create(name: "Other", memberIDs: group.memberIDs)
+        let foreign = try await groups.postUserMessage("Private", groupID: other.id)
+        let image = AttachmentMetadata(id: "fixture", filename: "layout.png", mimeType: "image/png", byteCount: 1, kind: .image)
+        let pdf = AttachmentMetadata(id: "fixture-pdf", filename: "layout.pdf", mimeType: "application/pdf", byteCount: 1, kind: .document)
+        let branch = try await groups.postUserMessage("", groupID: group.id, images: [image], files: [pdf], replyToMessageID: original.id, branched: true)
+        let normal = try await groups.postUserMessage("Ordinary reply", groupID: group.id, replyToMessageID: original.id)
+        #expect(branch.branched == true && branch.images == [image] && branch.files == [pdf] && normal.branched == nil)
+        let before = await groups.messages(groupID: group.id)
+        for id in [foreign.id, UUID()] {
+            await #expect(throws: GroupReplyError.unavailable) {
+                try await groups.postUserMessage("Never sent", groupID: group.id, replyToMessageID: id, branched: true)
+            }
+        }
+        await #expect(throws: GroupReplyError.unavailable) {
+            try await groups.postUserMessage("Never sent", groupID: group.id, branched: true)
+        }
+        let after = await groups.messages(groupID: group.id)
+        expectNoDifference(after, before)
+        let reopened = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
+        let restored = await reopened.messages(groupID: group.id)
+        expectNoDifference(restored.map(\.id), before.map(\.id))
+        expectNoDifference(restored.map(\.replyToMessageID), before.map(\.replyToMessageID))
+        expectNoDifference(restored.map(\.branched), before.map(\.branched))
+        expectNoDifference(restored.first { $0.id == branch.id }?.images?.map(\.id), [image.id])
+        expectNoDifference(restored.first { $0.id == branch.id }?.files?.map(\.id), [pdf.id])
+        let projection = GroupThreadProjection(history: restored, groupID: group.id)
+        expectNoDifference(projection.root(containing: branch.id), original.id)
+        var presentation = GroupThreadPresentationState()
+        presentation.expand(containing: original.id, in: projection)
+        #expect(presentation.isExpanded(original.id, in: projection))
+    }
+
     @Test func failedUserReplySaveRestoresTheEntireHistory() async throws {
         let (root, _, groups, group) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }

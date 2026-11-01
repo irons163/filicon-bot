@@ -583,11 +583,13 @@ public actor GroupService {
     public func postUserMessage(_ text: String, groupID: UUID, images: [AttachmentMetadata] = [],
                                 files: [AttachmentMetadata] = [], messageID: UUID = UUID(),
                                 expectedMemberIDs: [UUID]? = nil, replyToMessageID: UUID? = nil,
+                                branched: Bool = false,
                                 sharedExcerpt: GroupChatExcerpt? = nil,
                                 commit: GroupMessageCommitGuard = { try $0() }) async throws -> RoomMessage {
         // Truncating can remove a trailing @mention and turn a targeted image
         // request into a broadcast. Reject oversized input without posting it.
         guard text.count <= 8_000 else { throw AgentServiceError.messageTooLong }
+        guard !branched || (replyToMessageID != nil && sharedExcerpt == nil) else { throw GroupReplyError.unavailable }
         guard sharedExcerpt == nil || (images.isEmpty && files.isEmpty && replyToMessageID == nil),
               !state.roomMessages.contains(where: { $0.id == messageID }) else { throw AgentPublicationError.invalid }
         guard let group = state.groups.first(where: { $0.id == groupID }) else { throw AgentServiceError.unknownGroup(groupID) }
@@ -609,6 +611,7 @@ public actor GroupService {
         }
         var message = RoomMessage(id: messageID, groupID: groupID, senderID: nil, text: text, images: images, files: files)
         message.replyToMessageID = replyToMessageID
+        message.branched = branched ? true : nil
         message.sharedExcerpt = sharedExcerpt
         try commit {
             retireQuestions(groupID: groupID, onlyMoveOn: true)

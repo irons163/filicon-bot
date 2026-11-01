@@ -143,12 +143,13 @@ struct GroupWorkspaceView: View {
     @State private var imageDrafts = GroupImageDrafts()
     @State private var documentDrafts = GroupImageDrafts()
     @State private var replyDrafts: [UUID: UUID] = [:]
+    @State private var threadDrafts: [UUID: Bool] = [:]
 
     var body: some View {
         let _ = locale.identifier
         Group {
             if let group = model.groups.first(where: { $0.id == model.selectedGroupID }) ?? model.groups.first {
-                GroupConversationView(group: group, draft: $drafts[group.id], images: $imageDrafts[group.id], documents: $documentDrafts[group.id], replyTargetID: $replyDrafts[group.id])
+                GroupConversationView(group: group, draft: $drafts[group.id], images: $imageDrafts[group.id], documents: $documentDrafts[group.id], replyTargetID: $replyDrafts[group.id], threadFork: Binding(get: { threadDrafts[group.id] ?? false }, set: { threadDrafts[group.id] = $0 }))
                     .id(group.id)
             } else {
                 VStack(spacing: 0) {
@@ -193,6 +194,7 @@ struct GroupConversationView: View {
     @Binding var images: [AttachmentMetadata]
     @Binding var documents: [AttachmentMetadata]
     @Binding var replyTargetID: UUID?
+    @Binding var threadFork: Bool
     @State private var inspectorVisible = true
     @State private var compactInspectorPresented = false
     @State private var composerSelection = NSRange(location: 0, length: 0)
@@ -355,7 +357,9 @@ struct GroupConversationView: View {
             replySource: messages.first { $0.id == message.replyToMessageID && $0.groupID == group.id && $0.memberOutcome == nil },
             replyAuthor: replyAuthor(for: message), inlineReferences: references,
             onShowReply: { threadPresentation.reveal($0, in: threads) },
-            onReply: threads.canReply(to: message.id) ? { beginReply(to: message.id) } : nil,
+            onReply: threads.canReply(to: message.id) ? { beginReply(to: message.id, fork: false) } : nil,
+            onStartThread: threads.canReply(to: message.id) && threads.root(containing: message.id) == message.id
+                ? { beginReply(to: message.id, fork: true) } : nil,
             onFork: model.canReviewGroupFork(groupID: group.id, messageID: message.id) ? {
                 Task { forkReview = await model.reviewGroupFork(groupID: group.id, messageID: message.id) }
             } : nil,
@@ -373,7 +377,7 @@ struct GroupConversationView: View {
     }
 
     private func messagesChanged(_ proxy: ScrollViewProxy, threads: GroupThreadProjection) {
-        if let last = messages.last, last.question?.isPending == true {
+        if let last = messages.last, last.question?.isPending == true || last.branched == true {
             threadPresentation.reveal(last.id, in: threads)
         } else { scrollToBottom(proxy) }
     }
@@ -431,7 +435,7 @@ struct GroupConversationView: View {
             }
             if mentionQuery != nil { mentionMenu }
             if let replyTargetID {
-                GroupReplyComposerPreview(original: replyTarget(replyTargetID), author: authorName(replyTarget(replyTargetID)),
+                GroupReplyComposerPreview(original: replyTarget(replyTargetID), author: authorName(replyTarget(replyTargetID)), isThread: threadFork,
                     onOpen: { threadPresentation.reveal(replyTargetID, in: GroupThreadProjection(history: messages, groupID: group.id)) },
                     onCancel: cancelReply)
                     .disabled(posting)
@@ -488,13 +492,14 @@ struct GroupConversationView: View {
         return model.agents.first { $0.id == senderID }?.name ?? l10n("Agent")
     }
 
-    private func beginReply(to id: UUID) {
+    private func beginReply(to id: UUID, fork: Bool) {
         guard !posting, replyTarget(id) != nil else { return }
         replyTargetID = id
+        threadFork = fork
         composerFocused = true
     }
 
-    private func cancelReply() { replyTargetID = nil; composerFocused = true }
+    private func cancelReply() { replyTargetID = nil; threadFork = false; composerFocused = true }
 
     private var mentionMenu: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -597,16 +602,20 @@ struct GroupConversationView: View {
         let selectedImages = images
         let selectedDocuments = documents
         let selectedReply = replyTargetID
+        let selectedFork = threadFork
         posting = true
         Task {
             defer { posting = false }
-            await model.sendGroupMessage(groupID: group.id, text: value, images: selectedImages, documents: selectedDocuments, replyToMessageID: selectedReply) {
+            await model.sendGroupMessage(groupID: group.id, text: value, images: selectedImages, documents: selectedDocuments, replyToMessageID: selectedReply, branched: selectedFork) {
                 // Preserve the draft if validation/persistence failed, and never
                 // clear text the user started editing while preflight awaited.
                 if draft == value { draft = ""; composerSelection = NSRange(location: 0, length: 0) }
                 if images == selectedImages { images = [] }
                 if documents == selectedDocuments { documents = [] }
-                if replyTargetID == selectedReply { replyTargetID = nil }
+                if let selectedReply {
+                    threadPresentation.expand(containing: selectedReply, in: GroupThreadProjection(history: messages, groupID: group.id))
+                }
+                if replyTargetID == selectedReply && threadFork == selectedFork { replyTargetID = nil; threadFork = false }
                 dismissedMention = nil
             }
         }
@@ -678,10 +687,12 @@ struct GroupReplyThread<ReplyContent: View>: View {
 struct GroupReplyComposerPreview: View {
     let original: RoomMessage?
     let author: String
+    var isThread = false
     let onOpen: () -> Void
     let onCancel: () -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
+            if isThread { Label(l10n("Start a thread"), systemImage: "bubble.left.and.bubble.right").font(.caption.bold()) }
             HStack(alignment: .top, spacing: 8) {
                 GroupReplyPreview(original: original, author: author, onOpen: onOpen)
                 FiliconIconButton(label: l10n("Cancel reply"), systemName: "xmark", size: 26, action: onCancel)
@@ -751,6 +762,7 @@ struct GroupMessageBubble: View {
     var inlineReferences: GroupMessageReferenceDirectory?
     var onShowReply: ((UUID) -> Void)?
     var onReply: (() -> Void)?
+    var onStartThread: (() -> Void)?
     var onFork: (() -> Void)?
     var onOpenFile: ((AttachmentMetadata) -> Void)?
     var onPreviewExternalAttachment: ((ExternalChannelTranscriptPublication.File) -> Void)? = nil
@@ -767,6 +779,11 @@ struct GroupMessageBubble: View {
         HStack(alignment: .top, spacing: 0) {
             if isUser { Spacer(minLength: 50) }
             VStack(alignment: .leading, spacing: 6) {
+                if message.branched == true {
+                    Label(l10n("Thread message"), systemImage: "bubble.left.and.bubble.right")
+                        .font(.caption2).foregroundStyle(FiliconTheme.textSecondary)
+                        .accessibilityIdentifier("group-thread-message-\(message.id)")
+                }
                 if let wake = message.routineWake {
                     Label(wake.name, systemImage: "clock.arrow.circlepath")
                         .font(.caption).foregroundStyle(FiliconTheme.textSecondary)
@@ -814,6 +831,7 @@ struct GroupMessageBubble: View {
                     .contextMenu {
                         Button(FiliconLocalization.string("Copy"), action: copy)
                         if let onReply { Button(l10n("Reply"), systemImage: "arrowshape.turn.up.left", action: onReply) }
+                        if let onStartThread { Button(l10n("Start a thread"), systemImage: "bubble.left.and.bubble.right", action: onStartThread) }
                         if let onFork { Button(l10n("Continue in a new group…"), systemImage: "arrow.triangle.branch", action: onFork) }
                         if !isUser { Button("👍", action: onReaction) }
                     }
@@ -877,6 +895,10 @@ struct GroupMessageBubble: View {
                     Text(message.createdAt, style: .time).font(.system(size: 9))
                     if let onReply {
                         Button(l10n("Reply"), systemImage: "arrowshape.turn.up.left", action: onReply)
+                            .buttonStyle(.plain).font(.system(size: 10))
+                    }
+                    if let onStartThread {
+                        Button(l10n("Start a thread"), systemImage: "bubble.left.and.bubble.right", action: onStartThread)
                             .buttonStyle(.plain).font(.system(size: 10))
                     }
                     if !isUser && message.memberOutcome == nil { Button("👍", action: onReaction).buttonStyle(.plain).font(.system(size: 10)) }
