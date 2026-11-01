@@ -63,6 +63,19 @@ final class SQLiteDatabase: @unchecked Sendable {
         }
     }
 
+    /// A consistent WAL read snapshot without taking a writer reservation.
+    func readTransaction<T>(_ operation: String, _ body: () throws -> T) throws -> T {
+        try execute("BEGIN DEFERRED", operation: "begin \(operation)")
+        do {
+            let value = try body()
+            try execute("COMMIT", operation: "commit \(operation)")
+            return value
+        } catch {
+            try? execute("ROLLBACK", operation: "rollback \(operation)")
+            throw error
+        }
+    }
+
     var changes: Int { Int(sqlite3_changes(handle)) }
     var currentMessage: String { handle.map { String(cString: sqlite3_errmsg($0)) } ?? "database closed" }
     func currentError(operation: String) -> PersistenceError { classify(code: sqlite3_errcode(handle), message: currentMessage, operation: operation) }

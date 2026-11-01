@@ -233,4 +233,32 @@ private struct DirectThreadProvider: InteractiveToolProvider {
         #expect(try await references.referenceCount(blobID: metadata.id) == 1)
         #expect(try await references.uploads().isEmpty)
     }
+
+    @Test func sendingFromSparseThreadHydratesProviderContextAndKeepsReplyTarget() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "filicon-thread-sparse-send-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = ChatMessage(role: .user, text: "Original root")
+        let unrelated = (0..<150).map { ChatMessage(role: .user, text: "Unrelated \($0)") }
+        let branches = (0..<120).map { ChatMessage(role: .assistant, text: "Branch \($0)", replyToMessageID: root.id, branched: true) }
+        let chat = Conversation(providerID: "direct-thread-fixture", modelID: "test", messages: [root] + unrelated + branches)
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let probe = DirectThreadProbe()
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.registry.register(DirectThreadProvider(tools: false, probe: probe))
+        await model.bootstrap(); await model.refreshModels()
+        let visible = try #require(model.selectedConversation?.messages.last)
+        let resolved = try await model.resolveDirectThread(containing: visible.id, in: chat.id, generation: model.directReferenceGeneration)
+        #expect(resolved == root.id && model.selectedConversationHasOlderMessages)
+        await model.loadDirectThreadDraft(conversationID: chat.id, rootID: root.id, generation: model.directReferenceGeneration)
+        model.setDirectThreadDraft("SPARSE THREAD REQUEST", conversationID: chat.id, rootID: root.id)
+        model.sendDirectThreadMessage(conversationID: chat.id, rootID: root.id)
+        try await finish(model, id: chat.id)
+        let saved = try #require(try await store.conversation(id: chat.id))
+        let message = try #require(saved.messages.first { $0.text == "SPARSE THREAD REQUEST" })
+        #expect(message.branched && message.replyToMessageID == root.id)
+        #expect(saved.messages.contains { $0.text == "Unrelated 0" })
+        #expect(!model.selectedConversationHasOlderMessages)
+        #expect((await probe.requests).contains { $0.messages.contains { $0.text.contains("selected this earlier message as the thread root") && $0.text.contains(root.id.uuidString) } })
+    }
 }

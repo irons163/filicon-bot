@@ -7,6 +7,7 @@ import FiliconAppServices
 import FiliconProviderKit
 import FiliconPersistence
 import FiliconVoice
+import CSQLite
 @testable import Filicon
 
 private struct ThreadWindowProvider: AIProvider {
@@ -81,6 +82,9 @@ private struct ThreadWindowHost: View {
         expectNoDifference(counts[root.id], 3)
         expectNoDifference(counts[other.id], 1)
         #expect(counts.values.reduce(0, +) == 4)
+        #expect(DirectThreadProjection.candidateRoot(containing: nested.id, messages: [], loadedIDs: [], edges: edges) == root.id)
+        #expect(DirectThreadProjection.candidateRoot(containing: nested.id, messages: [], loadedIDs: [root.id], edges: edges) == nil)
+        #expect(DirectThreadProjection.candidateRoot(containing: cycleA, messages: [], loadedIDs: [], edges: edges) == nil)
         let duplicateRoot = row("Duplicate root", id: root.id)
         let ambiguous = DirectThreadProjection.completeReplyCounts(messages: [root, duplicateRoot], loadedIDs: [root.id], edges: edges)
         #expect(ambiguous[root.id] == nil)
@@ -151,12 +155,212 @@ private struct ThreadWindowHost: View {
         #expect(!model.directThreadNeedsFullHistory(for: loaded, rootID: root.id))
     }
 
-    @Test func openingPagedThreadLoadsItsCompleteRepliesAndPreservesDraft() async throws {
+    @Test func sparseThreadHydrationKeepsPageOrderAndLocalEdits() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-sparse-pages-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root"), secondRoot = row("Second root")
+        let older = (0..<300).map { index in
+            if index.isMultiple(of: 3) { return row("Thread \(index)", reply: root.id, branched: true) }
+            if index % 3 == 1 { return row("Second thread \(index)", reply: secondRoot.id, branched: true) }
+            return row("Unrelated \(index)")
+        }
+        let chat = Conversation(messages: older + [root, secondRoot] + (0..<98).map { row("Latest \($0)") })
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        let generation = model.directReferenceGeneration
+        try await model.loadDirectThreadMessages(for: chat.id, rootID: root.id, generation: generation)
+        let loaded = try #require(model.selectedConversation)
+        let targetIDs = Set(older.filter { $0.replyToMessageID == root.id }.map(\.id))
+        let initialPage = Set(chat.messages.suffix(100).map(\.id))
+        expectNoDifference(loaded.messages.map(\.id), chat.messages.filter { targetIDs.contains($0.id) || initialPage.contains($0.id) }.map(\.id))
+        #expect(model.selectedConversationHasOlderMessages)
+        try await model.loadDirectThreadMessages(for: chat.id, rootID: secondRoot.id, generation: generation)
+        let secondIDs = Set(older.filter { $0.replyToMessageID == secondRoot.id }.map(\.id))
+        expectNoDifference(model.selectedConversation?.messages.map(\.id), chat.messages.filter { targetIDs.contains($0.id) || secondIDs.contains($0.id) || initialPage.contains($0.id) }.map(\.id))
+        let ci = try #require(model.conversations.firstIndex { $0.id == chat.id })
+        let removed = older[297]
+        model.conversations[ci].messages.removeAll { $0.id == removed.id }
+        let unsaved = row("Unsaved branch", reply: root.id, branched: true)
+        model.conversations[ci].messages.append(unsaved)
+        model.draft = "KEEP DRAFT"
+        await model.loadOlderMessages()
+        let paged = try #require(model.selectedConversation)
+        #expect(!paged.messages.contains { $0.id == removed.id })
+        #expect(paged.messages.last?.id == unsaved.id)
+        let pagedIDs = Set(paged.messages.map(\.id))
+        expectNoDifference(paged.messages.filter { $0.id != unsaved.id }.map(\.id), chat.messages.filter { pagedIDs.contains($0.id) }.map(\.id))
+        #expect(model.selectedConversationHasOlderMessages)
+        try await model.loadAllMessages(for: chat.id)
+        let full = try #require(model.selectedConversation)
+        expectNoDifference(full.messages.map(\.id), chat.messages.filter { $0.id != removed.id }.map(\.id) + [unsaved.id])
+        #expect(model.draft == "KEEP DRAFT" && !model.selectedConversationHasOlderMessages)
+    }
+
+    @Test func aFullyCoveredThreadSliceCompletesTheHistoryWindow() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-sparse-complete-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root")
+        let branches = (0..<150).map { row("Thread \($0)", reply: root.id, branched: true) }
+        let chat = Conversation(messages: branches + [root] + (0..<99).map { row("Other \($0)") })
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        try await model.loadDirectThreadMessages(for: chat.id, rootID: root.id, generation: model.directReferenceGeneration)
+        #expect(!model.selectedConversationHasOlderMessages)
+        expectNoDifference(model.selectedConversation?.messages.map(\.id), chat.messages.map(\.id))
+    }
+
+    @Test func resolvingAnUnloadedRootReadsOnlyThatThread() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-sparse-unloaded-root-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Unloaded root")
+        let unrelated = (0..<200).map { row("Unrelated \($0)") }
+        var parent = root.id
+        let branches = (0..<120).map { index in
+            let value = row("Thread \(index)", reply: parent, branched: true)
+            parent = value.id
+            return value
+        }
+        let chat = Conversation(messages: [root] + unrelated + branches)
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        let visible = try #require(model.selectedConversation?.messages.last)
+        #expect(visible.id == branches.last?.id)
+        model.draft = "KEEP DRAFT"
+        let resolved = try await model.resolveDirectThread(containing: visible.id, in: chat.id, generation: model.directReferenceGeneration)
+        #expect(resolved == root.id)
+        let hydrated = try #require(model.selectedConversation)
+        expectNoDifference(hydrated.messages.map(\.id), [root.id] + branches.map(\.id))
+        #expect(model.selectedConversationHasOlderMessages)
+        #expect(DirectThreadProjection(messages: hydrated.messages).replies(to: root.id).count == 120)
+        #expect(model.draft == "KEEP DRAFT")
+    }
+
+    @Test func resolvingAnUnloadedRootNeverCrossesConversations() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-sparse-foreign-root-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let foreignRoot = row("FOREIGN PRIVATE ROOT")
+        let branch = row("Visible branch", reply: foreignRoot.id, branched: true)
+        let chat = Conversation(messages: (0..<120).map { row("Local \($0)") } + [branch])
+        let foreign = Conversation(messages: [foreignRoot], updatedAt: chat.updatedAt.addingTimeInterval(-1))
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat, foreign])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        #expect(model.selection == chat.id && model.selectedConversationHasOlderMessages)
+        let result = try await model.resolveDirectThread(containing: branch.id, in: chat.id, generation: model.directReferenceGeneration)
+        #expect(result == nil)
+        #expect(!(model.selectedConversation?.messages ?? []).contains { $0.id == foreignRoot.id || $0.text.contains("FOREIGN PRIVATE ROOT") })
+    }
+
+    @Test func threadSliceDoesNotDecodeAnUnrelatedDamagedMessage() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-sparse-corrupt-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root")
+        let branch = row("Target branch", reply: root.id, branched: true)
+        let unrelated = row("Unrelated damaged message")
+        let chat = Conversation(messages: [branch, unrelated] + (0..<120).map { row("Older \($0)") } + [root] + (0..<99).map { row("Latest \($0)") })
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        var database: OpaquePointer?
+        try #require(sqlite3_open_v2(directory.appending(path: "conversations.sqlite3").path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        try #require(sqlite3_exec(database, "UPDATE messages SET attachments_json='{' WHERE id='\(unrelated.id.uuidString)'", nil, nil, nil) == SQLITE_OK)
+        try await model.loadDirectThreadMessages(for: chat.id, rootID: root.id, generation: model.directReferenceGeneration)
+        let current = try #require(model.selectedConversation)
+        #expect(current.messages.contains { $0.id == branch.id })
+        #expect(!current.messages.contains { $0.id == unrelated.id })
+        #expect(model.selectedConversationHasOlderMessages)
+        await #expect(throws: PersistenceError.invalidData(table: "messages", row: unrelated.id.uuidString, field: "attachments_json")) {
+            _ = try await store.conversation(id: chat.id)
+        }
+    }
+
+    @Test func changedBranchGraphFallsBackToTheCurrentFullSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-sparse-stale-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root")
+        let branches = (0..<120).map { row("Thread \($0)", reply: root.id, branched: true) }
+        let chat = Conversation(messages: branches + [root] + (0..<99).map { row("Other \($0)") })
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        model.draft = "Keep draft"
+        var database: OpaquePointer?
+        try #require(sqlite3_open_v2(directory.appending(path: "conversations.sqlite3").path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        try #require(sqlite3_exec(database, "UPDATE messages SET reply_to_message_id='' WHERE id='\(branches[0].id.uuidString)'", nil, nil, nil) == SQLITE_OK)
+        try await model.loadDirectThreadMessages(for: chat.id, rootID: root.id, generation: model.directReferenceGeneration)
+        #expect(!model.selectedConversationHasOlderMessages)
+        #expect(DirectThreadProjection(messages: try #require(model.selectedConversation).messages).replies(to: root.id).count == 119)
+        #expect(model.draft == "Keep draft")
+    }
+
+    @Test func sparseThreadReplyCanUseNormalReactionAndPersist() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-sparse-reaction-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root"), reply = row("Target reply", reply: root.id, branched: true)
+        let chat = Conversation(messages: [reply] + (0..<120).map { row("Unrelated \($0)") } + [root] + (0..<99).map { row("Latest \($0)") })
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        try await model.loadDirectThreadMessages(for: chat.id, rootID: root.id, generation: model.directReferenceGeneration)
+        #expect(model.selectedConversationHasOlderMessages)
+        model.toggleReaction(conversationID: chat.id, messageID: reply.id, emoji: "👍")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        var persisted: Conversation?
+        while ContinuousClock.now < deadline {
+            persisted = try await store.conversation(id: chat.id)
+            if persisted?.messages.first(where: { $0.id == reply.id })?.reactions.contains(where: { $0.emoji == "👍" }) == true { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(persisted?.messages.first(where: { $0.id == reply.id })?.reactions.contains(where: { $0.emoji == "👍" }) == true)
+        #expect(persisted?.messages.count == chat.messages.count)
+        #expect(model.selectedConversationHasOlderMessages)
+    }
+
+    @Test func cancelledThreadSliceDoesNotMergeOrDiscardDraft() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-sparse-cancel-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root")
+        let branches = (0..<2_000).map { row("Thread \($0)", reply: root.id, branched: true) }
+        let chat = Conversation(messages: branches + [root] + (0..<99).map { row("Latest \($0)") })
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        let originalIDs = try #require(model.selectedConversation?.messages.map(\.id))
+        let generation = model.directReferenceGeneration
+        model.draft = "KEEP DRAFT"
+        let task = Task { try await model.loadDirectThreadMessages(for: chat.id, rootID: root.id, generation: generation) }
+        for _ in 0..<2_000 {
+            if model.loadingMessageHistory.contains(chat.id) { break }
+            await Task.yield()
+        }
+        try #require(model.loadingMessageHistory.contains(chat.id))
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        expectNoDifference(model.selectedConversation?.messages.map(\.id), originalIDs)
+        #expect(model.selectedConversationHasOlderMessages && !model.loadingMessageHistory.contains(chat.id))
+        #expect(model.draft == "KEEP DRAFT")
+    }
+
+    @Test func openingPagedThreadLoadsOnlyItsRepliesAndPreservesDraft() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-count-window-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         let root = row("VISIBLE ROOT")
         let older = (0..<150).map { row("Older thread reply \($0)", reply: root.id, branched: true) }
-        let chat = Conversation(messages: older + [root] + (0..<99).map { row("Ordinary \($0)") })
+        let unrelated = (0..<200).map { row("Earlier unrelated \($0)") }
+        let chat = Conversation(messages: older + unrelated + [root] + (0..<99).map { row("Ordinary \($0)") })
         let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
         try await store.save([chat])
         let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
@@ -183,9 +387,10 @@ private struct ThreadWindowHost: View {
                 window.sendEvent(event)
             }
             let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-            while model.selectedConversationHasOlderMessages && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-            #expect(!model.selectedConversationHasOlderMessages)
+            while (model.selectedConversation?.messages.count ?? 0) < 250 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            #expect(model.selectedConversationHasOlderMessages)
             #expect(DirectThreadProjection(messages: try #require(model.selectedConversation).messages).replies(to: root.id).count == 150)
+            #expect(!(model.selectedConversation?.messages ?? []).contains { $0.text.hasPrefix("Earlier unrelated") })
             #expect(model.draft == "KEEP MAIN DRAFT")
         }
     }
@@ -346,12 +551,13 @@ private struct ThreadWindowHost: View {
         }
     }
 
-    @Test func unresolvedBranchOffersAWindowControlToOpenItsThread() async throws {
+    @Test(arguments: [false, true]) func unresolvedBranchOffersAWindowControlToOpenItsThread(includesUnrelated: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-resolve-window-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         let root = row("Older root")
         let branches = (0..<101).map { row("BRANCH \($0)", reply: root.id, branched: true) }
-        let chat = Conversation(messages: [root] + branches)
+        let unrelated = includesUnrelated ? (0..<200).map { row("OLDER UNRELATED \($0)") } : []
+        let chat = Conversation(messages: [root] + unrelated + branches)
         let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
         try await store.save([chat])
         let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
@@ -378,10 +584,12 @@ private struct ThreadWindowHost: View {
                 window.sendEvent(event)
             }
             let deadline = ContinuousClock.now.advanced(by: .seconds(10))
-            while model.selectedConversationHasOlderMessages && ContinuousClock.now < deadline {
+            while model.selectedConversation?.messages.contains(where: { $0.id == root.id }) != true && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(20))
             }
-            #expect(!model.selectedConversationHasOlderMessages)
+            #expect(model.selectedConversation?.messages.contains { $0.id == root.id } == true)
+            #expect(model.selectedConversationHasOlderMessages == includesUnrelated)
+            if includesUnrelated { #expect(!(model.selectedConversation?.messages ?? []).contains { $0.text.hasPrefix("OLDER UNRELATED") }) }
             #expect(model.draft == "Draft retained")
             try await Task.sleep(for: .milliseconds(300))
             model.setDirectThreadDraft("Thread reply", conversationID: chat.id, rootID: root.id)

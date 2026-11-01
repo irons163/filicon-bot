@@ -31,6 +31,66 @@ struct ConversationPagingIntegrationTests {
         }
     }
 
+    @Test func threadSliceReadsOnlySelectedMessagesAndRejectsStaleGraphs() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "FiliconThreadSlice-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = ChatMessage(role: .user, text: "Root")
+        let target = ChatMessage(role: .assistant, text: "Selected reply", replyToMessageID: first.id, branched: true)
+        let unrelatedRoot = ChatMessage(role: .user, text: "Other root")
+        let unrelated = ChatMessage(role: .assistant, text: "Unrelated reply", replyToMessageID: unrelatedRoot.id, branched: true)
+        let chat = Conversation(messages: [target, unrelated, first, unrelatedRoot])
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let edges = try await store.messageBranchEdges(conversationID: chat.id)
+        var database: OpaquePointer?
+        try #require(sqlite3_open_v2(root.appending(path: "conversations.sqlite3").path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        try #require(sqlite3_exec(database, "UPDATE messages SET attachments_json='{' WHERE id='\(unrelated.id.uuidString)'", nil, nil, nil) == SQLITE_OK)
+        let slice = try await store.messageThreadSlice(conversationID: chat.id, rootID: first.id,
+            expectedEdges: edges, messageIDs: [target.id], trackedIDs: [first.id])
+        #expect(slice.messages.count == 1)
+        let selected = try #require(slice.messages.first)
+        #expect(selected.id == target.id && selected.role == target.role && selected.text == target.text)
+        #expect(selected.branched && selected.replyToMessageID == first.id)
+        #expect(slice.ordinals[target.id] == 0 && slice.ordinals[first.id] == 2)
+        #expect(!slice.isComplete)
+        await #expect(throws: MessageThreadSliceError.stale) {
+            _ = try await store.messageThreadSlice(conversationID: UUID(), rootID: first.id,
+                expectedEdges: edges, messageIDs: [target.id], trackedIDs: [])
+        }
+        try #require(sqlite3_exec(database, "UPDATE messages SET reply_to_message_id='' WHERE id='\(unrelated.id.uuidString)'", nil, nil, nil) == SQLITE_OK)
+        await #expect(throws: MessageThreadSliceError.stale) {
+            _ = try await store.messageThreadSlice(conversationID: chat.id, rootID: first.id,
+                expectedEdges: edges, messageIDs: [target.id], trackedIDs: [])
+        }
+    }
+
+    @Test func threadPositionReadsRejectAmbiguousNormalizedIDs() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "FiliconThreadDuplicate-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let rootID = UUID(uuidString: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA")!
+        let original = ChatMessage(id: rootID, role: .user, text: "Root")
+        let reply = ChatMessage(role: .assistant, text: "Reply", replyToMessageID: rootID, branched: true)
+        let chat = Conversation(messages: [original, reply])
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let edges = try await store.messageBranchEdges(conversationID: chat.id)
+        var database: OpaquePointer?
+        try #require(sqlite3_open_v2(root.appending(path: "conversations.sqlite3").path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        let sql = """
+            INSERT INTO messages(id,conversation_id,ordinal,role,text,created_at,attachments_json,delivery_status,delivery_error,reasoning_text,tool_activities_json,reply_to_message_id,reactions_json,transcript_cards_json,short_address,agent_message_source_json,remote_attachment_json,remote_images_json,image_gallery_layout_json,external_channel_source_json,branched)
+            SELECT lower(id),conversation_id,ordinal+1000,role,text,created_at,attachments_json,delivery_status,delivery_error,reasoning_text,tool_activities_json,reply_to_message_id,reactions_json,transcript_cards_json,short_address,agent_message_source_json,remote_attachment_json,remote_images_json,image_gallery_layout_json,external_channel_source_json,branched FROM messages WHERE id='\(rootID.uuidString)'
+            """
+        try #require(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK)
+        let error = PersistenceError.invalidData(table: "messages", row: rootID.uuidString.lowercased(), field: "id")
+        await #expect(throws: error) { _ = try await store.messageOrdinals(conversationID: chat.id, ids: [rootID]) }
+        await #expect(throws: error) {
+            _ = try await store.messageThreadSlice(conversationID: chat.id, rootID: rootID,
+                expectedEdges: edges, messageIDs: [reply.id], trackedIDs: [rootID])
+        }
+    }
+
     @Test(arguments: ["target-message", "unrelated-message", "target-metadata", "unrelated-metadata"])
     func exactMetadataLookupDoesNotDecodeMessageHistoryOrUnrelatedRows(corruption: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "FiliconMetadataLookup-\(UUID())", directoryHint: .isDirectory)

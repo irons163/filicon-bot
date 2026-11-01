@@ -206,6 +206,70 @@ public actor ConversationRepository {
         return result
     }
 
+    /// Reads only selected branch bodies and the positions needed to merge them.
+    /// The graph, root and selected rows share one read snapshot; an outdated
+    /// graph must be refreshed or handled by the caller before any merge.
+    public func messageThreadSlice(conversationID: UUID, rootID: UUID, expectedEdges: [MessageBranchEdge],
+                                   messageIDs: Set<UUID>, trackedIDs: Set<UUID>, includeRoot: Bool = false) throws -> MessageThreadSlice {
+        try database.readTransaction("read message thread") {
+            try Task.checkCancellation()
+            guard try messageBranchEdges(conversationID: conversationID) == expectedEdges else { throw MessageThreadSliceError.stale }
+            try Task.checkCancellation()
+            let root = try database.prepare("SELECT id, role, text, created_at, attachments_json, delivery_status, delivery_error, reasoning_text, tool_activities_json, reply_to_message_id, reactions_json, transcript_cards_json, short_address, agent_message_source_json, remote_attachment_json, remote_images_json, image_gallery_layout_json, external_channel_source_json, branched, ordinal FROM messages WHERE conversation_id = ? AND id = ?", operation: "validate thread root")
+            try root.bind(conversationID.uuidString, at: 1); try root.bind(rootID.uuidString, at: 2)
+            guard try root.step() == SQLITE_ROW, root.int(18) == 0,
+                  [MessageRole.user.rawValue, MessageRole.assistant.rawValue].contains(root.text(1)) else { throw MessageThreadSliceError.stale }
+            let expected = Set(expectedEdges.map(\.id))
+            guard messageIDs.isSubset(of: expected) else { throw MessageThreadSliceError.stale }
+            let row = try database.prepare("SELECT id, role, text, created_at, attachments_json, delivery_status, delivery_error, reasoning_text, tool_activities_json, reply_to_message_id, reactions_json, transcript_cards_json, short_address, agent_message_source_json, remote_attachment_json, remote_images_json, image_gallery_layout_json, external_channel_source_json, branched, ordinal FROM messages WHERE conversation_id = ? AND id = ? AND branched = 1", operation: "load thread message")
+            var messages: [(Int, ChatMessage)] = []
+            var positions: [UUID: Int] = [:]
+            if includeRoot {
+                messages.append((root.int(19), try Self.decodeMessage(root)))
+                positions[rootID] = root.int(19)
+            }
+            for id in messageIDs {
+                try Task.checkCancellation()
+                try row.bind(conversationID.uuidString, at: 1); try row.bind(id.uuidString, at: 2)
+                guard try row.step() == SQLITE_ROW else { throw MessageThreadSliceError.stale }
+                let message = try Self.decodeMessage(row), ordinal = row.int(19)
+                messages.append((ordinal, message)); positions[id] = ordinal
+                row.reset()
+            }
+            let positionsRow = try database.prepare("SELECT id, ordinal FROM messages WHERE conversation_id = ? ORDER BY ordinal", operation: "load thread merge positions")
+            try positionsRow.bind(conversationID.uuidString, at: 1)
+            let covered = trackedIDs.union(messageIDs).union(includeRoot ? [rootID] : [])
+            var isComplete = true
+            var scanned = 0
+            var seen: Set<UUID> = []
+            while try positionsRow.step() == SQLITE_ROW {
+                scanned += 1
+                if scanned.isMultiple(of: 256) { try Task.checkCancellation() }
+                guard let id = UUID(uuidString: positionsRow.text(0)) else { throw PersistenceError.invalidData(table: "messages", row: positionsRow.text(0), field: "id") }
+                guard seen.insert(id).inserted else { throw PersistenceError.invalidData(table: "messages", row: positionsRow.text(0), field: "id") }
+                if !covered.contains(id) { isComplete = false }
+                if trackedIDs.contains(id) { positions[id] = positionsRow.int(1) }
+            }
+            return MessageThreadSlice(messages: messages.sorted { $0.0 < $1.0 }.map(\.1), ordinals: positions, isComplete: isComplete)
+        }
+    }
+
+    /// Position lookups contain no message payload and are used only when a
+    /// previously loaded thread makes the current history window noncontiguous.
+    public func messageOrdinals(conversationID: UUID, ids: Set<UUID>) throws -> [UUID: Int] {
+        let rows = try database.prepare("SELECT id, ordinal FROM messages WHERE conversation_id = ? ORDER BY ordinal", operation: "load message merge positions")
+        try rows.bind(conversationID.uuidString, at: 1)
+        var result: [UUID: Int] = [:]
+        var seen: Set<UUID> = []
+        while try rows.step() == SQLITE_ROW {
+            let rawID = rows.text(0)
+            guard let id = UUID(uuidString: rawID) else { throw PersistenceError.invalidData(table: "messages", row: rawID, field: "id") }
+            guard seen.insert(id).inserted else { throw PersistenceError.invalidData(table: "messages", row: rawID, field: "id") }
+            if ids.contains(id) { result[id] = rows.int(1) }
+        }
+        return result
+    }
+
     /// Exact metadata lookup without decoding any conversation's message rows.
     public func conversationMetadata(id: UUID) throws -> Conversation? {
         let row = try database.prepare("SELECT id, title, provider_id, model_id, updated_at, hidden_at, reasoning_effort, message_addresses_json, agent_binding_json FROM conversations WHERE id = ? LIMIT 1", operation: "load conversation metadata")

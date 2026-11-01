@@ -96,3 +96,13 @@ public struct MessageBranchEdge: Codable, Hashable, Sendable {
         self.parentID = parentID
     }
 }
+
+public struct MessageThreadSlice: Sendable {
+    public let messages: [ChatMessage]
+    public let ordinals: [UUID: Int]
+    public let isComplete: Bool
+}
+
+public enum MessageThreadSliceError: Error, Equatable, Sendable {
+    case stale
+}

@@ -1039,6 +1039,7 @@ struct ChatDetailView: View {
     @State private var threadJumpTargetID: UUID?
     @State private var threadPanelJumpID: UUID?
     @State private var threadResolutionID: UUID?
+    @State private var threadHydrationTask: Task<Void, Never>?
     @FocusState private var findFieldFocused: Bool
 
     init(conversation: Conversation) {
@@ -1310,6 +1311,7 @@ struct ChatDetailView: View {
                 await model.prepareDirectMessageReferences(for: conversation.id)
             }
             .onChange(of: conversation.id) { _, _ in
+                threadHydrationTask?.cancel(); threadHydrationTask = nil
                 transcript.reset(messages: conversation.messages)
                 threads = DirectThreadProjection(messages: conversation.messages)
                 threadCountInputs = DirectThreadProjection.countInputs(messages: conversation.messages)
@@ -1350,7 +1352,7 @@ struct ChatDetailView: View {
                 model.importAttachments(urls)
                 return !urls.isEmpty
             } isTargeted: { _ in }
-            .onDisappear { model.voiceComposer.cancel() }
+            .onDisappear { model.voiceComposer.cancel(); threadHydrationTask?.cancel(); threadHydrationTask = nil }
             .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 switch result { case .success(let urls): model.importAttachments(urls); case .failure(let error): model.errorMessage = error.localizedDescription }
             }
@@ -1371,6 +1373,7 @@ struct ChatDetailView: View {
     }
 
     private func openThread(_ rootID: UUID) {
+        threadHydrationTask?.cancel(); threadHydrationTask = nil
         threadResolutionID = nil
         guard model.selection == conversation.id,
               let current = model.selectedConversation,
@@ -1385,17 +1388,19 @@ struct ChatDetailView: View {
         if model.directThreadNeedsFullHistory(for: current, rootID: rootID) {
             let requestID = UUID(), generation = model.directReferenceGeneration
             threadResolutionID = requestID
-            Task {
+            threadHydrationTask = Task {
                 do {
-                    try await model.loadAllMessages(for: conversation.id)
+                    try await model.loadDirectThreadMessages(for: conversation.id, rootID: rootID, generation: generation)
                     guard threadResolutionID == requestID else { return }
                     threadResolutionID = nil
+                    threadHydrationTask = nil
                 } catch is CancellationError {
                     return
                 } catch {
                     guard threadResolutionID == requestID, model.selection == conversation.id,
                           model.directReferenceGeneration == generation else { return }
                     threadResolutionID = nil
+                    threadHydrationTask = nil
                     model.errorMessage = error.localizedDescription
                 }
             }
@@ -1403,6 +1408,7 @@ struct ChatDetailView: View {
     }
 
     private func closeThread() {
+        threadHydrationTask?.cancel(); threadHydrationTask = nil
         threadResolutionID = nil
         let root = threadRootID
         threadRootID = nil

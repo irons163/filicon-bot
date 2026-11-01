@@ -173,6 +173,20 @@ public actor ConversationStore {
         return try await repository.messageBranchEdges(conversationID: conversationID)
     }
 
+    public func messageThreadSlice(conversationID: UUID, rootID: UUID, expectedEdges: [MessageBranchEdge],
+                                   messageIDs: Set<UUID>, trackedIDs: Set<UUID>, includeRoot: Bool = false) async throws -> MessageThreadSlice {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        return try await repository.messageThreadSlice(conversationID: conversationID, rootID: rootID,
+            expectedEdges: expectedEdges, messageIDs: messageIDs, trackedIDs: trackedIDs, includeRoot: includeRoot)
+    }
+
+    public func messageOrdinals(conversationID: UUID, ids: Set<UUID>) async throws -> [UUID: Int] {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        return try await repository.messageOrdinals(conversationID: conversationID, ids: ids)
+    }
+
     /// Reads only this conversation's metadata, without a transcript scan.
     public func conversationMetadata(id: UUID) async throws -> Conversation? {
         let repository = try resolveRepository()

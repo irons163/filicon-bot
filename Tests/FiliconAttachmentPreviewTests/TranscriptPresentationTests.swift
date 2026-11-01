@@ -73,6 +73,20 @@ struct TranscriptPresentationTests {
         #expect(ConversationPageMerge.latest([first, second, first]).map(\.id) == [first.id, second.id])
     }
 
+    @Test func sparsePagesMergeByOrdinalWithoutOverwritingLiveMessages() throws {
+        let rows = (0..<6).map { ChatMessage(role: .user, text: "\($0)") }
+        let unsaved = ChatMessage(role: .user, text: "unsaved")
+        var edited = rows[3]; edited.text = "edited"
+        let ordinals = Dictionary(uniqueKeysWithValues: rows.enumerated().map { ($0.element.id, $0.offset) })
+        let existing = [rows[1], edited, rows[5], unsaved]
+        let merged = try #require(ConversationPageMerge.ordered([rows[4], rows[0], rows[3], rows[2]], into: existing, ordinals: ordinals))
+        #expect(merged.map(\.id) == rows.map(\.id) + [unsaved.id])
+        #expect(merged[3].text == "edited")
+        #expect(ConversationPageMerge.ordered([rows[0]], into: [rows[5], rows[1]], ordinals: ordinals) == nil)
+        #expect(ConversationPageMerge.ordered([rows[0]], into: [rows[1], rows[1]], ordinals: ordinals) == nil)
+        #expect(ConversationPageMerge.ordered([ChatMessage(role: .user, text: "unknown")], into: existing, ordinals: ordinals) == nil)
+    }
+
     @Test func rendersLatestPageAndLoadsOlderWithoutReordering() {
         let messages = (0..<250).map { ChatMessage(role: .user, text: "message \($0)") }
         var state = TranscriptPresentationState(messages: messages)

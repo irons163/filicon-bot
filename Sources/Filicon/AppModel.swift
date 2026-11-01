@@ -1404,6 +1404,7 @@ final class AppModel: ObservableObject {
     private var messageContinuations: [UUID: MessageHistoryContinuation] = [:]
     private var loadedMessageIDs: [UUID: Set<UUID>] = [:]
     private var completeMessageHistories: Set<UUID> = []
+    private var sparseThreadHistories: Set<UUID> = []
     private var conversationLoadFence = ConversationLoadFence()
     private var messageLoadGenerationByID: [UUID: Int] = [:]
     private var deletedConversationIDs: Set<UUID> = []
@@ -1711,6 +1712,7 @@ final class AppModel: ObservableObject {
         messageContinuations = messageContinuations.filter { retainedIDs.contains($0.key) }
         directThreadBranchEdges = directThreadBranchEdges.filter { retainedIDs.contains($0.key) }
         completeMessageHistories.formIntersection(retainedIDs)
+        sparseThreadHistories.formIntersection(retainedIDs)
         messageLoadGenerationByID = messageLoadGenerationByID.filter { retainedIDs.contains($0.key) }
         loadingMessageHistory.formIntersection(retainedIDs)
     }
@@ -2334,6 +2336,7 @@ final class AppModel: ObservableObject {
         loadedMessageIDs.removeValue(forKey: id)
         messageContinuations.removeValue(forKey: id)
         completeMessageHistories.remove(id)
+        sparseThreadHistories.remove(id)
         draftCache.removeValue(forKey: id)
         directThreadDrafts.removeValue(forKey: id)
         directThreadBranchEdges.removeValue(forKey: id)
@@ -2480,6 +2483,7 @@ final class AppModel: ObservableObject {
                   let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
             let messages = ConversationPageMerge.latest(page.items)
             conversations[index].messages = messages
+            sparseThreadHistories.remove(conversationID)
             loadedMessageIDs[conversationID] = Set(messages.map(\.id))
             messageContinuations[conversationID] = page.continuation
             if page.continuation == nil { completeMessageHistories.insert(conversationID) }
@@ -2509,13 +2513,35 @@ final class AppModel: ObservableObject {
         do {
             let page = try await store.messagePage(conversationID: conversationID, before: continuation)
             let edges = page.continuation == nil ? nil : try? await store.messageBranchEdges(conversationID: conversationID)
+            let positions: [UUID: Int]?
+            if sparseThreadHistories.contains(conversationID), let current = conversations.first(where: { $0.id == conversationID }) {
+                positions = try await store.messageOrdinals(conversationID: conversationID, ids: Set((current.messages + page.items).map(\.id)))
+            } else { positions = nil }
             guard accountGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition,
                   conversationLoadFence.accepts(ticket, selectedConversationID: selection),
                   let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
-            conversations[index].messages = ConversationPageMerge.older(page.items, into: conversations[index].messages)
+            if let positions {
+                let existingIDs = Set(conversations[index].messages.map(\.id))
+                let knownIDs = loadedMessageIDs[conversationID] ?? []
+                let incoming = page.items.filter { !knownIDs.contains($0.id) || existingIDs.contains($0.id) }
+                guard let merged = ConversationPageMerge.ordered(incoming, into: conversations[index].messages, ordinals: positions) else {
+                    do { try await loadAllMessages(for: conversationID) }
+                    catch {
+                        if accountGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                           selection == conversationID, !(error is CancellationError) { errorMessage = error.localizedDescription }
+                    }
+                    return
+                }
+                conversations[index].messages = merged
+            } else {
+                conversations[index].messages = ConversationPageMerge.older(page.items, into: conversations[index].messages)
+            }
             loadedMessageIDs[conversationID, default: []].formUnion(page.items.map(\.id))
             messageContinuations[conversationID] = page.continuation
-            if page.continuation == nil { completeMessageHistories.insert(conversationID) }
+            if page.continuation == nil {
+                completeMessageHistories.insert(conversationID)
+                sparseThreadHistories.remove(conversationID)
+            }
             directThreadBranchEdges[conversationID] = edges
         } catch {
             guard accountGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition,
@@ -2552,10 +2578,22 @@ final class AppModel: ObservableObject {
         let loaded = loadedMessageIDs[conversationID] ?? []
         let locallyCurrent = conversations[index].messages
         let unseen = canonical.messages.filter { !loaded.contains($0.id) }
-        conversations[index].messages = ConversationPageMerge.older(unseen, into: locallyCurrent)
+        if sparseThreadHistories.contains(conversationID) {
+            var ordinals: [UUID: Int] = [:]
+            for (offset, message) in canonical.messages.enumerated() {
+                guard ordinals.updateValue(offset, forKey: message.id) == nil else {
+                    throw ConversationPageMergeError.inconsistentOrder
+                }
+            }
+            guard let merged = ConversationPageMerge.ordered(unseen, into: locallyCurrent, ordinals: ordinals) else {
+                throw ConversationPageMergeError.inconsistentOrder
+            }
+            conversations[index].messages = merged
+        } else { conversations[index].messages = ConversationPageMerge.older(unseen, into: locallyCurrent) }
         loadedMessageIDs[conversationID] = Set(conversations[index].messages.map(\.id))
         messageContinuations[conversationID] = nil
         completeMessageHistories.insert(conversationID)
+        sparseThreadHistories.remove(conversationID)
         directThreadBranchEdges.removeValue(forKey: conversationID)
     }
 
@@ -2573,11 +2611,87 @@ final class AppModel: ObservableObject {
         return complete > loaded
     }
 
-    /// Resolve a visible branch after loading its older, potentially unloaded root.
+    /// Hydrate only the missing descendants of a visible root. A stale graph
+    /// or an unsafe merge falls back to the existing complete-history path.
+    func loadDirectThreadMessages(for conversationID: UUID, rootID: UUID, generation: UInt64) async throws {
+        guard selection == conversationID, generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+              let initial = selectedConversation, directThreadNeedsFullHistory(for: initial, rootID: rootID) else { return }
+        try await hydrateDirectThread(for: conversationID, rootID: rootID, initial: initial,
+            generation: generation, includeRoot: false, requiredMessageID: nil)
+    }
+
+    private func hydrateDirectThread(for conversationID: UUID, rootID: UUID, initial: Conversation, generation: UInt64,
+                                     includeRoot: Bool, requiredMessageID: UUID?) async throws {
+        guard let edges = directThreadBranchEdges[conversationID] else {
+            try await loadAllMessages(for: conversationID); return
+        }
+        let knownIDs = loadedMessageIDs[conversationID] ?? []
+        let existingIDs = Set(initial.messages.map(\.id))
+        if includeRoot && (existingIDs.contains(rootID) || knownIDs.contains(rootID)) {
+            try await loadAllMessages(for: conversationID); return
+        }
+        var graphMessages = initial.messages
+        if includeRoot { graphMessages.append(.init(id: rootID, role: .user, text: "root")) }
+        let roots = DirectThreadProjection.completeReplyRoots(messages: graphMessages, loadedIDs: knownIDs, edges: edges)
+        if let requiredMessageID, roots[requiredMessageID] != rootID {
+            try await loadAllMessages(for: conversationID); return
+        }
+        let missing = Set(roots.compactMap { id, root in root == rootID && !existingIDs.contains(id) ? id : nil })
+        guard includeRoot || !missing.isEmpty else { try await loadAllMessages(for: conversationID); return }
+        let inputs = DirectThreadProjection.countInputs(messages: initial.messages)
+        let selectionGeneration = workspaceNavigationGeneration
+        let ticket = conversationLoadFence.begin(conversationID: conversationID)
+        messageLoadGenerationByID[conversationID] = ticket.generation
+        loadingMessageHistory.insert(conversationID)
+        defer {
+            if messageLoadGenerationByID[conversationID] == ticket.generation { loadingMessageHistory.remove(conversationID) }
+        }
+        do {
+            let slice = try await store.messageThreadSlice(conversationID: conversationID, rootID: rootID,
+                expectedEdges: edges, messageIDs: missing, trackedIDs: existingIDs.union(knownIDs), includeRoot: includeRoot)
+            try Task.checkCancellation()
+            guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                  selectionGeneration == workspaceNavigationGeneration,
+                  conversationLoadFence.accepts(ticket, selectedConversationID: selection),
+                  let index = conversations.firstIndex(where: { $0.id == conversationID }) else { throw CancellationError() }
+            guard directThreadBranchEdges[conversationID] == edges,
+                  loadedMessageIDs[conversationID] == knownIDs,
+                  DirectThreadProjection.countInputs(messages: conversations[index].messages) == inputs,
+                  let merged = ConversationPageMerge.ordered(slice.messages, into: conversations[index].messages, ordinals: slice.ordinals) else {
+                throw MessageThreadSliceError.stale
+            }
+            if let requiredMessageID,
+               DirectThreadProjection(messages: merged).root(containing: requiredMessageID) != rootID {
+                throw MessageThreadSliceError.stale
+            }
+            conversations[index].messages = merged
+            loadedMessageIDs[conversationID, default: []].formUnion(slice.messages.map(\.id))
+            if slice.isComplete {
+                messageContinuations[conversationID] = nil
+                completeMessageHistories.insert(conversationID)
+                directThreadBranchEdges.removeValue(forKey: conversationID)
+                sparseThreadHistories.remove(conversationID)
+            } else { sparseThreadHistories.insert(conversationID) }
+        } catch is MessageThreadSliceError {
+            guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                  selectionGeneration == workspaceNavigationGeneration,
+                  conversationLoadFence.accepts(ticket, selectedConversationID: selection) else { throw CancellationError() }
+            try await loadAllMessages(for: conversationID)
+        }
+    }
+
+    /// Resolve a visible branch and hydrate only its root and descendants when
+    /// the persisted graph is current and the merge remains unambiguous.
     func resolveDirectThread(containing messageID: UUID, in conversationID: UUID, generation: UInt64) async throws -> UUID? {
         guard selection == conversationID, directReferenceGeneration == generation,
-              !agentMessagingAccountTransition else { throw CancellationError() }
-        try await loadAllMessages(for: conversationID)
+              !agentMessagingAccountTransition, let initial = selectedConversation else { throw CancellationError() }
+        let knownIDs = loadedMessageIDs[conversationID] ?? []
+        if let edges = directThreadBranchEdges[conversationID],
+           let candidate = DirectThreadProjection.candidateRoot(containing: messageID, messages: initial.messages, loadedIDs: knownIDs, edges: edges) {
+            let includeRoot = !initial.messages.contains { $0.id == candidate }
+            try await hydrateDirectThread(for: conversationID, rootID: candidate, initial: initial,
+                generation: generation, includeRoot: includeRoot, requiredMessageID: messageID)
+        } else { try await loadAllMessages(for: conversationID) }
         guard selection == conversationID, directReferenceGeneration == generation,
               !agentMessagingAccountTransition else { throw CancellationError() }
         guard let conversation = selectedConversation else { return nil }
