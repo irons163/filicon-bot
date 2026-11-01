@@ -38,7 +38,15 @@ struct ConversationPagingIntegrationTests {
             await #expect(throws: error) { _ = try await store.conversationMetadata(id: original.id) }
         } else { #expect(try await store.conversationMetadata(id: original.id) == expected) }
         #expect(try await store.conversationMetadata(id: UUID()) == nil)
-        await #expect(throws: error) { _ = try await store.conversation(id: original.id) }
+        if target {
+            await #expect(throws: error) { _ = try await store.conversation(id: original.id) }
+        } else {
+            #expect(try await store.conversation(id: original.id) == original)
+            #expect(try await store.messagePage(conversationID: original.id, limit: 100).items.count == 100)
+        }
+        #expect(try await store.conversation(id: UUID()) == nil)
+        // The all-conversations snapshot must still report corruption anywhere.
+        await #expect(throws: error) { _ = try await store.load() }
         var statement: OpaquePointer?
         try #require(sqlite3_prepare_v2(database, "SELECT \(field) FROM \(table) WHERE id='\(id.uuidString)'", -1, &statement, nil) == SQLITE_OK)
         defer { sqlite3_finalize(statement) }

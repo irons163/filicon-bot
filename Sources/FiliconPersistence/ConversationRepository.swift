@@ -197,7 +197,18 @@ public actor ConversationRepository {
     }
 
     public func conversation(id: UUID) throws -> Conversation? {
-        try load().first { $0.id == id }
+        let metadata = try database.prepare("SELECT id, title, provider_id, model_id, updated_at, hidden_at, reasoning_effort, message_addresses_json, agent_binding_json FROM conversations WHERE id = ? LIMIT 1", operation: "load conversation metadata")
+        try metadata.bind(id.uuidString, at: 1)
+        guard try metadata.step() == SQLITE_ROW else { return nil }
+        var conversation = try Self.decodeConversationMetadata(metadata)
+        let messages = try database.prepare("SELECT id, role, text, created_at, attachments_json, delivery_status, delivery_error, reasoning_text, tool_activities_json, reply_to_message_id, reactions_json, transcript_cards_json, short_address, agent_message_source_json, remote_attachment_json, remote_images_json, image_gallery_layout_json, external_channel_source_json, branched FROM messages WHERE conversation_id = ? ORDER BY ordinal", operation: "load conversation messages")
+        try messages.bind(id.uuidString, at: 1)
+        while try messages.step() == SQLITE_ROW {
+            conversation.messages.append(try Self.decodeMessage(messages))
+        }
+        // Keep the metadata cursor alive so both reads share one SQLite snapshot.
+        withExtendedLifetime(metadata) {}
+        return conversation
     }
 
     public func upsert(_ conversation: Conversation, expectedBinding: DirectConversationAgentBinding? = nil,
