@@ -91,7 +91,7 @@ enum MarkdownMathScanner {
         let blocks = (source.contains("    ") || source.contains("\t") || source.contains("```") || source.contains("~~~"))
             ? (MarkdownCodeBlockRanges.find(in: source) ?? []) : []
         if !blocks.isEmpty {
-            for index in source.indices where source[index] == "\n" { lineStarts.append(source.index(after: index)) }
+            for index in source.indices where MarkdownLines.isEnding(source[index]) { lineStarts.append(source.index(after: index)) }
         }
         let codeRegions: [Range<String.Index>] = blocks.map { block in
             lineStarts[block.start]..<(block.end < lineStarts.count ? lineStarts[block.end] : source.endIndex)

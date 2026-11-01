@@ -7,6 +7,11 @@ import CustomDump
 
 @Suite("Serialized offline Mermaid engine", .serialized, .timeLimit(.minutes(1)))
 @MainActor struct MermaidEngineTests {
+    @Test(arguments: ["\n", "\r\n", "\r"])
+    func sourceLineLimitAppliesToAllCommonLineEndings(newline: String) {
+        #expect(MermaidEnginePolicy.acceptsSource(Array(repeating: "x", count: 1_000).joined(separator: newline)))
+        #expect(!MermaidEnginePolicy.acceptsSource(Array(repeating: "x", count: 1_001).joined(separator: newline)))
+    }
     @Test func queueSerializesAndSharesOnlyValidatedCachedResults() async throws {
         let driver = ManualDriver()
         let renderer = OfflineMermaidRenderer(driver: driver)

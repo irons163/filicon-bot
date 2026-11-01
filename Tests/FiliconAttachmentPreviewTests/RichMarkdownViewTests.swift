@@ -13,6 +13,13 @@ import FiliconRichContent
 @Suite("Rich Markdown view projection")
 struct RichMarkdownViewTests {
     private static let visionOCR = BoundedVisionOCR()
+    @Test(arguments: ["\n", "\r\n", "\r"])
+    func codeLinksStayOutOfPreviewAcrossLineEndings(newline: String) {
+        let source = ["```text", "https://secret.example/fenced", "```", "", "- Item", "", "        https://secret.example/nested", "", "See https://visible.example"].joined(separator: newline)
+        let projection = RichMarkdownProjection.make(source: source)
+        expectNoDifference(projection.safeHTTPLinks(maximum: 4).map(\.absoluteString), ["https://visible.example"])
+        #expect(projection.blocks.contains { if case .code(_, let text, true) = $0 { text == "https://secret.example/fenced" } else { false } })
+    }
     @Test func inlineParagraphProjectionKeepsSurroundingMarkdownInOneBlock() {
         let source = #"Read **before \(x_1\) after**, then \(y\)."#
         expectNoDifference(RichMarkdownProjection.make(source: source).blocks, [.prose(source)])

@@ -1,5 +1,17 @@
 import Foundation
 
+/// CommonMark line endings. Swift represents CRLF as one Character, so a
+/// comparison against LF alone does not split Windows-formatted messages.
+enum MarkdownLines {
+    static func isEnding(_ character: Character) -> Bool {
+        character == "\n" || character == "\r" || character == "\r\n"
+    }
+
+    static func split(_ source: String) -> [Substring] {
+        source.split(omittingEmptySubsequences: false, whereSeparator: isEnding)
+    }
+}
+
 public enum MathMode: Sendable, Equatable { case inline, display }
 
 public struct MarkdownTable: Sendable, Equatable {
@@ -39,7 +51,7 @@ public enum MarkdownCodeBlockRanges {
     public static func find(in source: String) -> [Block]? {
         guard let parsed = try? AttributedString(markdown: source,
             options: .init(interpretedSyntax: .full, appliesSourcePositionAttributes: true)) else { return nil }
-        let lineCount = source.split(separator: "\n", omittingEmptySubsequences: false).count
+        let lineCount = MarkdownLines.split(source).count
         var blocks: [Block] = [], seen: Set<Block> = []
         for run in parsed.runs {
             guard let components = run.presentationIntent?.components,
@@ -60,7 +72,7 @@ public enum MarkdownCodeBlockRanges {
     /// Never scan literal code lines for automatically fetched link previews.
     public static func maskingCodeLines(in source: String) -> String? {
         guard let blocks = find(in: source) else { return nil }
-        var lines = source.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var lines = MarkdownLines.split(source).map(String.init)
         for block in blocks { for index in block.start..<block.end { lines[index] = "" } }
         return lines.joined(separator: "\n")
     }
@@ -70,7 +82,7 @@ public struct RichMarkdownParser: Sendable {
     public init() {}
 
     public func parse(_ markdown: String) -> [RichMarkdownBlock] {
-        let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let lines = MarkdownLines.split(markdown).map(String.init)
         let hasIndentedLine = lines.contains(where: Self.hasCodeIndent)
         let indentedBlocks = Dictionary((hasIndentedLine ? (MarkdownCodeBlockRanges.find(in: markdown) ?? []) : [])
             .filter { !$0.nested }.map { ($0.start, $0) }, uniquingKeysWith: { $0.end >= $1.end ? $0 : $1 })

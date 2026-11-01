@@ -19,7 +19,7 @@ enum MermaidEnginePolicy {
 
     static func acceptsSource(_ source: String) -> Bool {
         source.utf8.count <= 65_536 && !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && source.split(separator: "\n", omittingEmptySubsequences: false).count <= 1_000 && !source.contains("\u{0000}")
+            && MarkdownLines.split(source).count <= 1_000 && !source.contains("\u{0000}")
     }
 
     static func allowsNavigation(_ url: URL?) -> Bool { url == nil || url?.absoluteString == "about:blank" }

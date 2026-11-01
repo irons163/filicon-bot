@@ -1,5 +1,20 @@
 # 完成驗收入口（2026-09-27）
 
+## 訊息中的跨平台換行（2026-11-01）
+
+原解析器以單一 LF 字元切行，Swift 把 CRLF 視為一個字元，
+因而漏拆 Windows 換行；CR 同樣有問題。現在解析器、程式碼
+範圍、公式掃描及 Mermaid 行數檢查一致處理 LF、CRLF、CR，
+顯示時以 LF 組合內容，不改原始訊息。測試涵蓋混用換行、
+程式碼、表格、區塊公式、隱藏程式碼網址與圖表行數邊界。
+`markdown-line-endings-red-20261101.log` 先重現上述缺陷；
+`markdown-line-endings-final-20261101.log` 的 49 tests／4 suites
+及 30 tests／3 suites 通過，包含實際離線 Mermaid 引擎；新增
+混合換行的最終聚焦回歸見 `markdown-line-endings-mixed-20261101.log`
+（3 tests／2 suites 及 1 test／1 suite）。原生建置與套件驗證見
+`markdown-line-endings-native-20261101.log`、
+`markdown-line-endings-verify-20261101.log`。UI-04 維持 partial。
+
 ## 代理人提案指定 PR 的 CI 例行任務（2026-11-01）
 
 代理人可提案指定 PR head CI 通過／失敗條件，提供確切儲存庫、

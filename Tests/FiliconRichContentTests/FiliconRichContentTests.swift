@@ -8,6 +8,28 @@ import JavaScriptCore
 struct MarkdownContentTests {
     let parser = RichMarkdownParser()
 
+    @Test(arguments: ["\n", "\r\n", "\r"])
+    func markdownLineEndingsPreserveBlocksAndCodeExclusion(newline: String) throws {
+        let lines = ["Intro", "", "```swift", "let x = 1", "```", "", "A | B", "--- | ---", "one | two", "", "$$", "x+y", "$$"]
+        let blocks = parser.parse(lines.joined(separator: newline))
+        expectNoDifference(blocks, [.prose("Intro\n"), .code(language: "swift", source: "let x = 1", isTerminated: true),
+            .table(.init(headers: ["A", "B"], rows: [["one", "two"]])),
+            .math(source: "x+y", mode: .display)])
+        let nested = ["- Item", "", "        \\(hidden\\)", "        https://secret.example/code", "", "Outside \\(visible\\)"].joined(separator: newline)
+        let masked = try #require(MarkdownCodeBlockRanges.maskingCodeLines(in: nested))
+        #expect(!masked.contains("secret.example"))
+        expectNoDifference(MarkdownInlineMath.protect(nested)?.formulas.map(\.source), ["visible"])
+    }
+
+    @Test func mixedLineEndingsKeepNestedCodeRangesAligned() throws {
+        let mixed = "- Item\r\n\r        \\(hidden\\)\n        https://secret.example/code\r\n\nOutside \\(visible\\)"
+        let normalized = "- Item\n\n        \\(hidden\\)\n        https://secret.example/code\n\nOutside \\(visible\\)"
+        expectNoDifference(parser.parse(mixed), parser.parse(normalized))
+        expectNoDifference(MarkdownCodeBlockRanges.find(in: mixed), MarkdownCodeBlockRanges.find(in: normalized))
+        #expect(!(try #require(MarkdownCodeBlockRanges.maskingCodeLines(in: mixed))).contains("secret.example"))
+        expectNoDifference(MarkdownInlineMath.protect(mixed)?.formulas.map(\.source), ["visible"])
+    }
+
     @Test func proseAndExplicitMathAreOrdered() {
         expectNoDifference(parser.parse("before \\(x_1\\) after"), [.prose("before \\(x_1\\) after")])
         expectNoDifference(parser.parse("\\[x^2\\]"), [.math(source: "x^2", mode: .display)])
