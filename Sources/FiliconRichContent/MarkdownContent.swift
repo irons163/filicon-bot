@@ -107,7 +107,7 @@ public struct RichMarkdownParser: Sendable {
                 var body: [String] = []
                 var cursor = index + 1
                 while cursor < lines.count, !isClosingFence(lines[cursor], marker: fence.marker) {
-                    body.append(lines[cursor]); cursor += 1
+                    body.append(Self.removingFenceIndent(lines[cursor], columns: fence.indentation)); cursor += 1
                 }
                 let terminated = cursor < lines.count
                 let source = body.joined(separator: "\n")
@@ -170,7 +170,21 @@ public struct RichMarkdownParser: Sendable {
         return String(line[cursor...])
     }
 
-    private func openingFence(_ line: String) -> (marker: String, language: String?)? {
+    /// A partially consumed tab retains the remaining columns as spaces.
+    private static func removingFenceIndent(_ line: String, columns: Int) -> String {
+        var consumed = 0, cursor = line.startIndex
+        while consumed < columns, cursor < line.endIndex {
+            let character = line[cursor]
+            guard character == " " || character == "\t" else { break }
+            let next = character == " " ? consumed + 1 : consumed + 4 - consumed % 4
+            cursor = line.index(after: cursor)
+            if next > columns { return String(repeating: " ", count: next - columns) + line[cursor...] }
+            consumed = next
+        }
+        return String(line[cursor...])
+    }
+
+    private func openingFence(_ line: String) -> (marker: String, language: String?, indentation: Int)? {
         let indentation = line.prefix { $0 == " " || $0 == "\t" }
         guard !indentation.contains("\t"), indentation.count <= 3 else { return nil }
         let trimmed = line.dropFirst(indentation.count)
@@ -180,7 +194,7 @@ public struct RichMarkdownParser: Sendable {
         guard marker.count >= 3 else { return nil }
         let tag = trimmed.dropFirst(marker.count).trimmingCharacters(in: .whitespaces)
         guard char != "`" || !tag.contains("`") else { return nil }
-        return (marker, tag.isEmpty ? nil : String(tag.split(whereSeparator: \.isWhitespace).first!))
+        return (marker, tag.isEmpty ? nil : String(tag.split(whereSeparator: \.isWhitespace).first!), indentation.count)
     }
 
     private func isClosingFence(_ line: String, marker: String) -> Bool {

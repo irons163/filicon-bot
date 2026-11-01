@@ -20,6 +20,14 @@ struct RichMarkdownViewTests {
         expectNoDifference(projection.safeHTTPLinks(maximum: 4).map(\.absoluteString), ["https://visible.example"])
         #expect(projection.blocks.contains { if case .code(_, let text, true) = $0 { text == "https://secret.example/fenced" } else { false } })
     }
+    @Test func indentedFenceProjectsDedentedCodeWithoutPreviewingItsURL() {
+        let source = "  ```swift\n  let url = \"https://secret.example/path\"\n    print(url)\n  ```\n\nSee https://visible.example"
+        let projected = RichMarkdownProjection.make(source: source)
+        #expect(projected.blocks.contains {
+            if case .code(language: "swift", source: "let url = \"https://secret.example/path\"\n  print(url)", isTerminated: true) = $0 { true } else { false }
+        })
+        expectNoDifference(projected.safeHTTPLinks(maximum: 4).map(\.absoluteString), ["https://visible.example"])
+    }
     @Test func inlineParagraphProjectionKeepsSurroundingMarkdownInOneBlock() {
         let source = #"Read **before \(x_1\) after**, then \(y\)."#
         expectNoDifference(RichMarkdownProjection.make(source: source).blocks, [.prose(source)])

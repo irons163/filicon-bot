@@ -112,6 +112,27 @@ struct MarkdownContentTests {
         #expect(!parser.parse(invalidInfo).contains { if case .code(language: "swift`extra", _, _) = $0 { true } else { false } })
     }
 
+    @Test(arguments: [0, 1, 2, 3], ["\n", "\r\n"])
+    func fencedCodeRemovesOnlyOpeningIndent(spaces: Int, newline: String) {
+        let prefix = String(repeating: " ", count: spaces)
+        let tabOutput = spaces == 0 ? "\tinside" : String(repeating: " ", count: 4 - spaces) + "inside"
+        for marker in ["```", "~~~"] {
+            let source = [prefix + marker + "swift", prefix + "one", String(repeating: " ", count: max(0, spaces - 1)) + "less",
+                          prefix + "  more", "\tinside", "  ", prefix + marker].joined(separator: newline)
+            expectNoDifference(parser.parse(source), [.code(language: "swift", source: ["one", "less", "  more", tabOutput,
+                String(repeating: " ", count: max(0, 2 - spaces))].joined(separator: "\n"), isTerminated: true)])
+            let unclosed = [prefix + marker + "swift", prefix + "one", prefix + "  more"].joined(separator: newline)
+            expectNoDifference(parser.parse(unclosed), [.code(language: "swift", source: "one\n  more", isTerminated: false)])
+        }
+    }
+
+    @Test func indentedMermaidFencePreservesRelativeDiagramIndentation() {
+        let source = "  ```mermaid\n  mindmap\n    root((Team))\n      Build\n  ```"
+        let blocks = parser.parse(source)
+        guard case .mermaid(let diagramSource, _) = blocks.first else { Issue.record("Expected Mermaid block"); return }
+        expectNoDifference(diagramSource, "mindmap\n  root((Team))\n    Build")
+    }
+
     @Test func lightlyIndentedTablesAndFencesStillRender() {
         for spaces in 0...3 {
             let indent = String(repeating: " ", count: spaces)

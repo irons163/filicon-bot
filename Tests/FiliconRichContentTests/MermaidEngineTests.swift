@@ -211,6 +211,21 @@ import CustomDump
 
 @Suite("Actual public Mermaid engine in isolated WebKit", .serialized, .timeLimit(.minutes(1)))
 @MainActor struct MermaidWebEngineTests {
+    @Test func indentedFenceFeedsCorrectHierarchyToPublicEngine() async throws {
+        _ = NSApplication.shared
+        let markdown = "  ```mermaid\n  mindmap\n    root((Team))\n      Build\n  ```"
+        guard case .mermaid(let source, _) = RichMarkdownParser().parse(markdown).first else {
+            Issue.record("Expected Mermaid fence"); return
+        }
+        expectNoDifference(source, "mindmap\n  root((Team))\n    Build")
+        let renderer = OfflineMermaidRenderer(driver: MermaidWebRenderDriver())
+        defer { renderer.shutdown() }
+        let result = try await renderer.render(source: source, theme: .light)
+        guard case .rendered(let svg) = result else { Issue.record("Expected rendered mind map: \(result)"); return }
+        #expect(svg.width > 0 && svg.height > 0)
+        #expect(svg.markup.contains("Team") && svg.markup.contains("Build"))
+    }
+
     @Test(arguments: [MermaidTheme.light, .dark])
     func publicEngineRendersTwelveDiagramFamiliesWithoutPageScriptExecution(theme: MermaidTheme) async throws {
         _ = NSApplication.shared

@@ -1,5 +1,20 @@
 # 完成驗收入口（2026-09-27）
 
+## 程式碼圍欄的共同縮排（2026-11-01）
+
+依 [CommonMark 圍欄規則](https://spec.commonmark.org/0.31.2/#fenced-code-blocks)，
+開頭圍欄前有一至三格時，內容行移除最多相同的縮排，保留剩餘
+相對縮排；部分消耗的 Tab 以剩餘欄數空格表示。程式碼、未結束
+圍欄及 Mermaid 圖使用相同行為，儲存的原文不變。測試涵蓋兩種
+圍欄、LF／CRLF、零至三格、Tab、空白行及程式碼網址不預覽。
+`fence-indent-red-20261101.log` 首次因測試參數宣告編譯失敗；
+修正後 `fence-indent-red-v2-20261101.log` 重現原產品缺陷。
+`fence-indent-final-20261101.log` 的 52 tests／4 suites 與
+30 tests／3 suites 通過；`fence-indent-real-engine-20261101.log`
+另驗證從縮排原文到實際 WebKit Mermaid 心智圖的呈現。原生建置
+與套件簽章見 `fence-indent-native-20261101.log`、
+`fence-indent-verify-20261101.log`；UI-04 維持 partial。
+
 ## 訊息中的跨平台換行（2026-11-01）
 
 原解析器以單一 LF 字元切行，Swift 把 CRLF 視為一個字元，
