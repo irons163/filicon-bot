@@ -54,6 +54,16 @@ Filicon 的 [原生投影](../Sources/Filicon/DirectThreadProjection.swift)
 面板。該操作目前讀取整個目標對話，不再讀取其他對話；數量仍基於已載入訊息，不宣稱
 參考版的完整資料庫分頁計數或畫面一致。
 
+## 群組空白回合的補送邊界
+
+參考 [isDeliveryOwed](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/transcript/turn-runtime.ts#L176)
+以送件數及反應判定是否欠送，[ensureUserReply](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/transcript/turn-runtime.ts#L534)
+可執行最多三次隱藏提醒，並另有結尾提醒。Filicon 的群組人類
+訊息路徑在已完成的模型回合完全空白時，現在也可沿用原有單次
+補送；只允許原本核准的 SendMessage，保留取消、失效、反應及
+發送檢查。明確 PASS、可能有副作用的工具、其他未涵蓋的背景
+來源不因空白而重試。這不是參考版完整共用 runtime 或三次重試。
+
 ## 後續順序
 
 1. 繼續核對 AGENT-02 的完整資料庫 thread 分頁計數、獨立 composer

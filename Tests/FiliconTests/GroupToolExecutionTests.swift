@@ -63,15 +63,20 @@ private struct GroupDraftProvider: AIProvider {
                     let reminder = request.messages.contains { $0.text.contains("host-bound reminder for the same group turn") }
                     let published = request.toolExchanges.contains { $0.calls.contains { $0.name == "SendMessage" } }
                     let reacted = request.toolExchanges.contains { $0.calls.contains { $0.name == "ReactToMessage" } }
-                    if reminder && mode == "cancel" { try await probe.waitInReminder() }
+                    if reminder && ["cancel", "silent-cancel"].contains(mode) { try await probe.waitInReminder() }
                     let events: [InferenceEvent]
                     if published { events = [.completed(.stop)] }
+                    else if mode == "failed-publication" {
+                        let call = try NormalizedToolCall(id: "invalid-publication", name: "SendMessage", argumentsJSON: Data("{}".utf8))
+                        events = [.toolCallStarted(id: call.id, name: call.name), .toolCallCompleted(call), .completed(.toolUse)]
+                    }
                     else if mode == "reaction" && !reacted {
                         let call = try NormalizedToolCall(id: "reaction", name: "ReactToMessage",
                             argumentsJSON: JSONEncoder().encode(["message_address": try #require(reactionAddress), "emoji": "👍"]))
                         events = [.toolCallStarted(id: call.id, name: call.name), .toolCallCompleted(call), .completed(.toolUse)]
                     }
                     else if mode == "reaction" && reacted { events = [.textDelta("PRIVATE DRAFT"), .completed(.stop)] }
+                    else if reminder && mode == "silent-again" { events = [.completed(.stop)] }
                     else if reminder || mode == "published" { events = try groupPublicationEvents("Visible answer") }
                     else if mode == "draft" || mode == "cancel" { events = [.textDelta("PRIVATE DRAFT"), .completed(.stop)] }
                     else if mode == "pass" { events = [.textDelta("PASS"), .completed(.stop)] }
@@ -323,7 +328,7 @@ struct GroupToolExecutionTests {
         return (root, agents, service, group)
     }
 
-    @Test(arguments: ["draft", "pass", "silent", "published", "reaction"])
+    @Test(arguments: ["draft", "pass", "silent", "silent-again", "published", "failed-publication", "reaction"])
     func privateGroupDraftGetsOneSameTurnPublicationReminder(mode: String) async throws {
         let (root, agents, service, group) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -337,10 +342,17 @@ struct GroupToolExecutionTests {
         let replies = try await service.run(groupID: group.id, responder: responder)
         let requests = await probe.requests
         let reminders = requests.filter { $0.messages.contains { $0.text.contains("host-bound reminder for the same group turn") } }
-        if mode == "draft" {
+        if mode == "draft" || mode == "silent" {
             expectNoDifference(replies.map(\.text), ["Visible answer"])
             #expect(!reminders.isEmpty && reminders.count <= 2)
-            #expect(reminders.first?.toolExchanges.contains { $0.assistantText == "PRIVATE DRAFT" } == true)
+            if mode == "draft" {
+                #expect(reminders.first?.toolExchanges.contains { $0.assistantText == "PRIVATE DRAFT" } == true)
+            } else {
+                #expect(reminders.first?.toolExchanges.isEmpty == true)
+            }
+        } else if mode == "silent-again" {
+            expectNoDifference(reminders.count, 1)
+            #expect(replies.isEmpty)
         } else {
             #expect(reminders.isEmpty)
             expectNoDifference(replies.map(\.text), mode == "published" ? ["Visible answer"] : [])
@@ -351,11 +363,12 @@ struct GroupToolExecutionTests {
         if mode == "reaction" { #expect(await service.reactions(groupID: group.id).count == 1) }
     }
 
-    @Test func stoppingDuringTheReminderCannotPublishThePrivateDraft() async throws {
+    @Test(arguments: ["cancel", "silent-cancel"])
+    func stoppingDuringTheReminderCannotPublishThePrivateDraft(mode: String) async throws {
         let (root, _, service, group) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let probe = GroupDraftProbe(), registry = ProviderRegistry()
-        await registry.register(GroupDraftProvider(mode: "cancel", probe: probe))
+        await registry.register(GroupDraftProvider(mode: mode, probe: probe))
         let responder = GroupConversationResponder(groupID: group.id, registry: registry,
             coordinator: .init(registry: registry, toolCatalog: ToolCatalog()))
         let task = Task { try await service.run(groupID: group.id, responder: responder) }
