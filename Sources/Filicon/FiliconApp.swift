@@ -1385,24 +1385,22 @@ struct ChatDetailView: View {
             model.cancelReply()
         }
         threadRootID = rootID
-        if model.directThreadNeedsFullHistory(for: current, rootID: rootID) {
-            let requestID = UUID(), generation = model.directReferenceGeneration
-            threadResolutionID = requestID
-            threadHydrationTask = Task {
-                do {
-                    try await model.loadDirectThreadMessages(for: conversation.id, rootID: rootID, generation: generation)
-                    guard threadResolutionID == requestID else { return }
-                    threadResolutionID = nil
-                    threadHydrationTask = nil
-                } catch is CancellationError {
-                    return
-                } catch {
-                    guard threadResolutionID == requestID, model.selection == conversation.id,
-                          model.directReferenceGeneration == generation else { return }
-                    threadResolutionID = nil
-                    threadHydrationTask = nil
-                    model.errorMessage = error.localizedDescription
-                }
+        let requestID = UUID(), generation = model.directReferenceGeneration
+        threadResolutionID = requestID
+        threadHydrationTask = Task {
+            do {
+                try await model.loadDirectThreadMessages(for: conversation.id, rootID: rootID, generation: generation)
+                guard threadResolutionID == requestID else { return }
+                threadResolutionID = nil
+                threadHydrationTask = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard threadResolutionID == requestID, model.selection == conversation.id,
+                      model.directReferenceGeneration == generation else { return }
+                threadResolutionID = nil
+                threadHydrationTask = nil
+                model.errorMessage = error.localizedDescription
             }
         }
     }

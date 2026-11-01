@@ -2634,9 +2634,52 @@ final class AppModel: ObservableObject {
     /// or an unsafe merge falls back to the existing complete-history path.
     func loadDirectThreadMessages(for conversationID: UUID, rootID: UUID, generation: UInt64) async throws {
         guard selection == conversationID, generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
-              let initial = selectedConversation, directThreadNeedsFullHistory(for: initial, rootID: rootID) else { return }
-        try await hydrateDirectThread(for: conversationID, rootID: rootID, initial: initial,
-            generation: generation, includeRoot: false, requiredMessageID: nil)
+              let initial = selectedConversation else { return }
+        if directThreadNeedsFullHistory(for: initial, rootID: rootID) {
+            try await hydrateDirectThread(for: conversationID, rootID: rootID, initial: initial,
+                generation: generation, includeRoot: false, requiredMessageID: nil)
+        }
+        try await refreshDirectThreadReplies(for: conversationID, rootID: rootID, generation: generation)
+    }
+
+    /// On opening a thread, add newly persisted replies without replacing the
+    /// live window. Existing rows and local deletions remain locally owned.
+    private func refreshDirectThreadReplies(for conversationID: UUID, rootID: UUID, generation: UInt64) async throws {
+        guard selection == conversationID, generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+              !loadingMessageHistory.contains(conversationID), let initial = selectedConversation,
+              let knownIDs = loadedMessageIDs[conversationID] else { return }
+        let navigation = workspaceNavigationGeneration
+        let wasComplete = completeMessageHistories.contains(conversationID)
+        let edges = try await store.messageBranchEdges(conversationID: conversationID)
+        let existingIDs = Set(initial.messages.map(\.id))
+        let roots = DirectThreadProjection.completeReplyRoots(messages: initial.messages, loadedIDs: knownIDs, edges: edges)
+        let missing = Set(roots.compactMap { id, root in root == rootID && !existingIDs.contains(id) ? id : nil })
+        do {
+            let slice = try await store.messageThreadSlice(conversationID: conversationID, rootID: rootID,
+                expectedEdges: edges, messageIDs: missing, trackedIDs: existingIDs.union(knownIDs))
+            try Task.checkCancellation()
+            guard selection == conversationID, generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                  navigation == workspaceNavigationGeneration, !loadingMessageHistory.contains(conversationID),
+                  loadedMessageIDs[conversationID] == knownIDs, completeMessageHistories.contains(conversationID) == wasComplete,
+                  let index = conversations.firstIndex(where: { $0.id == conversationID }),
+                  conversations[index].messages == initial.messages,
+                  !wasComplete || slice.isComplete,
+                  let merged = ConversationPageMerge.ordered(slice.messages, into: initial.messages, ordinals: slice.ordinals) else { return }
+            conversations[index].messages = merged
+            loadedMessageIDs[conversationID, default: []].formUnion(slice.messages.map(\.id))
+            if slice.isComplete {
+                messageContinuations[conversationID] = nil
+                completeMessageHistories.insert(conversationID)
+                directThreadBranchEdges.removeValue(forKey: conversationID)
+                sparseThreadHistories.remove(conversationID)
+            } else {
+                directThreadBranchEdges[conversationID] = edges
+                if !slice.messages.isEmpty { sparseThreadHistories.insert(conversationID) }
+            }
+        } catch is MessageThreadSliceError {
+            // Another writer changed the graph or root during the read. Leave
+            // the live window untouched and retry the next time it is opened.
+        }
     }
 
     private func hydrateDirectThread(for conversationID: UUID, rootID: UUID, initial: Conversation, generation: UInt64,

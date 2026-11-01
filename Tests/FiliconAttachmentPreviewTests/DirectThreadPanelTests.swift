@@ -155,6 +155,60 @@ private struct ThreadWindowHost: View {
         #expect(!model.directThreadNeedsFullHistory(for: loaded, rootID: root.id))
     }
 
+    @Test(arguments: [false, true])
+    func reopeningThreadLoadsNewExternalRepliesWithoutDiscardingLocalChanges(paged: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-external-refresh-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root"), existing = row("Existing", reply: root.id, branched: true)
+        let chat = Conversation(messages: (0..<(paged ? 120 : 0)).map { row("Earlier \($0)") } + [root, existing])
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        let ci = try #require(model.conversations.firstIndex { $0.id == chat.id })
+        let existingIndex = try #require(model.conversations[ci].messages.firstIndex { $0.id == existing.id })
+        model.conversations[ci].messages[existingIndex].text = "Local edit"
+        let unsaved = row("Local unsaved", reply: root.id, branched: true)
+        model.conversations[ci].messages.append(unsaved)
+        model.draft = "Keep draft"
+        var external = try #require(try await store.conversation(id: chat.id))
+        let loaded = Set(external.messages.map(\.id))
+        let incoming = row("External reply", reply: existing.id, branched: true)
+        external.messages.append(incoming)
+        try await store.upsert(external, replacingLoadedMessageIDs: loaded, historyComplete: true)
+        try await model.loadDirectThreadMessages(for: chat.id, rootID: root.id, generation: model.directReferenceGeneration)
+        let current = try #require(model.selectedConversation)
+        #expect(current.messages.contains { $0.id == incoming.id })
+        #expect(current.messages.first { $0.id == existing.id }?.text == "Local edit")
+        #expect(current.messages.contains { $0 == unsaved })
+        #expect(model.draft == "Keep draft")
+        #expect(model.selectedConversationHasOlderMessages == paged)
+    }
+
+    @Test(arguments: ["deleted-root", "unloaded-message"])
+    func reopeningThreadDoesNotMergeAnUnsafeExternalSnapshot(change: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-external-unsafe-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root"), reply = row("Reply", reply: root.id, branched: true)
+        let chat = Conversation(messages: [root, reply])
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        model.draft = "Keep draft"
+        let before = try #require(model.selectedConversation)
+        var external = try #require(try await store.conversation(id: chat.id))
+        let loaded = Set(external.messages.map(\.id))
+        if change == "deleted-root" { external.messages.removeAll { $0.id == root.id } }
+        else { external.messages.append(row("External unrelated")) }
+        external.messages.append(row("External reply", reply: root.id, branched: true))
+        try await store.upsert(external, replacingLoadedMessageIDs: loaded, historyComplete: true)
+        try await model.loadDirectThreadMessages(for: chat.id, rootID: root.id, generation: model.directReferenceGeneration)
+        expectNoDifference(model.selectedConversation?.messages, before.messages)
+        #expect(model.draft == "Keep draft")
+        #expect(!model.selectedConversationHasOlderMessages)
+    }
+
     @Test func sparseThreadHydrationKeepsPageOrderAndLocalEdits() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-sparse-pages-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -699,6 +753,42 @@ private struct ThreadWindowHost: View {
             try await Task.sleep(for: .milliseconds(200))
             #expect(model.replyingToMessageID == nil && !model.replyingInThread)
             #expect(model.draft == "Keep this draft")
+        }
+    }
+
+    @Test func openingThreadPanelRefreshesNewExternalReplies() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-refresh-window-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("ORIGINAL_ROOT_TEXT"), reply = row("BRANCH_TEXT", reply: root.id, branched: true)
+        let chat = Conversation(title: "Thread window", messages: [root, reply])
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        var external = try #require(try await store.conversation(id: chat.id))
+        let loaded = Set(external.messages.map(\.id))
+        let incoming = row("NEW_EXTERNAL_REPLY", reply: reply.id, branched: true)
+        external.messages.append(incoming)
+        try await store.upsert(external, replacingLoadedMessageIDs: loaded, historyComplete: true)
+        try await withUIAsyncRenderTurn(language: "en") {
+            let host = NSHostingView(rootView: ThreadWindowHost(model: model, id: chat.id).environment(\.locale, Locale(identifier: "en")))
+            host.frame = .init(x: 0, y: 0, width: 960, height: 720)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host; window.makeKeyAndOrderFront(nil)
+            defer { window.contentView = nil; window.close() }
+            try await Task.sleep(for: .milliseconds(500))
+            for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(with: kind, location: .init(x: 740, y: 592), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                window.sendEvent(event)
+            }
+            let deadline = ContinuousClock.now + .seconds(3)
+            while model.selectedConversation?.messages.contains(where: { $0.id == incoming.id }) != true,
+                  ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(model.selectedConversation?.messages.contains { $0.id == incoming.id } == true)
+            #expect(model.directThreadDrafts[chat.id]?[root.id] == "")
         }
     }
 
