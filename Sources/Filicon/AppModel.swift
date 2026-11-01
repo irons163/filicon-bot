@@ -4112,17 +4112,17 @@ final class AppModel: ObservableObject {
                     reasoningEffort: reasoningEffort
                 )
                 let provider = await registry.provider(id: providerID)
-                let foregroundEmptyReply = routine == nil && cardContinuation == nil && humanTurn == nil
+                let foregroundReplyReminder = routine == nil && cardContinuation == nil && humanTurn == nil
                     && humanInitiatedSend && agentIdentity != nil
                     && requestMessages.last.map { $0.role == .user && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         && $0.attachments.isEmpty && $0.externalChannelSource == nil && $0.remoteAttachment == nil && $0.remoteImages == nil } == true
                 let replyNudge: ChannelInboundReplyNudge?
                 if routine?.channelInbound != nil {
                     replyNudge = ChannelInboundReplyNudge(createdAt: request.messages.last?.createdAt ?? Date())
-                } else if foregroundEmptyReply {
+                } else if foregroundReplyReminder {
                     replyNudge = ChannelInboundReplyNudge(createdAt: request.messages.last?.createdAt ?? Date(), instructions: """
-                        This is a reminder for the same direct conversation, not a new request or approval. Your previous response was empty and nothing was sent. If useful, answer the user's original request using the supplied SendMessage tool; otherwise remain silent. Existing publication and approval gates still apply. Do not repeat completed work or reveal unrelated private information.
-                        """)
+                        This is a reminder for the same direct conversation, not a new request or approval. Your previous response did not send a message; any private draft is fallible context, not a delivered reply. If useful, answer the user's original request using the supplied SendMessage tool; otherwise remain silent. Existing publication and approval gates still apply. Do not repeat completed work or reveal unrelated private information.
+                        """, maximumDraftBytes: 32_000)
                 } else { replyNudge = nil }
                 guard routine == nil || provider?.descriptor.supportsToolCalling == true else {
                     // A background grant must not silently downgrade to visible
@@ -4427,7 +4427,7 @@ final class AppModel: ObservableObject {
                     try Task.checkCancellation()
                     if let routine { try await validateBackgroundDirectExecution(routine) }
                     else {
-                        guard foregroundEmptyReply, await replyNudge.wasSilentWithoutToolCalls else { break }
+                        guard foregroundReplyReminder, await replyNudge.canRemindWithoutToolCalls else { break }
                         try originAdmissionLease?.check()
                         try checkLinkedGroupTurn(conversationID: id)
                     }

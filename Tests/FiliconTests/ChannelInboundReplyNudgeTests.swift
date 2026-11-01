@@ -46,22 +46,35 @@ struct ChannelInboundReplyNudgeTests {
         await #expect(throws: CancellationError.self) { _ = try await trace.request(after: original) }
     }
 
-    @Test func silentDetectionRejectsEvenUnfinishedOrCompletedToolCalls() async throws {
+    @Test func reminderEligibilityRejectsPassAndEvenUnfinishedOrCompletedToolCalls() async throws {
         let empty = ChannelInboundReplyNudge(createdAt: date)
         await empty.record(.reasoningDelta("private reasoning"))
         await empty.record(.textDelta(" \n"))
-        #expect(await empty.wasSilentWithoutToolCalls)
+        #expect(await empty.canRemindWithoutToolCalls)
         let started = ChannelInboundReplyNudge(createdAt: date)
         await started.record(.toolCallStarted(id: "call", name: "read"))
-        #expect(!(await started.wasSilentWithoutToolCalls))
+        #expect(!(await started.canRemindWithoutToolCalls))
         let completed = ChannelInboundReplyNudge(createdAt: date)
         let call = try NormalizedToolCall(id: "call", name: "read", argumentsJSON: Data("{}".utf8))
         await completed.record(.toolCallCompleted(call))
         await completed.record(.toolResult(.init(callID: call.id, content: [.text("result")])))
-        #expect(!(await completed.wasSilentWithoutToolCalls))
+        #expect(!(await completed.canRemindWithoutToolCalls))
         let text = ChannelInboundReplyNudge(createdAt: date)
         await text.record(.textDelta("PASS"))
-        #expect(!(await text.wasSilentWithoutToolCalls))
+        #expect(!(await text.canRemindWithoutToolCalls))
+        let draft = ChannelInboundReplyNudge(createdAt: date, maximumDraftBytes: 8)
+        await draft.record(.textDelta("answer"))
+        #expect(await draft.canRemindWithoutToolCalls)
+        await draft.record(.textDelta(" too long"))
+        #expect(!(await draft.canRemindWithoutToolCalls))
+        await #expect(throws: CancellationError.self) {
+            _ = try await draft.request(after: .init(conversationID: id, modelID: "fixture", messages: []))
+        }
+        let unicode = ChannelInboundReplyNudge(createdAt: date, maximumDraftBytes: 8)
+        await unicode.record(.textDelta("😀😀"))
+        #expect(await unicode.canRemindWithoutToolCalls)
+        await unicode.record(.textDelta("x"))
+        #expect(!(await unicode.canRemindWithoutToolCalls))
     }
 
     @Test func unfinishedOrUnpairedToolWorkCannotBecomeRetryContext() async throws {

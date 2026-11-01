@@ -155,9 +155,19 @@ private struct DirectEmptyReplyProvider: AIProvider {
                 do {
                     await probe.record(request)
                     let reminder = request.messages.contains { $0.text.contains("reminder for the same direct conversation") }
-                    if reminder && mode == "stop" { try await probe.waitUntilCancelled() }
-                    if reminder { #expect(request.tools.map(\.name) == ["SendMessage"]) }
-                    if !request.toolExchanges.isEmpty || (reminder && mode == "empty-again") {
+                    if mode == "draft" {
+                        continuation.yield(.usage(.init(inputTokens: reminder ? 9 : 14, outputTokens: reminder ? 5 : 8,
+                            cacheReadTokens: reminder ? 1 : 6, cacheWriteTokens: reminder ? 3 : 2,
+                            costMicros: reminder ? 20 : 50)))
+                    }
+                    if reminder && (mode == "stop" || mode == "draft-stop") { try await probe.waitUntilCancelled() }
+                    if reminder {
+                        #expect(request.tools.map(\.name) == ["SendMessage"])
+                        if mode == "draft" || mode == "draft-stop" {
+                            #expect(request.toolExchanges.contains { $0.assistantText == "PRIVATE DRAFT" && $0.calls.isEmpty })
+                        }
+                    }
+                    if request.toolExchanges.contains(where: { !$0.calls.isEmpty }) || (reminder && mode == "empty-again") {
                         continuation.yield(.completed(.stop))
                     } else if reminder || mode == "published" {
                         let call = try NormalizedToolCall(id: "publish", name: "SendMessage",
@@ -175,8 +185,10 @@ private struct DirectEmptyReplyProvider: AIProvider {
                         continuation.yield(.toolCallStarted(id: call.id, name: call.name))
                         continuation.yield(.toolCallCompleted(call)); continuation.yield(.completed(.toolUse))
                     } else {
-                        if mode == "draft" { continuation.yield(.textDelta("PRIVATE DRAFT")) }
+                        if mode == "draft" || mode == "draft-stop" { continuation.yield(.textDelta("PRIVATE DRAFT")) }
                         if mode == "pass" { continuation.yield(.textDelta("PASS")) }
+                        if mode == "pass-parenthesized" { continuation.yield(.textDelta(" (pass) ")) }
+                        if mode == "oversized" { continuation.yield(.textDelta(String(repeating: "x", count: 32_001))) }
                         continuation.yield(.completed(.stop))
                     }
                     continuation.finish()
@@ -189,7 +201,7 @@ private struct DirectEmptyReplyProvider: AIProvider {
 
 @Suite("Direct conversation publications")
 struct DirectPublicationAppTests {
-    @Test(.timeLimit(.minutes(1)), arguments: ["empty", "empty-again", "thread", "draft", "pass", "published", "reaction", "invalid", "unbound", "stop"])
+    @Test(.timeLimit(.minutes(1)), arguments: ["empty", "empty-again", "thread", "draft", "pass", "pass-parenthesized", "oversized", "published", "reaction", "invalid", "unbound", "stop", "draft-stop"])
     @MainActor func emptyBoundDirectReplyGetsOneSafeReminder(mode: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-empty-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -217,7 +229,7 @@ struct DirectPublicationAppTests {
         }
         model.draft = "Please answer this request"
         model.send()
-        if mode == "stop" {
+        if mode == "stop" || mode == "draft-stop" {
             let deadline = ContinuousClock.now.advanced(by: .seconds(10))
             while !(await probe.waiting), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
             #expect(await probe.waiting)
@@ -228,17 +240,25 @@ struct DirectPublicationAppTests {
         #expect(!model.running.contains(id))
         let requests = await probe.requests
         let reminders = requests.filter { $0.messages.contains { $0.text.contains("reminder for the same direct conversation") } }
-        if ["empty", "empty-again", "thread", "stop"].contains(mode) { #expect(!reminders.isEmpty && reminders.count <= 2) }
+        if ["empty", "empty-again", "thread", "draft", "stop", "draft-stop"].contains(mode) { #expect(!reminders.isEmpty && reminders.count <= 2) }
         else { #expect(reminders.isEmpty) }
         let saved = try #require(try await ConversationStore(fileURL: root.appending(path: "conversations.json")).conversation(id: id))
         let texts = saved.messages.map(\.text)
-        #expect(texts.filter { $0 == "Visible reply" }.count == (["empty", "thread", "published"].contains(mode) ? 1 : 0))
+        #expect(texts.filter { $0 == "Visible reply" }.count == (["empty", "thread", "draft", "published"].contains(mode) ? 1 : 0))
         if let threadRoot {
             let reply = try #require(saved.messages.first { $0.text == "Visible reply" })
             #expect(reply.branched && reply.replyToMessageID == threadRoot)
         }
         #expect(!texts.contains { $0.contains("PRIVATE DRAFT") || $0.contains("reminder for the same direct conversation") })
         if mode == "reaction" { #expect(saved.messages.contains { !$0.reactions.isEmpty }) }
+        if mode == "draft" {
+            let usageDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while model.settings.usageByAccount["local"]?.providers["direct-empty-test"]?.requests != 2,
+                  ContinuousClock.now < usageDeadline { try await Task.sleep(for: .milliseconds(10)) }
+            let usage = try #require(model.settings.usageByAccount["local"]?.providers["direct-empty-test"])
+            #expect(usage.requests == 2 && usage.inputTokens == 23 && usage.outputTokens == 13)
+            #expect(usage.cacheReadTokens == 7 && usage.cacheWriteTokens == 5 && usage.costMicros == 70)
+        }
     }
     @Test(.timeLimit(.minutes(1)), arguments: ["stop", "account", "private-aba", "rebind-aba", "reasoning-aba", "navigate"])
     @MainActor func lateDirectReactionsCannotOutliveOriginalRun(action: String) async throws {

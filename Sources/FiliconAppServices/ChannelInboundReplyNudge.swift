@@ -7,32 +7,47 @@ public actor ChannelInboundReplyNudge {
     private let reminderID: UUID
     private let createdAt: Date
     private let instructions: String
+    private let maximumDraftBytes: Int?
     private var text = ""
     private var calls: [NormalizedToolCall] = []
     private var results: [NormalizedToolResult] = []
     private var exchanges: [ToolExchange] = []
     private var used = false
     private var observedToolCall = false
+    private var draftExceededLimit = false
+    private var draftBytes = 0
     private(set) public var publicationDenied = false
-    public var wasSilentWithoutToolCalls: Bool {
-        !observedToolCall && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    public var canRemindWithoutToolCalls: Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return !observedToolCall && !draftExceededLimit && !["PASS", "(PASS)"].contains(trimmed)
     }
 
-    public init(reminderID: UUID = UUID(), createdAt: Date, instructions: String = ChannelInboundPrompt.replyNudgeInstructions) {
+    public init(reminderID: UUID = UUID(), createdAt: Date, instructions: String = ChannelInboundPrompt.replyNudgeInstructions,
+                maximumDraftBytes: Int? = nil) {
         self.reminderID = reminderID; self.createdAt = createdAt; self.instructions = instructions
+        self.maximumDraftBytes = maximumDraftBytes
     }
 
     public func record(_ event: InferenceEvent) {
         guard !used else { return }
         switch event {
-        case .textDelta(let delta): text += delta
+        case .textDelta(let delta):
+            guard !draftExceededLimit else { return }
+            if let limit = maximumDraftBytes {
+                let bytes = delta.utf8.count
+                guard limit >= 0, draftBytes <= limit, bytes <= limit - draftBytes else {
+                    draftExceededLimit = true; text = ""; draftBytes = 0; return
+                }
+                draftBytes += bytes
+            }
+            text += delta
         case .toolCallStarted: observedToolCall = true
         case .toolCallCompleted(let call): observedToolCall = true; calls.append(call)
         case .toolResult(let result):
             results.append(result)
             if !calls.isEmpty, results.count == calls.count, Set(results.map(\.callID)) == Set(calls.map(\.id)) {
                 exchanges.append(.init(assistantText: text, calls: calls, results: results))
-                text = ""; calls = []; results = []
+                text = ""; draftBytes = 0; calls = []; results = []
             }
         default: break
         }
@@ -44,7 +59,7 @@ public actor ChannelInboundReplyNudge {
     /// The caller must first prove successful completion, no publication, and
     /// the still-live original native scope. This object conveys no authority.
     public func request(after original: InferenceRequest) throws -> InferenceRequest {
-        guard !used, calls.isEmpty, results.isEmpty else { throw CancellationError() }
+        guard !used, !draftExceededLimit, calls.isEmpty, results.isEmpty else { throw CancellationError() }
         used = true
         let tail: [ToolExchange] = text.isEmpty ? [] : [.init(assistantText: text, calls: [], results: [])]
         return .init(conversationID: original.conversationID, modelID: original.modelID,
