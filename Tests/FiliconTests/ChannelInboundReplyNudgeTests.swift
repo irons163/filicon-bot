@@ -46,6 +46,24 @@ struct ChannelInboundReplyNudgeTests {
         await #expect(throws: CancellationError.self) { _ = try await trace.request(after: original) }
     }
 
+    @Test func silentDetectionRejectsEvenUnfinishedOrCompletedToolCalls() async throws {
+        let empty = ChannelInboundReplyNudge(createdAt: date)
+        await empty.record(.reasoningDelta("private reasoning"))
+        await empty.record(.textDelta(" \n"))
+        #expect(await empty.wasSilentWithoutToolCalls)
+        let started = ChannelInboundReplyNudge(createdAt: date)
+        await started.record(.toolCallStarted(id: "call", name: "read"))
+        #expect(!(await started.wasSilentWithoutToolCalls))
+        let completed = ChannelInboundReplyNudge(createdAt: date)
+        let call = try NormalizedToolCall(id: "call", name: "read", argumentsJSON: Data("{}".utf8))
+        await completed.record(.toolCallCompleted(call))
+        await completed.record(.toolResult(.init(callID: call.id, content: [.text("result")])))
+        #expect(!(await completed.wasSilentWithoutToolCalls))
+        let text = ChannelInboundReplyNudge(createdAt: date)
+        await text.record(.textDelta("PASS"))
+        #expect(!(await text.wasSilentWithoutToolCalls))
+    }
+
     @Test func unfinishedOrUnpairedToolWorkCannotBecomeRetryContext() async throws {
         let trace = ChannelInboundReplyNudge(reminderID: reminderID, createdAt: date)
         let call = try NormalizedToolCall(id: "read", name: "read", argumentsJSON: Data("{}".utf8))

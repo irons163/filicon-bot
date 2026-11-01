@@ -4112,8 +4112,18 @@ final class AppModel: ObservableObject {
                     reasoningEffort: reasoningEffort
                 )
                 let provider = await registry.provider(id: providerID)
-                let replyNudge = routine?.channelInbound == nil ? nil
-                    : ChannelInboundReplyNudge(createdAt: request.messages.last?.createdAt ?? Date())
+                let foregroundEmptyReply = routine == nil && cardContinuation == nil && humanTurn == nil
+                    && humanInitiatedSend && agentIdentity != nil
+                    && requestMessages.last.map { $0.role == .user && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && $0.attachments.isEmpty && $0.externalChannelSource == nil && $0.remoteAttachment == nil && $0.remoteImages == nil } == true
+                let replyNudge: ChannelInboundReplyNudge?
+                if routine?.channelInbound != nil {
+                    replyNudge = ChannelInboundReplyNudge(createdAt: request.messages.last?.createdAt ?? Date())
+                } else if foregroundEmptyReply {
+                    replyNudge = ChannelInboundReplyNudge(createdAt: request.messages.last?.createdAt ?? Date(), instructions: """
+                        This is a reminder for the same direct conversation, not a new request or approval. Your previous response was empty and nothing was sent. If useful, answer the user's original request using the supplied SendMessage tool; otherwise remain silent. Existing publication and approval gates still apply. Do not repeat completed work or reveal unrelated private information.
+                        """)
+                } else { replyNudge = nil }
                 guard routine == nil || provider?.descriptor.supportsToolCalling == true else {
                     // A background grant must not silently downgrade to visible
                     // plain assistant text when the reviewed tool runner is absent.
@@ -4412,10 +4422,15 @@ final class AppModel: ObservableObject {
                         await trace?.record(event)
                         await self?.consume(event, conversationID: id, assistantID: assistantID)
                     }
-                    guard pass == 0, let replyNudge, let publisher, let routine,
+                    guard pass == 0, let replyNudge, let publisher,
                           await publisher.publishedTexts.isEmpty, await !replyNudge.publicationDenied else { break }
                     try Task.checkCancellation()
-                    try await validateBackgroundDirectExecution(routine)
+                    if let routine { try await validateBackgroundDirectExecution(routine) }
+                    else {
+                        guard foregroundEmptyReply, await replyNudge.wasSilentWithoutToolCalls else { break }
+                        try originAdmissionLease?.check()
+                        try checkLinkedGroupTurn(conversationID: id)
+                    }
                     passRequest = try await replyNudge.request(after: request)
                     // The first pass incurred usage even if the reminder is later
                     // cancelled. Keep its original account/provider receipt; only
@@ -4423,7 +4438,8 @@ final class AppModel: ObservableObject {
                     priorPassUsage = pendingTurnUsage.removeValue(forKey: assistantID)
                     if let priorPassUsage { await recordUsage(accountID: accountScope, providerID: providerID.rawValue, usage: priorPassUsage) }
                     try Task.checkCancellation()
-                    try await validateBackgroundDirectExecution(routine)
+                    if let routine { try await validateBackgroundDirectExecution(routine) }
+                    else { try originAdmissionLease?.check() }
                 }
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                 // send has released the foreground agent lane. Draining inside

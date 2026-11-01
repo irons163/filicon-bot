@@ -12,7 +12,11 @@ public actor ChannelInboundReplyNudge {
     private var results: [NormalizedToolResult] = []
     private var exchanges: [ToolExchange] = []
     private var used = false
+    private var observedToolCall = false
     private(set) public var publicationDenied = false
+    public var wasSilentWithoutToolCalls: Bool {
+        !observedToolCall && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     public init(reminderID: UUID = UUID(), createdAt: Date, instructions: String = ChannelInboundPrompt.replyNudgeInstructions) {
         self.reminderID = reminderID; self.createdAt = createdAt; self.instructions = instructions
@@ -22,7 +26,8 @@ public actor ChannelInboundReplyNudge {
         guard !used else { return }
         switch event {
         case .textDelta(let delta): text += delta
-        case .toolCallCompleted(let call): calls.append(call)
+        case .toolCallStarted: observedToolCall = true
+        case .toolCallCompleted(let call): observedToolCall = true; calls.append(call)
         case .toolResult(let result):
             results.append(result)
             if !calls.isEmpty, results.count == calls.count, Set(results.map(\.callID)) == Set(calls.map(\.id)) {

@@ -134,8 +134,112 @@ private struct DelayedDirectPublicationProvider: AIProvider {
     }
 }
 
+private actor DirectEmptyReplyProbe {
+    private(set) var requests: [InferenceRequest] = []
+    private(set) var waiting = false
+    func record(_ request: InferenceRequest) { requests.append(request) }
+    func waitUntilCancelled() async throws {
+        waiting = true
+        try await Task.sleep(for: .seconds(30))
+    }
+}
+
+private struct DirectEmptyReplyProvider: AIProvider {
+    let mode: String
+    let probe: DirectEmptyReplyProbe
+    let descriptor = ProviderDescriptor(id: "direct-empty-test", displayName: "Empty reply fixture", requiresAPIKey: false, supportsToolCalling: true)
+    func models() async throws -> [AIModel] { [.init(id: "test")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    await probe.record(request)
+                    let reminder = request.messages.contains { $0.text.contains("reminder for the same direct conversation") }
+                    if reminder && mode == "stop" { try await probe.waitUntilCancelled() }
+                    if reminder { #expect(request.tools.map(\.name) == ["SendMessage"]) }
+                    if !request.toolExchanges.isEmpty || (reminder && mode == "empty-again") {
+                        continuation.yield(.completed(.stop))
+                    } else if reminder || mode == "published" {
+                        let call = try NormalizedToolCall(id: "publish", name: "SendMessage",
+                            argumentsJSON: JSONEncoder().encode(["text": "Visible reply"]))
+                        continuation.yield(.toolCallStarted(id: call.id, name: call.name))
+                        continuation.yield(.toolCallCompleted(call)); continuation.yield(.completed(.toolUse))
+                    } else if mode == "reaction" {
+                        let address = try #require(request.messages.last(where: { $0.role == .user })?.shortAddress)
+                        let call = try NormalizedToolCall(id: "reaction", name: "ReactToMessage",
+                            argumentsJSON: JSONEncoder().encode(["message_address": address, "emoji": "👍"]))
+                        continuation.yield(.toolCallStarted(id: call.id, name: call.name))
+                        continuation.yield(.toolCallCompleted(call)); continuation.yield(.completed(.toolUse))
+                    } else if mode == "invalid" {
+                        let call = try NormalizedToolCall(id: "invalid", name: "SendMessage", argumentsJSON: Data("{}".utf8))
+                        continuation.yield(.toolCallStarted(id: call.id, name: call.name))
+                        continuation.yield(.toolCallCompleted(call)); continuation.yield(.completed(.toolUse))
+                    } else {
+                        if mode == "draft" { continuation.yield(.textDelta("PRIVATE DRAFT")) }
+                        if mode == "pass" { continuation.yield(.textDelta("PASS")) }
+                        continuation.yield(.completed(.stop))
+                    }
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
 @Suite("Direct conversation publications")
 struct DirectPublicationAppTests {
+    @Test(.timeLimit(.minutes(1)), arguments: ["empty", "empty-again", "thread", "draft", "pass", "published", "reaction", "invalid", "unbound", "stop"])
+    @MainActor func emptyBoundDirectReplyGetsOneSafeReminder(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-empty-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap()
+        let probe = DirectEmptyReplyProbe()
+        await model.registry.register(DirectEmptyReplyProvider(mode: mode, probe: probe))
+        let id = try #require(model.selection)
+        let index = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[index].providerID = "direct-empty-test"
+        model.conversations[index].modelID = "test"
+        if mode != "unbound" {
+            let agent = try #require(await model.createAgent(name: "Fixture agent", summary: "", instructions: "",
+                providerID: "direct-empty-test", modelID: "test"))
+            model.conversations[index].agentBinding = .init(accountID: "local", agentID: agent.id)
+        }
+        await model.refreshModels()
+        var threadRoot: UUID?
+        if mode == "thread" {
+            let original = ChatMessage(role: .user, text: "Original thread root")
+            model.conversations[index].messages = [original]
+            threadRoot = original.id
+            model.beginThread(to: original.id)
+            #expect(model.replyingInThread)
+        }
+        model.draft = "Please answer this request"
+        model.send()
+        if mode == "stop" {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while !(await probe.waiting), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(await probe.waiting)
+            model.cancel()
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while model.running.contains(id) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!model.running.contains(id))
+        let requests = await probe.requests
+        let reminders = requests.filter { $0.messages.contains { $0.text.contains("reminder for the same direct conversation") } }
+        if ["empty", "empty-again", "thread", "stop"].contains(mode) { #expect(!reminders.isEmpty && reminders.count <= 2) }
+        else { #expect(reminders.isEmpty) }
+        let saved = try #require(try await ConversationStore(fileURL: root.appending(path: "conversations.json")).conversation(id: id))
+        let texts = saved.messages.map(\.text)
+        #expect(texts.filter { $0 == "Visible reply" }.count == (["empty", "thread", "published"].contains(mode) ? 1 : 0))
+        if let threadRoot {
+            let reply = try #require(saved.messages.first { $0.text == "Visible reply" })
+            #expect(reply.branched && reply.replyToMessageID == threadRoot)
+        }
+        #expect(!texts.contains { $0.contains("PRIVATE DRAFT") || $0.contains("reminder for the same direct conversation") })
+        if mode == "reaction" { #expect(saved.messages.contains { !$0.reactions.isEmpty }) }
+    }
     @Test(.timeLimit(.minutes(1)), arguments: ["stop", "account", "private-aba", "rebind-aba", "reasoning-aba", "navigate"])
     @MainActor func lateDirectReactionsCannotOutliveOriginalRun(action: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-reaction-fence-\(UUID())")
