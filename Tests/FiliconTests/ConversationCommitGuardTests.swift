@@ -20,6 +20,39 @@ private final class BranchCommitGate: @unchecked Sendable {
 @Suite("Conversation final commit guards")
 struct ConversationCommitGuardTests {
     @Test(arguments: [false, true])
+    func threadMessageSnapshotProtectsAllLoadedContent(changed: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "thread-snapshot-content-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "conversations.json")
+        let store = ConversationStore(fileURL: url), other = ConversationStore(fileURL: url)
+        let first = ChatMessage(role: .user, text: "Root", createdAt: Date(timeIntervalSince1970: 1_700_000_000.1234567))
+        let second = ChatMessage(role: .assistant, text: "Prior reply", replyToMessageID: first.id, branched: true)
+        let original = Conversation(messages: [first, second])
+        try await store.save([original])
+        var saved = try #require(try await other.conversation(id: original.id))
+        if changed {
+            saved.messages[1].text = "Edited elsewhere"
+            try await other.upsert(saved, replacingLoadedMessageIDs: [first.id, second.id], historyComplete: true)
+        }
+        var proposed = original
+        proposed.messages.append(.init(role: .user, text: "New reply", replyToMessageID: first.id, branched: true))
+        if changed {
+            await #expect(throws: ConversationSnapshotConflict.self) {
+                try await store.upsert(proposed, replacingLoadedMessageIDs: [first.id, second.id], historyComplete: true,
+                    protectAgainstUnseenChanges: true, requiredThreadRootID: first.id, expectedThreadMessages: original.messages)
+            }
+            let after = try #require(try await other.conversation(id: original.id))
+            #expect(after.messages[1].text == "Edited elsewhere")
+            #expect(!after.messages.contains { $0.text == "New reply" })
+        } else {
+            try await store.upsert(proposed, replacingLoadedMessageIDs: [first.id, second.id], historyComplete: true,
+                protectAgainstUnseenChanges: true, requiredThreadRootID: first.id, expectedThreadMessages: original.messages)
+            let after = try #require(try await other.conversation(id: original.id))
+            #expect(after.messages.contains { $0.text == "New reply" })
+        }
+    }
+
+    @Test(arguments: [false, true])
     func protectedUpsertRejectsAReplyMissingFromACompleteSnapshot(historyComplete: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "conversation-unseen-reply-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

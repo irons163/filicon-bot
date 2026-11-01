@@ -3163,6 +3163,7 @@ final class AppModel: ObservableObject {
                     try await persistOrThrow(conversationID: id, persistencePermit: permit,
                         accountLease: ordinaryInput ? inputAccountLease : nil,
                         requiredThreadRootID: threadDraftRootID,
+                        expectedThreadMessages: threadDraftRootID == nil ? nil : input.conversation.messages,
                         commit: { try receipt.commit($0) })
                 } catch {
                     // Quota finalization may fail after our guarded SQL save.
@@ -5850,6 +5851,7 @@ final class AppModel: ObservableObject {
         accountLease: AgentWorkflowExecutionScope.Lease? = nil,
         peerRecoveryBindingLease: ConversationBindingLease? = nil,
         requiredThreadRootID: UUID? = nil,
+        expectedThreadMessages: [ChatMessage]? = nil,
         commit: @escaping ConversationCommitGuard = { try $0() }) async throws {
         guard let conversationID else { return }
         let permit: UUID
@@ -5882,9 +5884,10 @@ final class AppModel: ObservableObject {
         // The repository owns the binding-lease lock around its storage-only
         // commit. Wrapping its general save in the same lock re-enters lease
         // cleanup and deadlocks; credential writes use a separate fence below.
-        let operation: @Sendable () async throws -> Void = { [store, conversation, loadedIDs, historyComplete, lease, expectedBinding, bindingLease, requiredThreadRootID, commit] in
+        let operation: @Sendable () async throws -> Void = { [store, conversation, loadedIDs, historyComplete, lease, expectedBinding, bindingLease, requiredThreadRootID, expectedThreadMessages, commit] in
             try await store.upsert(conversation, replacingLoadedMessageIDs: loadedIDs, historyComplete: historyComplete,
-                expectedBinding: expectedBinding, bindingLease: bindingLease, protectAgainstUnseenChanges: true, requiredThreadRootID: requiredThreadRootID, commit: { write in
+                expectedBinding: expectedBinding, bindingLease: bindingLease, protectAgainstUnseenChanges: true,
+                requiredThreadRootID: requiredThreadRootID, expectedThreadMessages: expectedThreadMessages, commit: { write in
                     if let lease { try lease.commit { try commit(write) } } else { try commit(write) }
                 })
         }

@@ -214,6 +214,7 @@ public actor ConversationStore {
         activityAt: Date = Date(),
         protectAgainstUnseenChanges: Bool = false,
         requiredThreadRootID: UUID? = nil,
+        expectedThreadMessages: [ChatMessage]? = nil,
         commit: ConversationCommitGuard = { try $0() }
     ) async throws {
         let repository = try resolveRepository()
@@ -221,7 +222,7 @@ public actor ConversationStore {
         guard !historyComplete, let canonical = try await repository.conversation(id: conversation.id) else {
             try await repository.upsert(conversation, expectedBinding: expectedBinding, bindingLease: bindingLease, activityAt: activityAt,
                 replacingLoadedMessageIDs: replacingLoadedMessageIDs, protectAgainstUnseenChanges: protectAgainstUnseenChanges,
-                requiredThreadRootID: requiredThreadRootID, commit: commit)
+                requiredThreadRootID: requiredThreadRootID, expectedThreadMessages: expectedThreadMessages, commit: commit)
             if let saved = try await repository.conversation(id: conversation.id) { try await transcriptService.reconcile(saved) }
             return
         }
@@ -233,7 +234,7 @@ public actor ConversationStore {
         merged.messages = Self.mergeChronologically(older: unseen, newer: conversation.messages)
         try await repository.upsert(merged, expectedBinding: expectedBinding, bindingLease: bindingLease, activityAt: activityAt,
             replacingLoadedMessageIDs: replacingLoadedMessageIDs, protectAgainstUnseenChanges: protectAgainstUnseenChanges,
-            requiredThreadRootID: requiredThreadRootID, commit: commit)
+            requiredThreadRootID: requiredThreadRootID, expectedThreadMessages: expectedThreadMessages, commit: commit)
         if let saved = try await repository.conversation(id: merged.id) { try await transcriptService.reconcile(saved) }
     }
 

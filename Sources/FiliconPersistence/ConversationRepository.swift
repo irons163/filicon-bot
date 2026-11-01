@@ -304,9 +304,19 @@ public actor ConversationRepository {
                        replacingLoadedMessageIDs: Set<UUID>? = nil,
                        protectAgainstUnseenChanges: Bool = false,
                        requiredThreadRootID: UUID? = nil,
+                       expectedThreadMessages: [ChatMessage]? = nil,
                        commit: ConversationCommitGuard = { try $0() }) throws {
         let dataVersion = protectAgainstUnseenChanges ? try database.dataVersion() : nil
         var values = try load()
+        if let expectedThreadMessages {
+            guard protectAgainstUnseenChanges,
+                  let canonical = values.first(where: { $0.id == conversation.id }) else { throw ConversationSnapshotConflict.changed }
+            let saved = Dictionary(grouping: canonical.messages, by: \.id)
+            for expected in expectedThreadMessages {
+                guard let matches = saved[expected.id], matches.count == 1,
+                      try ConversationMessageSnapshot.matches(expected, matches[0]) else { throw ConversationSnapshotConflict.changed }
+            }
+        }
         var conversation = conversation
         if let canonical = values.first(where: { $0.id == conversation.id }) {
             for row in conversation.messages.indices {

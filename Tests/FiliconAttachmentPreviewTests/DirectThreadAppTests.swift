@@ -129,7 +129,7 @@ private struct DirectThreadProvider: InteractiveToolProvider {
         #expect(saved.messages.contains { $0.id == reply.id && $0.attachments.map(\.id) == [upload.metadata.id] })
     }
 
-    @Test(arguments: ["reply", "deletedRoot"]) func staleThreadSendPreservesAnotherHostsReplyAndTheLocalDraft(change: String) async throws {
+    @Test(arguments: ["reply", "deletedRoot", "editedRoot", "editedReply"]) func staleThreadSendPreservesAnotherHostsReplyAndTheLocalDraft(change: String) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "filicon-thread-other-host-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         let probe = DirectThreadProbe()
@@ -147,7 +147,9 @@ private struct DirectThreadProvider: InteractiveToolProvider {
         var saved = try #require(try await external.conversation(id: id))
         let loadedIDs = Set(saved.messages.map(\.id))
         if change == "reply" { saved.messages.append(.init(role: .user, text: "OTHER HOST REPLY", replyToMessageID: root.id, branched: true)) }
-        else { _ = saved.deleteMessage(id: root.id) }
+        else if change == "deletedRoot" { _ = saved.deleteMessage(id: root.id) }
+        else if change == "editedRoot" { saved.messages[try #require(saved.messages.firstIndex { $0.id == root.id })].text = "OTHER HOST EDIT" }
+        else { saved.messages[try #require(saved.messages.firstIndex { $0.role == .assistant })].text = "OTHER HOST EDIT" }
         try await external.upsert(saved, replacingLoadedMessageIDs: loadedIDs, historyComplete: true)
         let priorRequests = await probe.requests.count
         model.setDirectThreadDraft("LOCAL UNSENT DRAFT", conversationID: id, rootID: root.id)
@@ -158,7 +160,8 @@ private struct DirectThreadProvider: InteractiveToolProvider {
         #expect(await probe.requests.count == priorRequests)
         let durable = try #require(try await external.conversation(id: id))
         if change == "reply" { #expect(durable.messages.contains { $0.text == "OTHER HOST REPLY" }) }
-        else { #expect(!durable.messages.contains { $0.id == root.id }) }
+        else if change == "deletedRoot" { #expect(!durable.messages.contains { $0.id == root.id }) }
+        else { #expect(durable.messages.contains { $0.text == "OTHER HOST EDIT" }) }
         #expect(!durable.messages.contains { $0.text == "LOCAL UNSENT DRAFT" })
     }
 
