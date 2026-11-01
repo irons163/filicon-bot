@@ -897,6 +897,25 @@ struct RichMarkdownViewTests {
         #expect(RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 0).isEmpty)
     }
 
+    @Test(arguments: ["\n", "\r\n"])
+    func linkPreviewsExcludeURLsInsideMultiBacktickAndMultilineCode(newline: String) throws {
+        let source = [
+            "Visible https://public.example/first",
+            "",
+            "``before ` https://private.example/secret``",
+            "",
+            "Prefix ```inner `` https://private.example/second``` visible https://public.example/second",
+            "",
+            "``multiline `",
+            "https://private.example/third``",
+            "",
+            "[Document](https://public.example/third)",
+        ].joined(separator: newline)
+        let links = RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 10).map(\.absoluteString)
+        #expect(Set(links) == Set(["https://public.example/first", "https://public.example/second", "https://public.example/third"]))
+        #expect(links.count == 3)
+    }
+
     @Test @MainActor func metadataCardsAreOptInAndHardCapped() {
         let defaultView = RichMarkdownView(source: "[x](https://example.com)")
         #expect(defaultView.metadataController == nil)

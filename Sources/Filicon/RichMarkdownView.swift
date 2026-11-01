@@ -124,7 +124,8 @@ struct RichMarkdownProjection: Sendable, Equatable {
             guard original.utf8.count <= 262_144,
                   let withoutCode = MarkdownCodeBlockRanges.maskingCodeLines(in: original),
                   let source = MarkdownInlineMath.metadataSource(withoutCode),
-                  let attributed = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .full)) else { continue }
+                  let attributed = try? AttributedString(markdown: source,
+                    options: .init(interpretedSyntax: .full, appliesSourcePositionAttributes: true)) else { continue }
             for run in attributed.runs {
                 guard let url = run.link, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
                       case .allowed(let safeURL) = TranscriptLinkPolicy.decision(for: url),
@@ -134,10 +135,9 @@ struct RichMarkdownProjection: Sendable, Equatable {
             }
             // Foundation's Markdown parser intentionally leaves autolink-like bare URLs as
             // plain text. Detect those only inside prose blocks (never code/math/diagrams).
-            if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
-                let scanSource = Self.metadataScanSource(source).replacingOccurrences(
-                    of: #"`+[^`\n]*`+"#, with: " ", options: .regularExpression
-                )
+            if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue),
+               let withoutInlineCode = Self.maskInlineCode(in: source, parsed: attributed) {
+                let scanSource = Self.metadataScanSource(withoutInlineCode)
                 let range = NSRange(scanSource.startIndex..<scanSource.endIndex, in: scanSource)
                 for match in detector.matches(in: scanSource, range: range) {
                     guard let url = match.url,
@@ -149,6 +149,28 @@ struct RichMarkdownProjection: Sendable, Equatable {
                 }
             }
         }
+        return result
+    }
+
+    /// Use the Markdown parser's source positions, including multi-backtick and
+    /// multiline code spans. If a span cannot be mapped, skip the fallback scan.
+    private static func maskInlineCode(in source: String, parsed: AttributedString) -> String? {
+        var ranges: [Range<String.Index>] = []
+        for run in parsed.runs where run.inlinePresentationIntent?.contains(.code) == true {
+            guard let position = run.markdownSourcePosition, let range = Range(position, in: source) else { return nil }
+            ranges.append(range)
+        }
+        ranges.sort { $0.lowerBound < $1.lowerBound }
+        var result = "", cursor = source.startIndex
+        for range in ranges {
+            guard range.lowerBound >= cursor else { return nil }
+            result += source[cursor..<range.lowerBound]
+            for character in source[range] {
+                result.append(character == "\n" || character == "\r" || character == "\r\n" ? character : " ")
+            }
+            cursor = range.upperBound
+        }
+        result += source[cursor...]
         return result
     }
 
