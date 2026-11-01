@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import FiliconAgents
 import FiliconDomain
 
@@ -16,10 +17,11 @@ struct DirectThreadPanel: View {
     var activeFindMatchID: UUID? = nil
     var onJumpHandled: ((UUID) -> Void)? = nil
     var showsComposer = false
-    var onAttach: (() -> Void)? = nil
     let onClose: () -> Void
     let onJumpOutside: (UUID) -> Void
     @State private var highlightedMessageID: UUID?
+    @State private var showingImporter = false
+    @State private var importTarget: (conversationID: UUID, rootID: UUID, generation: UInt64)?
 
     private var root: ChatMessage? {
         let matches = conversation.messages.filter { $0.id == rootID }
@@ -59,12 +61,30 @@ struct DirectThreadPanel: View {
                 .onChange(of: requestedMessageID) { _, _ in revealRequested(in: proxy) }
             }
             if showsComposer {
-                HStack(alignment: .bottom, spacing: 8) {
-                    if let onAttach {
-                        FiliconIconButton(label: l10n("Attach using main composer"), systemName: "paperclip", size: 32, action: onAttach)
-                            .disabled(model.isImportingAttachments || !model.selectedModelSupportsAttachments)
-                            .help(model.selectedModelAttachmentError ?? l10n("Attach using main composer"))
+                VStack(alignment: .leading, spacing: 6) {
+                    if let attachments = model.directThreadAttachments[conversation.id]?[rootID], !attachments.isEmpty {
+                        ScrollView(.horizontal) {
+                            HStack {
+                                ForEach(attachments) { attachment in
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "doc")
+                                        Text(verbatim: attachment.filename).lineLimit(1)
+                                        Button {
+                                            model.removeDirectThreadAttachment(id: attachment.id, conversationID: conversation.id, rootID: rootID)
+                                        } label: { Image(systemName: "xmark.circle.fill") }
+                                        .buttonStyle(.plain).accessibilityLabel(l10n("Remove"))
+                                    }.font(.caption).padding(6).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                                }
+                            }
+                        }.scrollIndicators(.hidden)
                     }
+                    HStack(alignment: .bottom, spacing: 8) {
+                        FiliconIconButton(label: l10n("Attach"), systemName: "paperclip", size: 32) {
+                            importTarget = (conversation.id, rootID, referenceGeneration)
+                            showingImporter = true
+                        }
+                            .disabled(model.isImportingAttachments || !model.selectedModelSupportsAttachments)
+                            .help(model.selectedModelAttachmentError ?? l10n("Attach a file"))
                     TextField(l10n("Thread message"), text: Binding(
                         get: { model.directThreadDrafts[conversation.id]?[rootID] ?? "" },
                         set: { model.setDirectThreadDraft($0, conversationID: conversation.id, rootID: rootID) }
@@ -77,14 +97,28 @@ struct DirectThreadPanel: View {
                         model.sendDirectThreadMessage(conversationID: conversation.id, rootID: rootID)
                     }
                     .accessibilityIdentifier("direct-thread-send")
-                    .disabled(model.isConversationWorking(conversation.id) || model.selectedConversationConfigurationError != nil
-                        || (model.directThreadDrafts[conversation.id]?[rootID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(model.isConversationWorking(conversation.id) || model.isImportingAttachments || model.selectedConversationConfigurationError != nil
+                        || model.directThreadDrafts[conversation.id]?[rootID] == nil
+                        || (model.selectedModelAttachmentError != nil && !(model.directThreadAttachments[conversation.id]?[rootID] ?? []).isEmpty)
+                        || ((model.directThreadDrafts[conversation.id]?[rootID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && (model.directThreadAttachments[conversation.id]?[rootID] ?? []).isEmpty))
+                    }
                 }
                 .padding(9)
                 .background(FiliconTheme.input, in: RoundedRectangle(cornerRadius: 12))
                 .padding(10)
                 .task(id: rootID) {
                     await model.loadDirectThreadDraft(conversationID: conversation.id, rootID: rootID, generation: referenceGeneration)
+                }
+                .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                    guard let target = importTarget else { return }
+                    importTarget = nil
+                    guard target.conversationID == conversation.id, target.rootID == rootID,
+                          target.generation == model.directReferenceGeneration, model.selection == target.conversationID else { return }
+                    switch result {
+                    case .success(let urls): model.importDirectThreadAttachments(urls, conversationID: target.conversationID, rootID: target.rootID)
+                    case .failure(let error): model.errorMessage = error.localizedDescription
+                    }
                 }
             }
         }

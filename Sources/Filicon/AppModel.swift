@@ -250,6 +250,7 @@ final class AppModel: ObservableObject {
         didSet { scheduleDraftPersistence() }
     }
     @Published private(set) var directThreadDrafts: [UUID: [UUID: String]] = [:]
+    @Published private(set) var directThreadAttachments: [UUID: [UUID: [AttachmentMetadata]]] = [:]
     @Published var errorMessage: String? {
         didSet {
             conversationDeletionErrorID = nil
@@ -1376,6 +1377,7 @@ final class AppModel: ObservableObject {
     private var globalSearchTask: Task<Void, Never>?
     private var attachmentPreviewGeneration = 0
     private var stagedAttachments: [String: StagedAttachment] = [:]
+    private var stagedThreadAttachments: [UUID: [UUID: [String: StagedAttachment]]] = [:]
     private var stagedGroupDocuments: [UUID: [StagedAttachment]] = [:]
     @Published private(set) var groupDocumentDrafts: [UUID: [AttachmentMetadata]] = [:]
     private var groupDocumentImports: [UUID: UUID] = [:]
@@ -2332,6 +2334,7 @@ final class AppModel: ObservableObject {
         completeMessageHistories.remove(id)
         draftCache.removeValue(forKey: id)
         directThreadDrafts.removeValue(forKey: id)
+        discardThreadAttachments(conversationID: id)
         let previousDraftSave = draftSaveTask
         draftSaveTask = Task { [draftStore] in
             await previousDraftSave?.value
@@ -2872,7 +2875,8 @@ final class AppModel: ObservableObject {
 
     @discardableResult private func beginDirectSend(input supplied: DirectSendInput? = nil,
                                                   humanTurn: ChannelInboundHumanTurn? = nil,
-                                                  threadDraftRootID: UUID? = nil) -> Task<Bool, Never>? {
+                                                  threadDraftRootID: UUID? = nil,
+                                                  threadUploads: [String: StagedAttachment] = [:]) -> Task<Bool, Never>? {
         guard let input = supplied ?? selectedConversation.map({
             DirectSendInput(conversation: $0, draft: draft, attachments: pendingAttachments, replyToMessageID: replyingToMessageID, branched: replyingInThread,
                 model: selectedModel, configurationError: selectedConversationConfigurationError)
@@ -2908,6 +2912,7 @@ final class AppModel: ObservableObject {
         pendingDirectInputs[id] = (admissionID, false)
         running.insert(id)
         return Task {
+            var remainingThreadUploads = threadUploads
             var retiredQuestions: [UUID: [TranscriptCard]] = [:]
             var persistencePermit: UUID?
             var stagedInputIDs: Set<UUID> = []
@@ -3010,18 +3015,18 @@ final class AppModel: ObservableObject {
                 humanTurn?.inputIsDurable = true
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                 if let attachmentLifecycle {
-                    var committed: [AttachmentMetadata] = []
                     do {
                         for metadata in attachments {
                             try Task.checkCancellation()
                             if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                         let owner = AttachmentReferenceOwner(conversationID: id, messageID: userMessage.id)
-                            if let staged = stagedAttachments[metadata.id] {
-                                committed.append(try await attachmentLifecycle.commit(staged, to: owner))
-                                stagedAttachments.removeValue(forKey: metadata.id)
+                            let staged = threadDraftRootID == nil ? stagedAttachments[metadata.id] : remainingThreadUploads[metadata.id]
+                            if let staged {
+                                _ = try await attachmentLifecycle.commit(staged, to: owner)
+                                if threadDraftRootID == nil { stagedAttachments.removeValue(forKey: metadata.id) }
+                                else { remainingThreadUploads.removeValue(forKey: metadata.id) }
                             } else {
                                 try await attachmentLifecycle.addReference(metadata, owner: owner)
-                                committed.append(metadata)
                             }
                         }
                     } catch {
@@ -3034,14 +3039,13 @@ final class AppModel: ObservableObject {
                         conversations[currentIndex].messages.removeAll { $0.id == userMessage.id || $0.id == assistantMessage.id }
                         loadedMessageIDs[id]?.subtract([userMessage.id, assistantMessage.id])
                         try await persistOrThrow(conversationID: id, persistencePermit: permit)
-                        for metadata in committed {
-                            try? await attachmentLifecycle.removeReference(
-                                blobID: metadata.id,
-                                owner: .init(conversationID: id, messageID: userMessage.id)
-                            )
-                        }
+                        // A commit can write its reference and then fail before
+                        // returning. The removed message's exact owner is the
+                        // authority, including such partially completed writes.
+                        try? await attachmentLifecycle.removeReferences(owner: .init(conversationID: id, messageID: userMessage.id))
                         for metadata in attachments {
-                            if let staged = stagedAttachments.removeValue(forKey: metadata.id) {
+                            let staged = threadDraftRootID == nil ? stagedAttachments.removeValue(forKey: metadata.id) : remainingThreadUploads.removeValue(forKey: metadata.id)
+                            if let staged {
                                 try? await attachmentLifecycle.abort(staged)
                             }
                         }
@@ -3157,12 +3161,28 @@ final class AppModel: ObservableObject {
                         if directThreadDrafts[id]?[root]?.isEmpty != false {
                             writeDirectThreadDraft(originalDraft, conversationID: id, rootID: root)
                         }
+                        let rootAvailable = conversations.first(where: { $0.id == id })?.messages.contains {
+                            $0.id == root && !$0.branched && ($0.role == .user || $0.role == .assistant)
+                        } == true
+                        for metadata in attachments {
+                            guard let upload = remainingThreadUploads.removeValue(forKey: metadata.id) else { continue }
+                            if rootAvailable && stagedThreadAttachments[id]?[root]?[metadata.id] == nil {
+                                stagedThreadAttachments[id, default: [:]][root, default: [:]][metadata.id] = upload
+                                directThreadAttachments[id, default: [:]][root, default: []].append(metadata)
+                            } else { try? await attachmentLifecycle?.abort(upload) }
+                        }
                     } else if selection == id, draft.isEmpty, pendingAttachments.isEmpty {
                         draft = originalDraft
                         pendingAttachments = attachments
                         replyingToMessageID = replyToMessageID
                         replyingInThread = input.branched
                     }
+                }
+                // If no transcript was staged, an invalidated account or a
+                // deleted draft cannot keep an orphaned upload. Once a row may
+                // be durable, reconciliation owns the remaining tokens.
+                if threadDraftRootID != nil, stagedInputIDs.isEmpty || canRestoreOrdinaryDraft {
+                    for upload in remainingThreadUploads.values { try? await attachmentLifecycle?.abort(upload) }
                 }
                 if !(error is CancellationError),
                    (humanTurn == nil && ownsInput && admissionGeneration == autoReviewAccountGeneration)
@@ -3434,6 +3454,7 @@ final class AppModel: ObservableObject {
         }
         let removed = conversations[index].messages.first(where: { $0.id == messageID })
         _ = conversations[index].deleteMessage(id: messageID)
+        if removed != nil { discardThreadAttachments(conversationID: conversationID, rootID: messageID) }
         if replyingToMessageID == messageID { cancelReply() }
         Task {
             do {
@@ -3503,16 +3524,21 @@ final class AppModel: ObservableObject {
     }
 
     func sendDirectThreadMessage(conversationID: UUID, rootID: UUID) {
-        guard selection == conversationID, !agentMessagingAccountTransition,
+        guard selection == conversationID, !agentMessagingAccountTransition, !isImportingAttachments,
               let conversation = selectedConversation,
               conversation.messages.filter({ $0.id == rootID }).count == 1,
               let root = conversation.messages.first(where: { $0.id == rootID }), !root.branched,
               (root.role == .user || root.role == .assistant),
               !root.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !root.attachments.isEmpty || root.remoteAttachment != nil || root.remoteImages != nil,
               let value = directThreadDrafts[conversationID]?[rootID] else { return }
-        let input = DirectSendInput(conversation: conversation, draft: value, attachments: [], replyToMessageID: rootID,
+        let attachments = directThreadAttachments[conversationID]?[rootID] ?? []
+        let uploads = stagedThreadAttachments[conversationID]?[rootID] ?? [:]
+        guard Set(attachments.map(\.id)) == Set(uploads.keys) else { return }
+        let input = DirectSendInput(conversation: conversation, draft: value, attachments: attachments, replyToMessageID: rootID,
             branched: true, model: selectedModel, configurationError: selectedConversationConfigurationError)
-        guard beginDirectSend(input: input, threadDraftRootID: rootID) != nil else { return }
+        guard beginDirectSend(input: input, threadDraftRootID: rootID, threadUploads: uploads) != nil else { return }
+        directThreadAttachments[conversationID]?[rootID] = []
+        stagedThreadAttachments[conversationID]?[rootID] = [:]
         setDirectThreadDraft("", conversationID: conversationID, rootID: rootID)
     }
 
@@ -5730,6 +5756,62 @@ final class AppModel: ObservableObject {
         }
     }
 
+    @discardableResult func importDirectThreadAttachments(_ urls: [URL], conversationID: UUID, rootID: UUID) -> Task<Void, Never>? {
+        guard !urls.isEmpty, selection == conversationID, !agentMessagingAccountTransition,
+              let conversation = selectedConversation,
+              conversation.messages.filter({ $0.id == rootID }).count == 1,
+              let root = conversation.messages.first(where: { $0.id == rootID }), !root.branched,
+              (root.role == .user || root.role == .assistant),
+              !root.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !root.attachments.isEmpty || root.remoteAttachment != nil || root.remoteImages != nil else { return nil }
+        if let error = selectedModelAttachmentError { errorMessage = error; return nil }
+        guard let importID = beginComposerAttachmentImport() else { return nil }
+        let generation = autoReviewAccountGeneration
+        return Task {
+            defer { finishComposerAttachmentImport(importID) }
+            @MainActor func accepts() -> Bool {
+                acceptsComposerAttachmentImport(importID) && generation == autoReviewAccountGeneration
+                    && !deletedConversationIDs.contains(conversationID)
+                    && conversations.first(where: { $0.id == conversationID })?.messages.filter { $0.id == rootID } == [root]
+            }
+            for url in urls {
+                guard accepts() else { return }
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let staged = try await stageAttachment(fileURL: url)
+                    guard accepts() else { try? await attachmentLifecycle?.abort(staged); return }
+                    if stagedThreadAttachments[conversationID]?[rootID]?[staged.metadata.id] != nil {
+                        try? await attachmentLifecycle?.abort(staged)
+                    } else {
+                        stagedThreadAttachments[conversationID, default: [:]][rootID, default: [:]][staged.metadata.id] = staged
+                        directThreadAttachments[conversationID, default: [:]][rootID, default: []].append(staged.metadata)
+                    }
+                } catch { if accepts() { errorMessage = error.localizedDescription } }
+            }
+        }
+    }
+
+    func removeDirectThreadAttachment(id: String, conversationID: UUID, rootID: UUID) {
+        guard selection == conversationID, !agentMessagingAccountTransition else { return }
+        directThreadAttachments[conversationID]?[rootID]?.removeAll { $0.id == id }
+        if let staged = stagedThreadAttachments[conversationID]?[rootID]?.removeValue(forKey: id) {
+            Task { try? await attachmentLifecycle?.abort(staged) }
+        }
+    }
+
+    private func discardThreadAttachments(conversationID: UUID, rootID: UUID? = nil) {
+        let uploads: [StagedAttachment]
+        if let rootID {
+            uploads = Array(stagedThreadAttachments[conversationID]?[rootID]?.values ?? [:].values)
+            stagedThreadAttachments[conversationID]?.removeValue(forKey: rootID)
+            directThreadAttachments[conversationID]?.removeValue(forKey: rootID)
+        } else {
+            uploads = stagedThreadAttachments.removeValue(forKey: conversationID)?.values.flatMap { $0.values } ?? []
+            directThreadAttachments.removeValue(forKey: conversationID)
+        }
+        if !uploads.isEmpty { Task { for upload in uploads { try? await attachmentLifecycle?.abort(upload) } } }
+    }
+
     private func beginComposerAttachmentImport() -> UUID? {
         guard !agentMessagingAccountTransition else { return nil }
         let id = UUID()
@@ -5772,6 +5854,7 @@ final class AppModel: ObservableObject {
         if !abandoned.isEmpty {
             Task { for upload in abandoned { try? await attachmentLifecycle?.abort(upload) } }
         }
+        for conversationID in Array(stagedThreadAttachments.keys) { discardThreadAttachments(conversationID: conversationID) }
         let groupUploads = stagedGroupDocuments.values.flatMap { $0 }
         stagedGroupDocuments.removeAll()
         groupDocumentDrafts.removeAll()

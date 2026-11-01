@@ -5,6 +5,7 @@ import CustomDump
 import FiliconDomain
 import FiliconAppServices
 import FiliconProviderKit
+import FiliconPersistence
 @testable import Filicon
 
 private actor DirectThreadProbe {
@@ -12,6 +13,19 @@ private actor DirectThreadProbe {
     private(set) var errors: [Bool] = []
     func record(_ request: InferenceRequest) { requests.append(request) }
     func record(_ result: NormalizedToolResult) { errors.append(result.isError) }
+}
+
+private final class DirectThreadCommitFault: @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed = false
+    func arm() { lock.withLock { armed = true } }
+    func inject(_ point: AttachmentLifecycleFaultPoint) throws {
+        let fail = lock.withLock {
+            guard armed, point == .afterCommitDatabase else { return false }
+            armed = false; return true
+        }
+        if fail { throw CocoaError(.fileWriteUnknown) }
+    }
 }
 
 private struct DirectThreadProvider: InteractiveToolProvider {
@@ -113,5 +127,110 @@ private struct DirectThreadProvider: InteractiveToolProvider {
         #expect(!model.replyingInThread)
         model.cancelReply()
         #expect(model.replyingToMessageID == nil && !model.replyingInThread)
+    }
+
+    @Test(arguments: [false, true])
+    func independentThreadComposerSendsItsOwnTextAndAttachments(attachmentOnly: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-thread-attachment-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap()
+        let probe = DirectThreadProbe()
+        await model.registry.register(DirectThreadProvider(tools: false, probe: probe))
+        let id = try #require(model.selection)
+        let index = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[index].providerID = "direct-thread-fixture"
+        model.conversations[index].modelID = "test"
+        await model.refreshModels()
+        model.draft = "ROOT ONE"; model.send(); try await finish(model, id: id)
+        model.draft = "ROOT TWO"; model.send(); try await finish(model, id: id)
+        let messages = try #require(model.selectedConversation?.messages)
+        let first = try #require(messages.first { $0.text == "ROOT ONE" })
+        let second = try #require(messages.first { $0.text == "ROOT TWO" })
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        for y in 0..<2 { for x in 0..<2 { bitmap.setColor(.blue, atX: x, y: y) } }
+        let bytes = try #require(bitmap.representation(using: .png, properties: [:]))
+        let file = root.appending(path: "same.png"); try bytes.write(to: file)
+        await model.loadDirectThreadDraft(conversationID: id, rootID: first.id, generation: model.directReferenceGeneration)
+        await model.loadDirectThreadDraft(conversationID: id, rootID: second.id, generation: model.directReferenceGeneration)
+        await model.importAttachments([file])?.value
+        await model.importDirectThreadAttachments([file, file], conversationID: id, rootID: first.id)?.value
+        await model.importDirectThreadAttachments([file], conversationID: id, rootID: second.id)?.value
+        let references = try AttachmentReferenceRepository(databaseURL: root.appending(path: "attachment-index.sqlite"))
+        #expect(try await references.uploads().count == 3)
+        #expect(model.pendingAttachments.count == 1)
+        #expect(model.directThreadAttachments[id]?[first.id]?.count == 1)
+        #expect(model.directThreadAttachments[id]?[second.id]?.count == 1)
+        model.draft = "MAIN DRAFT"
+        model.setDirectThreadDraft(attachmentOnly ? "" : "THREAD TEXT", conversationID: id, rootID: first.id)
+        if !attachmentOnly {
+            model.sendDirectThreadMessage(conversationID: id, rootID: first.id)
+            let rootIndex = try #require(model.conversations[index].messages.firstIndex { $0.id == first.id })
+            model.conversations[index].messages[rootIndex].text = "CHANGED BEFORE ADMISSION"
+            try await finish(model, id: id)
+            #expect(model.directThreadDrafts[id]?[first.id] == "THREAD TEXT")
+            #expect(model.directThreadAttachments[id]?[first.id]?.count == 1)
+            #expect(try await references.uploads().count == 3)
+            model.conversations[index].messages[rootIndex] = first
+        }
+        model.sendDirectThreadMessage(conversationID: id, rootID: first.id)
+        try await finish(model, id: id)
+        let sent = try #require(model.selectedConversation?.messages.last { $0.role == .user && $0.replyToMessageID == first.id })
+        #expect(sent.branched && sent.text == (attachmentOnly ? "" : "THREAD TEXT"))
+        #expect(sent.attachments.count == 1)
+        #expect(model.draft == "MAIN DRAFT" && model.pendingAttachments.count == 1)
+        #expect(model.directThreadAttachments[id]?[first.id]?.isEmpty == true)
+        #expect(model.directThreadAttachments[id]?[second.id]?.count == 1)
+        #expect((await probe.requests).contains { $0.attachmentsByMessageID[sent.id]?.contains { $0.data == bytes } == true })
+        #expect(try await references.uploads().count == 2)
+        #expect(try await references.referenceCount(blobID: sent.attachments[0].id) == 1)
+        model.removeDirectThreadAttachment(id: sent.attachments[0].id, conversationID: id, rootID: second.id)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while try await references.uploads().count != 1 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(try await references.uploads().count == 1)
+        model.send(); try await finish(model, id: id)
+        let main = try #require(model.selectedConversation?.messages.last { $0.role == .user && $0.text == "MAIN DRAFT" })
+        #expect(!main.branched && main.attachments.count == 1)
+        #expect(try await references.referenceCount(blobID: sent.attachments[0].id) == 2)
+        let saved = try #require(try await ConversationStore(fileURL: root.appending(path: "conversations.json")).conversation(id: id))
+        #expect(saved.messages.contains { $0.id == sent.id && $0.attachments == sent.attachments && $0.replyToMessageID == first.id })
+    }
+
+    @Test func threadAttachmentCommitFailureRemovesOnlyTheFailedMessageReference() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "filicon-thread-commit-failure-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fault = DirectThreadCommitFault()
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false, attachmentFaultInjector: { try fault.inject($0) })
+        await model.bootstrap(); await model.registry.register(DirectThreadProvider(tools: false, probe: DirectThreadProbe()))
+        let id = try #require(model.selection)
+        let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[ci].providerID = "direct-thread-fixture"; model.conversations[ci].modelID = "test"
+        await model.refreshModels()
+        model.draft = "ROOT"; model.send(); try await finish(model, id: id)
+        let root = try #require(model.selectedConversation?.messages.first { $0.text == "ROOT" })
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        for y in 0..<2 { for x in 0..<2 { bitmap.setColor(.blue, atX: x, y: y) } }
+        let file = directory.appending(path: "shared.png")
+        try #require(bitmap.representation(using: .png, properties: [:])).write(to: file)
+        await model.loadDirectThreadDraft(conversationID: id, rootID: root.id, generation: model.directReferenceGeneration)
+        await model.importAttachments([file])?.value
+        await model.importDirectThreadAttachments([file], conversationID: id, rootID: root.id)?.value
+        let metadata = try #require(model.pendingAttachments.first)
+        let references = try AttachmentReferenceRepository(databaseURL: directory.appending(path: "attachment-index.sqlite"))
+        fault.arm()
+        model.setDirectThreadDraft("RETRY TEXT", conversationID: id, rootID: root.id)
+        model.sendDirectThreadMessage(conversationID: id, rootID: root.id)
+        try await finish(model, id: id)
+        #expect(model.directThreadDrafts[id]?[root.id] == "RETRY TEXT")
+        #expect(model.errorMessage != nil)
+        #expect(!(model.selectedConversation?.messages ?? []).contains { $0.text == "RETRY TEXT" })
+        #expect(try await references.referenceCount(blobID: metadata.id) == 0)
+        #expect(try await references.uploads().count == 1)
+        #expect(model.pendingAttachments.map(\.id) == [metadata.id])
+        model.draft = "MAIN SEND"; model.send(); try await finish(model, id: id)
+        #expect(try await references.referenceCount(blobID: metadata.id) == 1)
+        #expect(try await references.uploads().isEmpty)
     }
 }

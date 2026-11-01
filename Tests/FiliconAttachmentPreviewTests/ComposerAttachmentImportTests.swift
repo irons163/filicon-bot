@@ -52,6 +52,50 @@ private final class ComposerImportSequence: @unchecked Sendable {
 
 @Suite("Composer attachment import account ownership", .serialized)
 struct ComposerAttachmentImportTests {
+    @Test(arguments: ["account", "root", "conversation", "cancel", "switch"])
+    @MainActor func threadImportKeepsItsOriginalOwnerAcrossInvalidation(change: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "filicon-thread-import-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let hold = ComposerImportHold(fails: false)
+        defer { hold.release() }
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false,
+            attachmentFaultInjector: { try hold.inject($0) })
+        await model.bootstrap(); await model.registry.register(ComposerImportProvider())
+        let id = try #require(model.selection)
+        let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[ci].providerID = "composer-import"; model.conversations[ci].modelID = "test"
+        let root = ChatMessage(role: .user, text: "Original root")
+        model.conversations[ci].messages.append(root)
+        await model.refreshModels()
+        let file = directory.appending(path: "thread.txt")
+        try Data("Thread-owned bytes".utf8).write(to: file)
+        hold.arm()
+        let operation = try #require(model.importDirectThreadAttachments([file], conversationID: id, rootID: root.id))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while !hold.hasEntered && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(hold.hasEntered)
+        if change == "account" { await model.cancelAutoReviewApprovals(nextAccountID: "other") }
+        else if change == "root" { model.deleteMessage(id: root.id) }
+        else if change == "conversation" { model.deleteConversation(id: id) }
+        else if change == "cancel" { operation.cancel() }
+        else { model.selection = nil }
+        hold.release(); await operation.value
+        let references = try AttachmentReferenceRepository(databaseURL: directory.appending(path: "attachment-index.sqlite"))
+        if change == "switch" {
+            #expect(model.directThreadAttachments[id]?[root.id]?.map(\.filename) == ["thread.txt"])
+            #expect(try await references.uploads().count == 1)
+            model.selection = id
+            let metadata = try #require(model.directThreadAttachments[id]?[root.id]?.first)
+            model.removeDirectThreadAttachment(id: metadata.id, conversationID: id, rootID: root.id)
+            while try await !references.uploads().isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        } else {
+            #expect(model.directThreadAttachments[id]?[root.id]?.isEmpty != false)
+        }
+        #expect(try await references.uploads().isEmpty)
+        #expect(model.pendingAttachments.isEmpty)
+        #expect(!model.isImportingAttachments)
+    }
+
     @Test(arguments: [false, true], [false, true])
     @MainActor func accountTransitionRejectsLateImportsAndPreservesNewComposer(returnToAccount: Bool, lateFailure: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-composer-import-\(UUID())")

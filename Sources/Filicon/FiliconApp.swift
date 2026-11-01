@@ -1169,12 +1169,6 @@ struct ChatDetailView: View {
                       activeFindMatchID: transcript.activeMatchID,
                       onJumpHandled: { if threadPanelJumpID == $0 { threadPanelJumpID = nil } },
                       showsComposer: true,
-                      onAttach: {
-                          guard model.selection == conversation.id else { return }
-                          model.beginThread(to: rootID)
-                          guard model.replyingInThread, model.replyingToMessageID == rootID else { return }
-                          showingImporter = true
-                      },
                       onClose: closeThread, onJumpOutside: { navigateToMessage($0, generation: referenceGeneration) })
                       .frame(width: geometry.size.width >= 760 ? min(380, geometry.size.width * 0.42) : nil)
                       .frame(maxWidth: geometry.size.width < 760 ? .infinity : nil)

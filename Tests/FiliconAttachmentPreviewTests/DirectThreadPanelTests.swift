@@ -11,7 +11,7 @@ import FiliconVoice
 
 private struct ThreadWindowProvider: AIProvider {
     let descriptor = ProviderDescriptor(id: "thread-window-fixture", displayName: "Thread window fixture", requiresAPIKey: false, supportsToolCalling: false)
-    func models() async throws -> [AIModel] { [.init(id: "test")] }
+    func models() async throws -> [AIModel] { [.init(id: "test", capabilities: .init(inputModalities: [.text, .document]))] }
     func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
         AsyncThrowingStream { continuation in
             continuation.yield(.textDelta("Fixture answer"))
@@ -427,6 +427,60 @@ private struct ThreadWindowHost: View {
         }
     }
 
+    @Test(arguments: [false, true]) func windowSendsThreadTextWithItsAttachedFile(compact: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-file-window-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap(); await model.registry.register(ThreadWindowProvider())
+        let id = try #require(model.selection)
+        let index = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        let root = row("ROOT_MESSAGE"), branch = row("BRANCH_MESSAGE", reply: root.id, branched: true)
+        model.conversations[index].providerID = "thread-window-fixture"
+        model.conversations[index].modelID = "test"
+        model.conversations[index].messages = [root, branch]
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.upsert(model.conversations[index], replacingLoadedMessageIDs: [], historyComplete: true)
+        await model.refreshModels()
+        let file = directory.appending(path: "report.txt"); try Data("Attached test report".utf8).write(to: file)
+        try await withUIAsyncRenderTurn(language: "en") {
+            let host = NSHostingView(rootView: ThreadWindowHost(model: model, id: id).environment(\.locale, Locale(identifier: "en")))
+            host.frame = .init(x: 0, y: 0, width: compact ? 600 : 960, height: 720)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false; window.contentView = host; window.makeKeyAndOrderFront(nil)
+            defer { window.contentView = nil; window.close() }
+            try await Task.sleep(for: .milliseconds(400))
+            await model.openGlobalMessageSearchHit(.init(conversationID: id, messageID: branch.id,
+                role: branch.role, timestamp: branch.createdAt, snippet: branch.text))
+            try await Task.sleep(for: .milliseconds(200))
+            let importTask = try #require(model.importDirectThreadAttachments([file], conversationID: id, rootID: root.id))
+            await importTask.value
+            model.draft = "MAIN DRAFT"
+            model.setDirectThreadDraft("THREAD WITH FILE", conversationID: id, rootID: root.id)
+            try await Task.sleep(for: .milliseconds(300)); host.layoutSubtreeIfNeeded()
+            if let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"] {
+                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: output).appending(path: compact ? "direct-thread-attachment-compact.png" : "direct-thread-attachment.png"))
+            }
+            for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(with: kind, location: .init(x: compact ? 565 : 925, y: 134), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                window.sendEvent(event)
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while ContinuousClock.now < deadline {
+                if model.selectedConversation?.messages.contains(where: { $0.text == "THREAD WITH FILE" }) == true,
+                   !model.running.contains(id) { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let sent = try #require(model.selectedConversation?.messages.first { $0.text == "THREAD WITH FILE" })
+            #expect(sent.branched && sent.replyToMessageID == root.id)
+            #expect(sent.attachments.map(\.filename) == ["report.txt"])
+            #expect(model.draft == "MAIN DRAFT" && model.pendingAttachments.isEmpty)
+        }
+    }
+
     @Test(arguments: [false, true]) func searchingAnotherThreadKeepsDraftAndChangesSendTarget(compact: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-switch-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -559,7 +613,7 @@ private struct ThreadWindowHost: View {
         model.conversations = [conversation]; model.selection = conversation.id
         try await withUIRenderTurn(language: language) {
             if language != "en" {
-                for key in ["View thread", "Close thread", "Thread message", "Attach using main composer"] { #expect(FiliconLocalization.string(key) != key) }
+                for key in ["View thread", "Close thread", "Thread message"] { #expect(FiliconLocalization.string(key) != key) }
             }
             for dark in [false, true] {
                 let view = DirectThreadPanel(conversation: conversation, rootID: root.id, replies: [child],
