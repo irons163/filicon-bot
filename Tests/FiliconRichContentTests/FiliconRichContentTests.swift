@@ -89,6 +89,31 @@ struct MarkdownContentTests {
         expectNoDifference(MarkdownInlineMath.protect(quoted)?.formulas.map(\.source), ["visible"])
     }
 
+    @Test(arguments: ["\n", "\r\n", "\r"])
+    func emptyNestedFencesKeepListAndFollowingBlocks(newline: String) {
+        let lines = ["- Item", "  ```swift", "  ```", "- Next", "", "$$", "x+y", "$$"]
+        let source = lines.joined(separator: newline)
+        expectNoDifference(parser.parse(source), [.prose("- Item\n  ```swift\n  ```\n- Next\n"), .math(source: "x+y", mode: .display)])
+        let blocks = MarkdownCodeBlockRanges.find(in: source)
+        #expect(blocks?.contains { $0.start == 1 && $0.end == 3 && $0.nested } == true)
+        let multiple = "- Item\n  ```\n  ```\n  ~~~\n  ~~~\n- Next"
+        expectNoDifference(parser.parse(multiple), [.prose(multiple)])
+    }
+
+    @Test func emptyTopLevelFenceRemainsTopLevelAndLiteralFencesStayLiteral() {
+        expectNoDifference(parser.parse("```swift\n```\nAfter"), [.code(language: "swift", source: "", isTerminated: true), .prose("After")])
+        let nestedInCode = "````text\n  ```swift\n  ```\n````"
+        expectNoDifference(parser.parse(nestedInCode), [.code(language: "text", source: "  ```swift\n  ```", isTerminated: true)])
+    }
+
+    @Test func emptyFenceProbeDoesNotReclassifyHTMLOrTopLevelNeighbors() {
+        let html = "<div>\n  ```\n  ```\n</div>\n\nAfter"
+        #expect(MarkdownCodeBlockRanges.find(in: html)?.allSatisfy { !$0.nested } == true)
+        let mixed = "```swift\n```\n\n- List\n  ~~~\n  ~~~\n- Next\n\n```text\n```"
+        expectNoDifference(parser.parse(mixed), [.code(language: "swift", source: "", isTerminated: true),
+            .prose("\n- List\n  ~~~\n  ~~~\n- Next\n"), .code(language: "text", source: "", isTerminated: true)])
+    }
+
     @Test func singleDollarAndEscapedDelimiterStayProse() {
         #expect(parser.parse("It costs $5 and $x$ stays literal") == [.prose("It costs $5 and $x$ stays literal")])
         #expect(parser.parse(#"literal \\(not math\\)"#) == [.prose(#"literal \\(not math\\)"#)])

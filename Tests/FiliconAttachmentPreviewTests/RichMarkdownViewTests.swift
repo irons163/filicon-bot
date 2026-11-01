@@ -43,6 +43,15 @@ struct RichMarkdownViewTests {
         expectNoDifference(RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 4).map(\.absoluteString),
                            ["https://visible.example"])
     }
+    @Test func emptyNestedFenceKeepsAdjacentListAndVisibleLink() throws {
+        let source = "- Item\n  ```swift\n  ```\n- Next [link](https://visible.example)"
+        let projection = RichMarkdownProjection.make(source: source)
+        expectNoDifference(projection.blocks, [.prose(source)])
+        expectNoDifference(projection.safeHTTPLinks(maximum: 4).map(\.absoluteString), ["https://visible.example"])
+        let layout = try #require(RichMarkdownProseLayout.make(source))
+        #expect(String(layout.characters).contains("• Item"))
+        #expect(String(layout.characters).contains("• Next link"))
+    }
     @Test func inlineParagraphProjectionKeepsSurroundingMarkdownInOneBlock() {
         let source = #"Read **before \(x_1\) after**, then \(y\)."#
         expectNoDifference(RichMarkdownProjection.make(source: source).blocks, [.prose(source)])

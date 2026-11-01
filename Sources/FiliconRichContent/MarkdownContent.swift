@@ -73,7 +73,7 @@ public enum MarkdownCodeBlockRanges {
         // position onto the next sibling. Stop before that sibling's actual
         // presentation run so its text remains visible to later scanners.
         let starts = nonCodeStarts.sorted()
-        return blocks.map { block in
+        let adjusted = blocks.map { block in
             var low = 0, high = starts.count
             while low < high {
                 let middle = (low + high) / 2
@@ -82,6 +82,62 @@ public enum MarkdownCodeBlockRanges {
             let end = low < starts.count ? min(block.end, starts[low]) : block.end
             return Block(start: block.start, end: end, nested: block.nested)
         }
+        return adjusted + emptyNestedFences(in: source, known: adjusted)
+    }
+
+    /// Foundation omits empty code runs. Insert temporary content into adjacent
+    /// fence pairs and ask the same parser whether each pair belongs to a list.
+    /// The probe is never rendered, persisted, or used as source content.
+    private static func emptyNestedFences(in source: String, known: [Block]) -> [Block] {
+        let lines = MarkdownLines.split(source).map(String.init)
+        guard lines.count > 1 else { return [] }
+        var coverage = Array(repeating: 0, count: lines.count + 1)
+        for block in known { coverage[block.start] += 1; coverage[block.end] -= 1 }
+        var covered = Array(repeating: false, count: lines.count), depth = 0
+        for index in lines.indices { depth += coverage[index]; covered[index] = depth > 0 }
+        func fence(_ line: String) -> (indent: Int, marker: Character, count: Int, info: String)? {
+            let indentation = line.prefix { $0 == " " }
+            guard indentation.count <= 3 else { return nil }
+            let rest = line.dropFirst(indentation.count)
+            guard let marker = rest.first, marker == "`" || marker == "~" else { return nil }
+            let count = rest.prefix { $0 == marker }.count
+            guard count >= 3 else { return nil }
+            let info = String(rest.dropFirst(count)).trimmingCharacters(in: .whitespaces)
+            guard marker != "`" || !info.contains("`") else { return nil }
+            return (indentation.count, marker, count, info)
+        }
+        var probeLines: [String] = [], originalLine: [Int] = [], inserted: [Int: Int] = [:]
+        var index = 0
+        let token = "FILICONEMPTYFENCE" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        while index < lines.count {
+            probeLines.append(lines[index]); originalLine.append(index)
+            if index + 1 < lines.count, !covered[index], !covered[index + 1],
+               let open = fence(lines[index]), let close = fence(lines[index + 1]),
+               open.marker == close.marker, close.count >= open.count, close.info.isEmpty {
+                inserted[probeLines.count] = index
+                probeLines.append(String(repeating: " ", count: open.indent) + token)
+                originalLine.append(index)
+                index += 1
+                probeLines.append(lines[index]); originalLine.append(index)
+            }
+            index += 1
+        }
+        guard !inserted.isEmpty,
+              let parsed = try? AttributedString(markdown: probeLines.joined(separator: "\n"),
+                  options: .init(interpretedSyntax: .full, appliesSourcePositionAttributes: true)) else { return [] }
+        var result: Set<Block> = []
+        for run in parsed.runs {
+            guard String(parsed[run.range].characters).contains(token),
+                  let position = run.markdownSourcePosition,
+                  originalLine.indices.contains(position.startLine - 1),
+                  let components = run.presentationIntent?.components,
+                  components.contains(where: { if case .codeBlock = $0.kind { true } else { false } }),
+                  components.contains(where: { if case .listItem = $0.kind { true } else { false } }) else { continue }
+            let start = originalLine[position.startLine - 1]
+            guard inserted[position.startLine] == start else { continue }
+            result.insert(Block(start: start, end: start + 2, nested: true))
+        }
+        return result.sorted { $0.start < $1.start }
     }
 
     /// Never scan literal code lines for automatically fetched link previews.

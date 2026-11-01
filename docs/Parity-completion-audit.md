@@ -1,12 +1,23 @@
 # 完成驗收入口（2026-09-27）
 
+## 清單中的空程式碼圍欄（2026-11-01）
+
+對相鄰開閉的空圍欄，以加入臨時內容的記憶體副本交由 Foundation
+確認是否屬於清單，識別後仍使用原始訊息呈現。測試涵蓋三種
+換行、連續空圍欄、頂層圍欄、程式碼內的圍欄字串、HTML 和
+後續清單連結。`empty-nested-fence-red-20261101.log` 重現原問題；
+`empty-nested-fence-final-20261101.log` 的 58 tests／4 suites 和
+31 tests／3 suites 通過。原生建置與套件簽章見
+`empty-nested-fence-native-20261101.log`、
+`empty-nested-fence-verify-20261101.log`；UI-04 維持 partial。
+
 ## 清單中的非空程式碼圍欄（2026-11-01）
 
 清單內有內容的圍欄由 Foundation 區塊範圍識別並留在原有容器，
 不再拆成頂層程式碼。Foundation 對未閉合巢狀圍欄的來源範圍
 可能延伸到下一項；現在以後續非程式碼呈現位置截斷範圍，讓
 下一項文字、公式與網址可正常處理，程式碼內網址仍不自動
-預覽。空巢狀圍欄缺少 Foundation 呈現範圍，仍可能被拆開。
+預覽。當時空巢狀圍欄缺少 Foundation 呈現範圍，後續修正見上節。
 
 `nested-fence-red-20261101.log` 重現清單拆開及後續公式遺失；
 `nested-fence-final-20261101.log` 的 55 tests／4 suites 和
