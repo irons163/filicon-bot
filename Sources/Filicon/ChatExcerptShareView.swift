@@ -18,7 +18,10 @@ struct ChatExcerptShareView: View {
     @State private var isOpen = false
     @State private var reviewAttempt: UInt = 0
 
-    init(excerpt: AppModel.ChatExcerpt) { _excerpt = State(initialValue: excerpt) }
+    init(excerpt: AppModel.ChatExcerpt, initialGroupID: UUID? = nil) {
+        _excerpt = State(initialValue: excerpt)
+        _groupID = State(initialValue: initialGroupID)
+    }
 
     private struct ReviewKey: Hashable { let groupID: UUID?; let excerptID: UUID; let attempt: UInt }
 

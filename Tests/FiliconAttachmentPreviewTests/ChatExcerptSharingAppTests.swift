@@ -88,6 +88,60 @@ private struct ExcerptProvider: AIProvider {
         #expect(sent.count == 1 && sent.first?.messages.first?.text.contains(f.members[1].id.uuidString) == true)
     }
 
+    @Test func sameShareSheetRereviewsAndSendsToChangedAudience() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let excerpt = try #require(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id))
+        try await withUIAsyncRenderTurn(language: "en") {
+            let host = NSHostingView(rootView: ChatExcerptShareView(excerpt: excerpt, initialGroupID: f.group.id)
+                .background(FiliconTheme.canvas).environmentObject(f.model).environment(\.locale, Locale(identifier: "en"))
+                .environment(\.colorScheme, .light))
+            host.appearance = NSAppearance(named: .aqua)
+            host.frame = .init(x: 0, y: 0, width: 560, height: 850)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.makeKeyAndOrderFront(nil)
+            defer { window.contentView = nil; window.close() }
+            @MainActor func click(_ point: NSPoint) throws {
+                for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                    let event = try #require(NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                    window.sendEvent(event)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(800))
+            @MainActor func descendants(_ view: NSView) -> [NSView] { view.subviews.flatMap { [$0] + descendants($0) } }
+            let editor = try #require(descendants(host).compactMap { $0 as? NSTextView }.first { $0.string == f.target.text })
+            window.makeFirstResponder(editor)
+            editor.insertText("USER REVIEWED TEXT", replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+            #expect(await f.model.saveGroupSettings(groupID: f.group.id, name: f.group.name,
+                                                   summary: f.group.summary, memberIDs: [f.members[1].id]))
+            try await Task.sleep(for: .milliseconds(100))
+            // The lower-right share button must reject the stale audience.
+            try click(.init(x: 490, y: 36))
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(f.model.groupMessages[f.group.id, default: []].isEmpty)
+            #expect(await f.probe.requests.isEmpty)
+            // The retry control is above the footer; it rereads the same group.
+            try click(.init(x: 74, y: 75))
+            try await Task.sleep(for: .milliseconds(800))
+            try click(.init(x: 490, y: 36))
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while f.model.groupMessages[f.group.id, default: []].allSatisfy({ $0.sharedExcerpt == nil }), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let shared = try #require(f.model.groupMessages[f.group.id]?.first { $0.sharedExcerpt != nil }?.sharedExcerpt)
+            expectNoDifference(shared.text, "USER REVIEWED TEXT")
+            let runDeadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while f.model.runningGroups.contains(f.group.id), ContinuousClock.now < runDeadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let requests = await f.probe.requests
+            #expect(requests.count == 1 && requests.first?.messages.first?.text.contains(f.members[1].id.uuidString) == true)
+        }
+    }
+
     @Test func selectedTextIsReviewedOnceSavedAndSharedWithoutBorrowingPrivateHistoryOrMentionRouting() async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         let original = try #require(f.model.conversations.first { $0.id == f.conversation.id })
