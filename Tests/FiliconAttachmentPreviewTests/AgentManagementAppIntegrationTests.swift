@@ -3314,6 +3314,79 @@ private actor ManagementSettingsCallGate {
         #expect(model.pendingAutoReviewApprovals.isEmpty && model.runningGroups.isEmpty)
     }
 
+    @Test(arguments: ["result", "pass", "draft", "two-messages", "read-first"])
+    func groupProgressThenSilentInspectionCanPublishAClosingResult(mode: String) async throws {
+        let (root, model, groupID, sender, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = ManagementWakeProbe()
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            await probe.record(request)
+            if request.messages.contains(where: { $0.text.contains("host-bound reminder for the same group turn") }) {
+                expectNoDifference(request.tools.map(\.name), ["SendMessage"])
+                expectNoDifference(request.toolExchanges.flatMap(\.calls).map(\.name), ["SendMessage", "SearchMemory"])
+                do {
+                    _ = try await execute(.init(id: "repeat", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+                    Issue.record("Closing reminder must not repeat the inspection")
+                } catch { #expect(error as? ToolLoopError == .unknownTool("SearchMemory")) }
+                let result = try await execute(.init(id: "final", name: "SendMessage", argumentsJSON: JSONEncoder().encode(["text": "Inspection result"])))
+                #expect(!result.isError)
+                return "PASS"
+            }
+            if mode == "read-first" {
+                _ = try await execute(.init(id: "early-read", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+            }
+            let progress = try await execute(.init(id: "progress", name: "SendMessage", argumentsJSON: JSONEncoder().encode(["text": "Checking now"])))
+            #expect(!progress.isError)
+            if mode == "two-messages" {
+                let second = try await execute(.init(id: "second", name: "SendMessage", argumentsJSON: JSONEncoder().encode(["text": "Already finished"])))
+                #expect(!second.isError)
+            }
+            if mode != "read-first" {
+                let read = try await execute(.init(id: "inspect", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+                #expect(!read.isError)
+            }
+            if mode == "pass" { return "PASS" }
+            if mode == "draft" { return "PRIVATE GROUP DRAFT AFTER READING" }
+            return ""
+        })
+        await model.sendGroupMessage(groupID: groupID, text: "Look up relevant saved information")
+        let requests = await probe.requests
+        expectNoDifference(requests.count, mode == "result" ? 2 : 1)
+        let messages = model.groupMessages[groupID] ?? []
+        #expect(messages.filter { $0.senderID == sender.id && $0.text == "Checking now" }.count == 1)
+        #expect(messages.filter { $0.senderID == sender.id && $0.text == "Inspection result" }.count == (mode == "result" ? 1 : 0))
+        #expect(!messages.contains { $0.text.contains("PRIVATE GROUP DRAFT AFTER READING") || $0.text.contains("host-bound reminder") })
+        #expect(model.pendingAutoReviewApprovals.isEmpty && model.runningGroups.isEmpty)
+    }
+
+    @Test func groupClosingReminderCannotPublishAfterStop() async throws {
+        let (root, model, groupID, sender, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gate = ClosingReminderGate()
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            if request.messages.contains(where: { $0.text.contains("host-bound reminder for the same group turn") }) {
+                await gate.hold()
+                _ = try? await execute(.init(id: "late", name: "SendMessage", argumentsJSON: JSONEncoder().encode(["text": "MUST NOT PUBLISH"])))
+                return ""
+            }
+            _ = try await execute(.init(id: "progress", name: "SendMessage", argumentsJSON: JSONEncoder().encode(["text": "Checking now"])))
+            _ = try await execute(.init(id: "inspect", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+            return ""
+        })
+        let task = Task { await model.sendGroupMessage(groupID: groupID, text: "Look up relevant saved information") }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while !(await gate.waiting) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(await gate.waiting)
+        let stopping = Task { await model.stopGroup(id: groupID) }
+        try await Task.sleep(for: .milliseconds(100))
+        await gate.release(); await stopping.value; await task.value
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let reopened = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
+        let messages = await reopened.messages(groupID: groupID)
+        #expect(messages.filter { $0.senderID == sender.id && $0.text == "Checking now" }.count == 1)
+        #expect(!messages.contains { $0.text == "MUST NOT PUBLISH" })
+    }
+
     @Test func groupWorkflowInspectionDraftCanPublishWithoutChangingTheWorkflow() async throws {
         let (root, model, groupID, sender, _) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }
