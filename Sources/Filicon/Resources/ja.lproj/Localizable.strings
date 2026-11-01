@@ -572,6 +572,7 @@
 "Live provider catalog" = "プロバイダーの最新カタログ";
 "Load more chats" = "さらに読み込む";
 "Load older messages" = "古いメッセージをロードする";
+"Loading messages…" = "メッセージを読み込み中…";
 "Local AI tools will be restricted to this exact folder." = "ローカルAIツールは、この正確なフォルダに制限されます。";
 "Local Tool Permission" = "ローカルツールの権限";
 "Local file and process tools can use only these exact folders. Access is stored as macOS security-scoped bookmarks." = "ローカルファイルとプロセスツールは、これらの正確なフォルダのみを使用できます。アクセスはmacOSのセキュリティスコープ付きブックマークとして保存されます。";

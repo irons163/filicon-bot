@@ -166,6 +166,13 @@ public actor ConversationStore {
         )
     }
 
+    /// Loads just branch identities and parent links for one conversation.
+    public func messageBranchEdges(conversationID: UUID) async throws -> [MessageBranchEdge] {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        return try await repository.messageBranchEdges(conversationID: conversationID)
+    }
+
     /// Reads only this conversation's metadata, without a transcript scan.
     public func conversationMetadata(id: UUID) async throws -> Conversation? {
         let repository = try resolveRepository()

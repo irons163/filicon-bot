@@ -251,6 +251,7 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var directThreadDrafts: [UUID: [UUID: String]] = [:]
     @Published private(set) var directThreadAttachments: [UUID: [UUID: [AttachmentMetadata]]] = [:]
+    @Published private(set) var directThreadBranchEdges: [UUID: [MessageBranchEdge]] = [:]
     @Published var errorMessage: String? {
         didSet {
             conversationDeletionErrorID = nil
@@ -1708,6 +1709,7 @@ final class AppModel: ObservableObject {
         let retainedIDs = Set(conversations.map(\.id))
         loadedMessageIDs = loadedMessageIDs.filter { retainedIDs.contains($0.key) }
         messageContinuations = messageContinuations.filter { retainedIDs.contains($0.key) }
+        directThreadBranchEdges = directThreadBranchEdges.filter { retainedIDs.contains($0.key) }
         completeMessageHistories.formIntersection(retainedIDs)
         messageLoadGenerationByID = messageLoadGenerationByID.filter { retainedIDs.contains($0.key) }
         loadingMessageHistory.formIntersection(retainedIDs)
@@ -2334,6 +2336,7 @@ final class AppModel: ObservableObject {
         completeMessageHistories.remove(id)
         draftCache.removeValue(forKey: id)
         directThreadDrafts.removeValue(forKey: id)
+        directThreadBranchEdges.removeValue(forKey: id)
         discardThreadAttachments(conversationID: id)
         let previousDraftSave = draftSaveTask
         draftSaveTask = Task { [draftStore] in
@@ -2461,6 +2464,7 @@ final class AppModel: ObservableObject {
         // it on navigation avoids replacing those values with an older DB page.
         guard isCurrent(), loadedMessageIDs[conversationID] == nil else { return }
         let ticket = conversationLoadFence.begin(conversationID: conversationID)
+        let accountGeneration = autoReviewAccountGeneration
         messageLoadGenerationByID[conversationID] = ticket.generation
         loadingMessageHistory.insert(conversationID)
         defer {
@@ -2470,7 +2474,9 @@ final class AppModel: ObservableObject {
         }
         do {
             let page = try await store.messagePage(conversationID: conversationID)
-            guard isCurrent(), conversationLoadFence.accepts(ticket, selectedConversationID: selection),
+            let edges = page.continuation == nil ? nil : try? await store.messageBranchEdges(conversationID: conversationID)
+            guard isCurrent(), accountGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                  conversationLoadFence.accepts(ticket, selectedConversationID: selection),
                   let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
             let messages = ConversationPageMerge.latest(page.items)
             conversations[index].messages = messages
@@ -2478,9 +2484,11 @@ final class AppModel: ObservableObject {
             messageContinuations[conversationID] = page.continuation
             if page.continuation == nil { completeMessageHistories.insert(conversationID) }
             else { completeMessageHistories.remove(conversationID) }
+            directThreadBranchEdges[conversationID] = edges
             await reloadConversationUnreadState(id: conversationID)
         } catch {
-            guard isCurrent(), conversationLoadFence.accepts(ticket, selectedConversationID: selection) else { return }
+            guard isCurrent(), accountGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                  conversationLoadFence.accepts(ticket, selectedConversationID: selection) else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -2490,6 +2498,7 @@ final class AppModel: ObservableObject {
               !loadingMessageHistory.contains(conversationID),
               let continuation = messageContinuations[conversationID] else { return }
         let ticket = ConversationLoadTicket(conversationID: conversationID, generation: conversationLoadFence.generation)
+        let accountGeneration = autoReviewAccountGeneration
         messageLoadGenerationByID[conversationID] = ticket.generation
         loadingMessageHistory.insert(conversationID)
         defer {
@@ -2499,14 +2508,18 @@ final class AppModel: ObservableObject {
         }
         do {
             let page = try await store.messagePage(conversationID: conversationID, before: continuation)
-            guard conversationLoadFence.accepts(ticket, selectedConversationID: selection),
+            let edges = page.continuation == nil ? nil : try? await store.messageBranchEdges(conversationID: conversationID)
+            guard accountGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                  conversationLoadFence.accepts(ticket, selectedConversationID: selection),
                   let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
             conversations[index].messages = ConversationPageMerge.older(page.items, into: conversations[index].messages)
             loadedMessageIDs[conversationID, default: []].formUnion(page.items.map(\.id))
             messageContinuations[conversationID] = page.continuation
             if page.continuation == nil { completeMessageHistories.insert(conversationID) }
+            directThreadBranchEdges[conversationID] = edges
         } catch {
-            guard conversationLoadFence.accepts(ticket, selectedConversationID: selection) else { return }
+            guard accountGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                  conversationLoadFence.accepts(ticket, selectedConversationID: selection) else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -2543,6 +2556,21 @@ final class AppModel: ObservableObject {
         loadedMessageIDs[conversationID] = Set(conversations[index].messages.map(\.id))
         messageContinuations[conversationID] = nil
         completeMessageHistories.insert(conversationID)
+        directThreadBranchEdges.removeValue(forKey: conversationID)
+    }
+
+    func directThreadReplyCounts(for conversation: Conversation) -> [UUID: Int] {
+        guard !completeMessageHistories.contains(conversation.id), let edges = directThreadBranchEdges[conversation.id] else { return [:] }
+        return DirectThreadProjection.completeReplyCounts(messages: conversation.messages,
+            loadedIDs: loadedMessageIDs[conversation.id] ?? [], edges: edges)
+    }
+
+    func directThreadNeedsFullHistory(for conversation: Conversation, rootID: UUID) -> Bool {
+        guard messageContinuations[conversation.id] != nil else { return false }
+        guard directThreadBranchEdges[conversation.id] != nil else { return true }
+        let complete = directThreadReplyCounts(for: conversation)[rootID] ?? 0
+        let loaded = DirectThreadProjection(messages: conversation.messages).replies(to: rootID).count
+        return complete > loaded
     }
 
     /// Resolve a visible branch after loading its older, potentially unloaded root.

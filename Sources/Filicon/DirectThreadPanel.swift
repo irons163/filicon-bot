@@ -17,6 +17,7 @@ struct DirectThreadPanel: View {
     var activeFindMatchID: UUID? = nil
     var onJumpHandled: ((UUID) -> Void)? = nil
     var showsComposer = false
+    var isLoadingHistory = false
     let onClose: () -> Void
     let onJumpOutside: (UUID) -> Void
     @State private var highlightedMessageID: UUID?
@@ -38,6 +39,9 @@ struct DirectThreadPanel: View {
             }
             .padding(.horizontal, 14).frame(height: 48)
             Rectangle().fill(FiliconTheme.border).frame(height: 1)
+            if isLoadingHistory {
+                ProgressView().controlSize(.small).padding(8).accessibilityLabel(l10n("Loading messages…"))
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {

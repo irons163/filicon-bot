@@ -1,10 +1,17 @@
 import Foundation
 import FiliconDomain
+import FiliconPersistence
 
 /// Projects only saved branch edges. Ordinary replies remain on the timeline.
 /// Ambiguous IDs, missing roots, and cycles never become navigable threads.
 struct DirectThreadProjection {
     private enum Resolution { case root(UUID), invalid }
+    struct CountInput: Equatable {
+        let id: UUID
+        let branched: Bool
+        let parentID: UUID?
+        let validRoot: Bool
+    }
     private let descendants: [UUID: [ChatMessage]]
     private let rootsByMessage: [UUID: UUID]
 
@@ -23,8 +30,7 @@ struct DirectThreadProjection {
                       let parentID = current.replyToMessageID, let parent = unique[parentID] else { break }
                 path.append(cursor)
                 if !parent.branched {
-                    if (parent.role == .user || parent.role == .assistant),
-                       !parent.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !parent.attachments.isEmpty || parent.remoteAttachment != nil || parent.remoteImages != nil {
+                    if Self.isEligibleRoot(parent) {
                         resolution = .root(parentID)
                     }
                     break
@@ -43,6 +49,49 @@ struct DirectThreadProjection {
 
     func replies(to rootID: UUID) -> [ChatMessage] { descendants[rootID] ?? [] }
     func root(containing messageID: UUID) -> UUID? { rootsByMessage[messageID] }
+
+    private static func isEligibleRoot(_ message: ChatMessage) -> Bool {
+        !message.branched && (message.role == .user || message.role == .assistant)
+            && (message.text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) } || !message.attachments.isEmpty || message.remoteAttachment != nil || message.remoteImages != nil)
+    }
+
+    static func countInputs(messages: [ChatMessage]) -> [CountInput] {
+        messages.map { .init(id: $0.id, branched: $0.branched, parentID: $0.replyToMessageID, validRoot: isEligibleRoot($0)) }
+    }
+
+    /// Overlay the current window (including unsaved edits and deletions) on
+    /// the durable graph. Only a unique, visible and valid root gets a count.
+    static func completeReplyCounts(messages: [ChatMessage], loadedIDs: Set<UUID>, edges: [MessageBranchEdge]) -> [UUID: Int] {
+        let currentGroups = Dictionary(grouping: messages, by: \.id)
+        let current = currentGroups.compactMapValues { $0.count == 1 ? $0[0] : nil }
+        let edgeGroups = Dictionary(grouping: edges, by: \.id)
+        var parents: [UUID: UUID?] = [:]
+        for (id, entries) in edgeGroups where entries.count == 1 && !loadedIDs.contains(id) && currentGroups[id] == nil {
+            parents[id] = .some(entries[0].parentID)
+        }
+        for (id, message) in current where message.branched {
+            parents[id] = .some(message.replyToMessageID)
+        }
+        let roots = Set(current.values.filter(isEligibleRoot).map(\.id))
+        var resolved: [UUID: Resolution] = [:], counts: [UUID: Int] = [:]
+        for id in parents.keys {
+            var path: [UUID] = [], seen: Set<UUID> = [], cursor = id
+            var result: Resolution = .invalid
+            while true {
+                if let cached = resolved[cursor] { result = cached; break }
+                guard seen.insert(cursor).inserted, let entry = parents[cursor], let parent = entry else { break }
+                path.append(cursor)
+                if parents[parent] == nil {
+                    if roots.contains(parent) { result = .root(parent) }
+                    break
+                }
+                cursor = parent
+            }
+            for visited in path { resolved[visited] = result }
+            if case .root(let root) = result { counts[root, default: 0] += 1 }
+        }
+        return counts
+    }
 
     /// Keep unresolvable and actionable rows visible until their root or
     /// interaction is available. Finished plain branch rows live in the panel.

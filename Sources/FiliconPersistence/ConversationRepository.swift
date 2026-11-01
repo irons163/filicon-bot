@@ -188,6 +188,24 @@ public actor ConversationRepository {
         return MessagePage(fence: request.fence, items: rows.reversed().map(\.message), nextCursor: nextCursor, hasMore: hasMore)
     }
 
+    /// A narrow index for the selected conversation, independent of the page
+    /// window. Consumers resolve it against their current, validated roots.
+    public func messageBranchEdges(conversationID: UUID) throws -> [MessageBranchEdge] {
+        let statement = try database.prepare("SELECT id, reply_to_message_id FROM messages WHERE conversation_id = ? AND branched = 1 ORDER BY ordinal", operation: "load message branch edges")
+        try statement.bind(conversationID.uuidString, at: 1)
+        var result: [MessageBranchEdge] = []
+        while try statement.step() == SQLITE_ROW {
+            let rawID = statement.text(0), rawParent = statement.text(1)
+            guard let id = UUID(uuidString: rawID) else { throw PersistenceError.invalidData(table: "messages", row: rawID, field: "id") }
+            let parent: UUID?
+            if rawParent.isEmpty { parent = nil }
+            else if let value = UUID(uuidString: rawParent) { parent = value }
+            else { throw PersistenceError.invalidData(table: "messages", row: rawID, field: "reply_to_message_id") }
+            result.append(.init(id: id, parentID: parent))
+        }
+        return result
+    }
+
     /// Exact metadata lookup without decoding any conversation's message rows.
     public func conversationMetadata(id: UUID) throws -> Conversation? {
         let row = try database.prepare("SELECT id, title, provider_id, model_id, updated_at, hidden_at, reasoning_effort, message_addresses_json, agent_binding_json FROM conversations WHERE id = ? LIMIT 1", operation: "load conversation metadata")

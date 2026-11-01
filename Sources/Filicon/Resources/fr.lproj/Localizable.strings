@@ -572,6 +572,7 @@
 "Live provider catalog" = "Catalogue actualisé du fournisseur";
 "Load more chats" = "Charger plus de discussions";
 "Load older messages" = "Charger les messages plus anciens";
+"Loading messages…" = "Chargement des messages…";
 "Local AI tools will be restricted to this exact folder." = "Les outils d'IA locaux seront limités à ce dossier exact.";
 "Local Tool Permission" = "Autorisation d’outil local";
 "Local file and process tools can use only these exact folders. Access is stored as macOS security-scoped bookmarks." = "Les outils de fichiers et de processus locaux ne peuvent utiliser que ces dossiers exacts. L'accès est stocké comme signets sécurisés macOS.";

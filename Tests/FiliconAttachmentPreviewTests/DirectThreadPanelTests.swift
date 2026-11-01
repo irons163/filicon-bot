@@ -61,6 +61,135 @@ private struct ThreadWindowHost: View {
         }
     }
 
+    @Test func fullBranchCountsOverlayUnsavedChangesAndRejectInvalidGraphs() {
+        let root = row("Root"), other = row("Other")
+        let first = row("First", reply: root.id, branched: true)
+        let nested = row("Nested", reply: first.id, branched: true)
+        let deleted = row("Deleted", reply: root.id, branched: true)
+        let changed = row("Changed", reply: UUID(), branched: true)
+        let new = row("New", reply: first.id, branched: true)
+        let cycleA = UUID(), cycleB = UUID(), duplicate = UUID()
+        let edges: [MessageBranchEdge] = [
+            .init(id: first.id, parentID: root.id), .init(id: nested.id, parentID: first.id),
+            .init(id: deleted.id, parentID: root.id), .init(id: changed.id, parentID: root.id),
+            .init(id: cycleA, parentID: cycleB), .init(id: cycleB, parentID: cycleA),
+            .init(id: duplicate, parentID: root.id), .init(id: duplicate, parentID: root.id),
+            .init(id: UUID(), parentID: duplicate), .init(id: UUID(), parentID: other.id)
+        ]
+        let loadedIDs: Set<UUID> = [root.id, other.id, deleted.id, changed.id]
+        let counts = DirectThreadProjection.completeReplyCounts(messages: [root, other, changed, new], loadedIDs: loadedIDs, edges: edges)
+        expectNoDifference(counts[root.id], 3)
+        expectNoDifference(counts[other.id], 1)
+        #expect(counts.values.reduce(0, +) == 4)
+        let duplicateRoot = row("Duplicate root", id: root.id)
+        let ambiguous = DirectThreadProjection.completeReplyCounts(messages: [root, duplicateRoot], loadedIDs: [root.id], edges: edges)
+        #expect(ambiguous[root.id] == nil)
+        var streamedRoot = root
+        streamedRoot.text += " streamed text"
+        #expect(DirectThreadProjection.countInputs(messages: [root]) == DirectThreadProjection.countInputs(messages: [streamedRoot]))
+        streamedRoot.text = " \n "
+        #expect(DirectThreadProjection.countInputs(messages: [root]) != DirectThreadProjection.countInputs(messages: [streamedRoot]))
+    }
+
+    @Test func completeCountsIncludeUnloadedBranchesWithoutLoadingTheirMessages() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-full-count-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Visible root")
+        var parent = root.id
+        let old = (0..<150).map { index in
+            let value = row("Earlier branch \(index)", reply: parent, branched: true)
+            parent = value.id
+            return value
+        }
+        let latest = row("Visible branch", reply: parent, branched: true)
+        let chat = Conversation(messages: old + [root, latest] + (0..<70).map { row("Ordinary \($0)") })
+        let unrelatedRoot = row("Other chat"), unrelatedBranch = row("Other branch", reply: root.id, branched: true)
+        let unrelated = Conversation(messages: [unrelatedRoot, unrelatedBranch], updatedAt: chat.updatedAt.addingTimeInterval(-1))
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat, unrelated])
+        let edges = try await store.messageBranchEdges(conversationID: chat.id)
+        #expect(edges.count == 151 && !edges.contains { $0.id == unrelatedBranch.id })
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        #expect(model.selection == chat.id && model.selectedConversationHasOlderMessages)
+        let loaded = try #require(model.selectedConversation)
+        #expect(loaded.messages.count == 100 && loaded.messages.contains { $0.id == root.id })
+        #expect(DirectThreadProjection(messages: loaded.messages).replies(to: root.id).isEmpty)
+        expectNoDifference(model.directThreadReplyCounts(for: loaded)[root.id], 151)
+        #expect(model.directThreadNeedsFullHistory(for: loaded, rootID: root.id))
+        let ci = try #require(model.conversations.firstIndex { $0.id == chat.id })
+        model.conversations[ci].messages.removeAll { $0.id == latest.id }
+        expectNoDifference(model.directThreadReplyCounts(for: try #require(model.selectedConversation))[root.id], 150)
+        model.conversations[ci].messages.append(latest)
+        let unsaved = row("Unsaved branch", reply: root.id, branched: true)
+        model.conversations[ci].messages.append(unsaved)
+        expectNoDifference(model.directThreadReplyCounts(for: try #require(model.selectedConversation))[root.id], 152)
+        model.draft = "Unsent draft"
+        await model.loadOlderMessages()
+        #expect(model.selectedConversationHasOlderMessages)
+        expectNoDifference(model.directThreadReplyCounts(for: try #require(model.selectedConversation))[root.id], 152)
+        try await model.loadAllMessages(for: chat.id)
+        #expect(!model.selectedConversationHasOlderMessages)
+        let complete = try #require(model.selectedConversation)
+        #expect(DirectThreadProjection(messages: complete.messages).replies(to: root.id).count == 152)
+        #expect(complete.messages.contains { $0.id == unsaved.id })
+        #expect(model.draft == "Unsent draft")
+    }
+
+    @Test func completeLoadedThreadDoesNotRequireOlderUnrelatedHistory() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-count-loaded-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root"), reply = row("Reply", reply: root.id, branched: true)
+        let chat = Conversation(messages: (0..<150).map { row("Unrelated \($0)") } + [root, reply])
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        let loaded = try #require(model.selectedConversation)
+        #expect(model.selectedConversationHasOlderMessages)
+        expectNoDifference(model.directThreadReplyCounts(for: loaded)[root.id], 1)
+        #expect(!model.directThreadNeedsFullHistory(for: loaded, rootID: root.id))
+    }
+
+    @Test func openingPagedThreadLoadsItsCompleteRepliesAndPreservesDraft() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-count-window-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("VISIBLE ROOT")
+        let older = (0..<150).map { row("Older thread reply \($0)", reply: root.id, branched: true) }
+        let chat = Conversation(messages: older + [root] + (0..<99).map { row("Ordinary \($0)") })
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        #expect(model.selectedConversationHasOlderMessages)
+        expectNoDifference(model.directThreadReplyCounts(for: try #require(model.selectedConversation))[root.id], 150)
+        model.draft = "KEEP MAIN DRAFT"
+        try await withUIAsyncRenderTurn(language: "en") {
+            let host = NSHostingView(rootView: ThreadWindowHost(model: model, id: chat.id).environment(\.locale, Locale(identifier: "en")))
+            host.frame = .init(x: 0, y: 0, width: 960, height: 720)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false; window.contentView = host; window.makeKeyAndOrderFront(nil)
+            defer { window.contentView = nil; window.close() }
+            try await Task.sleep(for: .milliseconds(500)); host.layoutSubtreeIfNeeded()
+            if let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"] {
+                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: output).appending(path: "direct-thread-full-count.png"))
+            }
+            for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(with: kind, location: .init(x: 740, y: 550), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                window.sendEvent(event)
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while model.selectedConversationHasOlderMessages && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            #expect(!model.selectedConversationHasOlderMessages)
+            #expect(DirectThreadProjection(messages: try #require(model.selectedConversation).messages).replies(to: root.id).count == 150)
+            #expect(model.draft == "KEEP MAIN DRAFT")
+        }
+    }
+
     @Test func timelineHidesResolvedPlainBranchesButRetainsActionableAndUnresolvedRows() {
         let root = row("Root"), ordinary = row("Ordinary", reply: root.id)
         let hidden = row("Finished branch", reply: root.id, branched: true)
@@ -278,6 +407,8 @@ private struct ThreadWindowHost: View {
         let projection = DirectThreadProjection(messages: messages)
         #expect(projection.replies(to: root.id).count == 5_000)
         #expect(projection.root(containing: parent) == root.id)
+        let edges = messages.filter(\.branched).map { MessageBranchEdge(id: $0.id, parentID: $0.replyToMessageID) }
+        expectNoDifference(DirectThreadProjection.completeReplyCounts(messages: [root], loadedIDs: [root.id], edges: edges)[root.id], 5_000)
     }
 
     @Test func closeControlRespondsInARealWindow() async throws {

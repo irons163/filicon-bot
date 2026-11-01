@@ -85,3 +85,14 @@ public struct MessagePage: Codable, Hashable, Sendable {
         self.hasMore = hasMore
     }
 }
+
+/// Structural data only; no message text, attachments, or other conversations.
+public struct MessageBranchEdge: Codable, Hashable, Sendable {
+    public let id: UUID
+    public let parentID: UUID?
+
+    public init(id: UUID, parentID: UUID?) {
+        self.id = id
+        self.parentID = parentID
+    }
+}

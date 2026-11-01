@@ -1032,6 +1032,8 @@ struct ChatDetailView: View {
     @State private var showingConfiguration = false
     @State private var transcript: TranscriptPresentationState
     @State private var threads: DirectThreadProjection
+    @State private var completeThreadCounts: [UUID: Int] = [:]
+    @State private var threadCountInputs: [DirectThreadProjection.CountInput]
     @State private var replyJumpTargetID: UUID?
     @State private var threadRootID: UUID?
     @State private var threadJumpTargetID: UUID?
@@ -1043,6 +1045,7 @@ struct ChatDetailView: View {
         self.conversation = conversation
         _transcript = State(initialValue: TranscriptPresentationState(messages: conversation.messages))
         _threads = State(initialValue: DirectThreadProjection(messages: conversation.messages))
+        _threadCountInputs = State(initialValue: DirectThreadProjection.countInputs(messages: conversation.messages))
     }
 
     var body: some View {
@@ -1122,7 +1125,8 @@ struct ChatDetailView: View {
                                 isFindMatch: transcript.isMatch(message.id),
                                 isActiveFindMatch: transcript.activeMatchID == message.id,
                                 isReplyJumpTarget: replyJumpTargetID == message.id,
-                                threadReplyCount: threads.replies(to: message.id).count,
+                                threadReplyCount: completeThreadCounts[message.id] ?? threads.replies(to: message.id).count,
+                                threadCountIsComplete: !model.selectedConversationHasOlderMessages || model.directThreadBranchEdges[conversation.id] != nil,
                                 onOpenThread: { openThread($0) },
                                 onResolveThread: message.branched && message.replyToMessageID != nil && threads.root(containing: message.id) == nil && model.selectedConversationHasOlderMessages
                                     ? { resolveThread($0, generation: referenceGeneration) } : nil,
@@ -1169,6 +1173,7 @@ struct ChatDetailView: View {
                       activeFindMatchID: transcript.activeMatchID,
                       onJumpHandled: { if threadPanelJumpID == $0 { threadPanelJumpID = nil } },
                       showsComposer: true,
+                      isLoadingHistory: model.loadingMessageHistory.contains(conversation.id),
                       onClose: closeThread, onJumpOutside: { navigateToMessage($0, generation: referenceGeneration) })
                       .frame(width: geometry.size.width >= 760 ? min(380, geometry.size.width * 0.42) : nil)
                       .frame(maxWidth: geometry.size.width < 760 ? .infinity : nil)
@@ -1307,14 +1312,24 @@ struct ChatDetailView: View {
             .onChange(of: conversation.id) { _, _ in
                 transcript.reset(messages: conversation.messages)
                 threads = DirectThreadProjection(messages: conversation.messages)
+                threadCountInputs = DirectThreadProjection.countInputs(messages: conversation.messages)
+                completeThreadCounts = model.directThreadReplyCounts(for: conversation)
                 showingFind = false
                 threadRootID = nil; threadJumpTargetID = nil; threadPanelJumpID = nil; threadResolutionID = nil
             }
             .onChange(of: conversation.messages) { _, messages in
                 transcript.synchronize(messages: messages)
                 threads = DirectThreadProjection(messages: messages)
+                let inputs = DirectThreadProjection.countInputs(messages: messages)
+                if inputs != threadCountInputs {
+                    threadCountInputs = inputs
+                    completeThreadCounts = model.directThreadReplyCounts(for: conversation)
+                }
                 if let root = threadRootID,
                    (messages.filter { $0.id == root }.count != 1 || messages.first(where: { $0.id == root })?.branched != false) { closeThread() }
+            }
+            .onChange(of: model.directThreadBranchEdges[conversation.id]) { _, _ in
+                completeThreadCounts = model.directThreadReplyCounts(for: conversation)
             }
             .onChange(of: model.directReferenceGeneration) { _, _ in closeThread(); threadJumpTargetID = nil; threadPanelJumpID = nil }
             .onChange(of: transcript.activeMatchID) { _, id in
@@ -1324,6 +1339,7 @@ struct ChatDetailView: View {
                 if let id { navigateToMessage(id, generation: model.directReferenceGeneration, consumeGlobal: true) }
             }
             .onAppear {
+                completeThreadCounts = model.directThreadReplyCounts(for: conversation)
                 if let id = model.requestedMessageJumpID { navigateToMessage(id, generation: model.directReferenceGeneration, consumeGlobal: true) }
             }
             .onReceive(NotificationCenter.default.publisher(for: .filiconFindInChat)) { notification in
@@ -1366,6 +1382,24 @@ struct ChatDetailView: View {
             model.cancelReply()
         }
         threadRootID = rootID
+        if model.directThreadNeedsFullHistory(for: current, rootID: rootID) {
+            let requestID = UUID(), generation = model.directReferenceGeneration
+            threadResolutionID = requestID
+            Task {
+                do {
+                    try await model.loadAllMessages(for: conversation.id)
+                    guard threadResolutionID == requestID else { return }
+                    threadResolutionID = nil
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard threadResolutionID == requestID, model.selection == conversation.id,
+                          model.directReferenceGeneration == generation else { return }
+                    threadResolutionID = nil
+                    model.errorMessage = error.localizedDescription
+                }
+            }
+        }
     }
 
     private func closeThread() {
@@ -1605,6 +1639,7 @@ struct TranscriptMessageView: View {
     var isReplyJumpTarget = false
     var isInThread = false
     var threadReplyCount = 0
+    var threadCountIsComplete = true
     var onOpenThread: ((UUID) -> Void)? = nil
     var onResolveThread: ((UUID) -> Void)? = nil
     let onJumpToMessage: (UUID) -> Void
@@ -1650,7 +1685,9 @@ struct TranscriptMessageView: View {
                 if !isInThread, threadReplyCount > 0, let onOpenThread {
                     Button { onOpenThread(message.id) } label: {
                         Label(l10n("View thread"), systemImage: "bubble.left.and.bubble.right")
-                        Text(threadReplyCount == 1 ? l10n("1 reply in thread") : l10n("\(threadReplyCount) replies in thread"))
+                        if threadCountIsComplete {
+                            Text(threadReplyCount == 1 ? l10n("1 reply in thread") : l10n("\(threadReplyCount) replies in thread"))
+                        }
                     }
                     .buttonStyle(.plain).font(.caption).foregroundStyle(FiliconTheme.textSecondary)
                     .accessibilityIdentifier("direct-thread-open-\(message.id)")

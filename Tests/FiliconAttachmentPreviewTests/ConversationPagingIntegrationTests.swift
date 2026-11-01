@@ -7,6 +7,30 @@ import CSQLite
 
 @Suite("ConversationStore paged app integration")
 struct ConversationPagingIntegrationTests {
+    @Test func branchIndexReadsOnlySelectedConversationStructuralFields() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "FiliconBranchIndex-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = ChatMessage(role: .user, text: "Root")
+        let branch = ChatMessage(role: .assistant, text: "Reply", replyToMessageID: first.id, branched: true)
+        let nested = ChatMessage(role: .user, text: "Nested", replyToMessageID: branch.id, branched: true)
+        let other = ChatMessage(role: .assistant, text: "Other", replyToMessageID: first.id, branched: true)
+        let target = Conversation(messages: [first, branch, nested])
+        let unrelated = Conversation(messages: [other])
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([target, unrelated])
+        var database: OpaquePointer?
+        try #require(sqlite3_open_v2(root.appending(path: "conversations.sqlite3").path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        try #require(sqlite3_exec(database, "UPDATE messages SET attachments_json='{' WHERE id='\(branch.id.uuidString)'", nil, nil, nil) == SQLITE_OK)
+        try #require(sqlite3_exec(database, "UPDATE messages SET reply_to_message_id='bad-parent' WHERE id='\(other.id.uuidString)'", nil, nil, nil) == SQLITE_OK)
+        let edges = try await store.messageBranchEdges(conversationID: target.id)
+        #expect(edges == [.init(id: branch.id, parentID: first.id), .init(id: nested.id, parentID: branch.id)])
+        #expect(try await store.messageBranchEdges(conversationID: UUID()).isEmpty)
+        await #expect(throws: PersistenceError.invalidData(table: "messages", row: other.id.uuidString, field: "reply_to_message_id")) {
+            _ = try await store.messageBranchEdges(conversationID: unrelated.id)
+        }
+    }
+
     @Test(arguments: ["target-message", "unrelated-message", "target-metadata", "unrelated-metadata"])
     func exactMetadataLookupDoesNotDecodeMessageHistoryOrUnrelatedRows(corruption: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "FiliconMetadataLookup-\(UUID())", directoryHint: .isDirectory)

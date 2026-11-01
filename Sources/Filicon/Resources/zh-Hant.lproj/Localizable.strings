@@ -572,6 +572,7 @@
 "Live provider catalog" = "即時供應商目錄";
 "Load more chats" = "載入更多聊天";
 "Load older messages" = "裝入舊信件";
+"Loading messages…" = "正在載入訊息…";
 "Local AI tools will be restricted to this exact folder." = "本地的AI工具將限制在這個精確的資料夾中.";
 "Local Tool Permission" = "本機工具權限";
 "Local file and process tools can use only these exact folders. Access is stored as macOS security-scoped bookmarks." = "本機檔案與程序工具只能使用這些指定資料夾。存取權會儲存為 macOS 安全範圍書籤。";

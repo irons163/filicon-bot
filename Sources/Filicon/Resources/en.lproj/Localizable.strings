@@ -576,6 +576,7 @@
 "Live provider catalog" = "Live provider catalog";
 "Load more chats" = "Load more chats";
 "Load older messages" = "Load older messages";
+"Loading messages…" = "Loading messages…";
 "Local AI tools will be restricted to this exact folder." = "Local AI tools will be restricted to this exact folder.";
 "Local Tool Permission" = "Local Tool Permission";
 "Local file and process tools can use only these exact folders. Access is stored as macOS security-scoped bookmarks." = "Local file and process tools can use only these exact folders. Access is stored as macOS security-scoped bookmarks.";
