@@ -12,8 +12,13 @@ struct DirectThreadPanel: View {
     let references: DirectMessageReferenceDirectory?
     let referenceGeneration: UInt64
     var attention: ConversationAutomationSpendGuardPresentation? = nil
+    var requestedMessageID: UUID? = nil
+    var findMatchIDs: Set<UUID> = []
+    var activeFindMatchID: UUID? = nil
+    var onJumpHandled: ((UUID) -> Void)? = nil
     let onClose: () -> Void
     let onJumpOutside: (UUID) -> Void
+    @State private var highlightedMessageID: UUID?
 
     private var root: ChatMessage? {
         let matches = conversation.messages.filter { $0.id == rootID }
@@ -44,10 +49,13 @@ struct DirectThreadPanel: View {
                     }
                     .padding(14).frame(maxWidth: .infinity)
                 }
-                .onChange(of: replies.count) { _, _ in
+                .onChange(of: replies.map(\.id)) { _, _ in
+                    if requestedMessageID != nil { revealRequested(in: proxy); return }
                     guard let id = replies.last?.id else { return }
                     withAnimation { proxy.scrollTo(id, anchor: .bottom) }
                 }
+                .onAppear { revealRequested(in: proxy) }
+                .onChange(of: requestedMessageID) { _, _ in revealRequested(in: proxy) }
             }
         }
         .background(FiliconTheme.surface)
@@ -56,11 +64,27 @@ struct DirectThreadPanel: View {
 
     private func row(_ message: ChatMessage, proxy: ScrollViewProxy) -> some View {
         TranscriptMessageView(message: message, conversation: conversation, inlineReferences: references,
-            referenceGeneration: referenceGeneration, isInThread: true, onJumpToMessage: { id in
+            referenceGeneration: referenceGeneration, isFindMatch: findMatchIDs.contains(message.id),
+            isActiveFindMatch: activeFindMatchID == message.id, isReplyJumpTarget: highlightedMessageID == message.id,
+            isInThread: true, onJumpToMessage: { id in
                 guard model.selection == conversation.id, model.directReferenceGeneration == referenceGeneration else { return }
                 if id == rootID || replies.contains(where: { $0.id == id }) {
                     withAnimation { proxy.scrollTo(id, anchor: .center) }
                 } else { onJumpOutside(id) }
             })
+    }
+
+    private func revealRequested(in proxy: ScrollViewProxy) {
+        guard let id = requestedMessageID, id == rootID || replies.contains(where: { $0.id == id }),
+              model.selection == conversation.id, model.directReferenceGeneration == referenceGeneration else { return }
+        highlightedMessageID = id
+        DispatchQueue.main.async {
+            guard model.selection == conversation.id, model.directReferenceGeneration == referenceGeneration else { return }
+            withAnimation { proxy.scrollTo(id, anchor: .center) }
+            onJumpHandled?(id)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            if highlightedMessageID == id { highlightedMessageID = nil }
+        }
     }
 }

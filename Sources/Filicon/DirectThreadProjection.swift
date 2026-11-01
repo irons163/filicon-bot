@@ -22,7 +22,13 @@ struct DirectThreadProjection {
                 guard seen.insert(cursor).inserted, let current = unique[cursor], current.branched,
                       let parentID = current.replyToMessageID, let parent = unique[parentID] else { break }
                 path.append(cursor)
-                if !parent.branched { resolution = .root(parentID); break }
+                if !parent.branched {
+                    if (parent.role == .user || parent.role == .assistant),
+                       !parent.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !parent.attachments.isEmpty || parent.remoteAttachment != nil || parent.remoteImages != nil {
+                        resolution = .root(parentID)
+                    }
+                    break
+                }
                 cursor = parentID
             }
             for id in path { resolved[id] = resolution }
@@ -37,4 +43,13 @@ struct DirectThreadProjection {
 
     func replies(to rootID: UUID) -> [ChatMessage] { descendants[rootID] ?? [] }
     func root(containing messageID: UUID) -> UUID? { rootsByMessage[messageID] }
+
+    /// Keep unresolvable and actionable rows visible until their root or
+    /// interaction is available. Finished plain branch rows live in the panel.
+    func mainTimeline(from messages: [ChatMessage]) -> [ChatMessage] {
+        messages.filter { message in
+            guard rootsByMessage[message.id] != nil else { return true }
+            return message.deliveryStatus != .succeeded || !message.toolActivities.isEmpty || !message.transcriptCards.isEmpty
+        }
+    }
 }

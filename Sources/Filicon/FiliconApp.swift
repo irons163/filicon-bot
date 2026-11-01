@@ -1035,6 +1035,7 @@ struct ChatDetailView: View {
     @State private var replyJumpTargetID: UUID?
     @State private var threadRootID: UUID?
     @State private var threadJumpTargetID: UUID?
+    @State private var threadPanelJumpID: UUID?
     @FocusState private var findFieldFocused: Bool
 
     init(conversation: Conversation) {
@@ -1048,6 +1049,8 @@ struct ChatDetailView: View {
         let references = model.directMessageReferences(for: conversation.id)
         let referenceGeneration = model.directReferenceGeneration
         let activityCheck = model.conversationSpendGuardPresentation(id: conversation.id)
+        let mainMessages = threads.mainTimeline(from: conversation.messages)
+        let visibleMessages = mainMessages.suffix(min(transcript.renderedCount, mainMessages.count))
         VStack(spacing: 0) {
             FiliconChatHeader(
                 title: conversation.title == "New conversation" ? l10n("New Conversation") : conversation.title,
@@ -1093,9 +1096,10 @@ struct ChatDetailView: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 24)
                         }
-                        if model.selectedConversationHasOlderMessages {
+                        if mainMessages.count > transcript.renderedCount || model.selectedConversationHasOlderMessages {
                             Button {
-                                Task { await model.loadOlderMessages() }
+                                if mainMessages.count > transcript.renderedCount { transcript.loadOlder() }
+                                else { Task { await model.loadOlderMessages() } }
                             } label: {
                                 if model.loadingMessageHistory.contains(conversation.id) {
                                     ProgressView().controlSize(.small).frame(maxWidth: .infinity)
@@ -1108,7 +1112,7 @@ struct ChatDetailView: View {
                             .disabled(model.loadingMessageHistory.contains(conversation.id))
                             .padding(.bottom, 4)
                         }
-                        ForEach(transcript.visibleMessages(from: conversation.messages)) { message in
+                        ForEach(visibleMessages) { message in
                             TranscriptMessageView(
                                 message: message,
                                 conversation: conversation,
@@ -1123,7 +1127,7 @@ struct ChatDetailView: View {
                             )
                             .id(message.id)
                         }
-                        if let activityCheck, !transcript.visibleMessages(from: conversation.messages).contains(where: { $0.id == activityCheck.transcriptEntryID }) {
+                        if let activityCheck, !visibleMessages.contains(where: { $0.id == activityCheck.transcriptEntryID }) {
                             ConversationAutomationSpendGuardCard(presentation: activityCheck)
                                 .id(activityCheck.transcriptEntryID)
                         }
@@ -1135,22 +1139,11 @@ struct ChatDetailView: View {
                     .padding(.bottom, 28)
                 }
                 .background(FiliconTheme.canvas)
-                .onChange(of: transcript.activeMatchID) { _, id in
-                    guard let id else { return }
-                    DispatchQueue.main.async {
-                        withAnimation { proxy.scrollTo(id, anchor: .center) }
-                    }
-                }
                 .onAppear {
-                    if let id = model.requestedMessageJumpID { performGlobalJump(id, proxy: proxy) }
                     if let id = threadJumpTargetID {
                         referenceTapped(id, generation: referenceGeneration, proxy: proxy)
                         threadJumpTargetID = nil
                     }
-                }
-                .onChange(of: model.requestedMessageJumpID) { _, id in
-                    guard let id else { return }
-                    performGlobalJump(id, proxy: proxy)
                 }
                 .onChange(of: activityCheck?.transcriptEntryID) { _, id in
                     if let id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } }
@@ -1169,7 +1162,10 @@ struct ChatDetailView: View {
                       references: references, referenceGeneration: referenceGeneration,
                       attention: geometry.size.width < 760 && activityCheck?.transcriptEntryID != rootID
                           && !threads.replies(to: rootID).contains(where: { $0.id == activityCheck?.transcriptEntryID }) ? activityCheck : nil,
-                      onClose: closeThread, onJumpOutside: { id in closeThread(); threadJumpTargetID = id })
+                      requestedMessageID: threadPanelJumpID, findMatchIDs: Set(transcript.matchIDs),
+                      activeFindMatchID: transcript.activeMatchID,
+                      onJumpHandled: { if threadPanelJumpID == $0 { threadPanelJumpID = nil } },
+                      onClose: closeThread, onJumpOutside: { navigateToMessage($0, generation: referenceGeneration) })
                       .frame(width: geometry.size.width >= 760 ? min(380, geometry.size.width * 0.42) : nil)
                       .frame(maxWidth: geometry.size.width < 760 ? .infinity : nil)
               }
@@ -1308,7 +1304,7 @@ struct ChatDetailView: View {
                 transcript.reset(messages: conversation.messages)
                 threads = DirectThreadProjection(messages: conversation.messages)
                 showingFind = false
-                threadRootID = nil; threadJumpTargetID = nil
+                threadRootID = nil; threadJumpTargetID = nil; threadPanelJumpID = nil
             }
             .onChange(of: conversation.messages) { _, messages in
                 transcript.synchronize(messages: messages)
@@ -1316,7 +1312,16 @@ struct ChatDetailView: View {
                 if let root = threadRootID,
                    (messages.filter { $0.id == root }.count != 1 || messages.first(where: { $0.id == root })?.branched != false) { closeThread() }
             }
-            .onChange(of: model.directReferenceGeneration) { _, _ in closeThread(); threadJumpTargetID = nil }
+            .onChange(of: model.directReferenceGeneration) { _, _ in closeThread(); threadJumpTargetID = nil; threadPanelJumpID = nil }
+            .onChange(of: transcript.activeMatchID) { _, id in
+                if let id { navigateToMessage(id, generation: model.directReferenceGeneration) }
+            }
+            .onChange(of: model.requestedMessageJumpID) { _, id in
+                if let id { navigateToMessage(id, generation: model.directReferenceGeneration, consumeGlobal: true) }
+            }
+            .onAppear {
+                if let id = model.requestedMessageJumpID { navigateToMessage(id, generation: model.directReferenceGeneration, consumeGlobal: true) }
+            }
             .onReceive(NotificationCenter.default.publisher(for: .filiconFindInChat)) { notification in
                 guard (notification.object as? UUID) == conversation.id else { return }
                 openFind()
@@ -1334,12 +1339,7 @@ struct ChatDetailView: View {
                     title: conversation.title,
                     items: ConversationOutlineProjection.make(messages: conversation.messages)
                 ) { id in
-                    guard transcript.exposeMessage(id: id, in: conversation.messages) else { return }
-                    replyJumpTargetID = id
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                        guard replyJumpTargetID == id else { return }
-                        withAnimation { replyJumpTargetID = nil }
-                    }
+                    navigateToMessage(id, generation: model.directReferenceGeneration)
                 }
             }
     }
@@ -1350,18 +1350,25 @@ struct ChatDetailView: View {
         await model.refreshModels()
     }
 
-    private func openThread(_ rootID: UUID) {
+    private func openThread(_ rootID: UUID, selectForReply: Bool = true) {
         guard model.selection == conversation.id,
-              conversation.messages.filter({ $0.id == rootID }).count == 1,
-              let root = conversation.messages.first(where: { $0.id == rootID }), !root.branched else { return }
-        model.beginThread(to: rootID)
-        guard model.replyingInThread, model.replyingToMessageID == rootID else { return }
+              let current = model.selectedConversation,
+              current.messages.filter({ $0.id == rootID }).count == 1,
+              let root = current.messages.first(where: { $0.id == rootID }), !root.branched else { return }
+        if selectForReply {
+            model.beginThread(to: rootID)
+            guard model.replyingInThread, model.replyingToMessageID == rootID else { return }
+        } else if model.replyingToMessageID != nil,
+                  (!model.replyingInThread || model.replyingToMessageID != rootID) {
+            model.cancelReply()
+        }
         threadRootID = rootID
     }
 
     private func closeThread() {
         let root = threadRootID
         threadRootID = nil
+        threadPanelJumpID = nil
         if model.selection == conversation.id, model.replyingInThread, model.replyingToMessageID == root { model.cancelReply() }
     }
 
@@ -1383,17 +1390,17 @@ struct ChatDetailView: View {
             ))
             .textFieldStyle(.plain)
             .focused($findFieldFocused)
-            .onSubmit { _ = transcript.selectNext(messages: conversation.messages) }
+            .onSubmit { navigateFind(forward: true) }
             Text(transcript.matchPositionLabel)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 50, alignment: .trailing)
-            Button { _ = transcript.selectPrevious(messages: conversation.messages) } label: {
+            Button { navigateFind(forward: false) } label: {
                 Label(l10n("Previous match"), systemImage: "chevron.up")
             }
             .labelStyle(.iconOnly)
             .disabled(transcript.matchIDs.isEmpty)
-            Button { _ = transcript.selectNext(messages: conversation.messages) } label: {
+            Button { navigateFind(forward: true) } label: {
                 Label(l10n("Next match"), systemImage: "chevron.down")
             }
             .labelStyle(.iconOnly)
@@ -1417,6 +1424,11 @@ struct ChatDetailView: View {
         }
     }
 
+    private func navigateFind(forward: Bool) {
+        let id = forward ? transcript.selectNext(messages: conversation.messages) : transcript.selectPrevious(messages: conversation.messages)
+        if let id { navigateToMessage(id, generation: model.directReferenceGeneration) }
+    }
+
     private func closeFind() {
         showingFind = false
         transcript.setQuery("", messages: conversation.messages)
@@ -1430,23 +1442,32 @@ struct ChatDetailView: View {
         WorkflowComposerReferences.referencedWorkflows(in: model.draft, workflows: model.workflows)
     }
 
-    private func performGlobalJump(_ id: UUID, proxy: ScrollViewProxy) {
-        guard transcript.exposeMessage(id: id, in: conversation.messages) else { return }
-        replyJumpTargetID = id
-        DispatchQueue.main.async {
-            withAnimation { proxy.scrollTo(id, anchor: .center) }
-            model.consumeRequestedMessageJump(id)
+    private func navigateToMessage(_ id: UUID, generation: UInt64, consumeGlobal: Bool = false) {
+        guard generation == model.directReferenceGeneration, model.selection == conversation.id,
+              let current = model.selectedConversation, current.messages.filter({ $0.id == id }).count == 1 else { return }
+        let projection = DirectThreadProjection(messages: current.messages)
+        if let root = projection.root(containing: id) {
+            threadJumpTargetID = nil
+            openThread(root, selectForReply: false)
+            guard threadRootID == root else { return }
+            threadPanelJumpID = id
+        } else {
+            if threadRootID != nil { closeThread() }
+            guard transcript.exposeMessage(id: id, in: current.messages) else { return }
+            threadJumpTargetID = id
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-            guard replyJumpTargetID == id else { return }
-            withAnimation { replyJumpTargetID = nil }
-        }
+        if consumeGlobal { model.consumeRequestedMessageJump(id) }
     }
 
     private func referenceTapped(_ id: UUID, generation: UInt64, proxy: ScrollViewProxy) {
         guard generation == model.directReferenceGeneration,
               model.selection == conversation.id, let current = model.selectedConversation,
-              transcript.exposeMessage(id: id, in: current.messages) else { return }
+              current.messages.filter({ $0.id == id }).count == 1 else { return }
+        if DirectThreadProjection(messages: current.messages).root(containing: id) != nil {
+            navigateToMessage(id, generation: generation)
+            return
+        }
+        guard transcript.exposeMessage(id: id, in: current.messages) else { return }
         replyJumpTargetID = id
         DispatchQueue.main.async {
             guard generation == model.directReferenceGeneration, model.selection == conversation.id,

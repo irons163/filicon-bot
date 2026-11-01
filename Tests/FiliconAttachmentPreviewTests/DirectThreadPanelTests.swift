@@ -5,6 +5,7 @@ import CustomDump
 import FiliconDomain
 import FiliconAppServices
 import FiliconProviderKit
+import FiliconPersistence
 @testable import Filicon
 
 private struct ThreadWindowProvider: AIProvider {
@@ -48,13 +49,74 @@ private struct ThreadWindowHost: View {
         let duplicateA = row("Duplicate A", id: duplicateID, reply: root.id, branched: true)
         let duplicateB = row("Duplicate B", id: duplicateID, reply: root.id, branched: true)
         let ambiguous = row("Ambiguous parent", reply: duplicateID, branched: true)
-        let projection = DirectThreadProjection(messages: [root, ordinary, first, unrelated, nested, other, missing, cyclic, cycleNext, duplicateA, duplicateB, ambiguous])
+        let invalidRoot = ChatMessage(role: .system, text: "System only")
+        let invalidChild = row("Invalid root", reply: invalidRoot.id, branched: true)
+        let projection = DirectThreadProjection(messages: [root, ordinary, first, unrelated, nested, other, missing, cyclic, cycleNext, duplicateA, duplicateB, ambiguous, invalidRoot, invalidChild])
         expectNoDifference(projection.replies(to: root.id).map(\.id), [first.id, nested.id])
         expectNoDifference(projection.replies(to: unrelated.id).map(\.id), [other.id])
         expectNoDifference(projection.root(containing: nested.id), root.id)
-        for id in [ordinary.id, missing.id, cyclic.id, cycleNext.id, duplicateID, ambiguous.id] {
+        for id in [ordinary.id, missing.id, cyclic.id, cycleNext.id, duplicateID, ambiguous.id, invalidChild.id] {
             #expect(projection.root(containing: id) == nil)
         }
+    }
+
+    @Test func timelineHidesResolvedPlainBranchesButRetainsActionableAndUnresolvedRows() {
+        let root = row("Root"), ordinary = row("Ordinary", reply: root.id)
+        let hidden = row("Finished branch", reply: root.id, branched: true)
+        var streaming = row("Streaming", reply: root.id, branched: true); streaming.deliveryStatus = .streaming
+        var failed = row("Failed", reply: root.id, branched: true); failed.deliveryStatus = .failed
+        var tool = row("Tool result", reply: root.id, branched: true)
+        tool.toolActivities = [.init(id: "fixture", name: "fixture", status: .succeeded)]
+        var card = row("Question", reply: root.id, branched: true)
+        card.transcriptCards = [.init(lifecycle: .waiting, payload: .widget(.init(title: "Question", widgetKind: "choice")))]
+        let missing = row("Root not loaded", reply: UUID(), branched: true)
+        let messages = [root, ordinary, hidden, streaming, failed, tool, card, missing]
+        let projection = DirectThreadProjection(messages: messages)
+        expectNoDifference(projection.mainTimeline(from: messages).map(\.id), [root.id, ordinary.id, streaming.id, failed.id, tool.id, card.id, missing.id])
+        expectNoDifference(projection.replies(to: root.id).map(\.id), [hidden.id, streaming.id, failed.id, tool.id, card.id])
+        // If the older root is not loaded, its descendants stay visible.
+        let partial = [hidden]
+        expectNoDifference(DirectThreadProjection(messages: partial).mainTimeline(from: partial).map(\.id), [hidden.id])
+    }
+
+    @Test func aBranchHeavyWindowStillShowsItsRootAndNormalMessages() {
+        let root = row("Root")
+        let branches = (0..<250).map { row("Branch \($0)", reply: root.id, branched: true) }
+        let messages = [root] + branches
+        let state = TranscriptPresentationState(messages: messages)
+        let main = DirectThreadProjection(messages: messages).mainTimeline(from: messages)
+        expectNoDifference(main.suffix(state.renderedCount).map(\.id), [root.id])
+
+        let ordinary = (0..<150).map { row("Normal \($0)") }
+        let mixed = [root] + branches + ordinary
+        var paging = TranscriptPresentationState(messages: mixed)
+        let timeline = DirectThreadProjection(messages: mixed).mainTimeline(from: mixed)
+        #expect(timeline.count > paging.renderedCount)
+        #expect(!timeline.suffix(paging.renderedCount).contains(where: { $0.id == root.id }))
+        paging.loadOlder()
+        #expect(timeline.suffix(paging.renderedCount).contains(where: { $0.id == root.id }))
+    }
+
+    @Test func pagedHistoryKeepsUnresolvedBranchesUntilTheRootIsLoaded() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-pages-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Older root")
+        let branches = (0..<250).map { row("Branch \($0)", reply: root.id, branched: true) }
+        let chat = Conversation(messages: [root] + branches)
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let newest = try await store.messagePage(conversationID: chat.id, limit: 100)
+        var loaded = newest.items
+        #expect(DirectThreadProjection(messages: loaded).mainTimeline(from: loaded).count == 100)
+        var cursor = newest.continuation
+        while let current = cursor {
+            let page = try await store.messagePage(conversationID: chat.id, before: current, limit: 100)
+            loaded = page.items + loaded
+            cursor = page.continuation
+        }
+        let projection = DirectThreadProjection(messages: loaded)
+        expectNoDifference(projection.mainTimeline(from: loaded).map(\.id), [root.id])
+        #expect(projection.replies(to: root.id).count == 250)
     }
 
     @Test func longBranchChainsResolveWithoutRecursion() {
@@ -151,7 +213,7 @@ private struct ThreadWindowHost: View {
         }
     }
 
-    @Test(arguments: [false, true]) func windowSendsConsecutiveMessagesIntoTheOpenThread(compact: Bool) async throws {
+    @Test(arguments: [false, true], ["summary", "search-live", "search-before"]) func windowSendsConsecutiveMessagesIntoTheOpenThread(compact: Bool, entry: String) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-window-send-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
@@ -167,6 +229,9 @@ private struct ThreadWindowHost: View {
         let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
         try await store.upsert(model.conversations[index], replacingLoadedMessageIDs: [], historyComplete: true)
         await model.refreshModels()
+        let hit = GlobalMessageSearchHit(conversationID: id, messageID: branch.id,
+            role: branch.role, timestamp: branch.createdAt, snippet: branch.text)
+        if entry == "search-before" { await model.openGlobalMessageSearchHit(hit) }
         try await withUIAsyncRenderTurn(language: "en") {
             let width: CGFloat = compact ? 600 : 960
             let host = NSHostingView(rootView: ThreadWindowHost(model: model, id: id).environment(\.locale, Locale(identifier: "en")))
@@ -184,9 +249,16 @@ private struct ThreadWindowHost: View {
                 }
             }
             try await Task.sleep(for: .milliseconds(500))
-            try click(.init(x: compact ? 500 : 740, y: 592))
-            try await Task.sleep(for: .milliseconds(100))
-            #expect(model.replyingInThread && model.replyingToMessageID == root.id)
+            if entry != "summary" {
+                if entry == "search-live" { await model.openGlobalMessageSearchHit(hit) }
+                try await Task.sleep(for: .milliseconds(250))
+                #expect(model.requestedMessageJumpID == nil)
+                #expect(!model.replyingInThread)
+            } else {
+                try click(.init(x: compact ? 500 : 740, y: 592))
+                try await Task.sleep(for: .milliseconds(100))
+                #expect(model.replyingInThread && model.replyingToMessageID == root.id)
+            }
             for text in ["First thread turn", "Second thread turn"] {
                 model.draft = text
                 try await Task.sleep(for: .milliseconds(100))
@@ -202,6 +274,125 @@ private struct ThreadWindowHost: View {
             }
             let saved = try #require(try await store.conversation(id: id))
             #expect(saved.messages.filter { $0.text.hasSuffix("thread turn") }.allSatisfy { $0.branched && $0.replyToMessageID == root.id })
+        }
+    }
+
+    @Test(arguments: [false, true]) func searchingAnotherThreadKeepsDraftAndChangesSendTarget(compact: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-switch-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap(); await model.registry.register(ThreadWindowProvider())
+        let id = try #require(model.selection)
+        let index = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        let first = row("First root"), second = row("Second root")
+        let firstBranch = row("First branch", reply: first.id, branched: true)
+        let secondBranch = row("Second branch", reply: second.id, branched: true)
+        model.conversations[index].providerID = "thread-window-fixture"
+        model.conversations[index].modelID = "test"
+        model.conversations[index].messages = [first, firstBranch, second, secondBranch]
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.upsert(model.conversations[index], replacingLoadedMessageIDs: [], historyComplete: true)
+        await model.refreshModels()
+        func hit(_ message: ChatMessage) -> GlobalMessageSearchHit {
+            .init(conversationID: id, messageID: message.id, role: message.role, timestamp: message.createdAt, snippet: message.text)
+        }
+        try await withUIAsyncRenderTurn(language: "en") {
+            let width: CGFloat = compact ? 600 : 960
+            let host = NSHostingView(rootView: ThreadWindowHost(model: model, id: id).environment(\.locale, Locale(identifier: "en")))
+            host.frame = .init(x: 0, y: 0, width: width, height: 720)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host; window.makeKeyAndOrderFront(nil)
+            defer { window.contentView = nil; window.close() }
+            try await Task.sleep(for: .milliseconds(400))
+            await model.openGlobalMessageSearchHit(hit(firstBranch))
+            try await Task.sleep(for: .milliseconds(200))
+            model.beginThread(to: first.id)
+            #expect(model.replyingInThread && model.replyingToMessageID == first.id)
+            model.draft = "Preserved draft"
+            await model.openGlobalMessageSearchHit(hit(secondBranch))
+            try await Task.sleep(for: .milliseconds(250))
+            #expect(model.draft == "Preserved draft")
+            #expect(model.replyingToMessageID == nil)
+            for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(with: kind, location: .init(x: compact ? 557 : 835, y: 42), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                window.sendEvent(event)
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while ContinuousClock.now < deadline {
+                if model.conversations.first(where: { $0.id == id })?.messages.contains(where: { $0.text == "Preserved draft" }) == true,
+                   !model.running.contains(id) { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let sent = try #require(model.conversations.first(where: { $0.id == id })?.messages.first(where: { $0.text == "Preserved draft" }))
+            #expect(sent.branched && sent.replyToMessageID == second.id)
+        }
+    }
+
+    @Test(arguments: [false, true]) func findMovesBetweenHiddenThreadAndMainTimeline(compact: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-find-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap(); await model.registry.register(ThreadWindowProvider())
+        let id = try #require(model.selection)
+        let index = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        let root = row("Root"), branch = row("SEARCH_KEY branch", reply: root.id, branched: true)
+        let ordinary = row("SEARCH_KEY ordinary")
+        model.conversations[index].providerID = "thread-window-fixture"
+        model.conversations[index].modelID = "test"
+        model.conversations[index].messages = [root, branch, ordinary]
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.upsert(model.conversations[index], replacingLoadedMessageIDs: [], historyComplete: true)
+        await model.refreshModels()
+        try await withUIAsyncRenderTurn(language: "en") {
+            let width: CGFloat = compact ? 600 : 960
+            let host = NSHostingView(rootView: ThreadWindowHost(model: model, id: id).environment(\.locale, Locale(identifier: "en")))
+            host.frame = .init(x: 0, y: 0, width: width, height: 720)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host; window.makeKeyAndOrderFront(nil)
+            defer { window.contentView = nil; window.close() }
+            @MainActor func clickSend() throws {
+                for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                    let event = try #require(NSEvent.mouseEvent(with: kind, location: .init(x: compact ? 557 : 835, y: 42), modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                    window.sendEvent(event)
+                }
+            }
+            @MainActor func send(_ value: String, branched: Bool) async throws {
+                model.draft = value; try await Task.sleep(for: .milliseconds(100)); try clickSend()
+                let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+                while ContinuousClock.now < deadline {
+                    if model.conversations.first(where: { $0.id == id })?.messages.contains(where: { $0.text == value }) == true,
+                       !model.running.contains(id) { break }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                let sent = try #require(model.conversations.first(where: { $0.id == id })?.messages.first(where: { $0.text == value }))
+                #expect(sent.branched == branched)
+                expectNoDifference(sent.replyToMessageID, branched ? root.id : nil)
+            }
+            try await Task.sleep(for: .milliseconds(400))
+            NotificationCenter.default.post(name: .filiconFindInChat, object: id)
+            try await Task.sleep(for: .milliseconds(200))
+            @MainActor func descendants(_ view: NSView) -> [NSView] { view.subviews.flatMap { [$0] + descendants($0) } }
+            let field = try #require(descendants(host).compactMap { $0 as? NSTextField }.first {
+                ["Find in this chat", "在此聊天中查詢", "在此聊天中查找"].contains($0.placeholderString ?? "")
+            })
+            window.makeFirstResponder(field)
+            let editor = try #require(field.currentEditor() as? NSTextView)
+            editor.insertText("SEARCH_KEY", replacementRange: NSRange(location: 0, length: 0))
+            try await Task.sleep(for: .milliseconds(200))
+            try await send("Search thread send", branched: true)
+            window.makeFirstResponder(field)
+            let enter = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+            window.sendEvent(enter)
+            try await Task.sleep(for: .milliseconds(200))
+            try await send("Search main send", branched: false)
         }
     }
 
