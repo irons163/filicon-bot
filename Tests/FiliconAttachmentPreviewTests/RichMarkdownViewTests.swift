@@ -695,6 +695,59 @@ struct RichMarkdownViewTests {
         #expect(value.runs.contains { String(value[$0.range].characters) == "Body" && $0.font == nil })
     }
 
+    @Test(arguments: ["\n", "\r\n"])
+    @MainActor func thematicRulesRemainDistinctFromHeadingsAndLiteralText(newline: String) throws {
+        let source = ["Heading", "---", "", "Before", "", "---", "", "> ***", "", "`---`", "", "After \\(x\\)"].joined(separator: newline)
+        let protected = try #require(MarkdownInlineMath.protect(source))
+        let paragraphs = try #require(RichMarkdownProseLayout.paragraphs(protected.markdown))
+        expectNoDifference(paragraphs.map(\.isThematicBreak), [false, false, true, true, false, false])
+        expectNoDifference(paragraphs.filter(\.isThematicBreak).map(\.prefix), ["", "› "])
+        #expect(paragraphs.first?.headerLevel == 2)
+        let html = try #require(RichMarkdownInlineContent.prose(paragraphs: paragraphs, formulas: protected.formulas)).html
+        expectNoDifference(html.components(separatedBy: "<hr>").count - 1, 2)
+        #expect(html.contains("<h2 class=\"prose-paragraph\""))
+        #expect(html.contains("<code>---</code>"))
+        #expect(!html.contains("⸻"))
+    }
+
+    @Test @MainActor func thematicRulesRenderInNativeAndInlineMathViews() async throws {
+        try await withUIAsyncRenderTurn(language: "en") {
+            let content = VStack(alignment: .leading, spacing: 20) {
+                RichMarkdownView(source: "Before\n\n---\n\nAfter", fillsWidth: true)
+                RichMarkdownView(source: "Math \\(x\\)\n\n***\n\nAfter math", fillsWidth: true)
+            }.padding(20).frame(width: 500, height: 300).background(Color.white).environment(\.colorScheme, .light)
+            let host = NSHostingView(rootView: content)
+            host.frame = .init(x: 0, y: 0, width: 500, height: 300)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: .aqua)
+            window.contentView = host; window.makeKeyAndOrderFront(nil)
+            defer { window.contentView = nil; window.close() }
+            try await Task.sleep(for: .milliseconds(700))
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            var ruleBands = 0, previousRowWasRule = false
+            for y in 0..<bitmap.pixelsHigh {
+                var grayPixels = 0
+                for x in 0..<bitmap.pixelsWide {
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                    if color.redComponent > 0.25 && color.redComponent < 0.94,
+                       abs(color.redComponent - color.greenComponent) < 0.02,
+                       abs(color.redComponent - color.blueComponent) < 0.02 { grayPixels += 1 }
+                }
+                let isRule = grayPixels > bitmap.pixelsWide / 2
+                if isRule && !previousRowWasRule { ruleBands += 1 }
+                previousRowWasRule = isRule
+            }
+            #expect(ruleBands >= 2)
+            if let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"] {
+                try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: output).appending(path: "markdown-thematic-rules.png"))
+            }
+            #expect(host.fittingSize.height > 0)
+        }
+    }
+
     @Test @MainActor func referenceDefinitionsAndCodeSurviveParagraphLayout() throws {
         let original = URL(string: "sand-msg:t0u")!
         let id = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!

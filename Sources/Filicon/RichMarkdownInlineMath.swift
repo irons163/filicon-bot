@@ -15,6 +15,11 @@ struct RichMarkdownInlineContent: Sendable, Equatable {
             let tag = paragraph.headerLevel.map { "h\(min(max($0, 1), 6))" } ?? "p"
             let gap = paragraph.separator == "\n" ? 4 : paragraph.separator == "\n\n" ? 12 : 0
             var prefix = "<span class=\"prose-marker\" aria-hidden=\"true\">\(escape(paragraph.prefix))</span>"
+            if paragraph.isThematicBreak {
+                html += "<div class=\"prose-rule\" style=\"margin-top:\(gap)px\">\(prefix)<hr></div>"
+                guard html.utf8.count <= 2_097_152 else { return nil }
+                continue
+            }
             if let checked = paragraph.isTaskChecked {
                 prefix += "<span role=\"checkbox\" aria-checked=\"\(checked)\" aria-disabled=\"true\" aria-label=\"\(escape(l10n("Task status")))\" title=\"\(escape(l10n("Status from the message; this checkbox cannot be changed.")))\">\(checked ? "☑" : "☐")</span> "
             }
@@ -177,6 +182,8 @@ extension OfflineMathWebPolicy {
         body{padding:4px;overflow:auto}
         #math-content{display:block;overflow-wrap:anywhere}
         .prose-paragraph{margin:0;white-space:pre-wrap}
+        .prose-rule{display:flex;align-items:center;white-space:pre}
+        .prose-rule hr{flex:1;border:0;border-top:1px solid rgba(127,127,127,.4);margin:0}
         h1{font-size:22px}h2{font-size:20px}h3,h4,h5,h6{font-size:15px}
         .inline-math{white-space:normal;display:inline}
         a{color:inherit;text-decoration:underline;cursor:pointer}

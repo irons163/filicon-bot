@@ -281,6 +281,7 @@ enum RichMarkdownProseLayout {
         let prefix: String
         let isTaskChecked: Bool?
         let headerLevel: Int?
+        var isThematicBreak = false
         var content: AttributedString
     }
 
@@ -329,7 +330,8 @@ enum RichMarkdownProseLayout {
                 piece.font = level == 1 ? .title2.bold() : level == 2 ? .title3.bold() : .headline
             }
             // Keep status and synthetic markers separate from the author's attributes.
-            result.append(.init(separator: separator, prefix: prefix, isTaskChecked: task, headerLevel: context.headerLevel, content: piece))
+            result.append(.init(separator: separator, prefix: prefix, isTaskChecked: task, headerLevel: context.headerLevel,
+                                isThematicBreak: context.isThematicBreak, content: piece))
             previous = context
         }
         return result
@@ -375,6 +377,7 @@ enum RichMarkdownProseLayout {
             return ""
         }
         var quoteDepth: Int { components.filter { $0.kind == .blockQuote }.count }
+        var isThematicBreak: Bool { components.contains { if case .thematicBreak = $0.kind { true } else { false } } }
         var headerLevel: Int? {
             for component in components { if case .header(let level) = component.kind { return level } }
             return nil
@@ -493,8 +496,8 @@ struct RichMarkdownView: View {
                 if let content = inlineMathContent(prose) {
                     RichMarkdownInlineMathView(content: content, openLink: open)
                 } else if let paragraphs = attributedProseParagraphs(prose) {
-                    if paragraphs.contains(where: { $0.isTaskChecked != nil }) {
-                        RichMarkdownTaskListView(paragraphs: paragraphs)
+                    if paragraphs.contains(where: { $0.isTaskChecked != nil || $0.isThematicBreak }) {
+                        RichMarkdownProseParagraphsView(paragraphs: paragraphs)
                     } else {
                         Text(RichMarkdownProseLayout.join(paragraphs)).accessibilityLabel(prose)
                     }
@@ -647,14 +650,21 @@ private struct RichMarkdownTaskCheckbox: NSViewRepresentable {
     }
 }
 
-private struct RichMarkdownTaskListView: View {
+private struct RichMarkdownProseParagraphsView: View {
     let paragraphs: [RichMarkdownProseLayout.Paragraph]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
                 Group {
-                    if let checked = paragraph.isTaskChecked {
+                    if paragraph.isThematicBreak {
+                        HStack(spacing: 0) {
+                            if !paragraph.prefix.isEmpty { Text(verbatim: paragraph.prefix).accessibilityHidden(true) }
+                            Rectangle().fill(Color.secondary.opacity(0.35)).frame(height: 1)
+                                .frame(maxWidth: .infinity)
+                                .accessibilityIdentifier("rich-markdown-thematic-break")
+                        }
+                    } else if let checked = paragraph.isTaskChecked {
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
                             Text(verbatim: paragraph.prefix).accessibilityHidden(true)
                             RichMarkdownTaskStatus(isChecked: checked)
