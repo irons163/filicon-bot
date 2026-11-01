@@ -1,5 +1,20 @@
 # 完成驗收入口（2026-09-27）
 
+## 清單中的非空程式碼圍欄（2026-11-01）
+
+清單內有內容的圍欄由 Foundation 區塊範圍識別並留在原有容器，
+不再拆成頂層程式碼。Foundation 對未閉合巢狀圍欄的來源範圍
+可能延伸到下一項；現在以後續非程式碼呈現位置截斷範圍，讓
+下一項文字、公式與網址可正常處理，程式碼內網址仍不自動
+預覽。空巢狀圍欄缺少 Foundation 呈現範圍，仍可能被拆開。
+
+`nested-fence-red-20261101.log` 重現清單拆開及後續公式遺失；
+`nested-fence-final-20261101.log` 的 55 tests／4 suites 和
+32 tests／3 suites 通過，涵蓋 LF／CRLF、引用、後續頂層區塊、
+網址隔離及離線圖表。原生建置與套件簽章見
+`nested-fence-native-20261101.log`、`nested-fence-verify-20261101.log`。
+UI-04 維持 partial。
+
 ## 程式碼圍欄的共同縮排（2026-11-01）
 
 依 [CommonMark 圍欄規則](https://spec.commonmark.org/0.31.2/#fenced-code-blocks)，

@@ -68,6 +68,27 @@ struct MarkdownContentTests {
         #expect(protected.markdown.contains("\\[x\\]") && protected.markdown.contains("\\(y\\)"))
     }
 
+    @Test(arguments: ["\n", "\r\n"])
+    func nestedFencedCodeRetainsItsListAndOutsideContent(newline: String) {
+        let source = ["- Item", "  ```swift", "  let value = \\(literal\\)", "  ```", "- Next", "", "Outside \\(visible\\)"].joined(separator: newline)
+        let normalized = source.replacingOccurrences(of: "\r\n", with: "\n")
+        expectNoDifference(parser.parse(source), [.prose(normalized)])
+        expectNoDifference(MarkdownInlineMath.protect(source)?.formulas.map(\.source), ["visible"])
+        let unclosed = ["- Item", "  ```swift", "  \\(literal\\)", "- Next \\(visible\\)"].joined(separator: newline)
+        expectNoDifference(MarkdownInlineMath.protect(unclosed)?.formulas.map(\.source), ["visible"])
+        let masked = MarkdownCodeBlockRanges.maskingCodeLines(in: unclosed)
+        #expect(masked?.contains("literal") == false)
+        #expect(masked?.contains("visible") == true)
+    }
+
+    @Test func nestedFenceEndsBeforeFollowingTopLevelBlocks() {
+        let source = "- Item\n  ```swift\n  content\n  ```\n\n$$\nx+y\n$$\n\n```text\noutside\n```"
+        expectNoDifference(parser.parse(source), [.prose("- Item\n  ```swift\n  content\n  ```\n"),
+            .math(source: "x+y", mode: .display), .code(language: "text", source: "outside", isTerminated: true)])
+        let quoted = "> Quote\n> ```\n> \\(literal\\)\n> ```\n\nOutside \\(visible\\)"
+        expectNoDifference(MarkdownInlineMath.protect(quoted)?.formulas.map(\.source), ["visible"])
+    }
+
     @Test func singleDollarAndEscapedDelimiterStayProse() {
         #expect(parser.parse("It costs $5 and $x$ stays literal") == [.prose("It costs $5 and $x$ stays literal")])
         #expect(parser.parse(#"literal \\(not math\\)"#) == [.prose(#"literal \\(not math\\)"#)])

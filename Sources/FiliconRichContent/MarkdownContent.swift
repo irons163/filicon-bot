@@ -52,10 +52,13 @@ public enum MarkdownCodeBlockRanges {
         guard let parsed = try? AttributedString(markdown: source,
             options: .init(interpretedSyntax: .full, appliesSourcePositionAttributes: true)) else { return nil }
         let lineCount = MarkdownLines.split(source).count
-        var blocks: [Block] = [], seen: Set<Block> = []
+        var blocks: [Block] = [], seen: Set<Block> = [], nonCodeStarts: Set<Int> = []
         for run in parsed.runs {
-            guard let components = run.presentationIntent?.components,
-                  components.contains(where: { if case .codeBlock = $0.kind { true } else { false } }) else { continue }
+            let components = run.presentationIntent?.components ?? []
+            guard components.contains(where: { if case .codeBlock = $0.kind { true } else { false } }) else {
+                if let position = run.markdownSourcePosition { nonCodeStarts.insert(position.startLine - 1) }
+                continue
+            }
             guard let position = run.markdownSourcePosition else { return nil }
             let start = position.startLine - 1
             let end = position.endColumn == 0 ? position.endLine - 1 : position.endLine
@@ -66,7 +69,19 @@ public enum MarkdownCodeBlockRanges {
             let block = Block(start: start, end: end, nested: nested)
             if seen.insert(block).inserted { blocks.append(block) }
         }
-        return blocks
+        // Foundation may extend an unterminated nested code block's source
+        // position onto the next sibling. Stop before that sibling's actual
+        // presentation run so its text remains visible to later scanners.
+        let starts = nonCodeStarts.sorted()
+        return blocks.map { block in
+            var low = 0, high = starts.count
+            while low < high {
+                let middle = (low + high) / 2
+                if starts[middle] <= block.start { low = middle + 1 } else { high = middle }
+            }
+            let end = low < starts.count ? min(block.end, starts[low]) : block.end
+            return Block(start: block.start, end: end, nested: block.nested)
+        }
     }
 
     /// Never scan literal code lines for automatically fetched link previews.
@@ -84,7 +99,11 @@ public struct RichMarkdownParser: Sendable {
     public func parse(_ markdown: String) -> [RichMarkdownBlock] {
         let lines = MarkdownLines.split(markdown).map(String.init)
         let hasIndentedLine = lines.contains(where: Self.hasCodeIndent)
-        let indentedBlocks = Dictionary((hasIndentedLine ? (MarkdownCodeBlockRanges.find(in: markdown) ?? []) : [])
+        let needsCodeRanges = hasIndentedLine || markdown.contains("```") || markdown.contains("~~~")
+        let codeRanges = needsCodeRanges ? (MarkdownCodeBlockRanges.find(in: markdown) ?? []) : []
+        let nestedBlocks = Dictionary(codeRanges.filter(\.nested).map { ($0.start, $0) },
+                                      uniquingKeysWith: { $0.end >= $1.end ? $0 : $1 })
+        let indentedBlocks = Dictionary(codeRanges
             .filter { !$0.nested }.map { ($0.start, $0) }, uniquingKeysWith: { $0.end >= $1.end ? $0 : $1 })
         var result: [RichMarkdownBlock] = []
         var prose: [String] = []
@@ -96,6 +115,12 @@ public struct RichMarkdownParser: Sendable {
         var index = 0
         while index < lines.count {
             let line = lines[index]
+            if let nested = nestedBlocks[index] {
+                // Keep container syntax intact for Foundation's prose layout;
+                // do not reinterpret a nested fence as a top-level block.
+                prose.append(contentsOf: lines[nested.start..<nested.end])
+                index = nested.end; continue
+            }
             if let code = indentedBlocks[index], Self.hasCodeIndent(line) {
                 flush()
                 let text = lines[code.start..<code.end].map(Self.removingCodeIndent).joined(separator: "\n")
