@@ -1978,3 +1978,6 @@
 
 "Start a thread" = "スレッドを開始";
 "Thread message" = "スレッドのメッセージ";
+
+"View thread" = "スレッドを表示";
+"Close thread" = "スレッドを閉じる";

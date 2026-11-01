@@ -397,6 +397,26 @@ private struct CanonicalSpendGuardStoreSeed: Encodable {
         return (root, model, owner, peer, chat)
     }
 
+    @Test func compactThreadPanelKeepsAnUnrelatedActivityCheckVisible() async throws {
+        let (directory, model, _, _, original) = try await chatActivityFixture(paused: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let attention = try #require(model.conversationSpendGuardPresentation(id: original.id))
+        var conversation = try #require(model.conversations.first { $0.id == original.id })
+        let threadRoot = ChatMessage(role: .user, text: "Separate discussion")
+        conversation.messages.append(threadRoot)
+        try await withUIRenderTurn(language: "en") {
+            let host = NSHostingView(rootView: DirectThreadPanel(conversation: conversation, rootID: threadRoot.id,
+                replies: [], references: nil, referenceGeneration: model.directReferenceGeneration,
+                attention: attention, onClose: {}, onJumpOutside: { _ in })
+                .environmentObject(model).environment(\.locale, Locale(identifier: "en")))
+            host.frame = .init(x: 0, y: 0, width: 400, height: 620)
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            #expect(try #require(bitmap.representation(using: .png, properties: [:])).count > 1_000)
+        }
+    }
+
     private func retainedNudgeFixture() async throws -> (URL, AppModel, AgentProfile, Conversation, AutomationSpendGuardTranscriptEntry) {
         let (root, initial, owner, _, chat) = try await chatActivityFixture(paused: false)
         let nudge = try #require(initial.conversationSpendGuardPresentation(id: chat.id))

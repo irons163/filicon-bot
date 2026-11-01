@@ -1978,3 +1978,6 @@
 
 "Start a thread" = "스레드 시작";
 "Thread message" = "스레드 메시지";
+
+"View thread" = "스레드 보기";
+"Close thread" = "스레드 닫기";

@@ -1031,12 +1031,16 @@ struct ChatDetailView: View {
     @State private var showingOutline = false
     @State private var showingConfiguration = false
     @State private var transcript: TranscriptPresentationState
+    @State private var threads: DirectThreadProjection
     @State private var replyJumpTargetID: UUID?
+    @State private var threadRootID: UUID?
+    @State private var threadJumpTargetID: UUID?
     @FocusState private var findFieldFocused: Bool
 
     init(conversation: Conversation) {
         self.conversation = conversation
         _transcript = State(initialValue: TranscriptPresentationState(messages: conversation.messages))
+        _threads = State(initialValue: DirectThreadProjection(messages: conversation.messages))
     }
 
     var body: some View {
@@ -1069,7 +1073,10 @@ struct ChatDetailView: View {
             if showingFind {
                 findBar
             }
-            ScrollViewReader { proxy in
+            GeometryReader { geometry in
+              HStack(spacing: 0) {
+              if threadRootID == nil || geometry.size.width >= 760 {
+              ScrollViewReader { proxy in
                 ScrollView {
                     HStack(alignment: .top, spacing: 0) {
                         Spacer(minLength: 16)
@@ -1110,6 +1117,8 @@ struct ChatDetailView: View {
                                 isFindMatch: transcript.isMatch(message.id),
                                 isActiveFindMatch: transcript.activeMatchID == message.id,
                                 isReplyJumpTarget: replyJumpTargetID == message.id,
+                                threadReplyCount: threads.replies(to: message.id).count,
+                                onOpenThread: { openThread($0) },
                                 onJumpToMessage: { referenceTapped($0, generation: referenceGeneration, proxy: proxy) }
                             )
                             .id(message.id)
@@ -1134,6 +1143,10 @@ struct ChatDetailView: View {
                 }
                 .onAppear {
                     if let id = model.requestedMessageJumpID { performGlobalJump(id, proxy: proxy) }
+                    if let id = threadJumpTargetID {
+                        referenceTapped(id, generation: referenceGeneration, proxy: proxy)
+                        threadJumpTargetID = nil
+                    }
                 }
                 .onChange(of: model.requestedMessageJumpID) { _, id in
                     guard let id else { return }
@@ -1142,6 +1155,25 @@ struct ChatDetailView: View {
                 .onChange(of: activityCheck?.transcriptEntryID) { _, id in
                     if let id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } }
                 }
+                .onChange(of: threadJumpTargetID) { _, id in
+                    guard let id else { return }
+                    referenceTapped(id, generation: referenceGeneration, proxy: proxy)
+                    threadJumpTargetID = nil
+                }
+              }
+              .frame(maxWidth: .infinity)
+              }
+              if let rootID = threadRootID {
+                  if geometry.size.width >= 760 { Rectangle().fill(FiliconTheme.border).frame(width: 1) }
+                  DirectThreadPanel(conversation: conversation, rootID: rootID, replies: threads.replies(to: rootID),
+                      references: references, referenceGeneration: referenceGeneration,
+                      attention: geometry.size.width < 760 && activityCheck?.transcriptEntryID != rootID
+                          && !threads.replies(to: rootID).contains(where: { $0.id == activityCheck?.transcriptEntryID }) ? activityCheck : nil,
+                      onClose: closeThread, onJumpOutside: { id in closeThread(); threadJumpTargetID = id })
+                      .frame(width: geometry.size.width >= 760 ? min(380, geometry.size.width * 0.42) : nil)
+                      .frame(maxWidth: geometry.size.width < 760 ? .infinity : nil)
+              }
+              }
             }
             WorkspaceFolderAccessPanel(conversationID: conversation.id)
                 .padding(.horizontal, 24)
@@ -1155,17 +1187,20 @@ struct ChatDetailView: View {
                     }.padding(.horizontal).padding(.top, 8)
                 }.scrollIndicators(.hidden)
             }
-            if let replyID = model.replyingToMessageID,
+            if let replyID = model.replyingToMessageID ?? threadRootID,
                let reply = conversation.messages.first(where: { $0.id == replyID }) {
                 let preview = ReplyPreviewPresentation.make(for: reply)
                 HStack(spacing: 8) {
                     Image(systemName: preview.symbolName)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(model.replyingInThread ? l10n("Start a thread") : l10n("Replying to \(preview.label)")).font(.caption.bold())
+                        Text(model.replyingInThread || model.replyingToMessageID == nil ? l10n("Start a thread") : l10n("Replying to \(preview.label)")).font(.caption.bold())
                         Text(preview.detail).font(.caption).lineLimit(1).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button { model.cancelReply() } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
+                    Button {
+                        if model.replyingInThread || model.replyingToMessageID == nil { closeThread(); model.cancelReply() }
+                        else { model.cancelReply() }
+                    } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
                 }.padding(.horizontal).padding(.top, 8)
             }
             if !referencedWorkflows.isEmpty {
@@ -1224,7 +1259,7 @@ struct ChatDetailView: View {
                     .padding(.horizontal, 7)
                     .padding(.vertical, 6)
                     .frame(minHeight: 34, maxHeight: 54)
-                    .onSubmit { Task { await model.sendButtonTapped() } }
+                    .onSubmit { Task { await sendMessage() } }
                     .help(l10n("Type / after a space to reference an enabled workflow"))
                 VoiceComposerControls(
                     controller: model.voiceComposer,
@@ -1243,7 +1278,7 @@ struct ChatDetailView: View {
                         systemName: "arrow.up",
                         size: 32,
                         isProminent: true
-                    ) { Task { await model.sendButtonTapped() } }
+                    ) { Task { await sendMessage() } }
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(
                         model.selectedConversationConfigurationError != nil
@@ -1271,11 +1306,17 @@ struct ChatDetailView: View {
             }
             .onChange(of: conversation.id) { _, _ in
                 transcript.reset(messages: conversation.messages)
+                threads = DirectThreadProjection(messages: conversation.messages)
                 showingFind = false
+                threadRootID = nil; threadJumpTargetID = nil
             }
             .onChange(of: conversation.messages) { _, messages in
                 transcript.synchronize(messages: messages)
+                threads = DirectThreadProjection(messages: messages)
+                if let root = threadRootID,
+                   (messages.filter { $0.id == root }.count != 1 || messages.first(where: { $0.id == root })?.branched != false) { closeThread() }
             }
+            .onChange(of: model.directReferenceGeneration) { _, _ in closeThread(); threadJumpTargetID = nil }
             .onReceive(NotificationCenter.default.publisher(for: .filiconFindInChat)) { notification in
                 guard (notification.object as? UUID) == conversation.id else { return }
                 openFind()
@@ -1307,6 +1348,30 @@ struct ChatDetailView: View {
         await model.reloadAutomationDetails()
         guard !Task.isCancelled else { return }
         await model.refreshModels()
+    }
+
+    private func openThread(_ rootID: UUID) {
+        guard model.selection == conversation.id,
+              conversation.messages.filter({ $0.id == rootID }).count == 1,
+              let root = conversation.messages.first(where: { $0.id == rootID }), !root.branched else { return }
+        model.beginThread(to: rootID)
+        guard model.replyingInThread, model.replyingToMessageID == rootID else { return }
+        threadRootID = rootID
+    }
+
+    private func closeThread() {
+        let root = threadRootID
+        threadRootID = nil
+        if model.selection == conversation.id, model.replyingInThread, model.replyingToMessageID == root { model.cancelReply() }
+    }
+
+    private func sendMessage() async {
+        guard model.selection == conversation.id else { return }
+        if let root = threadRootID, model.replyingToMessageID == nil {
+            model.beginThread(to: root)
+            guard model.replyingInThread, model.replyingToMessageID == root else { return }
+        }
+        await model.sendButtonTapped()
     }
 
     private var findBar: some View {
@@ -1490,6 +1555,9 @@ struct TranscriptMessageView: View {
     var isFindMatch = false
     var isActiveFindMatch = false
     var isReplyJumpTarget = false
+    var isInThread = false
+    var threadReplyCount = 0
+    var onOpenThread: ((UUID) -> Void)? = nil
     let onJumpToMessage: (UUID) -> Void
     @State private var isHovered = false
     @State private var sharingExcerpt: AppModel.ChatExcerpt?
@@ -1530,6 +1598,14 @@ struct TranscriptMessageView: View {
                     .foregroundStyle(FiliconTheme.textSecondary)
                 }
                 messageBubble
+                if !isInThread, threadReplyCount > 0, let onOpenThread {
+                    Button { onOpenThread(message.id) } label: {
+                        Label(l10n("View thread"), systemImage: "bubble.left.and.bubble.right")
+                        Text(threadReplyCount == 1 ? l10n("1 reply in thread") : l10n("\(threadReplyCount) replies in thread"))
+                    }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(FiliconTheme.textSecondary)
+                    .accessibilityIdentifier("direct-thread-open-\(message.id)")
+                }
                 if !message.reactions.isEmpty {
                     DirectReactionPills(reactions: message.reactions, authors: Dictionary(
                         model.agents.map { ("agent:\($0.id.uuidString)", $0.name) }, uniquingKeysWith: { first, _ in first })) { emoji in
@@ -1719,10 +1795,14 @@ struct TranscriptMessageView: View {
 
     private var messageActions: some View {
         HStack(spacing: 3) {
-            FiliconIconButton(label: l10n("Reply"), systemName: "arrowshape.turn.up.left", size: 25) { model.beginReply(to: message.id) }
-            if (message.role == .user || message.role == .assistant),
+            if !isInThread {
+                FiliconIconButton(label: l10n("Reply"), systemName: "arrowshape.turn.up.left", size: 25) { model.beginReply(to: message.id) }
+            }
+            if !isInThread, !message.branched, (message.role == .user || message.role == .assistant),
                !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !message.attachments.isEmpty || message.remoteAttachment != nil || message.remoteImages != nil {
-                FiliconIconButton(label: l10n("Start a thread"), systemName: "bubble.left.and.bubble.right", size: 25) { model.beginThread(to: message.id) }
+                FiliconIconButton(label: l10n("Start a thread"), systemName: "bubble.left.and.bubble.right", size: 25) {
+                    if let onOpenThread { onOpenThread(message.id) } else { model.beginThread(to: message.id) }
+                }
             }
             FiliconIconButton(label: l10n("Copy Message"), systemName: "doc.on.doc", size: 25) {
                 TranscriptPasteboard.copy(TranscriptClipboardContent.messageText(message))

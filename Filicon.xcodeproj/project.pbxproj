@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A01D1E42C1934D6FAA720001 /* DirectThreadPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A01D1E42C1934D6FAA720002 /* DirectThreadPanel.swift */; };
+		A01D1E42C1934D6FAA720003 /* DirectThreadProjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = A01D1E42C1934D6FAA720004 /* DirectThreadProjection.swift */; };
 		A01D1E42C1934D6FAA710001 /* DirectTextBranchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A01D1E42C1934D6FAA710002 /* DirectTextBranchView.swift */; };
 		01A92452736E4F0194294F6D /* ChatExcerptShareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D019FB5FA46542D2880F1DF3 /* ChatExcerptShareView.swift */; };
 		93C2A12E95CAC664B7F74C3D099FF394 /* ExternalChannelAttachmentPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17847BDCA03E20EEDBCD1F45275CC941 /* ExternalChannelAttachmentPreview.swift */; };
@@ -170,6 +172,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		A01D1E42C1934D6FAA720002 /* DirectThreadPanel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DirectThreadPanel.swift; sourceTree = "<group>"; };
+		A01D1E42C1934D6FAA720004 /* DirectThreadProjection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DirectThreadProjection.swift; sourceTree = "<group>"; };
 		A01D1E42C1934D6FAA710002 /* DirectTextBranchView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DirectTextBranchView.swift; sourceTree = "<group>"; };
 		D019FB5FA46542D2880F1DF3 /* ChatExcerptShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatExcerptShareView.swift; sourceTree = "<group>"; };
 		17847BDCA03E20EEDBCD1F45275CC941 /* ExternalChannelAttachmentPreview.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ExternalChannelAttachmentPreview.swift; sourceTree = "<group>"; };
@@ -410,6 +414,8 @@
 				6C6DD3B18A3D9DA8A0AAF49D38C99DCB /* AgentMessagingView.swift */,
 				D019FB5FA46542D2880F1DF3 /* ChatExcerptShareView.swift */,
 				A01D1E42C1934D6FAA710002 /* DirectTextBranchView.swift */,
+				A01D1E42C1934D6FAA720002 /* DirectThreadPanel.swift */,
+				A01D1E42C1934D6FAA720004 /* DirectThreadProjection.swift */,
 				EAE08D2666248EAD0C74396858EBFBA1 /* AgentNotificationProjection.swift */,
 				0F19F6BC27AF6F936CE7D265BE310162 /* AgentSecretRequestCard.swift */,
 				C5F2B8935D1846BA29CA5800CCCF1CD6 /* AgentWorkflowApprovalDetails.swift */,
@@ -751,6 +757,8 @@
 				C456029E70A2574199E7267404E5D6E9 /* AgentMessagingView.swift in Sources */,
 				01A92452736E4F0194294F6D /* ChatExcerptShareView.swift in Sources */,
 				A01D1E42C1934D6FAA710001 /* DirectTextBranchView.swift in Sources */,
+				A01D1E42C1934D6FAA720001 /* DirectThreadPanel.swift in Sources */,
+				A01D1E42C1934D6FAA720003 /* DirectThreadProjection.swift in Sources */,
 				9BB5ACAD4A2AD8DE1B1BF4A701D5494A /* AgentNotificationProjection.swift in Sources */,
 				2C172309C51A966916EDEADE3B7C925A /* AgentSecretRequestCard.swift in Sources */,
 				B4DC5B0D487F2E262DE0184E524B9B2E /* AgentWorkflowApprovalDetails.swift in Sources */,

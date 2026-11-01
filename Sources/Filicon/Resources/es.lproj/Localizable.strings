@@ -1978,3 +1978,6 @@
 
 "Start a thread" = "Iniciar un hilo";
 "Thread message" = "Mensaje del hilo";
+
+"View thread" = "Ver hilo";
+"Close thread" = "Cerrar hilo";
