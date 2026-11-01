@@ -119,6 +119,92 @@ private struct ThreadWindowHost: View {
         #expect(projection.replies(to: root.id).count == 250)
     }
 
+    @Test func resolvingVisibleBranchLoadsOlderRootAndPreservesDraft() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-resolve-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Older root")
+        var previous = root.id
+        let branches = (0..<250).map { index in
+            let value = row("Branch \(index)", reply: previous, branched: true)
+            previous = value.id
+            return value
+        }
+        let chat = Conversation(messages: [root] + branches)
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        #expect(model.selection == chat.id && model.selectedConversationHasOlderMessages)
+        let visible = try #require(model.selectedConversation?.messages.last)
+        #expect(DirectThreadProjection(messages: try #require(model.selectedConversation).messages).root(containing: visible.id) == nil)
+        model.draft = "Keep draft"
+        let generation = model.directReferenceGeneration
+        let resolved = try await model.resolveDirectThread(containing: visible.id, in: chat.id, generation: generation)
+        #expect(resolved == root.id)
+        #expect(model.selectedConversation?.messages.count == 251)
+        #expect(model.draft == "Keep draft")
+        #expect(!model.selectedConversationHasOlderMessages)
+        #expect(DirectThreadProjection(messages: try #require(model.selectedConversation).messages).replies(to: root.id).count == 250)
+        model.selection = nil
+        await #expect(throws: CancellationError.self) {
+            try await model.resolveDirectThread(containing: visible.id, in: chat.id, generation: generation)
+        }
+    }
+
+    @Test func unresolvedBranchOffersAWindowControlToOpenItsThread() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-resolve-window-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Older root")
+        let branches = (0..<101).map { row("BRANCH \($0)", reply: root.id, branched: true) }
+        let chat = Conversation(messages: [root] + branches)
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        model.draft = "Draft retained"
+        try await withUIAsyncRenderTurn(language: "en") {
+            let host = NSHostingView(rootView: ThreadWindowHost(model: model, id: chat.id).environment(\.locale, Locale(identifier: "en")))
+            host.frame = .init(x: 0, y: 0, width: 600, height: 720)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host; window.makeKeyAndOrderFront(nil)
+            defer { window.contentView = nil; window.close() }
+            try await Task.sleep(for: .milliseconds(500))
+            host.layoutSubtreeIfNeeded()
+            if let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"] {
+                let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: output).appending(path: "direct-thread-resolve.png"))
+            }
+            for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(with: kind, location: .init(x: 550, y: 485), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                window.sendEvent(event)
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while model.selectedConversationHasOlderMessages && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(!model.selectedConversationHasOlderMessages)
+            #expect(model.draft == "Draft retained")
+            try await Task.sleep(for: .milliseconds(300))
+            for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(with: kind, location: .init(x: 557, y: 42), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 2, clickCount: 1, pressure: 1))
+                window.sendEvent(event)
+            }
+            let sendDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while ContinuousClock.now < sendDeadline {
+                if model.selectedConversation?.messages.contains(where: { $0.text == "Draft retained" }) == true { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let sent = try #require(model.selectedConversation?.messages.first(where: { $0.text == "Draft retained" }))
+            #expect(sent.branched && sent.replyToMessageID == root.id)
+        }
+    }
+
     @Test func longBranchChainsResolveWithoutRecursion() {
         let root = row("Root")
         var messages = [root], parent = root.id

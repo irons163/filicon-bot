@@ -1036,6 +1036,7 @@ struct ChatDetailView: View {
     @State private var threadRootID: UUID?
     @State private var threadJumpTargetID: UUID?
     @State private var threadPanelJumpID: UUID?
+    @State private var threadResolutionID: UUID?
     @FocusState private var findFieldFocused: Bool
 
     init(conversation: Conversation) {
@@ -1123,6 +1124,8 @@ struct ChatDetailView: View {
                                 isReplyJumpTarget: replyJumpTargetID == message.id,
                                 threadReplyCount: threads.replies(to: message.id).count,
                                 onOpenThread: { openThread($0) },
+                                onResolveThread: message.branched && message.replyToMessageID != nil && threads.root(containing: message.id) == nil && model.selectedConversationHasOlderMessages
+                                    ? { resolveThread($0, generation: referenceGeneration) } : nil,
                                 onJumpToMessage: { referenceTapped($0, generation: referenceGeneration, proxy: proxy) }
                             )
                             .id(message.id)
@@ -1304,7 +1307,7 @@ struct ChatDetailView: View {
                 transcript.reset(messages: conversation.messages)
                 threads = DirectThreadProjection(messages: conversation.messages)
                 showingFind = false
-                threadRootID = nil; threadJumpTargetID = nil; threadPanelJumpID = nil
+                threadRootID = nil; threadJumpTargetID = nil; threadPanelJumpID = nil; threadResolutionID = nil
             }
             .onChange(of: conversation.messages) { _, messages in
                 transcript.synchronize(messages: messages)
@@ -1351,6 +1354,7 @@ struct ChatDetailView: View {
     }
 
     private func openThread(_ rootID: UUID, selectForReply: Bool = true) {
+        threadResolutionID = nil
         guard model.selection == conversation.id,
               let current = model.selectedConversation,
               current.messages.filter({ $0.id == rootID }).count == 1,
@@ -1366,10 +1370,37 @@ struct ChatDetailView: View {
     }
 
     private func closeThread() {
+        threadResolutionID = nil
         let root = threadRootID
         threadRootID = nil
         threadPanelJumpID = nil
         if model.selection == conversation.id, model.replyingInThread, model.replyingToMessageID == root { model.cancelReply() }
+    }
+
+    private func resolveThread(_ messageID: UUID, generation: UInt64) {
+        let requestID = UUID()
+        threadResolutionID = requestID
+        Task {
+            do {
+                let root = try await model.resolveDirectThread(containing: messageID, in: conversation.id, generation: generation)
+                guard threadResolutionID == requestID else { return }
+                guard let root else {
+                    threadResolutionID = nil
+                    model.errorMessage = l10n("Original message unavailable")
+                    return
+                }
+                openThread(root, selectForReply: false)
+                guard threadRootID == root else { return }
+                threadPanelJumpID = messageID
+            } catch is CancellationError {
+                return
+            } catch {
+                guard threadResolutionID == requestID, model.selection == conversation.id,
+                      model.directReferenceGeneration == generation else { return }
+                threadResolutionID = nil
+                model.errorMessage = error.localizedDescription
+            }
+        }
     }
 
     private func sendMessage() async {
@@ -1443,6 +1474,7 @@ struct ChatDetailView: View {
     }
 
     private func navigateToMessage(_ id: UUID, generation: UInt64, consumeGlobal: Bool = false) {
+        threadResolutionID = nil
         guard generation == model.directReferenceGeneration, model.selection == conversation.id,
               let current = model.selectedConversation, current.messages.filter({ $0.id == id }).count == 1 else { return }
         let projection = DirectThreadProjection(messages: current.messages)
@@ -1579,6 +1611,7 @@ struct TranscriptMessageView: View {
     var isInThread = false
     var threadReplyCount = 0
     var onOpenThread: ((UUID) -> Void)? = nil
+    var onResolveThread: ((UUID) -> Void)? = nil
     let onJumpToMessage: (UUID) -> Void
     @State private var isHovered = false
     @State private var sharingExcerpt: AppModel.ChatExcerpt?
@@ -1626,6 +1659,13 @@ struct TranscriptMessageView: View {
                     }
                     .buttonStyle(.plain).font(.caption).foregroundStyle(FiliconTheme.textSecondary)
                     .accessibilityIdentifier("direct-thread-open-\(message.id)")
+                } else if !isInThread, let onResolveThread {
+                    Button { onResolveThread(message.id) } label: {
+                        Label(l10n("View thread"), systemImage: "bubble.left.and.bubble.right")
+                    }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(FiliconTheme.textSecondary)
+                    .disabled(model.loadingMessageHistory.contains(conversation.id))
+                    .accessibilityIdentifier("direct-thread-resolve-\(message.id)")
                 }
                 if !message.reactions.isEmpty {
                     DirectReactionPills(reactions: message.reactions, authors: Dictionary(

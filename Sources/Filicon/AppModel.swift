@@ -2536,6 +2536,17 @@ final class AppModel: ObservableObject {
         completeMessageHistories.insert(conversationID)
     }
 
+    /// Resolve a visible branch after loading its older, potentially unloaded root.
+    func resolveDirectThread(containing messageID: UUID, in conversationID: UUID, generation: UInt64) async throws -> UUID? {
+        guard selection == conversationID, directReferenceGeneration == generation,
+              !agentMessagingAccountTransition else { throw CancellationError() }
+        try await loadAllMessages(for: conversationID)
+        guard selection == conversationID, directReferenceGeneration == generation,
+              !agentMessagingAccountTransition else { throw CancellationError() }
+        guard let conversation = selectedConversation else { return nil }
+        return DirectThreadProjection(messages: conversation.messages).root(containing: messageID)
+    }
+
     var directReferenceGeneration: UInt64 { autoReviewAccountGeneration }
 
     func directMessageReferences(for conversationID: UUID, generation: UInt64? = nil) -> DirectMessageReferenceDirectory? {
