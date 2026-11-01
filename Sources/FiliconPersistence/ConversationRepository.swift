@@ -11,6 +11,11 @@ public enum BoundConversationLookupError: Error, Equatable, Sendable {
     case invalidAccount
 }
 
+public enum ConversationSnapshotConflict: LocalizedError, Sendable {
+    case changed
+    public var errorDescription: String? { "This conversation changed in another window. Reopen the app before saving." }
+}
+
 struct WeakConversationUnreadObservation {
     weak var value: ConversationUnreadObservation?
 }
@@ -297,7 +302,10 @@ public actor ConversationRepository {
                        bindingLease: ConversationBindingLease? = nil,
                        activityAt: Date = Date(),
                        replacingLoadedMessageIDs: Set<UUID>? = nil,
+                       protectAgainstUnseenChanges: Bool = false,
+                       requiredThreadRootID: UUID? = nil,
                        commit: ConversationCommitGuard = { try $0() }) throws {
+        let dataVersion = protectAgainstUnseenChanges ? try database.dataVersion() : nil
         var values = try load()
         var conversation = conversation
         if let canonical = values.first(where: { $0.id == conversation.id }) {
@@ -349,6 +357,29 @@ public actor ConversationRepository {
         }
         if let index = values.firstIndex(where: { $0.id == conversation.id }) { values[index] = conversation }
         else { values.append(conversation) }
+        let proposedIDs = Set(conversation.messages.map(\.id))
+        func validateSnapshot() throws {
+            guard let dataVersion, let loaded = replacingLoadedMessageIDs else { return }
+            guard try database.dataVersion() == dataVersion else { throw ConversationSnapshotConflict.changed }
+            if let rootID = requiredThreadRootID {
+                let root = try database.prepare("SELECT role,branched FROM messages WHERE conversation_id=? AND id=?", operation: "validate durable thread root")
+                try root.bind(conversation.id.uuidString, at: 1); try root.bind(rootID.uuidString, at: 2)
+                guard try root.step() == SQLITE_ROW, root.int(1) == 0,
+                      [MessageRole.user.rawValue, MessageRole.assistant.rawValue].contains(root.text(0)) else { throw ConversationSnapshotConflict.changed }
+            }
+            let rows = try database.prepare("SELECT id FROM messages WHERE conversation_id=?", operation: "validate conversation snapshot")
+            try rows.bind(conversation.id.uuidString, at: 1)
+            while try rows.step() == SQLITE_ROW {
+                guard let id = UUID(uuidString: rows.text(0)), proposedIDs.contains(id) || loaded.contains(id) else {
+                    throw ConversationSnapshotConflict.changed
+                }
+            }
+            if !loaded.isEmpty {
+                let owner = try database.prepare("SELECT 1 FROM conversations WHERE id=?", operation: "validate conversation exists")
+                try owner.bind(conversation.id.uuidString, at: 1)
+                guard try owner.step() == SQLITE_ROW else { throw ConversationSnapshotConflict.changed }
+            }
+        }
         if let bindingLease {
             guard activityAt.timeIntervalSince1970.isFinite,
                   expectedBinding == bindingLease.binding, conversation.id == bindingLease.conversationID,
@@ -358,8 +389,8 @@ public actor ConversationRepository {
             // No owner/visibility changes are allowed on this path. Storage-only
             // persistence avoids re-entering general-save lease cleanup while
             // the exact lease is held through the final SQL commit.
-            try commit { try bindingLease.withValidBinding { try persist(values, activityAt: activityAt, historicalImport: false) } }
-        } else { try commit { try save(values, activityAt: activityAt) } }
+            try commit { try bindingLease.withValidBinding { try persist(values, activityAt: activityAt, historicalImport: false, validate: validateSnapshot) } }
+        } else { try commit { try saveValidated(values, activityAt: activityAt, historicalImport: false, validate: validateSnapshot) } }
     }
 
     /// Insert a new, unbound text snapshot while holding the exact source
@@ -664,6 +695,10 @@ public actor ConversationRepository {
     }
 
     public func save(_ values: [Conversation], activityAt: Date = Date(), historicalImport: Bool = false) throws {
+        try saveValidated(values, activityAt: activityAt, historicalImport: historicalImport, validate: {})
+    }
+
+    private func saveValidated(_ values: [Conversation], activityAt: Date, historicalImport: Bool, validate: () throws -> Void) throws {
         guard activityAt.timeIntervalSince1970.isFinite else {
             throw PersistenceError.invalidData(table: "conversation_read_state", row: "save", field: "timestamp")
         }
@@ -680,13 +715,13 @@ public actor ConversationRepository {
             if matches.count != 1 || matches.first?.id != observation.conversationID
                 || matches.first?.hiddenAt != observation.legacyHiddenAt { observation.close() }
         }
-        try persist(values, activityAt: activityAt, historicalImport: historicalImport)
+        try persist(values, activityAt: activityAt, historicalImport: historicalImport, validate: validate)
     }
 
     /// Storage-only commit for a canonical mutation that cannot change binding
     /// or visibility. General saves must revoke ownership leases before entry.
-    private func persist(_ values: [Conversation], activityAt: Date, historicalImport: Bool) throws {
-        try persist(activityAt: activityAt, historicalImport: historicalImport) { values }
+    private func persist(_ values: [Conversation], activityAt: Date, historicalImport: Bool, validate: () throws -> Void = {}) throws {
+        try persist(activityAt: activityAt, historicalImport: historicalImport) { try validate(); return values }
     }
 
     private func persist(activityAt: Date, historicalImport: Bool, values: () throws -> [Conversation]) throws {

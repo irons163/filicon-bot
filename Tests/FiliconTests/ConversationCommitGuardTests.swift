@@ -19,6 +19,68 @@ private final class BranchCommitGate: @unchecked Sendable {
 
 @Suite("Conversation final commit guards")
 struct ConversationCommitGuardTests {
+    @Test(arguments: [false, true])
+    func protectedUpsertRejectsAReplyMissingFromACompleteSnapshot(historyComplete: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "conversation-unseen-reply-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "conversations.json")
+        let store = ConversationStore(fileURL: url), other = ConversationStore(fileURL: url)
+        let first = ChatMessage(role: .user, text: "Root")
+        let original = Conversation(messages: [first])
+        try await store.save([original])
+        var changed = original
+        let reply = ChatMessage(role: .user, text: "Concurrent reply", replyToMessageID: first.id, branched: true)
+        changed.messages.append(reply)
+        try await other.upsert(changed, replacingLoadedMessageIDs: [first.id], historyComplete: true)
+        var proposed = original
+        proposed.messages[0].text = "Local edit"
+        if historyComplete {
+            await #expect(throws: ConversationSnapshotConflict.self) {
+                try await store.upsert(proposed, replacingLoadedMessageIDs: [first.id], historyComplete: true, protectAgainstUnseenChanges: true)
+            }
+            let saved = try await other.conversation(id: original.id)
+            expectNoDifference(saved?.messages.map(\.text), ["Root", "Concurrent reply"])
+        } else {
+            try await store.upsert(proposed, replacingLoadedMessageIDs: [first.id], historyComplete: false, protectAgainstUnseenChanges: true)
+            let saved = try await other.conversation(id: original.id)
+            expectNoDifference(saved?.messages.map(\.text), ["Local edit", "Concurrent reply"])
+        }
+    }
+
+    @Test(.serialized, arguments: ["same", "unrelated", "deleted"])
+    func protectedUpsertChecksOtherConnectionInsideWriteTransaction(change: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "conversation-write-fence-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "conversations.json")
+        let store = ConversationStore(fileURL: url), other = ConversationStore(fileURL: url)
+        let original = Conversation(messages: [.init(role: .user, text: "Root")])
+        try await store.save([original])
+        _ = try await other.load()
+        var proposed = original
+        proposed.messages.append(.init(role: .user, text: "Local input"))
+        let snapshot = proposed, gate = BranchCommitGate()
+        let task = Task.detached {
+            try await store.upsert(snapshot, replacingLoadedMessageIDs: Set(original.messages.map(\.id)), historyComplete: true,
+                protectAgainstUnseenChanges: true, commit: { try gate.commit($0) })
+        }
+        defer { gate.proceed.signal() }
+        let entered = await Task.detached { gate.waitUntilEntered() }.value
+        #expect(entered)
+        guard entered else { _ = try? await task.value; return }
+        if change == "deleted" { try await other.delete(id: original.id) }
+        else if change == "unrelated" { try await other.upsert(.init(title: "Other"), replacingLoadedMessageIDs: [], historyComplete: true) }
+        else {
+            var edited = original
+            edited.messages.append(.init(role: .assistant, text: "Remote reply", replyToMessageID: original.messages[0].id, branched: true))
+            try await other.upsert(edited, replacingLoadedMessageIDs: [original.messages[0].id], historyComplete: true)
+        }
+        let before = try await other.load()
+        gate.proceed.signal()
+        await #expect(throws: ConversationSnapshotConflict.self) { try await task.value }
+        let after = try await other.load()
+        expectNoDifference(after, before)
+    }
+
     @Test(.serialized, arguments: ["binding", "hidden", "provider", "model", "reasoning", "deleted", "rename", "messages", "unrelated", "destination"])
     func ordinaryBranchReadsOtherRepositoryChangesAtCommit(mode: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "ordinary-branch-commit-\(UUID())")

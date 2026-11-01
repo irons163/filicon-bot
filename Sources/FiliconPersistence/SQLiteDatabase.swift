@@ -77,6 +77,11 @@ final class SQLiteDatabase: @unchecked Sendable {
     }
 
     var changes: Int { Int(sqlite3_changes(handle)) }
+    func dataVersion() throws -> Int {
+        let row = try prepare("PRAGMA data_version", operation: "read database change version")
+        guard try row.step() == SQLITE_ROW else { throw PersistenceError.corrupt(operation: "read database change version") }
+        return row.int(0)
+    }
     var currentMessage: String { handle.map { String(cString: sqlite3_errmsg($0)) } ?? "database closed" }
     func currentError(operation: String) -> PersistenceError { classify(code: sqlite3_errcode(handle), message: currentMessage, operation: operation) }
 }

@@ -3162,6 +3162,7 @@ final class AppModel: ObservableObject {
                     if ordinaryInput, inputAccountLease == nil { throw CancellationError() }
                     try await persistOrThrow(conversationID: id, persistencePermit: permit,
                         accountLease: ordinaryInput ? inputAccountLease : nil,
+                        requiredThreadRootID: threadDraftRootID,
                         commit: { try receipt.commit($0) })
                 } catch {
                     // Quota finalization may fail after our guarded SQL save.
@@ -3205,8 +3206,8 @@ final class AppModel: ObservableObject {
                         if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                         guard let currentIndex = conversations.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
                         conversations[currentIndex].messages.removeAll { $0.id == userMessage.id || $0.id == assistantMessage.id }
-                        loadedMessageIDs[id]?.subtract([userMessage.id, assistantMessage.id])
                         try await persistOrThrow(conversationID: id, persistencePermit: permit)
+                        loadedMessageIDs[id]?.subtract([userMessage.id, assistantMessage.id])
                         // A commit can write its reference and then fail before
                         // returning. The removed message's exact owner is the
                         // authority, including such partially completed writes.
@@ -5848,6 +5849,7 @@ final class AppModel: ObservableObject {
     private func persistOrThrow(conversationID: UUID?, persistencePermit: UUID? = nil,
         accountLease: AgentWorkflowExecutionScope.Lease? = nil,
         peerRecoveryBindingLease: ConversationBindingLease? = nil,
+        requiredThreadRootID: UUID? = nil,
         commit: @escaping ConversationCommitGuard = { try $0() }) async throws {
         guard let conversationID else { return }
         let permit: UUID
@@ -5880,9 +5882,9 @@ final class AppModel: ObservableObject {
         // The repository owns the binding-lease lock around its storage-only
         // commit. Wrapping its general save in the same lock re-enters lease
         // cleanup and deadlocks; credential writes use a separate fence below.
-        let operation: @Sendable () async throws -> Void = { [store, conversation, loadedIDs, historyComplete, lease, expectedBinding, bindingLease, commit] in
+        let operation: @Sendable () async throws -> Void = { [store, conversation, loadedIDs, historyComplete, lease, expectedBinding, bindingLease, requiredThreadRootID, commit] in
             try await store.upsert(conversation, replacingLoadedMessageIDs: loadedIDs, historyComplete: historyComplete,
-                expectedBinding: expectedBinding, bindingLease: bindingLease, commit: { write in
+                expectedBinding: expectedBinding, bindingLease: bindingLease, protectAgainstUnseenChanges: true, requiredThreadRootID: requiredThreadRootID, commit: { write in
                     if let lease { try lease.commit { try commit(write) } } else { try commit(write) }
                 })
         }

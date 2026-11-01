@@ -129,6 +129,39 @@ private struct DirectThreadProvider: InteractiveToolProvider {
         #expect(saved.messages.contains { $0.id == reply.id && $0.attachments.map(\.id) == [upload.metadata.id] })
     }
 
+    @Test(arguments: ["reply", "deletedRoot"]) func staleThreadSendPreservesAnotherHostsReplyAndTheLocalDraft(change: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "filicon-thread-other-host-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let probe = DirectThreadProbe()
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        await model.registry.register(DirectThreadProvider(tools: false, probe: probe))
+        let id = try #require(model.selection)
+        let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[ci].providerID = "direct-thread-fixture"; model.conversations[ci].modelID = "test"
+        await model.refreshModels()
+        model.draft = "ROOT"; model.send(); try await finish(model, id: id)
+        let root = try #require(model.conversations[ci].messages.first { $0.text == "ROOT" })
+        await model.loadDirectThreadDraft(conversationID: id, rootID: root.id, generation: model.directReferenceGeneration)
+        let external = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        var saved = try #require(try await external.conversation(id: id))
+        let loadedIDs = Set(saved.messages.map(\.id))
+        if change == "reply" { saved.messages.append(.init(role: .user, text: "OTHER HOST REPLY", replyToMessageID: root.id, branched: true)) }
+        else { _ = saved.deleteMessage(id: root.id) }
+        try await external.upsert(saved, replacingLoadedMessageIDs: loadedIDs, historyComplete: true)
+        let priorRequests = await probe.requests.count
+        model.setDirectThreadDraft("LOCAL UNSENT DRAFT", conversationID: id, rootID: root.id)
+        model.sendDirectThreadMessage(conversationID: id, rootID: root.id)
+        try await finish(model, id: id)
+        #expect(model.directThreadDrafts[id]?[root.id] == "LOCAL UNSENT DRAFT")
+        #expect(model.errorMessage != nil)
+        #expect(await probe.requests.count == priorRequests)
+        let durable = try #require(try await external.conversation(id: id))
+        if change == "reply" { #expect(durable.messages.contains { $0.text == "OTHER HOST REPLY" }) }
+        else { #expect(!durable.messages.contains { $0.id == root.id }) }
+        #expect(!durable.messages.contains { $0.text == "LOCAL UNSENT DRAFT" })
+    }
+
     @Test(arguments: [false, true], [false, true]) func threadInputAndOutputsPersistInTheOriginalConversation(tool: Bool, oldRoot: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-thread-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
