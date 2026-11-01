@@ -10,6 +10,11 @@ import FiliconDomain
 @testable import Filicon
 import FiliconRichContent
 
+private actor PreviewURLProbe {
+    private(set) var urls: [URL] = []
+    func record(_ url: URL) { urls.append(url) }
+}
+
 @Suite("Rich Markdown view projection")
 struct RichMarkdownViewTests {
     private static let visionOCR = BoundedVisionOCR()
@@ -914,6 +919,40 @@ struct RichMarkdownViewTests {
         let links = RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 10).map(\.absoluteString)
         #expect(Set(links) == Set(["https://public.example/first", "https://public.example/second", "https://public.example/third"]))
         #expect(links.count == 3)
+    }
+
+    @Test(arguments: ["\n", "\r\n"])
+    func linkPreviewsIgnoreImageTargetsAndHiddenLinkTitles(newline: String) {
+        let source = [
+            "![https://alt.example](https://image.example/track.png)",
+            "[Read more](https://public.example/article \"https://hidden.example/tracking\")",
+            "See https://public.example/visible.",
+        ].joined(separator: newline)
+        let links = RichMarkdownProjection.make(source: source).safeHTTPLinks(maximum: 10).map(\.absoluteString)
+        #expect(Set(links) == Set(["https://public.example/article", "https://public.example/visible"]))
+        #expect(links.count == 2)
+    }
+
+    @Test @MainActor func actualViewLoadsOnlyVisibleLinkPreviews() async throws {
+        let probe = PreviewURLProbe()
+        let controller = RichLinkMetadataController { url in
+            await probe.record(url)
+            return .init(url: url, title: "Fixture")
+        }
+        let source = "![https://alt.example](https://image.example/pixel.png)\n\n[Visible](https://public.example/article \"https://hidden.example/title\")\n\n``code ` https://code.example/path``"
+        try await withUIAsyncRenderTurn(language: "en") {
+            let host = NSHostingView(rootView: RichMarkdownView(source: source, metadataController: controller, maximumMetadataCards: 3))
+            host.frame = .init(x: 0, y: 0, width: 500, height: 300)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host; window.makeKeyAndOrderFront(nil)
+            defer { window.contentView = nil; window.close() }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while await probe.urls.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            try await Task.sleep(for: .milliseconds(100))
+            let requested = await probe.urls.map(\.absoluteString)
+            expectNoDifference(requested, ["https://public.example/article"])
+        }
     }
 
     @Test @MainActor func metadataCardsAreOptInAndHardCapped() {

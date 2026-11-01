@@ -124,91 +124,37 @@ struct RichMarkdownProjection: Sendable, Equatable {
             guard original.utf8.count <= 262_144,
                   let withoutCode = MarkdownCodeBlockRanges.maskingCodeLines(in: original),
                   let source = MarkdownInlineMath.metadataSource(withoutCode),
-                  let attributed = try? AttributedString(markdown: source,
-                    options: .init(interpretedSyntax: .full, appliesSourcePositionAttributes: true)) else { continue }
+                  let attributed = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .full)) else { continue }
             for run in attributed.runs {
-                guard let url = run.link, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                guard run.imageURL == nil, let url = run.link, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
                       case .allowed(let safeURL) = TranscriptLinkPolicy.decision(for: url),
                       seen.insert(safeURL.absoluteString).inserted else { continue }
                 result.append(safeURL)
                 if result.count == maximum { return result }
             }
-            // Foundation's Markdown parser intentionally leaves autolink-like bare URLs as
-            // plain text. Detect those only inside prose blocks (never code/math/diagrams).
-            if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue),
-               let withoutInlineCode = Self.maskInlineCode(in: source, parsed: attributed) {
-                let scanSource = Self.metadataScanSource(withoutInlineCode)
-                let range = NSRange(scanSource.startIndex..<scanSource.endIndex, in: scanSource)
-                for match in detector.matches(in: scanSource, range: range) {
-                    guard let url = match.url,
-                          ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-                          case .allowed(let safeURL) = TranscriptLinkPolicy.decision(for: url),
-                          seen.insert(safeURL.absoluteString).inserted else { continue }
-                    result.append(safeURL)
-                    if result.count == maximum { return result }
+            // Some bare URLs are not link attributes on all OS versions. Scan
+            // only rendered text, so destinations, titles, image alt text and
+            // code cannot manufacture automatic requests.
+            if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+                for run in attributed.runs {
+                    guard run.link == nil, run.imageURL == nil,
+                          run.inlinePresentationIntent?.contains(.code) != true else { continue }
+                    let text = String(attributed[run.range].characters)
+                    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                    for match in detector.matches(in: text, range: range) {
+                        guard let url = match.url,
+                              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                              case .allowed(let safeURL) = TranscriptLinkPolicy.decision(for: url),
+                              seen.insert(safeURL.absoluteString).inserted else { continue }
+                        result.append(safeURL)
+                        if result.count == maximum { return result }
+                    }
                 }
             }
         }
         return result
     }
 
-    /// Use the Markdown parser's source positions, including multi-backtick and
-    /// multiline code spans. If a span cannot be mapped, skip the fallback scan.
-    private static func maskInlineCode(in source: String, parsed: AttributedString) -> String? {
-        var ranges: [Range<String.Index>] = []
-        for run in parsed.runs where run.inlinePresentationIntent?.contains(.code) == true {
-            guard let position = run.markdownSourcePosition, let range = Range(position, in: source) else { return nil }
-            ranges.append(range)
-        }
-        ranges.sort { $0.lowerBound < $1.lowerBound }
-        var result = "", cursor = source.startIndex
-        for range in ranges {
-            guard range.lowerBound >= cursor else { return nil }
-            result += source[cursor..<range.lowerBound]
-            for character in source[range] {
-                result.append(character == "\n" || character == "\r" || character == "\r\n" ? character : " ")
-            }
-            cursor = range.upperBound
-        }
-        result += source[cursor...]
-        return result
-    }
-
-    private static func metadataScanSource(_ source: String) -> String {
-        var awaitingDestination = false, awaitingTitle = false
-        var titleTerminator: Character?
-        func closesTitle(_ text: String, with terminator: Character) -> Bool {
-            text.last == terminator && text.dropLast().reversed().prefix(while: { $0 == "\\" }).count.isMultiple(of: 2)
-        }
-        return source.split(separator: "\n", omittingEmptySubsequences: false).map { line in
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
-                awaitingDestination = false; awaitingTitle = false; titleTerminator = nil
-                return ""
-            }
-            if let terminator = titleTerminator {
-                if closesTitle(trimmed, with: terminator) { titleTerminator = nil; awaitingTitle = false }
-                return ""
-            }
-            if let remainder = referenceDefinitionRemainder(line) {
-                awaitingDestination = remainder.trimmingCharacters(in: .whitespaces).isEmpty
-                awaitingTitle = !awaitingDestination
-                return ""
-            }
-            if awaitingDestination {
-                awaitingDestination = false; awaitingTitle = true
-                return ""
-            }
-            if awaitingTitle, let first = trimmed.first, ["\"", "'", "("].contains(first) {
-                let terminator: Character = first == "(" ? ")" : first
-                if trimmed.count < 2 || !closesTitle(trimmed, with: terminator) { titleTerminator = terminator }
-                awaitingTitle = false
-                return ""
-            }
-            awaitingTitle = false
-            return String(line)
-        }.joined(separator: "\n")
-    }
 }
 
 /// One process-wide production client shares its bounded cache and in-flight fetches across
