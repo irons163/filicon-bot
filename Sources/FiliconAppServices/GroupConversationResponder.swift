@@ -332,7 +332,10 @@ public struct GroupConversationResponder: GroupAgentResponder {
                 additionalTools.append(tool)
             } else { reaction = nil }
         } else { reaction = nil }
-        if delegatedMessage == nil, let latestUser, latestUser.routineWake == nil {
+        // Question-card resolutions are host-generated messages, including
+        // the dismissal notice. They are not new human memory evidence.
+        if delegatedMessage == nil, let latestUser, latestUser.routineWake == nil,
+           latestUser.questionReplyTo == nil {
             await messaging?.prepareMemorySuggestion(profile: agent, exchangeID: latestUser.id, user: latestUser.text)
         }
         // A private draft or an empty response is not a room reply. Give an

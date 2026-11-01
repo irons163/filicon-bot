@@ -98,6 +98,15 @@ Filicon 的 [原生投影](../Sources/Filicon/DirectThreadProjection.swift)
 沿用原回合，routine 記憶查詢仍需原先獨立核准。其他 host 及
 更廣泛的結尾補送尚未涵蓋。
 
+## 記憶證據的來源
+
+參考版的回合結算會排除 hidden 和空白 prompt，並依 store 能力或
+`isMemorableExchange` 決定是否記錄證據。Filicon 維持獨立啟用、
+帳號與代理人隔離，以及候選審閱；不把兩者視為相同授權。
+群組問題卡的選項、自訂回覆與略過通知均由卡片流程產生，現在與
+私聊卡片回覆一致，不作為新的記憶候選、episode 或合成證據；
+一般人類群組訊息仍沿既有設定處理。
+
 ## 後續順序
 
 1. 繼續核對 AGENT-02 的跨程序 thread 同步與其他 fork 行為；

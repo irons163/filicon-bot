@@ -32,11 +32,19 @@ private struct AppQuestionProvider: InteractiveToolProvider {
     let probe: AppQuestionProbe
     var swallowSuspension = false
     var publishMailboxReminder = false
+    var publishQuestionResponse = false
     var mailboxAnswerMode = "draft"
     var reminderGate: MailboxAnswerReminderGate? = nil
     func models() async throws -> [AIModel] { [.init(id: "test")] }
     func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
-        AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.record(request)
+                continuation.yield(.textDelta(#"{"suggestions":[]}"#))
+                continuation.yield(.completed(.stop)); continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
     func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
         AsyncThrowingStream { continuation in
@@ -49,6 +57,11 @@ private struct AppQuestionProvider: InteractiveToolProvider {
                             await reminderGate?.wait()
                             let result = try await executeTool(.init(id: "mailbox-answer-report", name: "SendMessage",
                                 argumentsJSON: Data(#"{"text":"Decision after mailbox answer."}"#.utf8)))
+                            #expect(!result.isError)
+                        }
+                        if publishQuestionResponse && !reminder {
+                            let result = try await executeTool(.init(id: "question-response-report", name: "SendMessage",
+                                argumentsJSON: Data(#"{"text":"Question handled."}"#.utf8)))
                             #expect(!result.isError)
                         }
                         if !reminder && mailboxAnswerMode == "invalid-publication" {
@@ -302,6 +315,29 @@ private struct AppQuestionProvider: InteractiveToolProvider {
         #expect(model.errorMessage == nil)
         let permissionAfter = await model.localToolPermissionPolicy.effectivePermission(for: .writeFile)
         expectNoDifference(permissionAfter, permissionBefore)
+    }
+
+    @Test(arguments: [AgentQuestionAnswer.option(0), .custom("A custom answer"), .dismissed])
+    func questionCardResponsesAreNotUsedAsHumanMemoryEvidence(answer: AgentQuestionAnswer) async throws {
+        let (root, model, group, probe, question) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let askerID = try #require(question.senderID)
+        let settings = try await model.memorySuggestionSnapshot(agentID: askerID).settings
+        try await model.setMemorySuggestionsEnabled(true, expected: settings)
+        let episodeSettings = try await model.memoryEpisodeSettings(agentID: askerID)
+        try await model.setMemoryEpisodesEnabled(true, expected: episodeSettings)
+        await model.registry.register(AppQuestionProvider(probe: probe, publishQuestionResponse: true))
+        await model.groupQuestionAnswered(question, answer: answer)
+        let messages = model.groupMessages[group.id, default: []]
+        #expect(messages.contains { $0.senderID == askerID && $0.text == "Question handled." })
+        let requests = await probe.requests
+        #expect(!requests.contains { $0.messages.first?.text == AgentMemorySuggestionExtractor.instructions })
+        let snapshot = try await model.memorySuggestionSnapshot(agentID: askerID)
+        #expect(snapshot.suggestions.isEmpty)
+        let reopened = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let episode = try await reopened.memoryEpisodeSettings(accountID: "local", agentID: askerID)
+        let progress = try await reopened.memoryEpisodeProgress(settings: episode, originID: group.id)
+        #expect(progress?.turns.isEmpty != false)
     }
 
     @Test func providerSwallowingSuspensionCannotPublishLateOutput() async throws {
