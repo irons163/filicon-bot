@@ -4113,7 +4113,7 @@ final class AppModel: ObservableObject {
                 )
                 let provider = await registry.provider(id: providerID)
                 let foregroundReplyReminder = routine == nil && cardContinuation == nil && humanTurn == nil
-                    && humanInitiatedSend && agentIdentity != nil
+                    && humanInitiatedSend && originAdmissionLease != nil && provider?.descriptor.supportsToolCalling == true
                     && requestMessages.last.map { $0.role == .user && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         && $0.attachments.isEmpty && $0.externalChannelSource == nil && $0.remoteAttachment == nil && $0.remoteImages == nil } == true
                 let replyNudge: ChannelInboundReplyNudge?
@@ -4418,6 +4418,14 @@ final class AppModel: ObservableObject {
                         if let cardContinuation {
                             guard let self else { throw CancellationError() }
                             try await self.validateDirectChannelCardContinuation(cardContinuation)
+                        }
+                        if pass > 0, foregroundReplyReminder {
+                            guard let self else { throw CancellationError() }
+                            try originAdmissionLease?.check()
+                            let liveIdentity = try await self.directTurnAgentIdentity(conversationID: id,
+                                binding: agentBinding, accountScope: accountScope, generation: publicationGeneration,
+                                providerID: providerID, modelID: requestModelID)
+                            guard liveIdentity == agentIdentity else { throw CancellationError() }
                         }
                         await trace?.record(event)
                         await self?.consume(event, conversationID: id, assistantID: assistantID)

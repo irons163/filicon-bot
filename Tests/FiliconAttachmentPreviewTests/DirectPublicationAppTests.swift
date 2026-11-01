@@ -137,11 +137,14 @@ private struct DelayedDirectPublicationProvider: AIProvider {
 private actor DirectEmptyReplyProbe {
     private(set) var requests: [InferenceRequest] = []
     private(set) var waiting = false
+    private let gate = AsyncStream<Void>.makeStream()
     func record(_ request: InferenceRequest) { requests.append(request) }
     func waitUntilCancelled() async throws {
         waiting = true
-        try await Task.sleep(for: .seconds(30))
+        for await _ in gate.stream { break }
+        try Task.checkCancellation()
     }
+    func release() { gate.continuation.finish() }
 }
 
 private struct DirectEmptyReplyProvider: AIProvider {
@@ -155,15 +158,15 @@ private struct DirectEmptyReplyProvider: AIProvider {
                 do {
                     await probe.record(request)
                     let reminder = request.messages.contains { $0.text.contains("reminder for the same direct conversation") }
-                    if mode == "draft" {
+                    if mode == "draft" || mode == "unbound-draft" {
                         continuation.yield(.usage(.init(inputTokens: reminder ? 9 : 14, outputTokens: reminder ? 5 : 8,
                             cacheReadTokens: reminder ? 1 : 6, cacheWriteTokens: reminder ? 3 : 2,
                             costMicros: reminder ? 20 : 50)))
                     }
-                    if reminder && (mode == "stop" || mode == "draft-stop") { try await probe.waitUntilCancelled() }
+                    if reminder && (mode == "stop" || mode == "draft-stop" || mode == "unbound-stop" || mode == "unbound-model" || mode == "unbound-binding") { try await probe.waitUntilCancelled() }
                     if reminder {
                         #expect(request.tools.map(\.name) == ["SendMessage"])
-                        if mode == "draft" || mode == "draft-stop" {
+                        if mode == "draft" || mode == "draft-stop" || mode == "unbound-draft" {
                             #expect(request.toolExchanges.contains { $0.assistantText == "PRIVATE DRAFT" && $0.calls.isEmpty })
                         }
                     }
@@ -180,15 +183,15 @@ private struct DirectEmptyReplyProvider: AIProvider {
                             argumentsJSON: JSONEncoder().encode(["message_address": address, "emoji": "👍"]))
                         continuation.yield(.toolCallStarted(id: call.id, name: call.name))
                         continuation.yield(.toolCallCompleted(call)); continuation.yield(.completed(.toolUse))
-                    } else if mode == "invalid" {
+                    } else if mode == "invalid" || mode == "unbound-invalid" {
                         let call = try NormalizedToolCall(id: "invalid", name: "SendMessage", argumentsJSON: Data("{}".utf8))
                         continuation.yield(.toolCallStarted(id: call.id, name: call.name))
                         continuation.yield(.toolCallCompleted(call)); continuation.yield(.completed(.toolUse))
                     } else {
-                        if mode == "draft" || mode == "draft-stop" { continuation.yield(.textDelta("PRIVATE DRAFT")) }
-                        if mode == "pass" { continuation.yield(.textDelta("PASS")) }
+                        if mode == "draft" || mode == "draft-stop" || mode == "unbound-draft" { continuation.yield(.textDelta("PRIVATE DRAFT")) }
+                        if mode == "pass" || mode == "unbound-pass" { continuation.yield(.textDelta("PASS")) }
                         if mode == "pass-parenthesized" { continuation.yield(.textDelta(" (pass) ")) }
-                        if mode == "oversized" { continuation.yield(.textDelta(String(repeating: "x", count: 32_001))) }
+                        if mode == "oversized" || mode == "unbound-oversized" { continuation.yield(.textDelta(String(repeating: "x", count: 32_001))) }
                         continuation.yield(.completed(.stop))
                     }
                     continuation.finish()
@@ -201,8 +204,8 @@ private struct DirectEmptyReplyProvider: AIProvider {
 
 @Suite("Direct conversation publications")
 struct DirectPublicationAppTests {
-    @Test(.timeLimit(.minutes(1)), arguments: ["empty", "empty-again", "thread", "draft", "pass", "pass-parenthesized", "oversized", "published", "reaction", "invalid", "unbound", "stop", "draft-stop"])
-    @MainActor func emptyBoundDirectReplyGetsOneSafeReminder(mode: String) async throws {
+    @Test(.timeLimit(.minutes(1)), arguments: ["empty", "empty-again", "thread", "draft", "pass", "pass-parenthesized", "oversized", "published", "reaction", "invalid", "stop", "draft-stop", "unbound-empty", "unbound-draft", "unbound-thread", "unbound-pass", "unbound-invalid", "unbound-oversized", "unbound-stop", "unbound-model", "unbound-binding"])
+    @MainActor func directReplyGetsOneSafeReminder(mode: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-empty-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
@@ -213,14 +216,14 @@ struct DirectPublicationAppTests {
         let index = try #require(model.conversations.firstIndex(where: { $0.id == id }))
         model.conversations[index].providerID = "direct-empty-test"
         model.conversations[index].modelID = "test"
-        if mode != "unbound" {
+        if !mode.hasPrefix("unbound-") {
             let agent = try #require(await model.createAgent(name: "Fixture agent", summary: "", instructions: "",
                 providerID: "direct-empty-test", modelID: "test"))
             model.conversations[index].agentBinding = .init(accountID: "local", agentID: agent.id)
         }
         await model.refreshModels()
         var threadRoot: UUID?
-        if mode == "thread" {
+        if mode == "thread" || mode == "unbound-thread" {
             let original = ChatMessage(role: .user, text: "Original thread root")
             model.conversations[index].messages = [original]
             threadRoot = original.id
@@ -229,29 +232,33 @@ struct DirectPublicationAppTests {
         }
         model.draft = "Please answer this request"
         model.send()
-        if mode == "stop" || mode == "draft-stop" {
+        if ["stop", "draft-stop", "unbound-stop", "unbound-model", "unbound-binding"].contains(mode) {
             let deadline = ContinuousClock.now.advanced(by: .seconds(10))
             while !(await probe.waiting), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
             #expect(await probe.waiting)
-            model.cancel()
+            if mode == "unbound-model" { model.conversations[index].modelID = "changed"; await probe.release() }
+            else if mode == "unbound-binding" {
+                model.conversations[index].agentBinding = .init(accountID: "local", agentID: UUID())
+                await probe.release()
+            } else { model.cancel() }
         }
         let deadline = ContinuousClock.now.advanced(by: .seconds(10))
         while model.running.contains(id) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         #expect(!model.running.contains(id))
         let requests = await probe.requests
         let reminders = requests.filter { $0.messages.contains { $0.text.contains("reminder for the same direct conversation") } }
-        if ["empty", "empty-again", "thread", "draft", "stop", "draft-stop"].contains(mode) { #expect(!reminders.isEmpty && reminders.count <= 2) }
+        if ["empty", "empty-again", "thread", "draft", "stop", "draft-stop", "unbound-empty", "unbound-draft", "unbound-thread", "unbound-stop", "unbound-model", "unbound-binding"].contains(mode) { #expect(!reminders.isEmpty && reminders.count <= 2) }
         else { #expect(reminders.isEmpty) }
         let saved = try #require(try await ConversationStore(fileURL: root.appending(path: "conversations.json")).conversation(id: id))
         let texts = saved.messages.map(\.text)
-        #expect(texts.filter { $0 == "Visible reply" }.count == (["empty", "thread", "draft", "published"].contains(mode) ? 1 : 0))
+        #expect(texts.filter { $0 == "Visible reply" }.count == (["empty", "thread", "draft", "published", "unbound-empty", "unbound-draft", "unbound-thread"].contains(mode) ? 1 : 0))
         if let threadRoot {
             let reply = try #require(saved.messages.first { $0.text == "Visible reply" })
             #expect(reply.branched && reply.replyToMessageID == threadRoot)
         }
         #expect(!texts.contains { $0.contains("PRIVATE DRAFT") || $0.contains("reminder for the same direct conversation") })
         if mode == "reaction" { #expect(saved.messages.contains { !$0.reactions.isEmpty }) }
-        if mode == "draft" {
+        if mode == "draft" || mode == "unbound-draft" {
             let usageDeadline = ContinuousClock.now.advanced(by: .seconds(5))
             while model.settings.usageByAccount["local"]?.providers["direct-empty-test"]?.requests != 2,
                   ContinuousClock.now < usageDeadline { try await Task.sleep(for: .milliseconds(10)) }
