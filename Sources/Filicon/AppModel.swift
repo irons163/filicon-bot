@@ -4385,6 +4385,7 @@ final class AppModel: ObservableObject {
                     tools += session.tools(for: agentIdentity.agentID,
                         memoryQuery: requestMessages.last(where: { $0.role == .user })?.text ?? "")
                 }
+                let reminderInspections = ReplyReminderInspections.names(in: tools)
                 var passRequest = request
                 for pass in 0...1 {
                     let trace = pass == 0 ? replyNudge : nil
@@ -4435,7 +4436,7 @@ final class AppModel: ObservableObject {
                     try Task.checkCancellation()
                     if let routine { try await validateBackgroundDirectExecution(routine) }
                     else {
-                        guard foregroundReplyReminder, await replyNudge.canRemindWithoutToolCalls else { break }
+                        guard foregroundReplyReminder, await replyNudge.canRemind(allowingInspectionNames: reminderInspections) else { break }
                         try originAdmissionLease?.check()
                         try checkLinkedGroupTurn(conversationID: id)
                     }

@@ -265,9 +265,7 @@ public struct GroupConversationResponder: GroupAgentResponder {
         let memoryQuery = delegatedMessage?.text ?? latestUser?.text ?? ""
         let toolContext = ToolContext(conversationID: toolScopeID)
         var additionalTools = messaging?.tools(for: agent.id, groupUserMessageID: forwardingMessageID, memoryQuery: memoryQuery) ?? []
-        let safeInspectionNames = Set(additionalTools.compactMap { tool in
-            (tool is any GroupDraftSafeInspection) ? tool.descriptor.name.rawValue : nil
-        })
+        let safeInspectionNames = ReplyReminderInspections.names(in: additionalTools)
         let publisher: AgentUserMessageTool?
         let reply: AgentUserMessageTool.ReplyPublisher?
         if !replyHistory.isEmpty, let onPublication, let questionLifetime {

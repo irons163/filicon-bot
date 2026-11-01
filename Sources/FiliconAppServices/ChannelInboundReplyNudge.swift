@@ -14,12 +14,49 @@ public actor ChannelInboundReplyNudge {
     private var exchanges: [ToolExchange] = []
     private var used = false
     private var observedToolCall = false
+    private var startedCalls: [ToolCallID: ToolName] = [:]
+    private var invalidCallTrace = false
     private var draftExceededLimit = false
     private var draftBytes = 0
     private(set) public var publicationDenied = false
     public var canRemindWithoutToolCalls: Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         return !observedToolCall && !draftExceededLimit && !["PASS", "(PASS)"].contains(trimmed)
+    }
+
+    /// Only complete, successful calls to actual host-marked inspection tools
+    /// may be supplied as context. This never grants the reminder those tools.
+    public func canRemind(allowingInspectionNames names: Set<String>) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !draftExceededLimit, !invalidCallTrace, calls.isEmpty, results.isEmpty,
+              !["PASS", "(PASS)"].contains(trimmed) else { return false }
+        var remaining = maximumDraftBytes ?? 32_000
+        func take(_ bytes: Int) -> Bool {
+            guard bytes >= 0, remaining >= bytes else { return false }
+            remaining -= bytes
+            return true
+        }
+        guard take(text.utf8.count) else { return false }
+        var completed: Set<ToolCallID> = []
+        for exchange in exchanges {
+            guard take(exchange.assistantText.utf8.count), exchange.calls.count == exchange.results.count,
+                  Set(exchange.calls.map(\.id)) == Set(exchange.results.map(\.callID)),
+                  exchange.results.allSatisfy({ !$0.isError }) else { return false }
+            for call in exchange.calls {
+                guard names.contains(call.name.rawValue), startedCalls[call.id] == call.name,
+                      completed.insert(call.id).inserted, take(call.argumentsJSON.count) else { return false }
+            }
+            for result in exchange.results {
+                for content in result.content {
+                    switch content {
+                    case .text(let value): guard take(value.utf8.count) else { return false }
+                    case .resource(let uri, let mime):
+                        guard take(uri.utf8.count), take(mime?.utf8.count ?? 0), take(16) else { return false }
+                    }
+                }
+            }
+        }
+        return completed == Set(startedCalls.keys) && (observedToolCall == !completed.isEmpty)
     }
 
     public init(reminderID: UUID = UUID(), createdAt: Date, instructions: String = ChannelInboundPrompt.replyNudgeInstructions,
@@ -41,7 +78,9 @@ public actor ChannelInboundReplyNudge {
                 draftBytes += bytes
             }
             text += delta
-        case .toolCallStarted: observedToolCall = true
+        case .toolCallStarted(let id, let name):
+            observedToolCall = true
+            if startedCalls.updateValue(name, forKey: id) != nil { invalidCallTrace = true }
         case .toolCallCompleted(let call): observedToolCall = true; calls.append(call)
         case .toolResult(let result):
             results.append(result)

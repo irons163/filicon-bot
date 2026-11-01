@@ -67,6 +67,14 @@ public protocol ToolRuntimeContextProviding: Sendable {
 /// change state. Never infer this from a provider-supplied name or schema.
 protocol GroupDraftSafeInspection: ToolExecutor {}
 
+/// Only host-defined inspection executors may authorize a reply reminder after
+/// tool use. Provider-supplied names or schemas never establish this property.
+public enum ReplyReminderInspections {
+    public static func names(in tools: [any ToolExecutor]) -> Set<String> {
+        Set(tools.compactMap { ($0 is any GroupDraftSafeInspection) ? $0.descriptor.name.rawValue : nil })
+    }
+}
+
 public protocol ToolLoopTransactionHook: Sendable {
     func persist(step: Int, calls: [NormalizedToolCall], results: [NormalizedToolResult], context: ToolContext) async throws
 }

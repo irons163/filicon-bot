@@ -3142,6 +3142,45 @@ private actor ManagementSettingsCallGate {
         expectNoDifference(after, before)
     }
 
+    @Test(arguments: ["draft", "silent"])
+    func directInspectionCanPublishWithoutRepeatingTheRead(mode: String) async throws {
+        let (root, model, _, owner, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await model.bootstrap()
+        let probe = ManagementWakeProbe()
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            await probe.record(request)
+            if request.messages.contains(where: { $0.text.contains("reminder for the same direct conversation") }) {
+                expectNoDifference(request.tools.map(\.name), ["SendMessage"])
+                #expect(request.toolExchanges.contains { $0.calls.contains { $0.name == "SearchMemory" } && $0.results.allSatisfy { !$0.isError } })
+                if mode == "draft" { #expect(request.toolExchanges.contains { $0.assistantText == "PRIVATE INSPECTION DRAFT" }) }
+                do {
+                    _ = try await execute(.init(id: "repeat", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+                    Issue.record("Reminder must not execute another inspection")
+                } catch { #expect(error as? ToolLoopError == .unknownTool("SearchMemory")) }
+                let result = try await execute(.init(id: "publish", name: "SendMessage", argumentsJSON: JSONEncoder().encode(["text": "Public inspection result"])))
+                #expect(!result.isError)
+                return "PASS"
+            }
+            let result = try await execute(.init(id: "inspect", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+            #expect(!result.isError)
+            return mode == "draft" ? "PRIVATE INSPECTION DRAFT" : ""
+        })
+        let chat = try #require(await model.addConversation(agentID: owner.id))
+        model.selection = chat; await model.refreshModels()
+        model.draft = "Look up relevant saved information"
+        model.send()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while model.isConversationWorking(chat) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!model.isConversationWorking(chat))
+        let requests = await probe.requests
+        expectNoDifference(requests.count, 2)
+        let messages = try #require(model.conversations.first { $0.id == chat }).messages
+        #expect(messages.contains { $0.text == "Public inspection result" })
+        #expect(!messages.contains { $0.text.contains("PRIVATE INSPECTION DRAFT") || $0.text.contains("reminder for the same direct conversation") })
+        #expect(model.pendingAutoReviewApprovals.isEmpty)
+    }
+
     @Test(arguments: [false, true])
     func groupInspectionDraftCanPublishWithoutRepeatingOtherTools(tryDelegation: Bool) async throws {
         let (root, model, groupID, sender, peer) = try await fixture()

@@ -77,6 +77,27 @@ struct ChannelInboundReplyNudgeTests {
         #expect(!(await unicode.canRemindWithoutToolCalls))
     }
 
+    @Test(arguments: ["success", "failed", "untrusted", "unfinished", "mismatch", "oversized"])
+    func inspectionReminderRequiresCompleteTrustedBoundedEvidence(mode: String) async throws {
+        let trace = ChannelInboundReplyNudge(createdAt: date, maximumDraftBytes: 64)
+        let call = try NormalizedToolCall(id: "read", name: "SearchMemory", argumentsJSON: Data("{}".utf8))
+        await trace.record(.toolCallStarted(id: call.id, name: mode == "mismatch" ? "Other" : call.name))
+        if mode != "unfinished" {
+            await trace.record(.toolCallCompleted(call))
+            let value = mode == "oversized" ? String(repeating: "x", count: 65) : "read result"
+            await trace.record(.toolResult(.init(callID: call.id, content: [.text(value)], isError: mode == "failed")))
+            await trace.record(.textDelta("private draft"))
+        }
+        let permitted: Set<String> = mode == "untrusted" ? [] : ["SearchMemory"]
+        #expect(await trace.canRemind(allowingInspectionNames: permitted) == (mode == "success"))
+        if mode == "success" {
+            let request = try await trace.request(after: .init(conversationID: id, modelID: "fixture", messages: []))
+            #expect(request.toolExchanges.count == 2)
+            #expect(request.toolExchanges.first?.calls == [call])
+            #expect(request.toolExchanges.last?.assistantText == "private draft")
+        }
+    }
+
     @Test func unfinishedOrUnpairedToolWorkCannotBecomeRetryContext() async throws {
         let trace = ChannelInboundReplyNudge(reminderID: reminderID, createdAt: date)
         let call = try NormalizedToolCall(id: "read", name: "read", argumentsJSON: Data("{}".utf8))

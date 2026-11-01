@@ -1219,9 +1219,7 @@ public actor AgentMessagingSession {
                 var additionalTools: [any ToolExecutor] = [tool, publisher]
                 if let activeReaction { additionalTools.append(activeReaction) }
                 additionalTools += management?.tools(for: agent.id, memoryQuery: inbound.text) ?? []
-                let safeInspectionNames = Set(additionalTools.compactMap { tool in
-                    (tool is any GroupDraftSafeInspection) ? tool.descriptor.name.rawValue : nil
-                })
+                let safeInspectionNames = ReplyReminderInspections.names(in: additionalTools)
                 let shouldOfferReminder = capability && inbound.id == userMessageID && accepted[inbound.id] == inbound
                     && inbound.secretResponse == nil && (inbound.images ?? []).isEmpty
                     && inbound.questionResponse.map { response in
