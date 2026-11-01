@@ -172,6 +172,95 @@ private actor BroadcastGate {
         #expect(f.model.runningGroups.isEmpty)
     }
 
+    @Test(arguments: ["result", "pass", "draft", "two-messages", "read-first"])
+    func delegatedProgressThenInspectionCanPublishAClosingResult(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let probe = BroadcastProbe(), sourceID = f.source.id, targetID = f.target.id
+        await f.model.registry.register(GroupBroadcastProvider { request, execute in
+            if request.conversationID == sourceID {
+                let call = try NormalizedToolCall(id: "broadcast", name: "SendToAgent",
+                    argumentsJSON: JSONEncoder().encode(["recipientID": targetID.uuidString, "message": "Review contrast only"]))
+                #expect(!(try await execute(call)).isError)
+                return "Review queued"
+            }
+            _ = await probe.record(request)
+            #expect(!request.messages.map(\.text).joined().contains("SOURCE_PRIVATE_ONLY"))
+            guard request.messages.first?.text.contains("Designer") == true else { return "PASS" }
+            if request.messages.contains(where: { $0.text.contains("host-bound group delegation reminder") }) {
+                expectNoDifference(request.tools.map(\.name), ["SendMessage"])
+                expectNoDifference(request.toolExchanges.flatMap(\.calls).map(\.name), ["SendMessage", "SearchMemory"])
+                do {
+                    _ = try await execute(.init(id: "repeat", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+                    Issue.record("Closing reminder must not repeat the inspection")
+                } catch { #expect(error as? ToolLoopError == .unknownTool("SearchMemory")) }
+                #expect(!(try await execute(.init(id: "final", name: "SendMessage", argumentsJSON: Data(#"{"text":"DELEGATED_RESULT"}"#.utf8)))).isError)
+                return "PASS"
+            }
+            if mode == "read-first" {
+                _ = try await execute(.init(id: "early-read", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+            }
+            #expect(!(try await execute(.init(id: "progress", name: "SendMessage", argumentsJSON: Data(#"{"text":"DELEGATED_PROGRESS"}"#.utf8)))).isError)
+            if mode == "two-messages" {
+                _ = try await execute(.init(id: "second", name: "SendMessage", argumentsJSON: Data(#"{"text":"DELEGATED_SECOND"}"#.utf8)))
+            }
+            if mode != "read-first" {
+                #expect(!(try await execute(.init(id: "inspect", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))).isError)
+            }
+            if mode == "pass" { return "PASS" }
+            if mode == "draft" { return "PRIVATE DELEGATED DRAFT" }
+            return ""
+        })
+        let task = Task { await f.model.sendGroupMessage(groupID: sourceID, text: "SOURCE_PRIVATE_ONLY: ask the review team") }
+        let approval = try await pending(f.model)
+        await f.model.resolveGroupApproval(approval, groupID: sourceID, approve: true)
+        await task.value
+        let posts = f.model.groupMessages[targetID] ?? []
+        expectNoDifference(posts.filter { $0.senderID == f.designer.id && $0.text == "DELEGATED_PROGRESS" }.count, 1)
+        expectNoDifference(posts.filter { $0.senderID == f.designer.id && $0.text == "DELEGATED_RESULT" }.count, mode == "result" ? 1 : 0)
+        #expect(!posts.contains { $0.text.contains("PRIVATE DELEGATED DRAFT") || $0.text.contains("SOURCE_PRIVATE_ONLY") || $0.text.contains("host-bound group delegation reminder") })
+        let reminders = await probe.requests.filter { $0.messages.contains { $0.text.contains("host-bound group delegation reminder") } }
+        expectNoDifference(reminders.count, mode == "result" ? 1 : 0)
+        #expect(f.model.runningGroups.isEmpty)
+    }
+
+    @Test(arguments: ["stop", "members"])
+    func delegatedClosingReminderCannotPublishAfterAuthorityChanges(change: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let gate = BroadcastGate(), sourceID = f.source.id, targetID = f.target.id
+        defer { Task { await gate.release() } }
+        await f.model.registry.register(GroupBroadcastProvider { request, execute in
+            if request.conversationID == sourceID {
+                _ = try await execute(.init(id: "broadcast", name: "SendToAgent",
+                    argumentsJSON: JSONEncoder().encode(["recipientID": targetID.uuidString, "message": "Review contrast only"])))
+                return "Review queued"
+            }
+            guard request.messages.first?.text.contains("Designer") == true else { return "PASS" }
+            if request.messages.contains(where: { $0.text.contains("host-bound group delegation reminder") }) {
+                await gate.wait()
+                _ = try? await execute(.init(id: "late", name: "SendMessage", argumentsJSON: Data(#"{"text":"LATE_DELEGATED_RESULT"}"#.utf8)))
+                return ""
+            }
+            _ = try await execute(.init(id: "progress", name: "SendMessage", argumentsJSON: Data(#"{"text":"DELEGATED_PROGRESS"}"#.utf8)))
+            _ = try await execute(.init(id: "inspect", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+            return ""
+        })
+        let task = Task { await f.model.sendGroupMessage(groupID: sourceID, text: "Ask the review team") }
+        defer { task.cancel() }
+        let approval = try await pending(f.model)
+        await f.model.resolveGroupApproval(approval, groupID: sourceID, approve: true)
+        try await entered(gate)
+        let invalidation = Task {
+            if change == "stop" { await f.model.stopGroup(id: targetID) }
+            else { await f.model.updateGroupMembers(groupID: targetID, memberIDs: [f.sender.id, f.tester.id]) }
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        await gate.release(); await invalidation.value; await task.value
+        await f.model.reloadWorkspaceData()
+        let posts = f.model.groupMessages[targetID] ?? []
+        #expect(posts.contains { $0.text == "DELEGATED_PROGRESS" })
+        #expect(!posts.contains { $0.text == "LATE_DELEGATED_RESULT" })
+    }
+
     @Test(arguments: ["stop", "account", "members"])
     func invalidatedApprovalCannotPublishOrWake(mode: String) async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }

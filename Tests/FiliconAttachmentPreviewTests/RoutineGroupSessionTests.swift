@@ -98,10 +98,32 @@ private struct RoutineGroupDraftProvider: InteractiveToolProvider {
                     if reminder {
                         try await gate?.wait()
                         #expect(request.tools.map(\.name) == ["SendMessage"])
+                        if mode.hasPrefix("closing") {
+                            #expect(request.toolExchanges.flatMap(\.calls).map(\.name) == ["SendMessage", "SearchMemory"])
+                            do {
+                                _ = try await executeTool(.init(id: "repeat", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+                                Issue.record("Closing reminder must not repeat the inspection")
+                            } catch { #expect(error as? ToolLoopError == .unknownTool("SearchMemory")) }
+                        }
                         let result = try await executeTool(.init(id: "routine-draft-publication", name: "SendMessage",
                             argumentsJSON: Data(#"{"text":"ROUTINE_REVIEWED_RESULT"}"#.utf8)))
                         #expect(!result.isError)
                         continuation.yield(.textDelta("PASS"))
+                    } else if engineer && mode.hasPrefix("closing") {
+                        if mode == "closing-read-first" {
+                            _ = try await executeTool(.init(id: "early-read", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+                        }
+                        let progress = try await executeTool(.init(id: "progress", name: "SendMessage", argumentsJSON: Data(#"{"text":"ROUTINE_PROGRESS"}"#.utf8)))
+                        #expect(!progress.isError)
+                        if mode == "closing-two" {
+                            _ = try await executeTool(.init(id: "second", name: "SendMessage", argumentsJSON: Data(#"{"text":"ROUTINE_SECOND"}"#.utf8)))
+                        }
+                        if mode != "closing-read-first" {
+                            let read = try await executeTool(.init(id: "inspect", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+                            #expect(!read.isError)
+                        }
+                        if mode == "closing-pass" { continuation.yield(.textDelta("PASS")) }
+                        if mode == "closing-draft" { continuation.yield(.textDelta("ROUTINE_PRIVATE_DRAFT")) }
                     } else if engineer && mode == "draft" { continuation.yield(.textDelta("ROUTINE_PRIVATE_DRAFT")) }
                     else if engineer && mode == "published" {
                         _ = try await executeTool(.init(id: "already-published", name: "SendMessage",
@@ -249,6 +271,40 @@ private struct RoutineGroupDraftProvider: InteractiveToolProvider {
         await model.runAutomationNow(id: automation.id)
         #expect(!(await probe.interactive).contains { $0.messages.contains { $0.text.contains("host-bound routine group reminder") } })
         expectNoDifference((model.groupMessages[group.id] ?? []).filter { $0.text == "ALREADY_PUBLISHED" }.count, mode == "published" ? 1 : 0)
+    }
+
+    @Test(arguments: ["closing-result", "closing-pass", "closing-draft", "closing-two", "closing-read-first"])
+    func reviewedRoutineCanCloseAfterProgressAndInspection(mode: String) async throws {
+        let (root, model, automation, group, probe) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await approve(model, automation: automation, group: group, memory: .savedFacts)
+        await model.registry.register(RoutineGroupDraftProvider(probe: probe, mode: mode))
+        await model.runAutomationNow(id: automation.id)
+        let rows = model.groupMessages[group.id] ?? []
+        expectNoDifference(rows.filter { $0.text == "ROUTINE_PROGRESS" }.count, 1)
+        expectNoDifference(rows.filter { $0.text == "ROUTINE_REVIEWED_RESULT" }.count, mode == "closing-result" ? 1 : 0)
+        #expect(!rows.contains { $0.text.contains("ROUTINE_PRIVATE_DRAFT") || $0.text.contains("host-bound routine group reminder") })
+        let reminders = await probe.interactive.filter { $0.messages.contains { $0.text.contains("host-bound routine group reminder") } }
+        expectNoDifference(reminders.count, mode == "closing-result" ? 1 : 0)
+    }
+
+    @Test(arguments: ["stop", "revoke", "account"])
+    func routineClosingReminderCannotPublishAfterRevocation(change: String) async throws {
+        let (root, model, automation, group, probe) = try await fixture()
+        let gate = RoutineGroupGate()
+        defer { try? FileManager.default.removeItem(at: root); Task { await gate.release() } }
+        try await approve(model, automation: automation, group: group, memory: .savedFacts)
+        await model.registry.register(RoutineGroupDraftProvider(probe: probe, gate: gate, mode: "closing-result"))
+        let task = Task { await model.runAutomationNow(id: automation.id) }
+        defer { task.cancel() }
+        try await eventually { (await probe.interactive).contains { $0.messages.contains { $0.text.contains("host-bound routine group reminder") } } }
+        if change == "stop" { await model.stopGroup(id: group.id) }
+        else if change == "revoke" { await model.revokeRoutineGroupSession(try #require(model.automationGroupBindings.first)) }
+        else { await model.cancelAutoReviewApprovals(nextAccountID: "other") }
+        await gate.release(); await task.value
+        let rows = model.groupMessages[group.id] ?? []
+        #expect(rows.contains { $0.text == "ROUTINE_PROGRESS" })
+        #expect(!rows.contains { $0.text == "ROUTINE_REVIEWED_RESULT" })
     }
 
     @Test(arguments: ["stop", "revoke", "account"])
