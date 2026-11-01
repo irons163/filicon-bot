@@ -64,7 +64,9 @@ private struct AppQuestionProvider: InteractiveToolProvider {
                             let result = try await executeTool(.init(id: "initial-mailbox-answer", name: "SendMessage", argumentsJSON: Data(#"{"text":"Already published."}"#.utf8)))
                             #expect(!result.isError)
                         }
-                        continuation.yield(.textDelta(mailboxAnswerMode == "pass" ? "PASS" : "The answer was received."))
+                        let draft = mailboxAnswerMode == "pass" ? "PASS" :
+                            mailboxAnswerMode == "oversized-draft" ? String(repeating: "x", count: 32_001) : "The answer was received."
+                        continuation.yield(.textDelta(draft))
                         continuation.yield(.completed(.stop)); continuation.finish()
                         return
                     }
@@ -113,7 +115,7 @@ private struct AppQuestionProvider: InteractiveToolProvider {
         #expect(model.pendingAutoReviewApprovals.isEmpty)
     }
 
-    @Test(arguments: ["pass", "invalid-publication", "invalid-delegation", "initial-publication"])
+    @Test(arguments: ["pass", "invalid-publication", "invalid-delegation", "initial-publication", "oversized-draft"])
     func mailboxAnswerDoesNotRepeatOtherActionsOrCompletedReports(mode: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mailbox-answer-boundary-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
