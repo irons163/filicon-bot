@@ -249,6 +249,7 @@ final class AppModel: ObservableObject {
     @Published var draft = "" {
         didSet { scheduleDraftPersistence() }
     }
+    @Published private(set) var directThreadDrafts: [UUID: [UUID: String]] = [:]
     @Published var errorMessage: String? {
         didSet {
             conversationDeletionErrorID = nil
@@ -2330,7 +2331,12 @@ final class AppModel: ObservableObject {
         messageContinuations.removeValue(forKey: id)
         completeMessageHistories.remove(id)
         draftCache.removeValue(forKey: id)
-        Task { try? await draftStore.remove(for: id) }
+        directThreadDrafts.removeValue(forKey: id)
+        let previousDraftSave = draftSaveTask
+        draftSaveTask = Task { [draftStore] in
+            await previousDraftSave?.value
+            try? await draftStore.remove(for: id)
+        }
         if selection == id {
             selection = visibleConversations.first?.id
             setRoute(selection.map(WorkspaceRoute.conversation) ?? .search, recordingHistory: true)
@@ -2865,7 +2871,8 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult private func beginDirectSend(input supplied: DirectSendInput? = nil,
-                                                  humanTurn: ChannelInboundHumanTurn? = nil) -> Task<Bool, Never>? {
+                                                  humanTurn: ChannelInboundHumanTurn? = nil,
+                                                  threadDraftRootID: UUID? = nil) -> Task<Bool, Never>? {
         guard let input = supplied ?? selectedConversation.map({
             DirectSendInput(conversation: $0, draft: draft, attachments: pendingAttachments, replyToMessageID: replyingToMessageID, branched: replyingInThread,
                 model: selectedModel, configurationError: selectedConversationConfigurationError)
@@ -3145,12 +3152,17 @@ final class AppModel: ObservableObject {
                 // cancelled waiter must not clear a later non-input execution.
                 if ownsInput, pendingDirectInputs[id]?.cancelled == false,
                    humanTurn == nil || (channelInboundHumanTurns[id] === humanTurn && turnTasks[id] == nil) { running.remove(id) }
-                if humanTurn == nil, canRestoreOrdinaryDraft, ownsInput, admissionGeneration == autoReviewAccountGeneration,
-                   selection == id, draft.isEmpty, pendingAttachments.isEmpty {
-                    draft = originalDraft
-                    pendingAttachments = attachments
-                    replyingToMessageID = replyToMessageID
-                    replyingInThread = input.branched
+                if humanTurn == nil, canRestoreOrdinaryDraft, ownsInput, admissionGeneration == autoReviewAccountGeneration {
+                    if let root = threadDraftRootID {
+                        if directThreadDrafts[id]?[root]?.isEmpty != false {
+                            writeDirectThreadDraft(originalDraft, conversationID: id, rootID: root)
+                        }
+                    } else if selection == id, draft.isEmpty, pendingAttachments.isEmpty {
+                        draft = originalDraft
+                        pendingAttachments = attachments
+                        replyingToMessageID = replyToMessageID
+                        replyingInThread = input.branched
+                    }
                 }
                 if !(error is CancellationError),
                    (humanTurn == nil && ownsInput && admissionGeneration == autoReviewAccountGeneration)
@@ -3462,6 +3474,46 @@ final class AppModel: ObservableObject {
               (message.role == .user || message.role == .assistant),
               !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !message.attachments.isEmpty || message.remoteAttachment != nil || message.remoteImages != nil else { return }
         replyingToMessageID = messageID; replyingInThread = true
+    }
+
+    func loadDirectThreadDraft(conversationID: UUID, rootID: UUID, generation: UInt64) async {
+        guard selection == conversationID, directReferenceGeneration == generation,
+              !agentMessagingAccountTransition, directThreadDrafts[conversationID]?[rootID] == nil else { return }
+        do {
+            let value = try await draftStore.threadDraft(for: conversationID, rootID: rootID)
+            guard selection == conversationID, directReferenceGeneration == generation,
+                  !agentMessagingAccountTransition, directThreadDrafts[conversationID]?[rootID] == nil else { return }
+            directThreadDrafts[conversationID, default: [:]][rootID] = value
+        } catch { if selection == conversationID && directReferenceGeneration == generation { errorMessage = error.localizedDescription } }
+    }
+
+    func setDirectThreadDraft(_ value: String, conversationID: UUID, rootID: UUID) {
+        guard selection == conversationID else { return }
+        writeDirectThreadDraft(value, conversationID: conversationID, rootID: rootID)
+    }
+
+    private func writeDirectThreadDraft(_ value: String, conversationID: UUID, rootID: UUID) {
+        guard !agentMessagingAccountTransition, !deletedConversationIDs.contains(conversationID) else { return }
+        directThreadDrafts[conversationID, default: [:]][rootID] = value
+        let previous = draftSaveTask
+        draftSaveTask = Task { [draftStore] in
+            await previous?.value
+            try? await draftStore.saveThreadDraft(value, for: conversationID, rootID: rootID)
+        }
+    }
+
+    func sendDirectThreadMessage(conversationID: UUID, rootID: UUID) {
+        guard selection == conversationID, !agentMessagingAccountTransition,
+              let conversation = selectedConversation,
+              conversation.messages.filter({ $0.id == rootID }).count == 1,
+              let root = conversation.messages.first(where: { $0.id == rootID }), !root.branched,
+              (root.role == .user || root.role == .assistant),
+              !root.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !root.attachments.isEmpty || root.remoteAttachment != nil || root.remoteImages != nil,
+              let value = directThreadDrafts[conversationID]?[rootID] else { return }
+        let input = DirectSendInput(conversation: conversation, draft: value, attachments: [], replyToMessageID: rootID,
+            branched: true, model: selectedModel, configurationError: selectedConversationConfigurationError)
+        guard beginDirectSend(input: input, threadDraftRootID: rootID) != nil else { return }
+        setDirectThreadDraft("", conversationID: conversationID, rootID: rootID)
     }
 
     func handleTranscriptCardIntent(_ intent: TranscriptCardActionIntent) {
@@ -16047,6 +16099,7 @@ final class AppModel: ObservableObject {
         agentMemorySuggestionUILifetime = AgentMemorySuggestionLifetime()
         for session in agentMessagingSessions.values { session.revokeProfileChanges() }
         autoReviewAccountGeneration &+= 1
+        directThreadDrafts.removeAll()
         defer { agentMessagingAccountTransition = false; workflowExecutionScope.resume() }
         await oldMemoryWorker?.shutdown()
         await workflowService?.cancelAll()

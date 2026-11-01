@@ -162,6 +162,7 @@
 "Async Tasks" = "非同步任務";
 "Attach" = "附加";
 "Attach a file" = "附加一個檔案";
+"Attach using main composer" = "使用主輸入框附加檔案";
 "Attach files…" = "附加檔案...";
 "Attach recording" = "附加記錄";
 "Attachment" = "附件";

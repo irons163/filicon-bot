@@ -162,6 +162,7 @@
 "Async Tasks" = "Tâches asynchrones";
 "Attach" = "Joindre";
 "Attach a file" = "Joindre un fichier";
+"Attach using main composer" = "Joindre depuis la zone de saisie principale";
 "Attach files…" = "Joindre des fichiers...";
 "Attach recording" = "Joindre l'enregistrement";
 "Attachment" = "Pièce jointe";

@@ -1168,6 +1168,13 @@ struct ChatDetailView: View {
                       requestedMessageID: threadPanelJumpID, findMatchIDs: Set(transcript.matchIDs),
                       activeFindMatchID: transcript.activeMatchID,
                       onJumpHandled: { if threadPanelJumpID == $0 { threadPanelJumpID = nil } },
+                      showsComposer: true,
+                      onAttach: {
+                          guard model.selection == conversation.id else { return }
+                          model.beginThread(to: rootID)
+                          guard model.replyingInThread, model.replyingToMessageID == rootID else { return }
+                          showingImporter = true
+                      },
                       onClose: closeThread, onJumpOutside: { navigateToMessage($0, generation: referenceGeneration) })
                       .frame(width: geometry.size.width >= 760 ? min(380, geometry.size.width * 0.42) : nil)
                       .frame(maxWidth: geometry.size.width < 760 ? .infinity : nil)
@@ -1186,18 +1193,18 @@ struct ChatDetailView: View {
                     }.padding(.horizontal).padding(.top, 8)
                 }.scrollIndicators(.hidden)
             }
-            if let replyID = model.replyingToMessageID ?? threadRootID,
+            if let replyID = model.replyingToMessageID,
                let reply = conversation.messages.first(where: { $0.id == replyID }) {
                 let preview = ReplyPreviewPresentation.make(for: reply)
                 HStack(spacing: 8) {
                     Image(systemName: preview.symbolName)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(model.replyingInThread || model.replyingToMessageID == nil ? l10n("Start a thread") : l10n("Replying to \(preview.label)")).font(.caption.bold())
+                        Text(model.replyingInThread ? l10n("Start a thread") : l10n("Replying to \(preview.label)")).font(.caption.bold())
                         Text(preview.detail).font(.caption).lineLimit(1).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button {
-                        if model.replyingInThread || model.replyingToMessageID == nil { closeThread(); model.cancelReply() }
+                        if model.replyingInThread { closeThread(); model.cancelReply() }
                         else { model.cancelReply() }
                     } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
                 }.padding(.horizontal).padding(.top, 8)
@@ -1353,17 +1360,15 @@ struct ChatDetailView: View {
         await model.refreshModels()
     }
 
-    private func openThread(_ rootID: UUID, selectForReply: Bool = true) {
+    private func openThread(_ rootID: UUID) {
         threadResolutionID = nil
         guard model.selection == conversation.id,
               let current = model.selectedConversation,
               current.messages.filter({ $0.id == rootID }).count == 1,
-              let root = current.messages.first(where: { $0.id == rootID }), !root.branched else { return }
-        if selectForReply {
-            model.beginThread(to: rootID)
-            guard model.replyingInThread, model.replyingToMessageID == rootID else { return }
-        } else if model.replyingToMessageID != nil,
-                  (!model.replyingInThread || model.replyingToMessageID != rootID) {
+              let root = current.messages.first(where: { $0.id == rootID }), !root.branched,
+              (root.role == .user || root.role == .assistant),
+              !root.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !root.attachments.isEmpty || root.remoteAttachment != nil || root.remoteImages != nil else { return }
+        if model.replyingInThread {
             model.cancelReply()
         }
         threadRootID = rootID
@@ -1389,7 +1394,7 @@ struct ChatDetailView: View {
                     model.errorMessage = l10n("Original message unavailable")
                     return
                 }
-                openThread(root, selectForReply: false)
+                openThread(root)
                 guard threadRootID == root else { return }
                 threadPanelJumpID = messageID
             } catch is CancellationError {
@@ -1405,10 +1410,6 @@ struct ChatDetailView: View {
 
     private func sendMessage() async {
         guard model.selection == conversation.id else { return }
-        if let root = threadRootID, model.replyingToMessageID == nil {
-            model.beginThread(to: root)
-            guard model.replyingInThread, model.replyingToMessageID == root else { return }
-        }
         await model.sendButtonTapped()
     }
 
@@ -1480,7 +1481,7 @@ struct ChatDetailView: View {
         let projection = DirectThreadProjection(messages: current.messages)
         if let root = projection.root(containing: id) {
             threadJumpTargetID = nil
-            openThread(root, selectForReply: false)
+            openThread(root)
             guard threadRootID == root else { return }
             threadPanelJumpID = id
         } else {

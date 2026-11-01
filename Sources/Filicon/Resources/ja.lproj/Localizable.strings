@@ -162,6 +162,7 @@
 "Async Tasks" = "非同期タスク";
 "Attach" = "添付";
 "Attach a file" = "ファイルの添付";
+"Attach using main composer" = "メインの入力欄から添付";
 "Attach files…" = "ファイルの添付";
 "Attach recording" = "録音の添付";
 "Attachment" = "添付ファイル";

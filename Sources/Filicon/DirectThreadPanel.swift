@@ -2,8 +2,7 @@ import SwiftUI
 import FiliconAgents
 import FiliconDomain
 
-/// A view of one saved branch; the main composer and approval panels remain
-/// available beside or below it, including in narrow windows.
+/// A saved branch with its own text draft; the main composer remains separate.
 struct DirectThreadPanel: View {
     @EnvironmentObject private var model: AppModel
     let conversation: Conversation
@@ -16,6 +15,8 @@ struct DirectThreadPanel: View {
     var findMatchIDs: Set<UUID> = []
     var activeFindMatchID: UUID? = nil
     var onJumpHandled: ((UUID) -> Void)? = nil
+    var showsComposer = false
+    var onAttach: (() -> Void)? = nil
     let onClose: () -> Void
     let onJumpOutside: (UUID) -> Void
     @State private var highlightedMessageID: UUID?
@@ -56,6 +57,35 @@ struct DirectThreadPanel: View {
                 }
                 .onAppear { revealRequested(in: proxy) }
                 .onChange(of: requestedMessageID) { _, _ in revealRequested(in: proxy) }
+            }
+            if showsComposer {
+                HStack(alignment: .bottom, spacing: 8) {
+                    if let onAttach {
+                        FiliconIconButton(label: l10n("Attach using main composer"), systemName: "paperclip", size: 32, action: onAttach)
+                            .disabled(model.isImportingAttachments || !model.selectedModelSupportsAttachments)
+                            .help(model.selectedModelAttachmentError ?? l10n("Attach using main composer"))
+                    }
+                    TextField(l10n("Thread message"), text: Binding(
+                        get: { model.directThreadDrafts[conversation.id]?[rootID] ?? "" },
+                        set: { model.setDirectThreadDraft($0, conversationID: conversation.id, rootID: rootID) }
+                    ), axis: .vertical)
+                    .lineLimit(1...4).textFieldStyle(.plain)
+                    .accessibilityIdentifier("direct-thread-draft")
+                    .disabled(model.directThreadDrafts[conversation.id]?[rootID] == nil)
+                    .onSubmit { model.sendDirectThreadMessage(conversationID: conversation.id, rootID: rootID) }
+                    FiliconIconButton(label: l10n("Send"), systemName: "arrow.up", size: 32, isProminent: true) {
+                        model.sendDirectThreadMessage(conversationID: conversation.id, rootID: rootID)
+                    }
+                    .accessibilityIdentifier("direct-thread-send")
+                    .disabled(model.isConversationWorking(conversation.id) || model.selectedConversationConfigurationError != nil
+                        || (model.directThreadDrafts[conversation.id]?[rootID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(9)
+                .background(FiliconTheme.input, in: RoundedRectangle(cornerRadius: 12))
+                .padding(10)
+                .task(id: rootID) {
+                    await model.loadDirectThreadDraft(conversationID: conversation.id, rootID: rootID, generation: referenceGeneration)
+                }
             }
         }
         .background(FiliconTheme.surface)

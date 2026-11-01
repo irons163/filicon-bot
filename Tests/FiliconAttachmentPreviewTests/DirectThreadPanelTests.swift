@@ -6,6 +6,7 @@ import FiliconDomain
 import FiliconAppServices
 import FiliconProviderKit
 import FiliconPersistence
+import FiliconVoice
 @testable import Filicon
 
 private struct ThreadWindowProvider: AIProvider {
@@ -119,6 +120,71 @@ private struct ThreadWindowHost: View {
         #expect(projection.replies(to: root.id).count == 250)
     }
 
+    @Test func independentThreadDraftsPersistAndSendOnlyToTheirOwnRoot() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-composers-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap(); await model.registry.register(ThreadWindowProvider())
+        let id = try #require(model.selection)
+        let index = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        let first = row("First root"), second = row("Second root")
+        model.conversations[index].providerID = "thread-window-fixture"
+        model.conversations[index].modelID = "test"
+        model.conversations[index].messages = [first, second]
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.upsert(model.conversations[index], replacingLoadedMessageIDs: [], historyComplete: true)
+        await model.refreshModels()
+        model.draft = "MAIN_DRAFT"
+        let generation = model.directReferenceGeneration
+        await model.loadDirectThreadDraft(conversationID: id, rootID: first.id, generation: generation)
+        await model.loadDirectThreadDraft(conversationID: id, rootID: second.id, generation: generation)
+        model.setDirectThreadDraft("FIRST_DRAFT", conversationID: id, rootID: first.id)
+        model.setDirectThreadDraft("SECOND_DRAFT", conversationID: id, rootID: second.id)
+        model.sendDirectThreadMessage(conversationID: id, rootID: first.id)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while ContinuousClock.now < deadline {
+            if model.selectedConversation?.messages.contains(where: { $0.text == "FIRST_DRAFT" }) == true,
+               !model.running.contains(id) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let sent = try #require(model.selectedConversation?.messages.first { $0.text == "FIRST_DRAFT" })
+        #expect(sent.branched && sent.replyToMessageID == first.id)
+        #expect(model.draft == "MAIN_DRAFT")
+        #expect(model.directThreadDrafts[id]?[first.id] == "")
+        #expect(model.directThreadDrafts[id]?[second.id] == "SECOND_DRAFT")
+        let draftsURL = directory.appending(path: "composer-drafts.json")
+        let saveDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while ContinuousClock.now < saveDeadline {
+            if (try? await ComposerDraftStore(url: draftsURL).threadDraft(for: id, rootID: second.id)) == "SECOND_DRAFT" { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let reopened = ComposerDraftStore(url: draftsURL)
+        #expect(try await reopened.threadDraft(for: id, rootID: first.id) == "")
+        #expect(try await reopened.threadDraft(for: id, rootID: second.id) == "SECOND_DRAFT")
+        #expect(try await reopened.draft(for: id) == "MAIN_DRAFT")
+        let restored = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await restored.bootstrap()
+        #expect(restored.selection == id)
+        await restored.loadDirectThreadDraft(conversationID: id, rootID: second.id, generation: restored.directReferenceGeneration)
+        #expect(restored.directThreadDrafts[id]?[second.id] == "SECOND_DRAFT")
+        model.sendDirectThreadMessage(conversationID: id, rootID: UUID())
+        #expect(model.directThreadDrafts[id]?[second.id] == "SECOND_DRAFT")
+        model.sendDirectThreadMessage(conversationID: id, rootID: second.id)
+        model.conversations[index].messages.removeAll { $0.id == second.id }
+        let failureDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while model.running.contains(id) && ContinuousClock.now < failureDeadline { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(model.directThreadDrafts[id]?[second.id] == "SECOND_DRAFT")
+        #expect(model.draft == "MAIN_DRAFT")
+        #expect(!(model.selectedConversation?.messages ?? []).contains { $0.text == "SECOND_DRAFT" })
+        let restoreDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while ContinuousClock.now < restoreDeadline {
+            if (try? await ComposerDraftStore(url: draftsURL).threadDraft(for: id, rootID: second.id)) == "SECOND_DRAFT" { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await reopened.remove(for: id)
+        #expect(try await reopened.threadDraft(for: id, rootID: second.id) == "")
+    }
+
     @Test func resolvingVisibleBranchLoadsOlderRootAndPreservesDraft() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-resolve-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -189,19 +255,16 @@ private struct ThreadWindowHost: View {
             #expect(!model.selectedConversationHasOlderMessages)
             #expect(model.draft == "Draft retained")
             try await Task.sleep(for: .milliseconds(300))
-            for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
-                let event = try #require(NSEvent.mouseEvent(with: kind, location: .init(x: 557, y: 42), modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                    context: nil, eventNumber: 2, clickCount: 1, pressure: 1))
-                window.sendEvent(event)
-            }
+            model.setDirectThreadDraft("Thread reply", conversationID: chat.id, rootID: root.id)
+            model.sendDirectThreadMessage(conversationID: chat.id, rootID: root.id)
             let sendDeadline = ContinuousClock.now.advanced(by: .seconds(10))
             while ContinuousClock.now < sendDeadline {
-                if model.selectedConversation?.messages.contains(where: { $0.text == "Draft retained" }) == true { break }
+                if model.selectedConversation?.messages.contains(where: { $0.text == "Thread reply" }) == true { break }
                 try await Task.sleep(for: .milliseconds(20))
             }
-            let sent = try #require(model.selectedConversation?.messages.first(where: { $0.text == "Draft retained" }))
+            let sent = try #require(model.selectedConversation?.messages.first(where: { $0.text == "Thread reply" }))
             #expect(sent.branched && sent.replyToMessageID == root.id)
+            #expect(model.draft == "Draft retained")
         }
     }
 
@@ -279,7 +342,8 @@ private struct ThreadWindowHost: View {
                 window.sendEvent(event)
             }
             try await Task.sleep(for: .milliseconds(200))
-            #expect(model.replyingInThread && model.replyingToMessageID == root.id)
+            #expect(!model.replyingInThread && model.replyingToMessageID == nil)
+            #expect(model.directThreadDrafts[conversation.id]?[root.id] == "")
             host.layoutSubtreeIfNeeded()
             if let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"] {
                 let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
@@ -343,12 +407,12 @@ private struct ThreadWindowHost: View {
             } else {
                 try click(.init(x: compact ? 500 : 740, y: 592))
                 try await Task.sleep(for: .milliseconds(100))
-                #expect(model.replyingInThread && model.replyingToMessageID == root.id)
+                #expect(!model.replyingInThread && model.replyingToMessageID == nil)
             }
             for text in ["First thread turn", "Second thread turn"] {
-                model.draft = text
+                model.setDirectThreadDraft(text, conversationID: id, rootID: root.id)
                 try await Task.sleep(for: .milliseconds(100))
-                try click(.init(x: compact ? 557 : 835, y: 42))
+                try click(.init(x: compact ? 565 : 925, y: 134))
                 let deadline = ContinuousClock.now.advanced(by: .seconds(8))
                 while ContinuousClock.now < deadline {
                     let messages = model.conversations.first(where: { $0.id == id })?.messages ?? []
@@ -393,27 +457,24 @@ private struct ThreadWindowHost: View {
             try await Task.sleep(for: .milliseconds(400))
             await model.openGlobalMessageSearchHit(hit(firstBranch))
             try await Task.sleep(for: .milliseconds(200))
-            model.beginThread(to: first.id)
-            #expect(model.replyingInThread && model.replyingToMessageID == first.id)
+            model.setDirectThreadDraft("First draft", conversationID: id, rootID: first.id)
             model.draft = "Preserved draft"
             await model.openGlobalMessageSearchHit(hit(secondBranch))
             try await Task.sleep(for: .milliseconds(250))
             #expect(model.draft == "Preserved draft")
             #expect(model.replyingToMessageID == nil)
-            for kind: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
-                let event = try #require(NSEvent.mouseEvent(with: kind, location: .init(x: compact ? 557 : 835, y: 42), modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-                window.sendEvent(event)
-            }
+            #expect(model.directThreadDrafts[id]?[first.id] == "First draft")
+            model.setDirectThreadDraft("Second draft", conversationID: id, rootID: second.id)
+            model.sendDirectThreadMessage(conversationID: id, rootID: second.id)
             let deadline = ContinuousClock.now.advanced(by: .seconds(8))
             while ContinuousClock.now < deadline {
-                if model.conversations.first(where: { $0.id == id })?.messages.contains(where: { $0.text == "Preserved draft" }) == true,
+                if model.conversations.first(where: { $0.id == id })?.messages.contains(where: { $0.text == "Second draft" }) == true,
                    !model.running.contains(id) { break }
                 try await Task.sleep(for: .milliseconds(20))
             }
-            let sent = try #require(model.conversations.first(where: { $0.id == id })?.messages.first(where: { $0.text == "Preserved draft" }))
+            let sent = try #require(model.conversations.first(where: { $0.id == id })?.messages.first(where: { $0.text == "Second draft" }))
             #expect(sent.branched && sent.replyToMessageID == second.id)
+            #expect(model.draft == "Preserved draft")
         }
     }
 
@@ -449,7 +510,12 @@ private struct ThreadWindowHost: View {
                 }
             }
             @MainActor func send(_ value: String, branched: Bool) async throws {
-                model.draft = value; try await Task.sleep(for: .milliseconds(100)); try clickSend()
+                if branched {
+                    model.setDirectThreadDraft(value, conversationID: id, rootID: root.id)
+                    model.sendDirectThreadMessage(conversationID: id, rootID: root.id)
+                } else {
+                    model.draft = value; try await Task.sleep(for: .milliseconds(100)); try clickSend()
+                }
                 let deadline = ContinuousClock.now.advanced(by: .seconds(8))
                 while ContinuousClock.now < deadline {
                     if model.conversations.first(where: { $0.id == id })?.messages.contains(where: { $0.text == value }) == true,
@@ -493,7 +559,7 @@ private struct ThreadWindowHost: View {
         model.conversations = [conversation]; model.selection = conversation.id
         try await withUIRenderTurn(language: language) {
             if language != "en" {
-                for key in ["View thread", "Close thread", "Thread message"] { #expect(FiliconLocalization.string(key) != key) }
+                for key in ["View thread", "Close thread", "Thread message", "Attach using main composer"] { #expect(FiliconLocalization.string(key) != key) }
             }
             for dark in [false, true] {
                 let view = DirectThreadPanel(conversation: conversation, rootID: root.id, replies: [child],

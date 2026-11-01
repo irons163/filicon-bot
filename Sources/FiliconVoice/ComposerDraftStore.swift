@@ -30,7 +30,23 @@ public actor ComposerDraftStore {
     }
 
     public func remove(for conversationID: UUID) throws {
-        try save("", for: conversationID)
+        try loadIfNeeded()
+        values.removeValue(forKey: conversationID.uuidString)
+        let prefix = "thread:\(conversationID.uuidString):"
+        values = values.filter { !$0.key.hasPrefix(prefix) }
+        try persist()
+    }
+
+    public func threadDraft(for conversationID: UUID, rootID: UUID) throws -> String {
+        try loadIfNeeded()
+        return values["thread:\(conversationID.uuidString):\(rootID.uuidString)"] ?? ""
+    }
+
+    public func saveThreadDraft(_ draft: String, for conversationID: UUID, rootID: UUID) throws {
+        try loadIfNeeded()
+        let key = "thread:\(conversationID.uuidString):\(rootID.uuidString)"
+        if draft.isEmpty { values.removeValue(forKey: key) } else { values[key] = draft }
+        try persist()
     }
 
     private func loadIfNeeded() throws {
