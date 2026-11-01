@@ -47,6 +47,36 @@ private struct SynthesisTransportProvider: AIProvider {
     }
 }
 
+private struct MultiRoundMemoryProvider: AIProvider {
+    let descriptor = ProviderDescriptor(id: "synthesis-test", displayName: "Fixture", requiresAPIKey: false)
+    let probe: SynthesisTransportProbe
+    func models() async throws -> [AIModel] { [.init(id: "model")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.record(request)
+                do {
+                    let first = request.messages.first?.text ?? ""
+                    let result: String
+                    if first.hasPrefix("Your name is ") {
+                        let metadata = try #require(request.messages.first { $0.text.hasPrefix("Room metadata (") })
+                        let json = try #require(metadata.text.split(separator: "\n", maxSplits: 1).last)
+                        let object = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+                        let round = try #require(object["round"] as? Int)
+                        if first.hasPrefix("Your name is Owner,") {
+                            result = round == 1 ? "First public response" : round == 2 ? "Second public response" : "PASS"
+                        } else { result = round == 1 ? "Peer public feedback" : "PASS" }
+                    } else if first.contains("Maintain compact") {
+                        result = #"{"changes":[]}"#
+                    } else { result = #"{"approved":true}"# }
+                    continuation.yield(.textDelta(result)); continuation.yield(.completed(.stop)); continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
 @Suite("Memory synthesis transport", .timeLimit(.minutes(1)))
 struct AgentMemorySynthesisTransportTests {
     private let session = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
@@ -163,6 +193,73 @@ struct AgentMemorySynthesisTransportTests {
         expectNoDifference(requests.count, mode == "enabled" ? 2 : 0)
         let pending = await messaging.hasMemorySuggestionsToProcess
         expectNoDifference(pending, false)
+        try await messaging.close()
+    }
+
+    @Test(arguments: ["multiple", "unicode"])
+    func completedResponsesShareOneBoundedMemoryEvidence(mode: String) async throws {
+        let (root, agents, profile) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = ProviderRegistry(), probe = SynthesisTransportProbe()
+        let initial = try await agents.memorySynthesisSettings(accountID: "local", agentID: profile.id)
+        try await agents.setMemorySynthesisEnabled(true, expected: initial, lifetime: .init())
+        await registry.register(SynthesisTransportProvider(probe: probe, events: [], synthesisStages: true))
+        let transport = AgentMemorySynthesisTransport(agents: agents, registry: registry, scheduler: .init())
+        let messaging = AgentMessagingSession(id: session, originConversationID: session, agents: agents,
+            messenger: try AgentMessenger(service: agents, storeURL: root.appending(path: "messages.json")),
+            registry: registry, coordinator: TurnCoordinator(registry: registry), memorySynthesis: transport)
+        let longText = "a" + String(repeating: "\u{301}", count: 16_000)
+        await messaging.prepareMemorySuggestion(profile: profile, exchangeID: session,
+            user: mode == "unicode" ? longText : "I prefer short answers")
+        if mode == "multiple" {
+            for response in ["First public response", "PASS", " (pass) ", "Second public response"] {
+                await messaging.remember(agentID: profile.id, messages: [], response: response)
+            }
+        } else {
+            await messaging.remember(agentID: profile.id, messages: [], response: longText)
+        }
+        await messaging.suggestMemories()
+        let request = try #require(await probe.requests.first)
+        let payload = try #require(request.messages.last?.text)
+        let object = try #require(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
+        let evidence = try #require((object["evidence"] as? [[String: Any]])?.first)
+        let user = try #require(evidence["user"] as? String)
+        let assistant = try #require(evidence["assistant"] as? String)
+        if mode == "multiple" {
+            expectNoDifference(assistant, "First public response\nSecond public response")
+        } else {
+            #expect(user.unicodeScalars.count == 8_000 && assistant.unicodeScalars.count == 8_000)
+            #expect(user.utf8.count <= 32_000 && assistant.utf8.count <= 32_000)
+        }
+        try await messaging.close()
+    }
+
+    @Test func groupRoundsPreserveOnlyTheMembersOwnPublishedRepliesForMemory() async throws {
+        let (root, agents, owner) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let peer = try await agents.create(name: "Reviewer", providerID: "synthesis-test", modelID: "model")
+        let groups = try GroupService(agents: agents, storeURL: root.appending(path: "groups.json"))
+        let group = try await groups.create(name: "Team", memberIDs: [owner.id, peer.id])
+        _ = try await groups.postUserMessage("Build keyboard navigation together", groupID: group.id)
+        let settings = try await agents.memorySynthesisSettings(accountID: "local", agentID: owner.id)
+        try await agents.setMemorySynthesisEnabled(true, expected: settings, lifetime: .init())
+        let registry = ProviderRegistry(), probe = SynthesisTransportProbe()
+        await registry.register(MultiRoundMemoryProvider(probe: probe))
+        let coordinator = TurnCoordinator(registry: registry)
+        let transport = AgentMemorySynthesisTransport(agents: agents, registry: registry, scheduler: .init())
+        let messaging = AgentMessagingSession(originConversationID: group.id, agents: agents,
+            messenger: try AgentMessenger(service: agents, storeURL: root.appending(path: "messages.json")),
+            registry: registry, coordinator: coordinator, memorySynthesis: transport, groups: groups)
+        let responder = GroupConversationResponder(groupID: group.id, registry: registry, coordinator: coordinator, messaging: messaging)
+        let published = try await groups.run(groupID: group.id, responder: responder)
+        expectNoDifference(published.map(\.text), ["First public response", "Peer public feedback", "Second public response"])
+        await messaging.suggestMemories()
+        let request = try #require(await probe.requests.first { $0.messages.first?.text.contains("Maintain compact") == true })
+        let payload = try #require(request.messages.last?.text)
+        let object = try #require(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
+        let evidence = try #require((object["evidence"] as? [[String: Any]])?.first)
+        expectNoDifference(evidence["assistant"] as? String, "First public response\nSecond public response")
+        #expect(!(evidence["assistant"] as? String ?? "").contains("Peer public feedback"))
         try await messaging.close()
     }
 

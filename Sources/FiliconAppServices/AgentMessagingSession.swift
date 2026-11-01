@@ -695,7 +695,7 @@ public actor AgentMessagingSession {
                                            synthesisSettings: synthesis?.enabled == true ? synthesis : nil,
                                            episodeSettings: episode?.enabled == true ? episode : nil,
                                            occurredAt: .now, profile: profile, exchangeID: exchangeID,
-                                           user: String(user.prefix(8_000)))
+                                           user: Self.memoryEvidenceText(user))
     }
 
     /// Called only after the foreground turn and its saved replies settled. This is
@@ -827,13 +827,21 @@ public actor AgentMessagingSession {
     public func remember(agentID: UUID, messages: [ChatMessage], response: String) {
         guard !closed else { return }
         if !["PASS", "(PASS)", ""].contains(response.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) {
-            memoryExchanges[agentID]?.response = String(response.prefix(8_000))
+            if var exchange = memoryExchanges[agentID] {
+                let next = Self.memoryEvidenceText(response)
+                exchange.response = Self.memoryEvidenceText(exchange.response.isEmpty ? next : exchange.response + "\n" + next)
+                memoryExchanges[agentID] = exchange
+            }
         }
         // Remember text, not attachment handles whose bytes are authorized only
         // for the current turn. A later peer wake must not replay group images.
         ownHistories[agentID] = messages.map { message in
             var textOnly = message; textOnly.attachments = []; return textOnly
         } + [.init(role: .assistant, text: String(response.prefix(8_000)))]
+    }
+
+    private static func memoryEvidenceText(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.prefix(8_000)))
     }
 
     fileprivate func directory(senderID: UUID, images: [AttachmentMetadata] = []) async throws -> String {
