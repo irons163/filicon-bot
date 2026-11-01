@@ -75,6 +75,15 @@ struct ChannelInboundReplyNudgeTests {
         #expect(await unicode.canRemindWithoutToolCalls)
         await unicode.record(.textDelta("x"))
         #expect(!(await unicode.canRemindWithoutToolCalls))
+        let segmented = ChannelInboundReplyNudge(createdAt: date, maximumDraftBytes: 8)
+        await segmented.record(.textDelta("12345"))
+        await segmented.record(.toolCallCompleted(call))
+        await segmented.record(.toolResult(.init(callID: call.id, content: [.text("result")])))
+        await segmented.record(.textDelta("6789"))
+        #expect(!(await segmented.isDraftWithinLimit))
+        await #expect(throws: CancellationError.self) {
+            _ = try await segmented.request(after: .init(conversationID: id, modelID: "fixture", messages: []))
+        }
     }
 
     @Test(arguments: ["success", "failed", "untrusted", "unfinished", "mismatch", "oversized"])

@@ -505,7 +505,7 @@ private struct AppInboundProvider: InteractiveToolProvider {
                                     argumentsJSON: JSONSerialization.data(withJSONObject: ["type": "text", "content": "  "], options: .sortedKeys))))
                             }
                             let usage = Usage(inputTokens: 14, outputTokens: 8, cacheReadTokens: 6, cacheWriteTokens: 2, costMicros: 50)
-                            continuation.yield(.textDelta("PRIVATE_FIRST_INBOUND_RESULT"))
+                            continuation.yield(.textDelta(mode == "nudge-oversized" ? String(repeating: "x", count: 32_001) : "PRIVATE_FIRST_INBOUND_RESULT"))
                             continuation.yield(.usage(usage)); continuation.yield(.usage(usage))
                         } else {
                             if mode == "nudge-reused-id" {
@@ -4609,6 +4609,19 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         let deliveries = await f.service.deliveries()
         expectNoDifference(deliveries, [])
         expectNoDifference(f.model.pendingAutoReviewApprovals, [])
+    }
+
+    @Test func oversizedIncomingDraftDoesNotStartAReminder() async throws {
+        let f = try await fixture(mode: "nudge-oversized")
+        defer { f.feed.finish(); try? FileManager.default.removeItem(at: f.root) }
+        f.feed.emit(event(f))
+        let finished = try await settle(f)
+        expectNoDifference(finished.status, .completed)
+        let requests = await f.probe.requests
+        expectNoDifference(requests.count, 1)
+        let deliveries = await f.service.deliveries(), sent = await f.probe.sent
+        expectNoDifference(deliveries, []); expectNoDifference(sent, [])
+        #expect(f.model.pendingAutoReviewApprovals.isEmpty)
     }
 
     @Test func reminderCannotReuseTheFirstPassToolID() async throws {

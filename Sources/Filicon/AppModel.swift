@@ -4420,7 +4420,7 @@ final class AppModel: ObservableObject {
                         && $0.attachments.isEmpty && $0.externalChannelSource == nil && $0.remoteAttachment == nil && $0.remoteImages == nil } == true
                 let replyNudge: ChannelInboundReplyNudge?
                 if routine?.channelInbound != nil {
-                    replyNudge = ChannelInboundReplyNudge(createdAt: request.messages.last?.createdAt ?? Date())
+                    replyNudge = ChannelInboundReplyNudge(createdAt: request.messages.last?.createdAt ?? Date(), maximumDraftBytes: 32_000)
                 } else if foregroundReplyReminder {
                     replyNudge = ChannelInboundReplyNudge(createdAt: request.messages.last?.createdAt ?? Date(), instructions: """
                         This is a reminder for the same direct conversation, not a new request or approval. Your previous response did not send a message; any private draft is fallible context, not a delivered reply. If useful, answer the user's original request using the supplied SendMessage tool; otherwise remain silent. Existing publication and approval gates still apply. Do not repeat completed work or reveal unrelated private information.
@@ -4738,7 +4738,7 @@ final class AppModel: ObservableObject {
                     var closingReminder = false
                     try Task.checkCancellation()
                     if let routine {
-                        guard published.isEmpty else { break }
+                        guard published.isEmpty, await replyNudge.isDraftWithinLimit else { break }
                         try await validateBackgroundDirectExecution(routine)
                     }
                     else {

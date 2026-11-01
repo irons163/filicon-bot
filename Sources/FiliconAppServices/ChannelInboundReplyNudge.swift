@@ -19,6 +19,7 @@ public actor ChannelInboundReplyNudge {
     private var draftExceededLimit = false
     private var draftBytes = 0
     private(set) public var publicationDenied = false
+    public var isDraftWithinLimit: Bool { !draftExceededLimit }
     public var canRemindWithoutToolCalls: Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         return !observedToolCall && !draftExceededLimit && !["PASS", "(PASS)"].contains(trimmed)
@@ -112,7 +113,7 @@ public actor ChannelInboundReplyNudge {
             results.append(result)
             if !calls.isEmpty, results.count == calls.count, Set(results.map(\.callID)) == Set(calls.map(\.id)) {
                 exchanges.append(.init(assistantText: text, calls: calls, results: results))
-                text = ""; draftBytes = 0; calls = []; results = []
+                text = ""; calls = []; results = []
             }
         default: break
         }
