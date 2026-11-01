@@ -1,0 +1,52 @@
+# 五項未完成流程的參考來源重新核對（2026-11-01）
+
+此前無法找到 `grok-bot-0.18-reconstructed` 的本機副本。本次從
+[公開封存的參考儲存庫](https://github.com/b-nnett/grok-bot-0.18-reconstructed)
+取得工作副本，確認 HEAD 為先前紀錄的
+[`a9f633e09d49a85829b8236331b9e21f7e612634`](https://github.com/b-nnett/grok-bot-0.18-reconstructed/commit/a9f633e09d49a85829b8236331b9e21f7e612634)。
+本次是固定版本的靜態程式核對；該專案為**非官方重建**，其可讀
+frontend 亦非原廠完整原始碼。未執行參考 App、真實模型或平台。
+這不是完整 parity 驗收，也不因重新取得來源而變更 partial 狀態。
+
+| 功能 | 固定參考來源及本機核對 | 還需完成或釐清 |
+| --- | --- | --- |
+| UI-04 訊息呈現 | 參考的 [transcript](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/frontend/src/recovered/features/conversation/workspace/transcript.tsx#L236) 有文字區塊、公式、程式碼與 thread 入口；[Mermaid](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/frontend/src/recovered/features/conversation/workspace/mermaid.tsx#L50) 以固定資產解析和渲染。[Filicon parser](../Sources/FiliconRichContent/MarkdownContent.swift) 與 [native renderer](../Sources/Filicon/RichMarkdownView.swift) 已接對應入口。 | 應以具體相同輸入比較複雜語法與可見行為；不能從重建前端推斷原廠 renderer 的完整語法或像素一致。硬性圖形資源隔離及真人驗收仍待。 |
+| AGENT-01 代理與記憶 | 參考 [turn-memory](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/runner/turn-memory.ts#L91) 在回合後抽取，並由 [sand-memory](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/runner/sand-memory.ts#L171) 從最近與 archive 選取既有事實；同檔案及 turn-memory 亦有 episode。Filicon 的 [suggestion extractor](../Sources/FiliconAppServices/AgentMemorySuggestionExtractor.swift) 產生待人類審閱的私人候選，並另有合成和 episode 流程。 | 自動變更與候選審閱是不同契約，不把候選功能視為原版自動抽取等價；須逐入口核對何時執行、資料範圍、撤銷與保存。不能直接去除現有審閱及隔離保護。 |
+| AGENT-02 群組與討論串 | 參考 [workspace controller](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/frontend/src/recovered/features/conversation/workspace/conversation-workspace-controller.ts#L181) 將 thread submission 標上 root `replyToId` 和 `isFork`；[send pipeline](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/transcript/send-pipeline.ts#L232) 保存 reply 與 `branched` 標記。Filicon 的 [thread projection](../Sources/FiliconAgents/GroupThreadProjection.swift) 是既有 room log 的顯示投影；[group fork](../Sources/FiliconAgents/GroupService.swift#L441) 建立新的獨立群組與已審閱文字副本。 | 原對話內帶 fork 標記的 thread 回合，與獨立群組副本是不同流程。下一步須先核對 branch 的 context 建構、儲存與後續回覆，再設計同一 room 的完整生命週期；現有獨立副本不能作為該差異已完成的證據。 |
+| AGENT-04 協作執行 | 參考 [group member 執行](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/transcript/group-chat-glue.ts#L380) 經 exclusive run，符合條件的 preemption 最多三次；[turn runtime](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/transcript/turn-runtime.ts#L534) 另外有送件不足時的隱藏提醒與結尾補送。Filicon 有 [scheduler](../Sources/FiliconAgents/AgentExecutionScheduler.swift)、群組重試及 [一次性提醒](../Sources/FiliconAppServices/ChannelInboundReplyNudge.swift)。 | 一次性專用途徑不等於所有 host 的原版補送行為；先逐一核對可見文字、已發布回條、反應、取消及拒絕核准後的行為，再決定如何補共用 runtime，避免重複發布。 |
+| AUTO-03 平台事件 | 參考 [cloud sync](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/automations/sand-automation-cloud-sync.ts#L113) 將 Slack `bySelf` 映射為雲端 owner reaction 條件，並在同檔建立 GitHub CI completion trigger；[Teams trigger](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/automations/sand-automation-cloud-trigger.ts#L6) 傳入登入限制。Filicon 的 [platform matcher](../Sources/FiliconAutomations/PlatformTriggers.swift) 保留可信身分不足時的限制，另有本機 GitHub 已回報狀態彙整。 | 參考程式顯示雲端條件形狀，不能單靠此檔證明雲端何時判定 CI 或完成真實帳號接線。Slack 人類身分映射、Teams 使用者身分與後端對接仍需可信來源及端到端驗證。 |
+
+## 同 room fork 的首輪呼叫鏈
+
+參考 controller 接受同一 agent scope 的 root ID，送出時帶
+`replyToId`／`isFork`；[thread stamping](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/transcript/send-thread-stamping.ts#L17)
+只有解析到目標才保留 fork。runtime 的 [reply context](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/transcript/turn-runtime.ts#L605)
+由目標 ID 與 quote 組成。**私聊**的 [dispatch](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/transcript/send-turn-dispatch.ts#L110)
+將 fork 排除於一般 recovery prepend，使用原 session 的 user lane，
+並走既有 interrupt 與 exclusive queue；runtime 追蹤該回合並為
+產出標 `branched`。**群組**在 [send pipeline 的分流](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/transcript/send-pipeline.ts#L394)
+先走 [group fan-out](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/transcript/send-group-fanout.ts#L35)，
+沒有把 `isFork`／`replyContext` 作為參數傳入 `runGroupTurn`。
+群組 [readGroupHistory](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/transcript/group-chat-glue.ts#L681)
+只投影 speaker 和 content，並未保留 `branched` 或 reply ID；
+[orchestrator](https://github.com/b-nnett/grok-bot-0.18-reconstructed/blob/a9f633e09d49a85829b8236331b9e21f7e612634/source/host/extensions/transcript/group-chat-orchestrator.ts#L84)
+以此投影選取 member 的新訊息。因此此重建版本的群組路徑不能
+據此宣稱 fork 會隔離歷史或建立獨立 session；也不能把私聊
+執行器的標記傳遞直接套到群組。
+
+Filicon 的 [group responder](../Sources/FiliconAppServices/GroupConversationResponder.swift#L165)
+已有 reply target、quote 與預設 thread 路由，[group service](../Sources/FiliconAgents/GroupService.swift#L585)
+保存明確回覆並檢查目標。應先以相同 root、同 room、一般 reply
+和 fork 的訊息／回覆標記及重開行為建立對照測試，再延伸必要的
+持久資料與 runtime；不應用已存在的獨立群組來替代此流程。
+
+## 後續順序
+
+1. 以 AGENT-02 的同 room thread fork 為主線，先抽取固定參考的
+   context／訊息標記／收尾行為及既有 Filicon reply flow，建立端到端
+   驗收案例；再處理資料相容、來源及接收範圍。
+2. 核對 AGENT-04 共用補送的精確進入條件及已公開結果，和 fork
+   的取消／重播生命週期一起設計，避免把副本或提醒當成完整 runtime。
+3. AGENT-01 以 reference 回合抽取及 episode 的實際觸發條件對照
+   現有 opt-in 設定；UI-04 按具體渲染差異處理。AUTO-03 的可信
+   人類身分與真實平台驗收須有對應服務，不以猜測身分替代。

@@ -17,6 +17,8 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 原版差異沿用既有固定 commit 的核對；[矩陣](PARITY.md)、
 [協作紀錄](Agent-collaboration-parity.md)、[圖形引擎](Offline-mermaid.md)
 及[記憶快照核對](Memory-snapshot-audit.md)提供具體邊界。
+[2026-11-01 五項來源重新核對](Parity-reference-recheck-2026-11-01.md)
+記錄已重新取得的精確參考版本、同 room thread fork 差異與後續順序。
 尚未接入 production 的原版 helper 不單獨衍生新功能要求。
 
 私人上下文共享與統一 runtime 是 AGENT-01／02／04 的共同工作，
