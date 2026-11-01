@@ -1161,7 +1161,7 @@ struct ChatDetailView: View {
                 HStack(spacing: 8) {
                     Image(systemName: preview.symbolName)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(l10n("Replying to \(preview.label)")).font(.caption.bold())
+                        Text(model.replyingInThread ? l10n("Start a thread") : l10n("Replying to \(preview.label)")).font(.caption.bold())
                         Text(preview.detail).font(.caption).lineLimit(1).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -1557,6 +1557,11 @@ struct TranscriptMessageView: View {
 
     private var messageBubbleContent: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if message.branched {
+                Label(l10n("Thread message"), systemImage: "bubble.left.and.bubble.right")
+                    .font(.caption2).foregroundStyle(FiliconTheme.textSecondary)
+                    .accessibilityIdentifier("direct-thread-message-\(message.id)")
+            }
             if let replyID = message.replyToMessageID {
                 let preview = ReplyPreviewPresentation.make(for: conversation.messages.first(where: { $0.id == replyID }))
                 Button { onJumpToMessage(replyID) } label: {
@@ -1715,6 +1720,10 @@ struct TranscriptMessageView: View {
     private var messageActions: some View {
         HStack(spacing: 3) {
             FiliconIconButton(label: l10n("Reply"), systemName: "arrowshape.turn.up.left", size: 25) { model.beginReply(to: message.id) }
+            if (message.role == .user || message.role == .assistant),
+               !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !message.attachments.isEmpty || message.remoteAttachment != nil || message.remoteImages != nil {
+                FiliconIconButton(label: l10n("Start a thread"), systemName: "bubble.left.and.bubble.right", size: 25) { model.beginThread(to: message.id) }
+            }
             FiliconIconButton(label: l10n("Copy Message"), systemName: "doc.on.doc", size: 25) {
                 TranscriptPasteboard.copy(TranscriptClipboardContent.messageText(message))
             }

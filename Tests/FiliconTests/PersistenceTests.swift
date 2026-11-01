@@ -120,9 +120,9 @@ func pendingDeletionSurvivesCanonicalDeletionAndReopen(bound: Bool) async throws
     var database: OpaquePointer?
     try #require(sqlite3_open(url.path, &database) == SQLITE_OK)
     defer { sqlite3_close(database) }
-    try #require(sqlite3_exec(database, "DROP TABLE pending_conversation_deletions; UPDATE schema_version SET version=18", nil, nil, nil) == SQLITE_OK)
+    try #require(sqlite3_exec(database, "DROP TABLE pending_conversation_deletions; ALTER TABLE messages DROP COLUMN branched; UPDATE schema_version SET version=18", nil, nil, nil) == SQLITE_OK)
     let migrated = try ConversationRepository(databaseURL: url)
-    #expect(try await migrated.schemaVersion() == 19)
+    #expect(try await migrated.schemaVersion() == ConversationRepository.currentSchemaVersion)
     let values = try await migrated.load(), pending = try await migrated.pendingDeletions()
     expectNoDifference(values, [original]); expectNoDifference(pending, [])
     let intent = PendingConversationDeletion(id: original.id, title: original.title, binding: nil)
@@ -154,7 +154,7 @@ func pendingDeletionSurvivesCanonicalDeletionAndReopen(bound: Bool) async throws
     var database: OpaquePointer?
     try #require(sqlite3_open(url.path, &database) == SQLITE_OK)
     defer { sqlite3_close(database) }
-    try #require(sqlite3_exec(database, "ALTER TABLE messages DROP COLUMN image_gallery_layout_json; ALTER TABLE messages DROP COLUMN remote_images_json; ALTER TABLE messages DROP COLUMN external_channel_source_json; UPDATE schema_version SET version=14", nil, nil, nil) == SQLITE_OK)
+    try #require(sqlite3_exec(database, "ALTER TABLE messages DROP COLUMN image_gallery_layout_json; ALTER TABLE messages DROP COLUMN remote_images_json; ALTER TABLE messages DROP COLUMN external_channel_source_json; ALTER TABLE messages DROP COLUMN branched; UPDATE schema_version SET version=14", nil, nil, nil) == SQLITE_OK)
     let migrated = try ConversationRepository(databaseURL: url)
     let legacy = try await migrated.load()
     expectNoDifference(legacy.first?.messages.last?.remoteImages, nil)
@@ -210,7 +210,7 @@ func pendingDeletionSurvivesCanonicalDeletionAndReopen(bound: Bool) async throws
     var database: OpaquePointer?
     #expect(sqlite3_open(url.path, &database) == SQLITE_OK)
     defer { sqlite3_close(database) }
-    #expect(sqlite3_exec(database, "ALTER TABLE messages DROP COLUMN image_gallery_layout_json; ALTER TABLE messages DROP COLUMN remote_images_json; ALTER TABLE messages DROP COLUMN remote_attachment_json; ALTER TABLE messages DROP COLUMN external_channel_source_json; UPDATE schema_version SET version=13", nil, nil, nil) == SQLITE_OK)
+    #expect(sqlite3_exec(database, "ALTER TABLE messages DROP COLUMN image_gallery_layout_json; ALTER TABLE messages DROP COLUMN remote_images_json; ALTER TABLE messages DROP COLUMN remote_attachment_json; ALTER TABLE messages DROP COLUMN external_channel_source_json; ALTER TABLE messages DROP COLUMN branched; UPDATE schema_version SET version=13", nil, nil, nil) == SQLITE_OK)
     let migrated = try ConversationRepository(databaseURL: url)
     let legacy = try await migrated.load()
     expectNoDifference(legacy.first?.messages.first?.remoteAttachment, nil)

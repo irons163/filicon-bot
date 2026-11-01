@@ -66,6 +66,7 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     public var toolActivities: [ToolActivity]
     public var transcriptCards: [TranscriptCard]
     public var replyToMessageID: UUID?
+    public var branched: Bool
     public var reactions: [ChatReaction]
     /// Host-assigned reference identity; never derived from a paginated view.
     public var shortAddress: String?
@@ -87,6 +88,7 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
         toolActivities: [ToolActivity] = [],
         transcriptCards: [TranscriptCard] = [],
         replyToMessageID: UUID? = nil,
+        branched: Bool = false,
         reactions: [ChatReaction] = [],
         shortAddress: String? = nil,
         agentMessageSource: AgentMessageSource? = nil,
@@ -106,6 +108,7 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
         self.toolActivities = toolActivities
         self.transcriptCards = transcriptCards
         self.replyToMessageID = replyToMessageID
+        self.branched = branched
         self.reactions = reactions
         self.shortAddress = shortAddress
         self.agentMessageSource = agentMessageSource
@@ -140,7 +143,7 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, createdAt, attachments, deliveryStatus, deliveryError
-        case reasoningText, toolActivities, transcriptCards, replyToMessageID, reactions, shortAddress
+        case reasoningText, toolActivities, transcriptCards, replyToMessageID, branched, reactions, shortAddress
         case agentMessageSource, externalChannelSource, remoteAttachment, remoteImages, imageGalleryLayout
     }
     public init(from decoder: Decoder) throws {
@@ -156,6 +159,7 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
         toolActivities = try values.decodeIfPresent([ToolActivity].self, forKey: .toolActivities) ?? []
         transcriptCards = (try? values.decode([TranscriptCard].self, forKey: .transcriptCards)) ?? []
         replyToMessageID = try values.decodeIfPresent(UUID.self, forKey: .replyToMessageID)
+        branched = try values.decodeIfPresent(Bool.self, forKey: .branched) ?? false
         shortAddress = try values.decodeIfPresent(String.self, forKey: .shortAddress)
         agentMessageSource = try values.decodeIfPresent(AgentMessageSource.self, forKey: .agentMessageSource)
         externalChannelSource = try values.decodeIfPresent(ExternalChannelMessageSource.self, forKey: .externalChannelSource)

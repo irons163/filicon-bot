@@ -106,7 +106,9 @@ private struct RetryingPublicationProvider: AIProvider {
     }
 }
 
-@Suite("Direct publication save failures")
+// These fault fixtures intentionally block a storage callback until their own
+// main-actor task releases it. Running dozens at once can starve those tasks.
+@Suite("Direct publication save failures", .serialized)
 struct DirectPublicationFailureTests {
     @Test(arguments: [StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename, .afterReservationPersist], [false, true])
     @MainActor func failedInitialInputCannotBeSavedByALaterCard(point: StorageQuotaFaultPoint, attachment: Bool) async throws {

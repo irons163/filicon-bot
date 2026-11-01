@@ -118,7 +118,7 @@ struct ExternalChannelMessageSourceTests {
         let url = root.appending(path: "chat.sqlite"), repository = try ConversationRepository(databaseURL: url)
         let chat = Conversation(messages: [.init(role: .user, text: "Existing local human", createdAt: date)], updatedAt: date)
         try await repository.save([chat], activityAt: date)
-        try sql("ALTER TABLE messages DROP COLUMN external_channel_source_json; UPDATE schema_version SET version=17", at: url)
+        try sql("ALTER TABLE messages DROP COLUMN external_channel_source_json; ALTER TABLE messages DROP COLUMN branched; UPDATE schema_version SET version=17", at: url)
         let upgraded = try ConversationRepository(databaseURL: url), loaded = try await upgraded.load()
         expectNoDifference(loaded, [chat]); let version = try await upgraded.schemaVersion(); expectNoDifference(version, ConversationRepository.currentSchemaVersion)
     }

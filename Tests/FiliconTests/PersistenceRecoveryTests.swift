@@ -35,6 +35,7 @@ private func seedRecoveryDatabase(_ url: URL) async throws -> Conversation {
     )
     conversation.messageAddressReservations = ["20000000-0000-0000-0000-000000000099": "t2s8"]
     conversation.messages[0].remoteAttachment = try RemoteAttachmentReference(url: "https://example.com/report?sig=a%2Bb", alt: "報表")
+    conversation.messages[0].branched = true
     let gallery = try RemoteImageGallery(images: [RemoteAttachmentReference(url: "https://example.com/image", alt: "圖片")])
     conversation.messages[0].remoteImages = gallery
     conversation.messages[0].imageGalleryLayout = try ImageGalleryLayout(items: gallery.images.map(ImageGalleryLayout.Item.remote))
@@ -71,6 +72,7 @@ private func seedRecoveryDatabase(_ url: URL) async throws -> Conversation {
     #expect(report.recoveredMessages == 1)
     let recoveredValues = try await reopened.load()
     expectNoDifference(recoveredValues.first?.messages.first?.shortAddress, "t3u")
+    expectNoDifference(recoveredValues.first?.messages.first?.branched, true)
     expectNoDifference(recoveredValues.first?.messageAddressReservations, expected.messageAddressReservations)
     expectNoDifference(recoveredValues.first?.agentBinding, expected.agentBinding)
     expectNoDifference(recoveredValues.first?.messages.first?.remoteAttachment, expected.messages.first?.remoteAttachment)
@@ -83,6 +85,18 @@ private func seedRecoveryDatabase(_ url: URL) async throws -> Conversation {
     let quarantine = URL(fileURLWithPath: try #require(report.quarantineDirectory))
     #expect(FileManager.default.fileExists(atPath: quarantine.appending(path: "manifest.json").path))
     #expect(report.artifacts.contains { $0.filename == "chat.sqlite3" && $0.byteCount > 0 && $0.sha256.count == 64 })
+}
+
+@Test func legacyVersionNineteenCanBeSalvagedBeforeBranchMigration() async throws {
+    let directory = try recoveryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "chat.sqlite3")
+    let expected = try await seedRecoveryDatabase(url)
+    try executeRecoverySQL(url, "ALTER TABLE messages DROP COLUMN branched; UPDATE schema_version SET version=19; UPDATE messages SET attachments_json='{' WHERE id='20000000-0000-0000-0000-000000000002'")
+    let reopened = try ConversationRepository(databaseURL: url)
+    #expect(reopened.initialRecoveryReport?.kind == .salvaged)
+    let loaded = try await reopened.load()
+    #expect(loaded.first?.id == expected.id)
+    expectNoDifference(loaded.first?.messages.map(\.branched), [false])
 }
 
 @Test func truncatedDatabaseAndWALCompanionsArePreservedInPrivateQuarantine() async throws {

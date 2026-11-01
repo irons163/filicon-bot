@@ -7,6 +7,33 @@ import Testing
 
 @Suite("Direct address persistence")
 struct DirectAddressPersistenceTests {
+    @Test func threadMarkersSurvivePagingReopenAndLegacyMigration() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-migration-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(path: "chat.sqlite3")
+        let original = Conversation(messages: [.init(role: .user, text: "Legacy", createdAt: Date(timeIntervalSince1970: 1000))])
+        let repository = try ConversationRepository(databaseURL: url)
+        try await repository.save([original])
+        var database: OpaquePointer?
+        try #require(sqlite3_open(url.path, &database) == SQLITE_OK)
+        defer { sqlite3_close_v2(database) }
+        try #require(sqlite3_exec(database, "ALTER TABLE messages DROP COLUMN branched; UPDATE schema_version SET version=19", nil, nil, nil) == SQLITE_OK)
+        let migrated = try ConversationRepository(databaseURL: url)
+        var conversation = try #require(try await migrated.load().first)
+        expectNoDifference(conversation.messages.map(\.branched), [false])
+        let root = conversation.messages[0].id
+        conversation.messages.append(.init(role: .user, text: "Thread input", createdAt: Date(timeIntervalSince1970: 1001), replyToMessageID: root, branched: true))
+        conversation.messages.append(.init(role: .assistant, text: "Thread answer", createdAt: Date(timeIntervalSince1970: 1002), replyToMessageID: root, branched: true))
+        try await migrated.save([conversation])
+        let reopened = try ConversationRepository(databaseURL: url)
+        let loaded = try #require(try await reopened.load().first)
+        expectNoDifference(loaded.messages, conversation.messages)
+        let page = try await reopened.messagePage(conversationID: conversation.id, request: .init(limit: 2))
+        expectNoDifference(page.items.map(\.branched), [true, true])
+        let older = try await reopened.messagePage(conversationID: conversation.id, request: .init(before: try #require(page.nextCursor), limit: 2))
+        expectNoDifference(older.items.map(\.branched), [false])
+    }
+
     @Test func jsonPreservesAddressesAndLegacyAbsence() throws {
         let original = ChatMessage(role: .assistant, text: "Published", createdAt: Date(timeIntervalSince1970: 1000), shortAddress: "t12s3")
         let data = try JSONEncoder().encode(original)
@@ -52,7 +79,7 @@ struct DirectAddressPersistenceTests {
         let opened = sqlite3_open(url.path, &database)
         defer { sqlite3_close_v2(database) }
         try #require(opened == SQLITE_OK)
-        let changed = sqlite3_exec(database, "ALTER TABLE messages DROP COLUMN short_address; ALTER TABLE conversations DROP COLUMN message_addresses_json; ALTER TABLE conversations DROP COLUMN agent_binding_json; ALTER TABLE messages DROP COLUMN agent_message_source_json; ALTER TABLE messages DROP COLUMN image_gallery_layout_json; ALTER TABLE messages DROP COLUMN remote_images_json; ALTER TABLE messages DROP COLUMN remote_attachment_json; ALTER TABLE messages DROP COLUMN external_channel_source_json; UPDATE schema_version SET version=9", nil, nil, nil)
+        let changed = sqlite3_exec(database, "ALTER TABLE messages DROP COLUMN short_address; ALTER TABLE conversations DROP COLUMN message_addresses_json; ALTER TABLE conversations DROP COLUMN agent_binding_json; ALTER TABLE messages DROP COLUMN agent_message_source_json; ALTER TABLE messages DROP COLUMN image_gallery_layout_json; ALTER TABLE messages DROP COLUMN remote_images_json; ALTER TABLE messages DROP COLUMN remote_attachment_json; ALTER TABLE messages DROP COLUMN external_channel_source_json; ALTER TABLE messages DROP COLUMN branched; UPDATE schema_version SET version=9", nil, nil, nil)
         try #require(changed == SQLITE_OK)
         let migrated = try ConversationRepository(databaseURL: url)
         let version = try await migrated.schemaVersion()
