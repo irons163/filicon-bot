@@ -1970,3 +1970,6 @@
 "PR CI events need a matching verified ingress route for the same repository, base branch and pull request number. They report only the PR head commit, not mergeability." = "PR CI 事件需要仓库、目标分支和 Pull Request 编号均相同的已验证入口路由。事件仅报告 PR head 提交，不代表可合并。";
 "Enter a valid pull request number between 1 and 2147483647." = "请输入 1 到 2147483647 的有效 Pull Request 编号。";
 "PR head CI triggers after that commit's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements." = "PR head CI 会在该提交已报告的检查和状态全部结束后触发。等待、数据不完整或读取失败时不产生结果；后续检查和重新运行可能产生新结果。此功能不验证分支保护要求。";
+"Choose earlier messages and add only selected text to the editor. Review and edit it before sharing. You can load up to 100 messages." = "选择先前消息，只将选中的文字加入编辑框；分享前请审核和编辑。最多可加载 100 条消息。";
+"Load more earlier messages" = "加载更多先前消息";
+"Earlier messages could not be loaded. Reopen the share preview and try again." = "无法加载先前消息。请重新打开分享预览后重试。";

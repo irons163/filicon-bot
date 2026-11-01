@@ -5,7 +5,7 @@ import FiliconDomain
 struct ChatExcerptShareView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    let excerpt: AppModel.ChatExcerpt
+    @State private var excerpt: AppModel.ChatExcerpt
     @State private var groupID: UUID?
     @State private var review: AppModel.ChatExcerptReview?
     @State private var request = ""
@@ -14,6 +14,12 @@ struct ChatExcerptShareView: View {
     @State private var loading = false
     @State private var sending = false
     @State private var failure: String?
+    @State private var loadingEarlier = false
+    @State private var isOpen = false
+
+    init(excerpt: AppModel.ChatExcerpt) { _excerpt = State(initialValue: excerpt) }
+
+    private struct ReviewKey: Hashable { let groupID: UUID?; let excerptID: UUID }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -25,9 +31,10 @@ struct ChatExcerptShareView: View {
             if loading { ProgressView().controlSize(.small) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if !excerpt.earlierMessages.isEmpty {
+                    if !excerpt.earlierMessages.isEmpty || excerpt.hasMoreEarlierMessages {
                         ChatExcerptEarlierMessages(messages: excerpt.earlierMessages, originalRole: excerpt.content.role,
-                            addedMessageIDs: $addedMessageIDs, editedText: $excerptText)
+                            addedMessageIDs: $addedMessageIDs, editedText: $excerptText,
+                            hasMore: excerpt.hasMoreEarlierMessages, loadingMore: loadingEarlier, onLoadMore: loadEarlier)
                     }
                     ChatExcerptReviewContent(sourceTitle: excerpt.content.sourceTitle, role: addedMessageIDs.isEmpty ? excerpt.content.role : .user,
                         members: review?.members ?? [], omittedMedia: excerpt.content.omittedMedia
@@ -53,25 +60,43 @@ struct ChatExcerptShareView: View {
         .frame(width: 560)
         .disabled(sending)
         .task { request = l10n("Discuss this excerpt."); excerptText = excerpt.content.text }
-        .task(id: groupID) {
+        .task(id: ReviewKey(groupID: groupID, excerptID: excerpt.id)) {
             review?.close(); review = nil; failure = nil
-            guard let selected = groupID else { return }
+            guard let selected = groupID else { loading = false; return }
+            let excerptID = excerpt.id
             loading = true
             let captured = await model.reviewChatExcerpt(excerpt, groupID: selected)
-            guard !Task.isCancelled, groupID == selected else { captured?.close(); return }
+            guard !Task.isCancelled, groupID == selected, excerpt.id == excerptID else { captured?.close(); return }
             loading = false
             review = captured
             if captured == nil { failure = l10n("The group or account changed. Choose the group again to review the current audience.") }
         }
         .onChange(of: model.settings.accountScope) { _, _ in review?.close(); dismiss() }
-        .onDisappear { review?.close() }
+        .onAppear { isOpen = true }
+        .onDisappear { isOpen = false; review?.close() }
     }
 
     private var canSend: Bool {
-        !loading && !sending && !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !loading && !loadingEarlier && !sending && !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && request.count <= 2_000 && request.utf8.count <= 8_000
             && (try? GroupChatExcerpt(sourceTitle: excerpt.content.sourceTitle, role: excerpt.content.role, text: excerptText)) != nil
             && review.map(model.canShareChatExcerpt) == true
+    }
+
+    private func loadEarlier() {
+        guard !loadingEarlier, !sending else { return }
+        let captured = excerpt
+        loadingEarlier = true
+        Task {
+            let loaded = await model.loadMoreChatExcerpt(captured)
+            guard isOpen, excerpt.id == captured.id else { return }
+            if let loaded {
+                review?.close(); review = nil; excerpt = loaded
+            } else {
+                failure = l10n("Earlier messages could not be loaded. Reopen the share preview and try again.")
+            }
+            loadingEarlier = false
+        }
     }
 
     private func share() {
@@ -95,13 +120,16 @@ struct ChatExcerptEarlierMessages: View {
     let originalRole: MessageRole
     @Binding var addedMessageIDs: Set<UUID>
     @Binding var editedText: String
+    var hasMore = false
+    var loadingMore = false
+    var onLoadMore: () -> Void = {}
     @State private var selected: Set<UUID> = []
     @State var expanded = false
 
     var body: some View {
         DisclosureGroup(l10n("Add earlier messages (optional)"), isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(l10n("Choose from up to 20 earlier loaded messages. Only selected text is added to the editor; review and edit it before sharing."))
+                Text(l10n("Choose earlier messages and add only selected text to the editor. Review and edit it before sharing. You can load up to 100 messages."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
@@ -125,6 +153,10 @@ struct ChatExcerptEarlierMessages: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(maxHeight: 200)
+                if hasMore {
+                    Button(l10n("Load more earlier messages"), action: onLoadMore).disabled(loadingMore)
+                    if loadingMore { ProgressView().controlSize(.small) }
+                }
                 Button(l10n("Add selected text")) { addSelected() }.disabled(selected.isEmpty)
             }.padding(.top, 8)
         }

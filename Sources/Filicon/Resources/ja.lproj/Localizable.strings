@@ -1970,3 +1970,6 @@
 "PR CI events need a matching verified ingress route for the same repository, base branch and pull request number. They report only the PR head commit, not mergeability." = "PR CI イベントには、リポジトリ、ベースブランチ、PR 番号が一致する検証済みルートが必要です。PR head のみを報告し、マージ可否を示しません。";
 "Enter a valid pull request number between 1 and 2147483647." = "1 から 2147483647 の有効なプルリクエスト番号を入力してください。";
 "PR head CI triggers after that commit's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements." = "PR head CI は、そのコミットの報告済みチェックとステータスがすべて完了した後に発火します。待機中、不完全、読み取り失敗時は結果を出しません。後続のチェックや再実行で新たな結果が生じる場合があります。ブランチ保護要件は検証しません。";
+"Choose earlier messages and add only selected text to the editor. Review and edit it before sharing. You can load up to 100 messages." = "以前のメッセージを選び、選択したテキストだけを編集欄に追加します。共有前に確認・編集してください。最大 100 件を読み込めます。";
+"Load more earlier messages" = "以前のメッセージをさらに読み込む";
+"Earlier messages could not be loaded. Reopen the share preview and try again." = "以前のメッセージを読み込めませんでした。共有プレビューを開き直して再試行してください。";

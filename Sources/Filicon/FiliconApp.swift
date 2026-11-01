@@ -1730,9 +1730,13 @@ struct TranscriptMessageView: View {
                 }
                 .help(l10n("Continue in a new chat…"))
             }
-            if let excerpt = model.chatExcerpt(conversationID: conversation.id, messageID: message.id) {
+            if model.canOfferChatExcerpt(conversation: conversation, message: message) {
                 FiliconIconButton(label: l10n("Share to group…"), systemName: "person.2.badge.plus", size: 25) {
-                    sharingExcerpt = excerpt
+                    if let excerpt = model.chatExcerpt(conversationID: conversation.id, messageID: message.id) {
+                        sharingExcerpt = excerpt
+                    } else {
+                        model.errorMessage = l10n("Cannot preview this message. It may be too large or the chat may have changed.")
+                    }
                 }
                 .disabled(model.groups.isEmpty)
                 .help(model.groups.isEmpty ? l10n("Create a group before sharing a chat excerpt.") : l10n("Share to group…"))

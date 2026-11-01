@@ -11264,6 +11264,11 @@ final class AppModel: ObservableObject {
         let id = UUID()
         let content: Source
         let earlierMessages: [EarlierMessage]
+        let sourceConversationID: UUID
+        let sourceMessageID: UUID
+        fileprivate let sourceBinding: DirectConversationAgentBinding?
+        fileprivate let earlierBoundaryID: UUID?
+        let hasMoreEarlierMessages: Bool
         fileprivate let accountID: String
         fileprivate let generation: UInt64
         fileprivate let lease: AgentWorkflowExecutionScope.Lease
@@ -11309,38 +11314,102 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func chatExcerpt(conversationID: UUID, messageID: UUID) -> ChatExcerpt? {
-        guard !agentMessagingAccountTransition, !isConversationWorking(conversationID),
-              !deletedConversationIDs.contains(conversationID),
-              let conversation = conversations.first(where: { $0.id == conversationID }),
+    /// Cheap display eligibility. The action rechecks the current conversation
+    /// and message identity before creating a shareable snapshot.
+    func canOfferChatExcerpt(conversation: Conversation, message: ChatMessage) -> Bool {
+        guard !agentMessagingAccountTransition, !isConversationWorking(conversation.id),
+              !deletedConversationIDs.contains(conversation.id),
               conversation.hiddenAt == nil, !isConversationHidden(conversation),
               conversation.agentBinding == nil || conversation.agentBinding?.accountID == (settings.accountScope ?? "local"),
-              conversation.messages.filter({ $0.id == messageID }).count == 1,
-              let index = conversation.messages.firstIndex(where: { $0.id == messageID }),
-              let message = conversation.messages.first(where: { $0.id == messageID }),
               message.deliveryStatus == .succeeded, message.transcriptCards.isEmpty,
               !message.isAutomationActivityCardBody,
               [.user, .assistant].contains(message.role), conversation.title.utf8.count <= 1_024,
               !conversation.title.contains("\0"), message.text.utf8.count <= 262_144,
-              !message.text.contains("\0"), !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let lease = try? workflowExecutionScope.capture() else { return nil }
-        let content = ChatExcerpt.Source(sourceTitle: conversation.title, role: message.role, text: message.text,
-            omittedMedia: !message.attachments.isEmpty || message.remoteAttachment != nil || message.remoteImages != nil)
+              !message.text.contains("\0"), !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return true
+    }
+
+    func canStartChatExcerpt(conversationID: UUID, messageID: UUID) -> Bool {
+        guard let conversation = conversations.first(where: { $0.id == conversationID }),
+              conversation.messages.filter({ $0.id == messageID }).count == 1,
+              let message = conversation.messages.first(where: { $0.id == messageID }) else { return false }
+        return canOfferChatExcerpt(conversation: conversation, message: message)
+    }
+
+    private func earlierChatExcerptPage(in conversation: Conversation, before index: Int,
+                                        existing: [ChatExcerpt.EarlierMessage]) -> (items: [ChatExcerpt.EarlierMessage], boundary: UUID?, more: Bool) {
         let counts = Dictionary(grouping: conversation.messages, by: \.id).mapValues(\.count)
-        var earlier: [ChatExcerpt.EarlierMessage] = [], bytes = 0
-        for item in conversation.messages[..<index].reversed() {
-            guard earlier.count < 20 else { break }
-            guard counts[item.id] == 1, item.deliveryStatus == .succeeded, item.transcriptCards.isEmpty,
-                  !item.isAutomationActivityCardBody, [.user, .assistant].contains(item.role),
+        var items: [ChatExcerpt.EarlierMessage] = [], bytes = existing.reduce(0) { $0 + $1.text.utf8.count }
+        let existingIDs = Set(existing.map(\.id))
+        var boundary: UUID?
+        var remainingIndex = index
+        while remainingIndex > 0, items.count < 20, existing.count + items.count < 100 {
+            remainingIndex -= 1
+            let item = conversation.messages[remainingIndex]
+            boundary = item.id
+            guard counts[item.id] == 1, !existingIDs.contains(item.id), item.deliveryStatus == .succeeded,
+                  item.transcriptCards.isEmpty, !item.isAutomationActivityCardBody, [.user, .assistant].contains(item.role),
                   (try? GroupChatExcerpt(sourceTitle: "", role: item.role, text: item.text)) != nil else { continue }
             let size = item.text.utf8.count
-            guard bytes + size <= 64_000 else { continue }
+            guard bytes + size <= 256_000 else { continue }
             bytes += size
-            earlier.append(.init(id: item.id, role: item.role, text: item.text,
+            items.append(.init(id: item.id, role: item.role, text: item.text,
                 omittedMedia: !item.attachments.isEmpty || item.remoteAttachment != nil || item.remoteImages != nil))
         }
-        return .init(content: content, earlierMessages: Array(earlier.reversed()), accountID: settings.accountScope ?? "local",
+        let room = existing.count + items.count < 100 && bytes < 256_000
+        return (Array(items.reversed()), boundary,
+                room && (remainingIndex > 0 || messageContinuations[conversation.id] != nil))
+    }
+
+    func chatExcerpt(conversationID: UUID, messageID: UUID) -> ChatExcerpt? {
+        guard canStartChatExcerpt(conversationID: conversationID, messageID: messageID),
+              let conversation = conversations.first(where: { $0.id == conversationID }),
+              let index = conversation.messages.firstIndex(where: { $0.id == messageID }),
+              let lease = try? workflowExecutionScope.capture() else { return nil }
+        let message = conversation.messages[index]
+        let content = ChatExcerpt.Source(sourceTitle: conversation.title, role: message.role, text: message.text,
+            omittedMedia: !message.attachments.isEmpty || message.remoteAttachment != nil || message.remoteImages != nil)
+        let page = earlierChatExcerptPage(in: conversation, before: index, existing: [])
+        return .init(content: content, earlierMessages: page.items, sourceConversationID: conversationID,
+                     sourceMessageID: messageID, sourceBinding: conversation.agentBinding,
+                     earlierBoundaryID: page.boundary, hasMoreEarlierMessages: page.more,
+                     accountID: settings.accountScope ?? "local",
                      generation: autoReviewAccountGeneration, lease: lease)
+    }
+
+    func loadMoreChatExcerpt(_ previous: ChatExcerpt) async -> ChatExcerpt? {
+        guard previous.hasMoreEarlierMessages, isCurrentChatExcerpt(previous), selection == previous.sourceConversationID,
+              canStartChatExcerpt(conversationID: previous.sourceConversationID, messageID: previous.sourceMessageID) else { return nil }
+        func source() -> Conversation? {
+            guard let chat = conversations.first(where: { $0.id == previous.sourceConversationID }),
+                  chat.agentBinding == previous.sourceBinding,
+                  let anchor = chat.messages.first(where: { $0.id == previous.sourceMessageID }),
+                  anchor.role == previous.content.role, anchor.text == previous.content.text,
+                  (!anchor.attachments.isEmpty || anchor.remoteAttachment != nil || anchor.remoteImages != nil) == previous.content.omittedMedia else { return nil }
+            return chat
+        }
+        guard var chat = source() else { return nil }
+        var boundary = previous.earlierBoundaryID.flatMap { id in chat.messages.firstIndex { $0.id == id } }
+            ?? (previous.earlierBoundaryID == nil ? chat.messages.firstIndex { $0.id == previous.sourceMessageID } : nil)
+        guard boundary != nil else { return nil }
+        if boundary == 0, messageContinuations[chat.id] != nil {
+            let count = chat.messages.count
+            await loadOlderMessages()
+            guard !Task.isCancelled, isCurrentChatExcerpt(previous), selection == previous.sourceConversationID,
+                  canStartChatExcerpt(conversationID: previous.sourceConversationID, messageID: previous.sourceMessageID),
+                  let refreshed = source(), refreshed.messages.count > count else { return nil }
+            chat = refreshed
+            boundary = previous.earlierBoundaryID.flatMap { id in chat.messages.firstIndex { $0.id == id } }
+                ?? (previous.earlierBoundaryID == nil ? chat.messages.firstIndex { $0.id == previous.sourceMessageID } : nil)
+            guard boundary != nil else { return nil }
+        }
+        guard let boundary else { return nil }
+        let page = earlierChatExcerptPage(in: chat, before: boundary, existing: previous.earlierMessages)
+        return .init(content: previous.content, earlierMessages: page.items + previous.earlierMessages,
+                     sourceConversationID: previous.sourceConversationID, sourceMessageID: previous.sourceMessageID,
+                     sourceBinding: previous.sourceBinding,
+                     earlierBoundaryID: page.boundary ?? previous.earlierBoundaryID, hasMoreEarlierMessages: page.more,
+                     accountID: previous.accountID, generation: previous.generation, lease: previous.lease)
     }
 
     private func isCurrentChatExcerpt(_ excerpt: ChatExcerpt) -> Bool {

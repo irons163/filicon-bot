@@ -202,6 +202,76 @@ private struct ExcerptProvider: AIProvider {
         review.close()
     }
 
+    @Test func browseEarlierPagesRetainsSelectedSnapshotsAndSharesOnlyAddedText() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let ci = try #require(f.model.conversations.firstIndex { $0.id == f.conversation.id })
+        let target = try #require(f.model.conversations[ci].messages.firstIndex { $0.id == f.target.id })
+        f.model.conversations[ci].messages.insert(contentsOf: (0..<45).map { .init(role: .user, text: "earlier-\($0)") }, at: target)
+        f.model.selection = f.conversation.id
+        let first = try #require(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id))
+        #expect(first.earlierMessages.count == 20 && first.hasMoreEarlierMessages)
+        let second = try #require(await f.model.loadMoreChatExcerpt(first))
+        #expect(second.earlierMessages.count == 40 && second.hasMoreEarlierMessages)
+        expectNoDifference(Array(second.earlierMessages.suffix(20)).map(\.id), first.earlierMessages.map(\.id))
+        let third = try #require(await f.model.loadMoreChatExcerpt(second))
+        #expect(third.earlierMessages.count == 46 && !third.hasMoreEarlierMessages)
+        let selected = try #require(third.earlierMessages.first { $0.text == "earlier-0" })
+        let text = ChatExcerptEarlierMessages.inserting([selected], before: third.content.text,
+            originalRole: third.content.role, hasEarlierMessages: false)
+        let review = try #require(await f.model.reviewChatExcerpt(third, groupID: f.group.id))
+        #expect(await f.model.shareChatExcerpt(review, request: "@Engineer discuss", excerptText: text,
+                                              additionalMessageIDs: [selected.id]))
+        let requests = await f.probe.requests
+        let sent = String(reflecting: requests)
+        #expect(sent.contains("earlier-0") && !sent.contains("earlier-44") && !sent.contains("PRIVATE_OLDER_HISTORY"))
+    }
+
+    @Test(arguments: ["hidden", "anchor", "binding", "selection", "account"])
+    func olderContextLoadingRejectsChangedSource(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let ci = try #require(f.model.conversations.firstIndex { $0.id == f.conversation.id })
+        let target = try #require(f.model.conversations[ci].messages.firstIndex { $0.id == f.target.id })
+        f.model.conversations[ci].messages.insert(contentsOf: (0..<25).map { .init(role: .user, text: "earlier-\($0)") }, at: target)
+        f.model.selection = f.conversation.id
+        let snapshot = try #require(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id))
+        #expect(snapshot.hasMoreEarlierMessages)
+        switch mode {
+        case "hidden": f.model.conversations[ci].hiddenAt = Date()
+        case "anchor":
+            let index = try #require(f.model.conversations[ci].messages.firstIndex { $0.id == f.target.id })
+            f.model.conversations[ci].messages[index].text = "CHANGED"
+        case "binding": f.model.conversations[ci].agentBinding = .init(accountID: "local", agentID: UUID())
+        case "selection": f.model.selection = nil
+        default:
+            await f.model.cancelAutoReviewApprovals(nextAccountID: "other")
+            f.model.settings.accountScope = "other"
+        }
+        #expect(await f.model.loadMoreChatExcerpt(snapshot) == nil)
+        #expect(await f.probe.requests.isEmpty)
+    }
+
+    @Test func earlierContextLoadsAnOlderDatabasePageOnDemand() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "excerpt-page-app-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let messages = (0..<160).map { ChatMessage(role: .user, text: "saved-\($0)") }
+        let chat = Conversation(title: "Long chat", messages: messages)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap(); await model.setAutomationRuntimeActive(false)
+        #expect(model.selection == chat.id && model.selectedConversationHasOlderMessages)
+        let loaded = try #require(model.conversations.first { $0.id == chat.id })
+        #expect(loaded.messages.count < messages.count)
+        let anchor = try #require(loaded.messages.first)
+        let snapshot = try #require(model.chatExcerpt(conversationID: chat.id, messageID: anchor.id))
+        #expect(snapshot.earlierMessages.isEmpty && snapshot.hasMoreEarlierMessages)
+        let older = try #require(await model.loadMoreChatExcerpt(snapshot))
+        #expect(!older.earlierMessages.isEmpty)
+        #expect(older.earlierMessages.allSatisfy { !loaded.messages.map(\.id).contains($0.id) })
+        #expect(older.content.text == anchor.text)
+        #expect(model.conversations.first { $0.id == chat.id }?.messages.count == messages.count)
+    }
+
     @Test(arguments: ["none", "local", "remote-file", "remote-gallery"])
     func sharedExcerptReportsOmittedMediaWithoutSharingItsDetails(mode: String) async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
@@ -269,6 +339,18 @@ private struct ExcerptProvider: AIProvider {
         #expect(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id) != nil)
         f.model.conversations[ci].messages[mi].text += "x"
         #expect(f.model.chatExcerpt(conversationID: f.conversation.id, messageID: f.target.id) == nil)
+    }
+
+    @Test func staleOrAmbiguousShareButtonsCannotCaptureAChangedMessage() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let old = try #require(f.model.conversations.first { $0.id == f.conversation.id })
+        #expect(f.model.canOfferChatExcerpt(conversation: old, message: f.target))
+        let ci = try #require(f.model.conversations.firstIndex { $0.id == old.id })
+        f.model.conversations[ci].messages.append(f.target)
+        #expect(!f.model.canStartChatExcerpt(conversationID: old.id, messageID: f.target.id))
+        #expect(f.model.chatExcerpt(conversationID: old.id, messageID: f.target.id) == nil)
+        f.model.conversations[ci].messages.removeAll { $0.id == f.target.id }
+        #expect(f.model.chatExcerpt(conversationID: old.id, messageID: f.target.id) == nil)
     }
 
     @Test(arguments: ["cancel", "account", "membership-aba", "persona-aba", "archived-member", "busy", "invalid-request"])
@@ -357,7 +439,7 @@ private struct ExcerptProvider: AIProvider {
         for dark in [false, true] {
             try await withUIRenderTurn(language: language) {
                 let host = NSHostingView(rootView: ChatExcerptEarlierMessages(messages: messages, originalRole: .assistant,
-                    addedMessageIDs: .constant([]), editedText: .constant("Original"), expanded: true)
+                    addedMessageIDs: .constant([]), editedText: .constant("Original"), hasMore: true, expanded: true)
                     .padding(20).frame(width: 520).background(FiliconTheme.canvas)
                     .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light))
                 host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)

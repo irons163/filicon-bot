@@ -1970,3 +1970,6 @@
 "PR CI events need a matching verified ingress route for the same repository, base branch and pull request number. They report only the PR head commit, not mergeability." = "PR CI 이벤트에는 저장소, 대상 브랜치와 PR 번호가 같은 검증된 수신 경로가 필요합니다. PR head만 보고하며 병합 가능 여부는 판단하지 않습니다.";
 "Enter a valid pull request number between 1 and 2147483647." = "1에서 2147483647 사이의 유효한 풀 리퀘스트 번호를 입력하세요.";
 "PR head CI triggers after that commit's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements." = "PR head CI는 해당 커밋의 보고된 검사와 상태가 모두 완료된 후 트리거됩니다. 대기 중이거나 불완전하거나 읽기에 실패하면 결과를 내지 않습니다. 이후 검사나 재실행에서 새 결과가 나올 수 있으며 브랜치 보호 요구 사항은 확인하지 않습니다.";
+"Choose earlier messages and add only selected text to the editor. Review and edit it before sharing. You can load up to 100 messages." = "이전 메시지를 선택하고 선택한 텍스트만 편집기에 추가하세요. 공유 전에 검토하고 편집하세요. 최대 100개의 메시지를 불러올 수 있습니다.";
+"Load more earlier messages" = "이전 메시지 더 불러오기";
+"Earlier messages could not be loaded. Reopen the share preview and try again." = "이전 메시지를 불러올 수 없습니다. 공유 미리보기를 다시 열고 시도하세요.";
