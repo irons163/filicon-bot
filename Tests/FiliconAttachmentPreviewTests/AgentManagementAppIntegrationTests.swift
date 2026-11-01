@@ -3314,6 +3314,56 @@ private actor ManagementSettingsCallGate {
         #expect(model.pendingAutoReviewApprovals.isEmpty && model.runningGroups.isEmpty)
     }
 
+    @Test(arguments: [false, true])
+    func groupInspectionReminderRejectsOversizedPrivateContext(oversized: Bool) async throws {
+        let (root, model, groupID, sender, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = ManagementWakeProbe()
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            await probe.record(request)
+            if request.messages.contains(where: { $0.text.contains("host-bound reminder for the same group turn") }) {
+                let result = try await execute(.init(id: "publish", name: "SendMessage",
+                    argumentsJSON: JSONEncoder().encode(["text": "Public result"])))
+                #expect(!result.isError)
+                return "PASS"
+            }
+            let result = try await execute(.init(id: "inspect", name: "SearchMemory", argumentsJSON: Data("{}".utf8)))
+            #expect(!result.isError)
+            return oversized ? String(repeating: "X", count: 32_001) : "Private draft"
+        })
+        await model.sendGroupMessage(groupID: groupID, text: "Look up relevant saved information")
+        let requests = await probe.requests
+        expectNoDifference(requests.count, oversized ? 1 : 2)
+        let messages = model.groupMessages[groupID] ?? []
+        #expect(messages.contains { $0.senderID == sender.id && $0.text == "Public result" } == !oversized)
+        #expect(!messages.contains { $0.text.contains("Private draft") || $0.text.contains("host-bound reminder") })
+    }
+
+    @Test func failedGroupInspectionDoesNotTriggerAReminder() async throws {
+        let (root, model, groupID, sender, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = ManagementWakeProbe()
+        await model.registry.register(ManagingAgentProvider { request, execute in
+            await probe.record(request)
+            if request.messages.contains(where: { $0.text.contains("host-bound reminder for the same group turn") }) {
+                Issue.record("A failed inspection must not trigger another model pass")
+                return "PASS"
+            }
+            do {
+                _ = try await execute(.init(id: "invalid-inspection", name: "SearchMemory", argumentsJSON: Data(#"{"query":" "}"#.utf8)))
+                Issue.record("Invalid search unexpectedly succeeded")
+            } catch { }
+            return "Private draft after failed inspection"
+        })
+        await model.sendGroupMessage(groupID: groupID, text: "Look up relevant saved information")
+        let requests = await probe.requests
+        expectNoDifference(requests.count, 1)
+        let messages = model.groupMessages[groupID] ?? []
+        #expect(!messages.contains { $0.text.contains("Private draft") || $0.text.contains("host-bound reminder") })
+        let activities = messages.filter { $0.senderID == sender.id }.flatMap(\.toolActivities)
+        #expect(activities.contains { $0.name == "SearchMemory" && $0.status == .failed }, "Activities: \(activities)")
+    }
+
     @Test(arguments: ["result", "pass", "draft", "two-messages", "read-first"])
     func groupProgressThenSilentInspectionCanPublishAClosingResult(mode: String) async throws {
         let (root, model, groupID, sender, _) = try await fixture()
