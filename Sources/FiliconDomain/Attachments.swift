@@ -76,6 +76,28 @@ public struct StagedAttachment: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+/// Identity of an unsent direct-thread attachment draft. The account is part
+/// of the durable scope, so changing accounts never transfers a draft.
+public struct DirectThreadDraftAttachmentScope: Codable, Hashable, Sendable {
+    public let accountID: String
+    public let conversationID: UUID
+    public let rootID: UUID
+
+    public init(accountID: String, conversationID: UUID, rootID: UUID) {
+        self.accountID = accountID; self.conversationID = conversationID; self.rootID = rootID
+    }
+}
+
+public struct DirectThreadDraftAttachment: Codable, Hashable, Sendable {
+    public let scope: DirectThreadDraftAttachmentScope
+    public let upload: StagedAttachment
+    public let pendingMessageID: UUID?
+
+    public init(scope: DirectThreadDraftAttachmentScope, upload: StagedAttachment, pendingMessageID: UUID? = nil) {
+        self.scope = scope; self.upload = upload; self.pendingMessageID = pendingMessageID
+    }
+}
+
 public struct AttachmentStorageUsage: Codable, Equatable, Sendable {
     public let activeBytes: Int64
     public let quarantinedBytes: Int64

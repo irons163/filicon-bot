@@ -139,6 +139,50 @@ public actor AttachmentLifecycle {
         }
     }
 
+    public func pinDirectThreadDraftUpload(_ upload: StagedAttachment, scope: DirectThreadDraftAttachmentScope,
+                                           commit: ConversationCommitGuard = { try $0() }) async throws -> Bool {
+        try await references.pinDirectThreadDraftUpload(upload, scope: scope,
+            validateBytes: store.byteValidation(for: upload.metadata), commit: commit)
+    }
+
+    public func directThreadDraftUploads(scope: DirectThreadDraftAttachmentScope) async throws -> [StagedAttachment] {
+        let values = try await references.directThreadDraftUploads(scope: scope)
+        for value in values {
+            try Task.checkCancellation()
+            try store.byteValidation(for: value.upload.metadata)()
+        }
+        return values.map(\.upload)
+    }
+
+    public func hasDirectThreadDraftUpload(_ upload: StagedAttachment, scope: DirectThreadDraftAttachmentScope) async throws -> Bool {
+        try await references.directThreadDraftUploads(scope: scope, includingPending: true).contains { $0.upload.id == upload.id }
+    }
+
+    public func pendingDirectThreadDraftUploads() async throws -> [DirectThreadDraftAttachment] {
+        try await references.pendingDirectThreadDraftUploads()
+    }
+
+    public func allDirectThreadDraftUploads() async throws -> [DirectThreadDraftAttachment] {
+        try await references.allDirectThreadDraftUploads()
+    }
+
+    public func reserveDirectThreadDraftSend(scope: DirectThreadDraftAttachmentScope, uploads: [StagedAttachment], messageID: UUID,
+                                             commit: ConversationCommitGuard = { try $0() }) async throws {
+        let tokens = Set(uploads.map(\.id))
+        guard tokens.count == uploads.count else { throw CancellationError() }
+        try await references.reserveDirectThreadDraftSend(scope: scope, tokens: tokens, messageID: messageID, commit: commit)
+    }
+
+    public func resetDirectThreadDraftSend(scope: DirectThreadDraftAttachmentScope, uploads: [StagedAttachment], messageID: UUID) async throws {
+        try await references.resetDirectThreadDraftSend(scope: scope, tokens: Set(uploads.map(\.id)), messageID: messageID)
+    }
+
+    public func discardDirectThreadDrafts(conversationID: UUID, rootID: UUID? = nil) async throws {
+        for upload in try await references.directThreadDraftUploads(conversationID: conversationID, rootID: rootID) {
+            try await abort(upload)
+        }
+    }
+
     /// Adds reachability for imported/received transcript metadata after
     /// verifying that matching CAS bytes actually exist.
     public func addReference(_ metadata: AttachmentMetadata, owner: AttachmentReferenceOwner) async throws {
@@ -218,7 +262,8 @@ public actor AttachmentLifecycle {
 
         for upload in try await references.uploads()
         where upload.stagedAt <= now.addingTimeInterval(-configuration.stagedUploadLifetime) {
-            if let metadata = try await references.abortUpload(token: upload.token, now: now),
+            if let metadata = try await references.abortExpiredUnpinnedUpload(token: upload.token,
+                stagedBefore: now.addingTimeInterval(-configuration.stagedUploadLifetime), now: now),
                try await references.blob(id: metadata.id)?.state == .quarantinePending {
                 try await finishQuarantine(id: metadata.id)
                 report.repairedTransitions += 1

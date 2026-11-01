@@ -87,7 +87,7 @@ struct DirectThreadPanel: View {
                             importTarget = (conversation.id, rootID, referenceGeneration)
                             showingImporter = true
                         }
-                            .disabled(model.isImportingAttachments || !model.selectedModelSupportsAttachments)
+                            .disabled(model.isImportingAttachments || !model.selectedModelSupportsAttachments || model.directThreadDrafts[conversation.id]?[rootID] == nil)
                             .help(model.selectedModelAttachmentError ?? l10n("Attach a file"))
                     TextField(l10n("Thread message"), text: Binding(
                         get: { model.directThreadDrafts[conversation.id]?[rootID] ?? "" },

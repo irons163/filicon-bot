@@ -66,6 +66,8 @@ struct ComposerAttachmentImportTests {
         model.conversations[ci].providerID = "composer-import"; model.conversations[ci].modelID = "test"
         let root = ChatMessage(role: .user, text: "Original root")
         model.conversations[ci].messages.append(root)
+        try await ConversationStore(fileURL: directory.appending(path: "conversations.json")).save(model.conversations)
+        await model.loadDirectThreadDraft(conversationID: id, rootID: root.id, generation: model.directReferenceGeneration)
         await model.refreshModels()
         let file = directory.appending(path: "thread.txt")
         try Data("Thread-owned bytes".utf8).write(to: file)

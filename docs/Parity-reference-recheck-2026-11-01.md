@@ -48,7 +48,8 @@ Filicon 的 [group responder](../Sources/FiliconAppServices/GroupConversationRes
 仍將 thread summary 接點設為空，因此無法從該頁推定原廠面板細節。
 Filicon 的 [原生投影](../Sources/Filicon/DirectThreadProjection.swift)
 排除缺根、循環及不明確的 ID，面板有獨立文字輸入、草稿與附件；
-附件選取在當前執行期間暫存。主時間線隱藏已
+未送出的附件依帳號、對話與根訊息保存，重啟可恢復；送出中斷時
+先核對已保存的訊息再決定保留草稿或完成附件歸屬。主時間線隱藏已
 解析的普通完成分支，保留尚未解析或具有待處理狀態、工具活動
 及互動卡的分支；搜尋與引用可導航至面板。資料庫分頁仍包含所有
 訊息；分支已載入但根在較舊頁時，可從分支載入該討論串並開啟
@@ -80,8 +81,8 @@ Filicon 的 [原生投影](../Sources/Filicon/DirectThreadProjection.swift)
 
 ## 後續順序
 
-1. 繼續核對 AGENT-02 的跨程序 thread 同步、附件草稿生命週期
-   與其他 fork 行為；群組及私聊同對話標記、私聊原生面板、基本
+1. 繼續核對 AGENT-02 的跨程序 thread 同步與其他 fork 行為；
+   群組及私聊同對話標記、私聊原生面板、基本
    搜尋導航與後續回合已接入保存與回覆路由。
 2. 核對 AGENT-04 共用補送的精確進入條件及已公開結果，和 fork
    的取消／重播生命週期一起設計，避免把副本或提醒當成完整 runtime。

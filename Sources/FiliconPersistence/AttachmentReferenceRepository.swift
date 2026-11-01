@@ -55,6 +55,131 @@ public actor AttachmentReferenceRepository {
         try database.execute("CREATE INDEX IF NOT EXISTS idx_attachment_reference_owner ON attachment_references(conversation_id,message_id)", operation: "index attachment owners")
         try database.execute("CREATE INDEX IF NOT EXISTS idx_attachment_blob_state ON attachment_blobs(state,quarantine_at)", operation: "index attachment states")
         try database.execute("CREATE TABLE IF NOT EXISTS pending_group_document_inputs(group_id TEXT NOT NULL,message_id TEXT NOT NULL,blob_ids TEXT NOT NULL,PRIMARY KEY(group_id,message_id)) STRICT", operation: "create pending group document inputs")
+        try database.execute("CREATE TABLE IF NOT EXISTS direct_thread_draft_uploads(token TEXT PRIMARY KEY NOT NULL REFERENCES attachment_uploads(token) ON DELETE CASCADE,account_id TEXT NOT NULL,conversation_id TEXT NOT NULL,root_id TEXT NOT NULL,blob_id TEXT NOT NULL,pending_message_id TEXT NOT NULL DEFAULT '',position INTEGER NOT NULL,UNIQUE(account_id,conversation_id,root_id,blob_id)) STRICT", operation: "create direct thread draft uploads")
+        try database.execute("CREATE INDEX IF NOT EXISTS idx_direct_thread_draft_scope ON direct_thread_draft_uploads(account_id,conversation_id,root_id,position)", operation: "index direct thread draft uploads")
+    }
+
+    private func validateDraftScope(_ scope: DirectThreadDraftAttachmentScope) throws {
+        guard !scope.accountID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              scope.accountID.utf8.count <= 1_024 else {
+            throw PersistenceError.invalidData(table: "direct_thread_draft_uploads", row: scope.conversationID.uuidString, field: "account_id")
+        }
+    }
+
+    /// Pin an existing upload to one account and one thread. A duplicate blob
+    /// is rejected without consuming the caller's independently staged token.
+    public func pinDirectThreadDraftUpload(_ upload: StagedAttachment, scope: DirectThreadDraftAttachmentScope,
+                                           validateBytes: @escaping @Sendable () throws -> Void = {},
+                                           commit: ConversationCommitGuard = { try $0() }) throws -> Bool {
+        try validateDraftScope(scope)
+        var inserted = false
+        try commit {
+            try database.transaction("pin direct thread draft upload") {
+                guard let stored = try uploadSync(token: upload.id),
+                      stored.metadata.id == upload.metadata.id, stored.metadata.filename == upload.metadata.filename,
+                      stored.metadata.mimeType == upload.metadata.mimeType, stored.metadata.byteCount == upload.metadata.byteCount,
+                      stored.metadata.kind == upload.metadata.kind else { throw CancellationError() }
+                try validateBytes()
+                let duplicate = try database.prepare("SELECT 1 FROM direct_thread_draft_uploads WHERE account_id=? AND conversation_id=? AND root_id=? AND blob_id=? LIMIT 1", operation: "find direct thread draft duplicate")
+                try duplicate.bind(scope.accountID, at: 1); try duplicate.bind(scope.conversationID.uuidString, at: 2)
+                try duplicate.bind(scope.rootID.uuidString, at: 3); try duplicate.bind(upload.metadata.id, at: 4)
+                if try duplicate.step() == SQLITE_ROW { return }
+                let position = try database.prepare("SELECT COALESCE(MAX(position),-1)+1 FROM direct_thread_draft_uploads WHERE account_id=? AND conversation_id=? AND root_id=?", operation: "allocate direct thread draft position")
+                try position.bind(scope.accountID, at: 1); try position.bind(scope.conversationID.uuidString, at: 2); try position.bind(scope.rootID.uuidString, at: 3)
+                guard try position.step() == SQLITE_ROW else { throw PersistenceError.corrupt(operation: "allocate direct thread draft position") }
+                let row = try database.prepare("INSERT INTO direct_thread_draft_uploads(token,account_id,conversation_id,root_id,blob_id,position) VALUES(?,?,?,?,?,?)", operation: "pin direct thread draft upload")
+                try row.bind(upload.id.uuidString, at: 1); try row.bind(scope.accountID, at: 2); try row.bind(scope.conversationID.uuidString, at: 3)
+                try row.bind(scope.rootID.uuidString, at: 4); try row.bind(upload.metadata.id, at: 5); try row.bind(position.int(0), at: 6)
+                _ = try row.step(); inserted = true
+            }
+        }
+        return inserted
+    }
+
+    public func directThreadDraftUploads(scope: DirectThreadDraftAttachmentScope, includingPending: Bool = false) throws -> [DirectThreadDraftAttachment] {
+        try validateDraftScope(scope)
+        let filter = includingPending ? "" : " AND d.pending_message_id=''"
+        let row = try database.prepare("SELECT d.token,d.pending_message_id,u.blob_id,u.filename,u.mime_type,u.byte_count,u.kind,u.created_at,d.blob_id FROM direct_thread_draft_uploads d JOIN attachment_uploads u ON u.token=d.token WHERE d.account_id=? AND d.conversation_id=? AND d.root_id=?\(filter) ORDER BY d.position,d.token", operation: "list direct thread draft uploads")
+        try row.bind(scope.accountID, at: 1); try row.bind(scope.conversationID.uuidString, at: 2); try row.bind(scope.rootID.uuidString, at: 3)
+        var result: [DirectThreadDraftAttachment] = []
+        while try row.step() == SQLITE_ROW {
+            guard let token = UUID(uuidString: row.text(0)), let kind = AttachmentKind(rawValue: row.text(6)), row.text(8) == row.text(2) else { throw PersistenceError.corrupt(operation: "decode direct thread draft upload") }
+            let rawMessage = row.text(1)
+            let pending = rawMessage.isEmpty ? nil : UUID(uuidString: rawMessage)
+            guard rawMessage.isEmpty || pending != nil else { throw PersistenceError.corrupt(operation: "decode direct thread draft pending message") }
+            let metadata = AttachmentMetadata(id: row.text(2), filename: row.text(3), mimeType: row.text(4), byteCount: Int64(row.int(5)), kind: kind, createdAt: Date(timeIntervalSince1970: row.double(7)))
+            result.append(.init(scope: scope, upload: .init(id: token, metadata: metadata), pendingMessageID: pending))
+        }
+        return result
+    }
+
+    public func reserveDirectThreadDraftSend(scope: DirectThreadDraftAttachmentScope, tokens: Set<UUID>, messageID: UUID,
+                                             commit: ConversationCommitGuard = { try $0() }) throws {
+        try validateDraftScope(scope)
+        guard !tokens.isEmpty else { return }
+        try commit {
+            try database.transaction("reserve direct thread draft send") {
+                let row = try database.prepare("UPDATE direct_thread_draft_uploads SET pending_message_id=? WHERE token=? AND account_id=? AND conversation_id=? AND root_id=? AND pending_message_id=''", operation: "reserve direct thread draft upload")
+                for token in tokens {
+                    try row.bind(messageID.uuidString, at: 1); try row.bind(token.uuidString, at: 2); try row.bind(scope.accountID, at: 3)
+                    try row.bind(scope.conversationID.uuidString, at: 4); try row.bind(scope.rootID.uuidString, at: 5)
+                    _ = try row.step(); guard database.changes == 1 else { throw CancellationError() }; row.reset()
+                }
+            }
+        }
+    }
+
+    public func resetDirectThreadDraftSend(scope: DirectThreadDraftAttachmentScope, tokens: Set<UUID>, messageID: UUID) throws {
+        try validateDraftScope(scope)
+        guard !tokens.isEmpty else { return }
+        try database.transaction("reset direct thread draft send") {
+            let row = try database.prepare("UPDATE direct_thread_draft_uploads SET pending_message_id='' WHERE token=? AND account_id=? AND conversation_id=? AND root_id=? AND pending_message_id=?", operation: "reset direct thread draft upload")
+            for token in tokens {
+                try row.bind(token.uuidString, at: 1); try row.bind(scope.accountID, at: 2); try row.bind(scope.conversationID.uuidString, at: 3)
+                try row.bind(scope.rootID.uuidString, at: 4); try row.bind(messageID.uuidString, at: 5)
+                _ = try row.step(); guard database.changes == 1 else { throw CancellationError() }; row.reset()
+            }
+        }
+    }
+
+    public func pendingDirectThreadDraftUploads() throws -> [DirectThreadDraftAttachment] {
+        try listDirectThreadDraftUploads(pendingOnly: true)
+    }
+
+    public func allDirectThreadDraftUploads() throws -> [DirectThreadDraftAttachment] {
+        try listDirectThreadDraftUploads(pendingOnly: false)
+    }
+
+    private func listDirectThreadDraftUploads(pendingOnly: Bool) throws -> [DirectThreadDraftAttachment] {
+        let filter = pendingOnly ? " WHERE d.pending_message_id<>''" : ""
+        let row = try database.prepare("SELECT d.account_id,d.conversation_id,d.root_id,d.token,d.pending_message_id,d.blob_id,u.blob_id,u.filename,u.mime_type,u.byte_count,u.kind,u.created_at FROM direct_thread_draft_uploads d JOIN attachment_uploads u ON u.token=d.token\(filter) ORDER BY d.account_id,d.conversation_id,d.root_id,d.pending_message_id,d.position,d.token", operation: "list direct thread draft uploads")
+        var result: [DirectThreadDraftAttachment] = []
+        while try row.step() == SQLITE_ROW {
+            let rawMessage = row.text(4), messageID = rawMessage.isEmpty ? nil : UUID(uuidString: rawMessage)
+            guard let conversationID = UUID(uuidString: row.text(1)), let rootID = UUID(uuidString: row.text(2)),
+                  let token = UUID(uuidString: row.text(3)), (rawMessage.isEmpty || messageID != nil),
+                  row.text(5) == row.text(6), let kind = AttachmentKind(rawValue: row.text(10)) else {
+                throw PersistenceError.corrupt(operation: "decode pending direct thread draft upload")
+            }
+            let scope = DirectThreadDraftAttachmentScope(accountID: row.text(0), conversationID: conversationID, rootID: rootID)
+            try validateDraftScope(scope)
+            let metadata = AttachmentMetadata(id: row.text(6), filename: row.text(7), mimeType: row.text(8), byteCount: Int64(row.int(9)), kind: kind, createdAt: Date(timeIntervalSince1970: row.double(11)))
+            result.append(.init(scope: scope, upload: .init(id: token, metadata: metadata), pendingMessageID: messageID))
+        }
+        return result
+    }
+
+    public func directThreadDraftUploads(conversationID: UUID, rootID: UUID? = nil) throws -> [StagedAttachment] {
+        let filter = rootID == nil ? "" : " AND root_id=?"
+        let rows = try database.prepare("SELECT token FROM direct_thread_draft_uploads WHERE conversation_id=?\(filter) ORDER BY token", operation: "list direct thread draft cleanup")
+        try rows.bind(conversationID.uuidString, at: 1)
+        if let rootID { try rows.bind(rootID.uuidString, at: 2) }
+        var result: [StagedAttachment] = []
+        while try rows.step() == SQLITE_ROW {
+            guard let token = UUID(uuidString: rows.text(0)), let upload = try uploadSync(token: token) else { throw PersistenceError.corrupt(operation: "decode direct thread draft cleanup") }
+            result.append(.init(id: token, metadata: upload.metadata))
+        }
+        return result
     }
 
     public func beginGroupDocumentInput(_ input: PendingGroupDocumentInput) throws {
@@ -148,6 +273,24 @@ public actor AttachmentReferenceRepository {
             guard let upload = try uploadSync(token: token) else { return nil }
             let s = try database.prepare("DELETE FROM attachment_uploads WHERE token=?", operation: "abort attachment upload")
             try s.bind(token.uuidString, at: 1); _ = try s.step()
+            if try referenceCountSync(blobID: upload.metadata.id) == 0 && uploadCountSync(blobID: upload.metadata.id) == 0 {
+                try upsertBlob(upload.metadata, state: .quarantinePending, quarantineAt: now)
+            }
+            return upload.metadata
+        }
+    }
+
+    /// Expiry must check the durable pin in the same transaction as deletion;
+    /// a pin admitted after an earlier inventory read cannot be swept.
+    @discardableResult
+    public func abortExpiredUnpinnedUpload(token: UUID, stagedBefore: Date, now: Date) throws -> AttachmentMetadata? {
+        try database.transaction("expire unpinned attachment upload") {
+            guard let upload = try uploadSync(token: token), upload.stagedAt <= stagedBefore else { return nil }
+            let pinned = try database.prepare("SELECT 1 FROM direct_thread_draft_uploads WHERE token=? LIMIT 1", operation: "check direct thread draft pin")
+            try pinned.bind(token.uuidString, at: 1)
+            guard try pinned.step() != SQLITE_ROW else { return nil }
+            let row = try database.prepare("DELETE FROM attachment_uploads WHERE token=?", operation: "expire attachment upload")
+            try row.bind(token.uuidString, at: 1); _ = try row.step()
             if try referenceCountSync(blobID: upload.metadata.id) == 0 && uploadCountSync(blobID: upload.metadata.id) == 0 {
                 try upsertBlob(upload.metadata, state: .quarantinePending, quarantineAt: now)
             }

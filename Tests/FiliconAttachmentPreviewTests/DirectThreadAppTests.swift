@@ -65,6 +65,70 @@ private struct DirectThreadProvider: InteractiveToolProvider {
         Issue.record("Direct turn did not finish")
     }
 
+    @Test func threadAttachmentDraftSurvivesReopening() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "filicon-thread-reopen-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await first.bootstrap()
+        await first.registry.register(DirectThreadProvider(tools: false, probe: DirectThreadProbe()))
+        let id = try #require(first.selection)
+        let ci = try #require(first.conversations.firstIndex(where: { $0.id == id }))
+        first.conversations[ci].providerID = "direct-thread-fixture"; first.conversations[ci].modelID = "test"
+        await first.refreshModels()
+        first.draft = "ROOT"; first.send(); try await finish(first, id: id)
+        let root = try #require(first.selectedConversation?.messages.first { $0.text == "ROOT" })
+        await first.loadDirectThreadDraft(conversationID: id, rootID: root.id, generation: first.directReferenceGeneration)
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        for y in 0..<2 { for x in 0..<2 { bitmap.setColor(.blue, atX: x, y: y) } }
+        let file = directory.appending(path: "draft.png")
+        try #require(bitmap.representation(using: .png, properties: [:])).write(to: file)
+        await first.importDirectThreadAttachments([file], conversationID: id, rootID: root.id)?.value
+        #expect(first.directThreadAttachments[id]?[root.id]?.count == 1)
+
+        let reopened = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await reopened.bootstrap()
+        #expect(reopened.selection == id)
+        await reopened.loadDirectThreadDraft(conversationID: id, rootID: root.id, generation: reopened.directReferenceGeneration)
+        #expect(reopened.directThreadAttachments[id]?[root.id]?.map(\.filename) == ["draft.png"])
+    }
+
+    @Test func deletingRootCompletesAnInterruptedSavedAttachment() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "filicon-thread-delete-recovery-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        await model.registry.register(DirectThreadProvider(tools: false, probe: DirectThreadProbe()))
+        let id = try #require(model.selection)
+        let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[ci].providerID = "direct-thread-fixture"; model.conversations[ci].modelID = "test"
+        await model.refreshModels()
+        model.draft = "ROOT"; model.send(); try await finish(model, id: id)
+        let root = try #require(model.conversations[ci].messages.first { $0.text == "ROOT" })
+        let references = try AttachmentReferenceRepository(databaseURL: directory.appending(path: "attachment-index.sqlite"))
+        let lifecycle = AttachmentLifecycle(store: AttachmentStore(rootURL: directory.appending(path: "attachments")), references: references)
+        let scope = DirectThreadDraftAttachmentScope(accountID: "local", conversationID: id, rootID: root.id)
+        let upload = try await lifecycle.stage(data: Data("saved reply attachment".utf8), filename: "reply.txt", declaredMIMEType: "text/plain")
+        #expect(try await lifecycle.pinDirectThreadDraftUpload(upload, scope: scope))
+        let reply = ChatMessage(role: .user, text: "SAVED REPLY", attachments: [upload.metadata], replyToMessageID: root.id, branched: true)
+        try await lifecycle.reserveDirectThreadDraftSend(scope: scope, uploads: [upload], messageID: reply.id)
+        model.conversations[ci].messages.append(reply)
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([model.conversations[ci]])
+        model.deleteMessage(id: root.id)
+        let deadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < deadline {
+            if try await references.referenceCount(blobID: upload.metadata.id) == 1,
+               try await store.conversation(id: id)?.messages.contains(where: { $0.id == root.id }) == false { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(try await references.referenceCount(blobID: upload.metadata.id) == 1)
+        #expect(try await references.uploads().isEmpty)
+        let saved = try #require(try await store.conversation(id: id))
+        #expect(!saved.messages.contains { $0.id == root.id })
+        #expect(saved.messages.contains { $0.id == reply.id && $0.attachments.map(\.id) == [upload.metadata.id] })
+    }
+
     @Test(arguments: [false, true], [false, true]) func threadInputAndOutputsPersistInTheOriginalConversation(tool: Bool, oldRoot: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-thread-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

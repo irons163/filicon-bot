@@ -1777,6 +1777,11 @@ final class AppModel: ObservableObject {
                         }
                     }
                 }
+                if let fence = try? DirectThreadDraftInputFence.acquire(root: dataRoot) {
+                    defer { fence.close() }
+                    do { try await DirectThreadDraftInputRecovery.recover(fence: fence, lifecycle: attachmentLifecycle, conversations: store) }
+                    catch { errorMessage = error.localizedDescription }
+                }
                 if let fence = try? GroupDocumentInputFence.acquire(root: dataRoot) {
                     defer { fence.close() }
                     var mayCollect = true
@@ -2340,7 +2345,7 @@ final class AppModel: ObservableObject {
         draftCache.removeValue(forKey: id)
         directThreadDrafts.removeValue(forKey: id)
         directThreadBranchEdges.removeValue(forKey: id)
-        discardThreadAttachments(conversationID: id)
+        detachThreadAttachments(conversationID: id)
         let previousDraftSave = draftSaveTask
         draftSaveTask = Task { [draftStore] in
             await previousDraftSave?.value
@@ -2389,6 +2394,9 @@ final class AppModel: ObservableObject {
         let task = Task {
             var failureMessage: String?
             do {
+                try await store.enqueueDeletion(intent)
+                let fence = try DirectThreadDraftInputFence.acquire(root: dataRoot)
+                defer { fence.close() }
                 let deletion: @Sendable () async throws -> Void = { [store, agentConversations] in
                     try await store.enqueueDeletion(intent)
                     if intent.binding != nil {
@@ -2406,6 +2414,7 @@ final class AppModel: ObservableObject {
                     throw StorageQuotaError.corruptLedger
                 }
                 guard let attachmentLifecycle else { throw AttachmentStoreError.missing("lifecycle") }
+                try await attachmentLifecycle.discardDirectThreadDrafts(conversationID: intent.id)
                 try await attachmentLifecycle.removeReferences(conversationID: intent.id)
                 try await attachmentLifecycle.finishPendingRemovals()
                 try await store.completeDeletion(id: intent.id)
@@ -3050,11 +3059,14 @@ final class AppModel: ObservableObject {
         let cancellation = conversationCancellationTasks[id]?.task
         let admissionID = UUID(), admissionGeneration = autoReviewAccountGeneration
         let inputAccountLease = try? workflowExecutionScope.capture()
+        let threadScope = threadDraftRootID.map { DirectThreadDraftAttachmentScope(accountID: settings.accountScope ?? "local", conversationID: id, rootID: $0) }
         let ordinaryInput = humanTurn == nil
         pendingDirectInputs[id] = (admissionID, false)
         running.insert(id)
         return Task {
             var remainingThreadUploads = threadUploads
+            var threadFence: DirectThreadDraftInputFence?
+            var threadReservationID: UUID?
             var retiredQuestions: [UUID: [TranscriptCard]] = [:]
             var persistencePermit: UUID?
             var stagedInputIDs: Set<UUID> = []
@@ -3062,6 +3074,7 @@ final class AppModel: ObservableObject {
             var canRestoreOrdinaryDraft = true
             var stagedTitle: (before: String, after: String)?
             defer {
+                threadFence?.close()
                 if let persistencePermit { releaseConversationPersistence(id, permit: persistencePermit) }
                 if pendingDirectInputs[id]?.id == admissionID { pendingDirectInputs[id] = nil }
             }
@@ -3100,6 +3113,19 @@ final class AppModel: ObservableObject {
                     }
                 }
                 let userMessage = ChatMessage(role: .user, text: text, attachments: attachments, replyToMessageID: replyToMessageID, branched: input.branched)
+                if let scope = threadScope, !threadUploads.isEmpty {
+                    guard let attachmentLifecycle, let inputAccountLease else { throw CancellationError() }
+                    let fence = try DirectThreadDraftInputFence.acquire(root: dataRoot)
+                    threadFence = fence
+                    try await DirectThreadDraftInputRecovery.recover(fence: fence, lifecycle: attachmentLifecycle, conversations: store, scope: scope)
+                    try checkInputAdmission()
+                    guard conversations.first(where: { $0.id == id })?.messages.filter({ $0.id == scope.rootID })
+                        == input.conversation.messages.filter({ $0.id == scope.rootID }) else { throw CancellationError() }
+                    try await attachmentLifecycle.reserveDirectThreadDraftSend(scope: scope, uploads: Array(threadUploads.values), messageID: userMessage.id,
+                        commit: { try inputAccountLease.commit($0) })
+                    threadReservationID = userMessage.id
+                    try checkInputAdmission()
+                }
                 for index in conversations[hydratedIndex].messages.indices {
                     let previous = conversations[hydratedIndex].messages[index].transcriptCards
                     var cards = previous
@@ -3194,6 +3220,8 @@ final class AppModel: ObservableObject {
                         throw commitError
                     }
                 }
+                threadFence?.close()
+                threadFence = nil
                 try checkInputAdmission()
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                 guard let current = conversations.first(where: { $0.id == id }),
@@ -3306,12 +3334,19 @@ final class AppModel: ObservableObject {
                         let rootAvailable = conversations.first(where: { $0.id == id })?.messages.contains {
                             $0.id == root && !$0.branched && ($0.role == .user || $0.role == .assistant)
                         } == true
-                        for metadata in attachments {
-                            guard let upload = remainingThreadUploads.removeValue(forKey: metadata.id) else { continue }
+                        var canRestoreUploads = true
+                        if let scope = threadScope, let messageID = threadReservationID, let attachmentLifecycle {
+                            do { try await attachmentLifecycle.resetDirectThreadDraftSend(scope: scope, uploads: Array(remainingThreadUploads.values), messageID: messageID) }
+                            catch { canRestoreUploads = false; errorMessage = error.localizedDescription }
+                        }
+                        if admissionGeneration != autoReviewAccountGeneration || agentMessagingAccountTransition
+                            || (settings.accountScope ?? "local") != threadScope?.accountID { canRestoreUploads = false }
+                        for metadata in attachments where canRestoreUploads {
+                            guard let upload = remainingThreadUploads[metadata.id] else { continue }
                             if rootAvailable && stagedThreadAttachments[id]?[root]?[metadata.id] == nil {
                                 stagedThreadAttachments[id, default: [:]][root, default: [:]][metadata.id] = upload
                                 directThreadAttachments[id, default: [:]][root, default: []].append(metadata)
-                            } else { try? await attachmentLifecycle?.abort(upload) }
+                            }
                         }
                     } else if selection == id, draft.isEmpty, pendingAttachments.isEmpty {
                         draft = originalDraft
@@ -3319,12 +3354,6 @@ final class AppModel: ObservableObject {
                         replyingToMessageID = replyToMessageID
                         replyingInThread = input.branched
                     }
-                }
-                // If no transcript was staged, an invalidated account or a
-                // deleted draft cannot keep an orphaned upload. Once a row may
-                // be durable, reconciliation owns the remaining tokens.
-                if threadDraftRootID != nil, stagedInputIDs.isEmpty || canRestoreOrdinaryDraft {
-                    for upload in remainingThreadUploads.values { try? await attachmentLifecycle?.abort(upload) }
                 }
                 if !(error is CancellationError),
                    (humanTurn == nil && ownsInput && admissionGeneration == autoReviewAccountGeneration)
@@ -3595,13 +3624,27 @@ final class AppModel: ObservableObject {
             cancel()
         }
         let removed = conversations[index].messages.first(where: { $0.id == messageID })
+        var draftFence: DirectThreadDraftInputFence?
+        if removed != nil {
+            do { draftFence = try DirectThreadDraftInputFence.acquire(root: dataRoot) }
+            catch { errorMessage = error.localizedDescription; return }
+        }
         _ = conversations[index].deleteMessage(id: messageID)
-        if removed != nil { discardThreadAttachments(conversationID: conversationID, rootID: messageID) }
+        if removed != nil { detachThreadAttachments(conversationID: conversationID, rootID: messageID) }
         if replyingToMessageID == messageID { cancelReply() }
         Task {
+            defer { draftFence?.close() }
             do {
+                if let fence = draftFence, let attachmentLifecycle {
+                    let pending = try await attachmentLifecycle.pendingDirectThreadDraftUploads()
+                    let scopes = Set(pending.filter { $0.scope.conversationID == conversationID && $0.scope.rootID == messageID }.map(\.scope))
+                    for scope in scopes {
+                        try await DirectThreadDraftInputRecovery.recover(fence: fence, lifecycle: attachmentLifecycle, conversations: store, scope: scope)
+                    }
+                }
                 try await persistOrThrow(conversationID: conversationID)
                 if removed != nil {
+                try await attachmentLifecycle?.discardDirectThreadDrafts(conversationID: conversationID, rootID: messageID)
                 try? await attachmentLifecycle?.removeReferences(
                     owner: .init(conversationID: conversationID, messageID: messageID)
                 )
@@ -3642,10 +3685,26 @@ final class AppModel: ObservableObject {
     func loadDirectThreadDraft(conversationID: UUID, rootID: UUID, generation: UInt64) async {
         guard selection == conversationID, directReferenceGeneration == generation,
               !agentMessagingAccountTransition, directThreadDrafts[conversationID]?[rootID] == nil else { return }
+        let accountGeneration = autoReviewAccountGeneration
+        let scope = DirectThreadDraftAttachmentScope(accountID: settings.accountScope ?? "local", conversationID: conversationID, rootID: rootID)
         do {
             let value = try await draftStore.threadDraft(for: conversationID, rootID: rootID)
+            var uploads: [StagedAttachment] = []
+            if let attachmentLifecycle {
+                let fence = try DirectThreadDraftInputFence.acquire(root: dataRoot)
+                defer { fence.close() }
+                try await DirectThreadDraftInputRecovery.recover(fence: fence, lifecycle: attachmentLifecycle, conversations: store, scope: scope)
+                uploads = try await attachmentLifecycle.directThreadDraftUploads(scope: scope)
+            }
             guard selection == conversationID, directReferenceGeneration == generation,
-                  !agentMessagingAccountTransition, directThreadDrafts[conversationID]?[rootID] == nil else { return }
+                  !agentMessagingAccountTransition, autoReviewAccountGeneration == accountGeneration,
+                  (settings.accountScope ?? "local") == scope.accountID,
+                  let chat = conversations.first(where: { $0.id == conversationID }),
+                  (chat.agentBinding == nil || chat.agentBinding?.accountID == scope.accountID),
+                  chat.messages.filter({ $0.id == rootID && !$0.branched }).count == 1,
+                  directThreadDrafts[conversationID]?[rootID] == nil else { return }
+            stagedThreadAttachments[conversationID, default: [:]][rootID] = Dictionary(uniqueKeysWithValues: uploads.map { ($0.metadata.id, $0) })
+            directThreadAttachments[conversationID, default: [:]][rootID] = uploads.map(\.metadata)
             directThreadDrafts[conversationID, default: [:]][rootID] = value
         } catch { if selection == conversationID && directReferenceGeneration == generation { errorMessage = error.localizedDescription } }
     }
@@ -5906,8 +5965,11 @@ final class AppModel: ObservableObject {
               (root.role == .user || root.role == .assistant),
               !root.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !root.attachments.isEmpty || root.remoteAttachment != nil || root.remoteImages != nil else { return nil }
         if let error = selectedModelAttachmentError { errorMessage = error; return nil }
+        guard directThreadDrafts[conversationID]?[rootID] != nil,
+              let lease = try? workflowExecutionScope.capture(), let attachmentLifecycle else { return nil }
         guard let importID = beginComposerAttachmentImport() else { return nil }
         let generation = autoReviewAccountGeneration
+        let scope = DirectThreadDraftAttachmentScope(accountID: settings.accountScope ?? "local", conversationID: conversationID, rootID: rootID)
         return Task {
             defer { finishComposerAttachmentImport(importID) }
             @MainActor func accepts() -> Bool {
@@ -5921,37 +5983,61 @@ final class AppModel: ObservableObject {
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 do {
                     let staged = try await stageAttachment(fileURL: url)
-                    guard accepts() else { try? await attachmentLifecycle?.abort(staged); return }
-                    if stagedThreadAttachments[conversationID]?[rootID]?[staged.metadata.id] != nil {
-                        try? await attachmentLifecycle?.abort(staged)
-                    } else {
+                    guard accepts() else { try? await attachmentLifecycle.abort(staged); return }
+                    let pinned: Bool
+                    do {
+                        let fence = try DirectThreadDraftInputFence.acquire(root: dataRoot)
+                        defer { fence.close() }
+                        guard let saved = try await store.conversation(id: conversationID),
+                              saved.agentBinding == nil || saved.agentBinding?.accountID == scope.accountID,
+                              saved.messages.filter({ $0.id == rootID }).count == 1,
+                              let savedRoot = saved.messages.first(where: { $0.id == rootID }),
+                              !savedRoot.branched, savedRoot.role == root.role, savedRoot.text == root.text,
+                              savedRoot.attachments.map(\.id) == root.attachments.map(\.id), accepts() else { throw CancellationError() }
+                        pinned = try await attachmentLifecycle.pinDirectThreadDraftUpload(staged, scope: scope, commit: { try lease.commit($0) })
+                    }
+                    catch {
+                        // A database failure can occur after the pin was written.
+                        // Only discard the upload when the durable index proves
+                        // it did not become a draft.
+                        if (try? await attachmentLifecycle.hasDirectThreadDraftUpload(staged, scope: scope)) == false {
+                            try? await attachmentLifecycle.abort(staged)
+                        }
+                        throw error
+                    }
+                    if !pinned { try? await attachmentLifecycle.abort(staged) }
+                    else if accepts() {
                         stagedThreadAttachments[conversationID, default: [:]][rootID, default: [:]][staged.metadata.id] = staged
                         directThreadAttachments[conversationID, default: [:]][rootID, default: []].append(staged.metadata)
-                    }
+                    } else { return }
                 } catch { if accepts() { errorMessage = error.localizedDescription } }
             }
         }
     }
 
     func removeDirectThreadAttachment(id: String, conversationID: UUID, rootID: UUID) {
-        guard selection == conversationID, !agentMessagingAccountTransition else { return }
+        guard selection == conversationID, !agentMessagingAccountTransition,
+              let staged = stagedThreadAttachments[conversationID]?[rootID]?[id] else { return }
+        let fence: DirectThreadDraftInputFence
+        do { fence = try DirectThreadDraftInputFence.acquire(root: dataRoot) }
+        catch { errorMessage = error.localizedDescription; return }
         directThreadAttachments[conversationID]?[rootID]?.removeAll { $0.id == id }
-        if let staged = stagedThreadAttachments[conversationID]?[rootID]?.removeValue(forKey: id) {
-            Task { try? await attachmentLifecycle?.abort(staged) }
+        stagedThreadAttachments[conversationID]?[rootID]?.removeValue(forKey: id)
+        Task {
+            defer { fence.close() }
+            do { try await attachmentLifecycle?.abort(staged) }
+            catch { errorMessage = error.localizedDescription }
         }
     }
 
-    private func discardThreadAttachments(conversationID: UUID, rootID: UUID? = nil) {
-        let uploads: [StagedAttachment]
+    private func detachThreadAttachments(conversationID: UUID, rootID: UUID? = nil) {
         if let rootID {
-            uploads = Array(stagedThreadAttachments[conversationID]?[rootID]?.values ?? [:].values)
             stagedThreadAttachments[conversationID]?.removeValue(forKey: rootID)
             directThreadAttachments[conversationID]?.removeValue(forKey: rootID)
         } else {
-            uploads = stagedThreadAttachments.removeValue(forKey: conversationID)?.values.flatMap { $0.values } ?? []
+            stagedThreadAttachments.removeValue(forKey: conversationID)
             directThreadAttachments.removeValue(forKey: conversationID)
         }
-        if !uploads.isEmpty { Task { for upload in uploads { try? await attachmentLifecycle?.abort(upload) } } }
     }
 
     private func beginComposerAttachmentImport() -> UUID? {
@@ -5996,7 +6082,7 @@ final class AppModel: ObservableObject {
         if !abandoned.isEmpty {
             Task { for upload in abandoned { try? await attachmentLifecycle?.abort(upload) } }
         }
-        for conversationID in Array(stagedThreadAttachments.keys) { discardThreadAttachments(conversationID: conversationID) }
+        for conversationID in Array(stagedThreadAttachments.keys) { detachThreadAttachments(conversationID: conversationID) }
         let groupUploads = stagedGroupDocuments.values.flatMap { $0 }
         stagedGroupDocuments.removeAll()
         groupDocumentDrafts.removeAll()
