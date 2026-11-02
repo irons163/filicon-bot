@@ -417,6 +417,41 @@ struct StartupRecoveryAppIntegrationTests {
         #expect(model.quotaUsage?.reservationCount == 0)
     }
 
+    @Test func completingHistoryDoesNotAuthorizeLaterExternalMessagesForDeletion() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = Date(timeIntervalSince1970: 1_000)
+        var original = Conversation(title: "Existing", messages: (0..<140).map {
+            ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant,
+                        text: "Existing \($0)", createdAt: date.addingTimeInterval(Double($0)))
+        }, updatedAt: date)
+        DirectMessageAddressing.assignMissing(in: &original)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([original])
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap()
+        let index = try #require(model.conversations.firstIndex { $0.id == original.id })
+        let locallyRemoved = model.conversations[index].messages.removeFirst()
+        try await model.loadAllMessages(for: original.id)
+
+        var external = try #require(try await store.conversation(id: original.id))
+        let loaded = Set(external.messages.map(\.id))
+        let added = ChatMessage(role: .user, text: "Later external message", createdAt: date.addingTimeInterval(141))
+        external.messages.append(added)
+        try await store.upsert(external, replacingLoadedMessageIDs: loaded, historyComplete: true)
+        try #require(model.errorMessage == nil)
+        model.renameConversation(id: original.id, title: "Stale rename")
+        try await eventually { model.errorMessage != nil }
+        let saved = try #require(try await store.conversation(id: original.id))
+        #expect(saved.title == original.title)
+        #expect(saved.messages == external.messages)
+        #expect(saved.messages.contains { $0.id == locallyRemoved.id })
+        #expect(saved.messages.contains { $0.id == added.id })
+        #expect(!model.conversations[index].messages.contains { $0.id == locallyRemoved.id })
+        let ledger = try StorageQuotaLedger.live(dataRoot: root)
+        #expect(await ledger.usage().reservationCount == 0)
+    }
+
     @Test(arguments: [("reload", false), ("reload", true), ("retry", false)], [("reload", false), ("retry", false), ("reload", true), ("retry", true)])
     func connectedReloadAndRetryShareOneFlight(entry: (String, Bool), repetition: (String, Bool)) async throws {
         let firstEntry = entry.0, repeatedEntry = repetition.0, fails = repetition.1
