@@ -392,12 +392,21 @@ struct StartupRecoveryAppIntegrationTests {
         #expect(!model.selectedConversationHasOlderMessages)
         let title = "Renamed with current local history"
         model.renameConversation(id: original.id, title: title)
-        try await eventually {
-            guard let saved = try? await store.conversation(id: original.id), saved.title == title,
-                  let ledger = try? StorageQuotaLedger.live(dataRoot: root) else { return false }
+        do {
+            try await eventually {
+                guard let saved = try? await store.conversation(id: original.id), saved.title == title,
+                      let ledger = try? StorageQuotaLedger.live(dataRoot: root) else { return false }
+                let record = await ledger.record(scope: "conversation", key: original.id.uuidString)
+                let usage = await ledger.usage()
+                return record?.generation == 2 && usage.reservationCount == 0
+            }
+        } catch {
+            let saved = try await store.conversation(id: original.id)
+            let ledger = try StorageQuotaLedger.live(dataRoot: root)
             let record = await ledger.record(scope: "conversation", key: original.id.uuidString)
             let usage = await ledger.usage()
-            return record?.generation == 2 && usage.reservationCount == 0
+            Issue.record("Refresh save: title=\(saved?.title ?? "nil"), messages=\(saved?.messages.count ?? -1), generation=\(record?.generation.description ?? "nil"), reservations=\(usage.reservationCount), appError=\(model.errorMessage ?? "nil")")
+            throw error
         }
         let saved = try #require(try await store.conversation(id: original.id))
         #expect(saved.messages == expected)

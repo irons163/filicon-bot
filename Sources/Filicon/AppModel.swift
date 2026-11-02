@@ -2615,7 +2615,12 @@ final class AppModel: ObservableObject {
             }
             conversations[index].messages = merged
         } else { conversations[index].messages = ConversationPageMerge.older(unseen, into: locallyCurrent) }
-        loadedMessageIDs[conversationID] = Set(conversations[index].messages.map(\.id))
+        // Preserve already-observed IDs even when a local edit removed one
+        // from the visible window. Those IDs authorize that intentional
+        // deletion on the next save; dropping them makes it look like a new,
+        // unseen external row and prevents the entire conversation saving.
+        loadedMessageIDs[conversationID] = loaded.union(canonical.messages.map(\.id))
+            .union(conversations[index].messages.map(\.id))
         messageContinuations[conversationID] = nil
         completeMessageHistories.insert(conversationID)
         sparseThreadHistories.remove(conversationID)
