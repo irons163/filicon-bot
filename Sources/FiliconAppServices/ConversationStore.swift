@@ -181,11 +181,13 @@ public actor ConversationStore {
     }
 
     public func messageThreadSlice(conversationID: UUID, rootID: UUID, expectedEdges: [MessageBranchEdge],
-                                   messageIDs: Set<UUID>, trackedIDs: Set<UUID>, includeRoot: Bool = false) async throws -> MessageThreadSlice {
+                                   messageIDs: Set<UUID>, trackedIDs: Set<UUID>, includeRoot: Bool = false,
+                                   includeUntrackedMessages: Bool = false) async throws -> MessageThreadSlice {
         let repository = try resolveRepository()
         try await importLegacyIfNeeded(into: repository)
         return try await repository.messageThreadSlice(conversationID: conversationID, rootID: rootID,
-            expectedEdges: expectedEdges, messageIDs: messageIDs, trackedIDs: trackedIDs, includeRoot: includeRoot)
+            expectedEdges: expectedEdges, messageIDs: messageIDs, trackedIDs: trackedIDs, includeRoot: includeRoot,
+            includeUntrackedMessages: includeUntrackedMessages)
     }
 
     public func messageOrdinals(conversationID: UUID, ids: Set<UUID>) async throws -> [UUID: Int] {

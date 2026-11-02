@@ -2677,7 +2677,8 @@ final class AppModel: ObservableObject {
         let missing = Set(roots.compactMap { id, root in root == rootID && !existingIDs.contains(id) ? id : nil })
         do {
             let slice = try await store.messageThreadSlice(conversationID: conversationID, rootID: rootID,
-                expectedEdges: edges, messageIDs: missing, trackedIDs: existingIDs.union(knownIDs))
+                expectedEdges: edges, messageIDs: missing, trackedIDs: existingIDs.union(knownIDs),
+                includeUntrackedMessages: wasComplete)
             try Task.checkCancellation()
             guard selection == conversationID, generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
                   navigation == workspaceNavigationGeneration, !loadingMessageHistory.contains(conversationID),

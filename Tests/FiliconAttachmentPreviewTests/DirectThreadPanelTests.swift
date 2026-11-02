@@ -185,8 +185,7 @@ private struct ThreadWindowHost: View {
         #expect(model.selectedConversationHasOlderMessages == paged)
     }
 
-    @Test(arguments: ["deleted-root", "unloaded-message"])
-    func reopeningThreadDoesNotMergeAnUnsafeExternalSnapshot(change: String) async throws {
+    @Test func reopeningThreadDoesNotMergeAnUnsafeExternalSnapshot() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-external-unsafe-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         let root = row("Root"), reply = row("Reply", reply: root.id, branched: true)
@@ -199,14 +198,64 @@ private struct ThreadWindowHost: View {
         let before = try #require(model.selectedConversation)
         var external = try #require(try await store.conversation(id: chat.id))
         let loaded = Set(external.messages.map(\.id))
-        if change == "deleted-root" { external.messages.removeAll { $0.id == root.id } }
-        else { external.messages.append(row("External unrelated")) }
+        external.messages.removeAll { $0.id == root.id }
         external.messages.append(row("External reply", reply: root.id, branched: true))
         try await store.upsert(external, replacingLoadedMessageIDs: loaded, historyComplete: true)
         try await model.loadDirectThreadMessages(for: chat.id, rootID: root.id, generation: model.directReferenceGeneration)
         expectNoDifference(model.selectedConversation?.messages, before.messages)
         #expect(model.draft == "Keep draft")
         #expect(!model.selectedConversationHasOlderMessages)
+    }
+
+    @Test func reopeningThreadMergesExternalRepliesAndOtherNewMessagesTogether() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-external-mixed-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root"), previous = row("Previous", reply: root.id, branched: true)
+        let chat = Conversation(messages: [root, previous])
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        let index = try #require(model.conversations.firstIndex { $0.id == chat.id })
+        model.conversations[index].messages[1].text = "Local edit"
+        let unsaved = row("Local unsaved", reply: root.id, branched: true)
+        model.conversations[index].messages.append(unsaved)
+        model.draft = "Keep draft"
+        var external = try #require(try await store.conversation(id: chat.id))
+        let loaded = Set(external.messages.map(\.id))
+        let unrelated = row("New main message"), incoming = row("New thread reply", reply: root.id, branched: true)
+        external.messages.append(contentsOf: [unrelated, incoming])
+        try await store.upsert(external, replacingLoadedMessageIDs: loaded, historyComplete: true)
+        try await model.loadDirectThreadMessages(for: chat.id, rootID: root.id, generation: model.directReferenceGeneration)
+        let current = try #require(model.selectedConversation)
+        expectNoDifference(current.messages.map(\.id), [root.id, previous.id, unrelated.id, incoming.id, unsaved.id])
+        #expect(current.messages[1].text == "Local edit")
+        #expect(model.draft == "Keep draft" && !model.selectedConversationHasOlderMessages)
+    }
+
+    @Test func invalidExternalMessageDoesNotPartiallyRefreshACompleteWindow() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-invalid-external-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root"), reply = row("Reply", reply: root.id, branched: true)
+        let chat = Conversation(messages: [root, reply])
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        let before = try #require(model.selectedConversation)
+        var external = try #require(try await store.conversation(id: chat.id))
+        let loaded = Set(external.messages.map(\.id))
+        let damaged = row("Damaged new message"), incoming = row("New reply", reply: root.id, branched: true)
+        external.messages.append(contentsOf: [damaged, incoming])
+        try await store.upsert(external, replacingLoadedMessageIDs: loaded, historyComplete: true)
+        var database: OpaquePointer?
+        try #require(sqlite3_open_v2(directory.appending(path: "conversations.sqlite3").path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        try #require(sqlite3_exec(database, "UPDATE messages SET attachments_json='{' WHERE id='\(damaged.id.uuidString)'", nil, nil, nil) == SQLITE_OK)
+        await #expect(throws: (any Error).self) {
+            try await model.loadDirectThreadMessages(for: chat.id, rootID: root.id, generation: model.directReferenceGeneration)
+        }
+        expectNoDifference(model.selectedConversation?.messages, before.messages)
     }
 
     @Test func sparseThreadHydrationKeepsPageOrderAndLocalEdits() async throws {
@@ -835,13 +884,15 @@ private struct ThreadWindowHost: View {
             #expect(model.selectedConversation?.messages.first { $0.id == reply.id }?.text == "Local edit")
             #expect(model.directThreadDrafts[chat.id]?[root.id] == "Keep thread draft")
             let secondLoaded = Set(external.messages.map(\.id))
+            let unrelated = row("EXTERNAL_MAIN_WHILE_OPEN")
             let second = row("SECOND_EXTERNAL_WHILE_OPEN", reply: incoming.id, branched: true)
-            external.messages.append(second)
+            external.messages.append(contentsOf: [unrelated, second])
             try await store.upsert(external, replacingLoadedMessageIDs: secondLoaded, historyComplete: true)
             let secondDeadline = ContinuousClock.now + .seconds(4)
             while model.selectedConversation?.messages.contains(where: { $0.id == second.id }) != true,
                   ContinuousClock.now < secondDeadline { try await Task.sleep(for: .milliseconds(20)) }
             #expect(model.selectedConversation?.messages.contains { $0.id == second.id } == true)
+            #expect(model.selectedConversation?.messages.contains { $0.id == unrelated.id } == true)
             try click(.init(x: 933, y: 642))
             try await Task.sleep(for: .milliseconds(250))
             let loadedAfterClose = Set(external.messages.map(\.id))
