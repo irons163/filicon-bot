@@ -396,6 +396,7 @@ final class AppModel: ObservableObject {
     }
     private var agentSettingsReviews: [UUID: AgentSettingsReview] = [:]
     private var manualSidebarChanges: [UUID: AgentSettingsChangeLifetime] = [:]
+    private var manualSidebarAuthorityFences: [UUID: GroupContextAuthorityMutation] = [:]
     @Published var requestedAgentInspectionID: UUID?
     @Published var pinnedAgentIDs: Set<UUID> = []
     @Published var agentAsyncTasks: [AgentAsyncTask] = []
@@ -2266,7 +2267,8 @@ final class AppModel: ObservableObject {
         let generation = autoReviewAccountGeneration
         let lifetime = AgentSettingsChangeLifetime()
         manualSidebarChanges[id] = lifetime
-        defer { lifetime.close(); manualSidebarChanges[id] = nil }
+        manualSidebarAuthorityFences[id] = authorityFence
+        defer { lifetime.close(); manualSidebarChanges[id] = nil; manualSidebarAuthorityFences[id] = nil }
         do {
             let previous = await agentService.sidebarVisibility(accountID: binding.accountID, agentID: binding.agentID, conversationID: id)
             guard let stored = try await store.conversation(id: id), stored.agentBinding == binding,
@@ -2318,6 +2320,10 @@ final class AppModel: ObservableObject {
     }
 
     func deleteConversation(id: UUID) {
+        // This operation owns the pending sidebar mutation. Revoke it before
+        // releasing its fence so deletion can acquire a fresh authority fence.
+        manualSidebarChanges[id]?.close()
+        manualSidebarAuthorityFences[id]?.close()
         do { try revokeDurableGroupContextLinks(matching: .conversation(id)) }
         catch { errorMessage = error.localizedDescription; return }
         if conversationDeletionIntents[id] != nil {
@@ -3528,6 +3534,10 @@ final class AppModel: ObservableObject {
         guard let binding = value.bindingLease, let runID = value.runID, let userID = value.userMessageID else { return }
         if (try? checkChannelInboundHumanTurn(value)) != nil,
            let ci = conversations.firstIndex(where: { $0.id == id }) {
+            // The SQL save may have completed even when quota finalization
+            // failed. Preserve exact staged rows as rollback evidence rather
+            // than treating them as unseen writes from another process.
+            let rollbackRows = conversations[ci].messages.filter { $0.id == userID || $0.id == runID }
             conversations[ci].messages.removeAll { $0.id == userID || $0.id == runID }
             loadedMessageIDs[id]?.subtract([userID, runID])
             for mi in conversations[ci].messages.indices {
@@ -3535,7 +3545,8 @@ final class AppModel: ObservableObject {
                     conversations[ci].messages[mi].transcriptCards = cards
                 }
             }
-            do { try await persistOrThrow(conversationID: id, persistencePermit: persistencePermit) }
+            do { try await persistOrThrow(conversationID: id, persistencePermit: persistencePermit,
+                                          expectedRollbackMessages: rollbackRows) }
             catch { errorMessage = error.localizedDescription }
         }
         do {
@@ -3550,6 +3561,19 @@ final class AppModel: ObservableObject {
                 let absent = Set([userID, runID].filter { target in !canonical.messages.contains { $0.id == target } })
                 conversations[ci].messages.removeAll { absent.contains($0.id) }
                 loadedMessageIDs[id]?.subtract(absent)
+                // A conflicting external write can prevent the rollback. In
+                // that case restore only the two canonical input rows that
+                // still exist, preserving any locally edited rows and order.
+                let retained = canonical.messages.filter { $0.id == userID || $0.id == runID }
+                var positions: [UUID: Int] = [:]
+                for (offset, message) in canonical.messages.enumerated() {
+                    guard positions.updateValue(offset, forKey: message.id) == nil else { throw ConversationPageMergeError.inconsistentOrder }
+                }
+                guard let merged = ConversationPageMerge.ordered(retained, into: conversations[ci].messages, ordinals: positions) else {
+                    throw ConversationPageMergeError.inconsistentOrder
+                }
+                conversations[ci].messages = merged
+                loadedMessageIDs[id, default: []].formUnion(retained.map(\.id))
                 if canonical.messages.contains(where: { $0.id == runID && $0.deliveryStatus == .cancelled }) {
                     setDeliveryStatus(.cancelled, conversationID: id, assistantID: runID)
                 }
@@ -6033,6 +6057,7 @@ final class AppModel: ObservableObject {
         peerRecoveryBindingLease: ConversationBindingLease? = nil,
         requiredThreadRootID: UUID? = nil,
         expectedThreadMessages: [ChatMessage]? = nil,
+        expectedRollbackMessages: [ChatMessage] = [],
         commit: @escaping ConversationCommitGuard = { try $0() }) async throws {
         guard let conversationID else { return }
         let permit: UUID
@@ -6051,7 +6076,8 @@ final class AppModel: ObservableObject {
         let conversation = conversations[ci]
         let guardedThreadMessages = expectedThreadMessages ?? threadTurnSnapshot?.messages
         let alternateThreadMessages = threadTurnSnapshot?.uncertainMessages
-        let rollbacks = Array((pendingPublicationRollbacks[conversation.id] ?? [:]).values)
+        let rollbacks = Array((pendingPublicationRollbacks[conversation.id] ?? [:]).values) + expectedRollbackMessages
+        guard Set(rollbacks.map(\.id)).count == rollbacks.count else { throw ConversationSnapshotConflict.changed }
         let loadedIDs = (loadedMessageIDs[conversation.id] ?? []).union(rollbacks.map(\.id))
         let historyComplete = completeMessageHistories.contains(conversation.id)
         let routine = backgroundDirectExecutions[conversation.id]

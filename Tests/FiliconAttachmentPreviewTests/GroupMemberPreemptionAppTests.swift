@@ -206,6 +206,23 @@ private struct AppMemberProvider: InteractiveToolProvider {
         #expect(f.model.groupMessages[f.room.id, default: []].allSatisfy { !$0.text.contains("PRIVATE_") })
     }
 
+    private func assertRequestOrder(_ requests: [InferenceRequest], fixture f: Fixture, resumes: Bool) {
+        // A private turn may make one additional, restricted reminder request
+        // before releasing the agent lane when the provider returns plain text.
+        let privateRequests = requests.filter { $0.conversationID == f.chat.id }
+        #expect((1...2).contains(privateRequests.count))
+        if privateRequests.count == 2 {
+            let reminder = privateRequests[1]
+            #expect(reminder.messages.last?.text.contains("reminder for the same direct conversation") == true)
+            #expect(reminder.toolExchanges.contains { $0.assistantText == "PRIVATE_HUMAN_RESULT" })
+            expectNoDifference(reminder.tools.map(\.name), ["SendMessage"])
+        }
+        var turns: [UUID] = []
+        for request in requests where turns.last != request.conversationID { turns.append(request.conversationID) }
+        expectNoDifference(turns, resumes ? [f.room.id, f.chat.id, f.room.id] : [f.room.id, f.chat.id])
+        expectNoDifference(requests.filter { $0.conversationID == f.room.id }.count, resumes ? 2 : 1)
+    }
+
     @Test(arguments: ["resume", "published", "stop", "persona restore", "account restore"])
     func actualTypedHumanSendWaitsForCleanupAndOnlyCurrentGroupMayResume(boundary: String) async throws {
         let f = try await fixture(mode: boundary == "published" ? "published" : "cleanup")
@@ -234,8 +251,7 @@ private struct AppMemberProvider: InteractiveToolProvider {
             await f.humanGate?.open(); await group.value
             try await eventually { !f.model.isConversationWorking(f.chat.id) && !f.model.runningGroups.contains(f.room.id) }
             let requests = await f.probe.requests
-            expectNoDifference(requests.map(\.conversationID), boundary == "resume"
-                ? [f.room.id, f.chat.id, f.room.id] : [f.room.id, f.chat.id])
+            assertRequestOrder(requests, fixture: f, resumes: boundary == "resume")
             let groupMessages = f.model.groupMessages[f.room.id, default: []]
             expectNoDifference(groupMessages.filter { $0.senderID != nil && !$0.text.isEmpty }.map(\.text),
                 boundary == "resume" ? ["GROUP_RESULT"] : boundary == "published" ? ["Published progress"] : [])
@@ -309,7 +325,7 @@ private struct AppMemberProvider: InteractiveToolProvider {
             expectNoDifference(f.model.groupMessages[f.room.id, default: []].filter { $0.senderID != nil && !$0.text.isEmpty }.map(\.text),
                 [allow ? "Write completed" : "Write declined"])
             let requests = await f.probe.requests
-            expectNoDifference(requests.map(\.conversationID), [f.room.id, f.chat.id, f.room.id])
+            assertRequestOrder(requests, fixture: f, resumes: true)
             expectNoDifference(f.model.pendingAutoReviewApprovals, [])
             expectNoDifference(f.model.pendingToolApprovals, [])
             try await assertPrivateBoundary(f)

@@ -2283,6 +2283,47 @@ private struct AppInboundTextPeerProvider: InteractiveToolProvider {
         try await assertUnrelatedUntouched(f)
     }
 
+    @Test func foregroundPriorityRollbackPreservesExternallyEditedCommittedInput() async throws {
+        let save = AppInboundHumanSaveFault(.afterCommitPersist), gate = AppInboundPriorityGate()
+        let f = try await fixture(mode: "priority", priorityGate: gate, quotaFaultInjector: { try save.inject($0) })
+        defer { save.finish(); gate.open("incoming-0"); gate.open("human-0"); gate.open("incoming-1"); f.feed.finish(); try? FileManager.default.removeItem(at: f.root) }
+        f.feed.emit(event(f)); try await eventually { gate.isWaiting("incoming-0") }
+        let original = try #require(await f.service.inboundRuns().first)
+        let store = ConversationStore(fileURL: f.root.appending(path: "conversations.json"))
+        f.model.selectRoute(.conversation(original.conversationID)); await f.model.refreshModels()
+        f.model.draft = "EXACT_LOCAL_SAVE_FAILURE_TASK"
+        save.arm()
+        let human = Task { await sendHumanInput(f, conversationID: original.conversationID) }
+        defer { human.cancel() }
+        var target: Int?
+        for _ in 0..<12 {
+            try await eventually { save.waitingID != nil }
+            let attempt = try #require(save.waitingID)
+            if f.model.conversations.first(where: { $0.id == original.conversationID })?.messages.contains(where: {
+                $0.role == .user && $0.text == "EXACT_LOCAL_SAVE_FAILURE_TASK"
+            }) == true { target = attempt; break }
+            save.resolve(attempt, failing: false)
+        }
+        let attempt = try #require(target)
+        var external = try #require(try await store.conversation(id: original.conversationID))
+        let loaded = Set(external.messages.map(\.id))
+        let userIndex = try #require(external.messages.firstIndex { $0.text == "EXACT_LOCAL_SAVE_FAILURE_TASK" })
+        let userID = external.messages[userIndex].id
+        external.messages[userIndex].text = "EXTERNAL_CHANGED_INPUT"
+        try await store.upsert(external, replacingLoadedMessageIDs: loaded, historyComplete: true)
+        save.resolve(attempt, failing: true)
+        await human.value
+        try await eventually { !f.model.isConversationWorking(original.conversationID) }
+        let final = try #require(try await store.conversation(id: original.conversationID))
+        #expect(final.messages.first { $0.id == userID }?.text == "EXTERNAL_CHANGED_INPUT")
+        #expect(f.model.conversations.first { $0.id == original.conversationID }?.messages.first { $0.id == userID }?.text == "EXTERNAL_CHANGED_INPUT")
+        #expect(!gate.isWaiting("human-0") && !gate.isWaiting("incoming-1"))
+        expectNoDifference(f.model.draft, "")
+        #expect(f.model.pendingAutoReviewApprovals.isEmpty)
+        let deliveries = await f.service.deliveries(), sent = await f.probe.sent
+        expectNoDifference(deliveries, []); expectNoDifference(sent, [])
+    }
+
     @Test(arguments: ["connection-ABA", "binding-ABA", "persona-ABA", "hidden-ABA", "account", "stop", "task-cancellation"], [false, true])
     func foregroundPriorityLifetimeCannotReviveRedriveAfterInvalidation(mutation: String, secondPreemption: Bool) async throws {
         let gate = AppInboundPriorityGate(), f = try await fixture(mode: "priority", priorityGate: gate)
