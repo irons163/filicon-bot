@@ -107,6 +107,16 @@ Filicon 的 [原生投影](../Sources/Filicon/DirectThreadProjection.swift)
 私聊卡片回覆一致，不作為新的記憶候選、episode 或合成證據；
 一般人類群組訊息仍沿既有設定處理。
 
+## 解鎖後的附件與討論串回歸
+
+2026-11-02 在 macOS 解鎖狀態，以產品來源 `1393a6d` 重跑
+附件儲存、討論串附件草稿恢復、私聊送出、發布失敗恢復及原生
+討論串面板，共 **84 個 Swift Testing tests／5 suites** 通過。
+先前因受保護檔案拒讀而未完成的 pending send 恢復、已固定附件
+與刪除根訊息恢復均通過；窄版與寬版視窗附檔送出測試也通過。
+日誌為 `.build/validation/direct-thread-unlocked-2026-11-02.log`。
+這是相關範圍回歸，並非全專案測試、真人操作或外部服務驗收。
+
 ## 後續順序
 
 1. 繼續核對 AGENT-02 的跨程序 thread 同步與其他 fork 行為；
