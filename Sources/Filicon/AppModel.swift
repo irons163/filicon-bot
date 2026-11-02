@@ -2646,12 +2646,16 @@ final class AppModel: ObservableObject {
     /// the branch graph until another connection changes the database.
     func followDirectThreadReplies(for conversationID: UUID, rootID: UUID, generation: UInt64) async {
         var observedVersion: Int?
+        var baseline: [UUID: ChatMessage] = [:]
         while !Task.isCancelled, selection == conversationID, generation == autoReviewAccountGeneration,
               !agentMessagingAccountTransition {
             do {
                 let version = try await store.externalChangeVersion()
                 if observedVersion != version,
-                   try await refreshDirectThreadReplies(for: conversationID, rootID: rootID, generation: generation) {
+                   try await refreshDirectThreadReplies(for: conversationID, rootID: rootID, generation: generation),
+                   let next = try await reconcileExternalThreadText(for: conversationID, rootID: rootID,
+                       generation: generation, baseline: baseline) {
+                    baseline = next
                     observedVersion = version
                 }
                 try await Task.sleep(for: .seconds(1))
@@ -2661,6 +2665,72 @@ final class AppModel: ObservableObject {
                 catch { return }
             }
         }
+    }
+
+    /// Only rows that matched durable storage when observed can be replaced or
+    /// removed. Unobserved rows and local edits never acquire that authority.
+    private func reconcileExternalThreadText(for conversationID: UUID, rootID: UUID, generation: UInt64,
+                                             baseline: [UUID: ChatMessage]) async throws -> [UUID: ChatMessage]? {
+        guard selection == conversationID, generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+              !isConversationWorking(conversationID), !loadingMessageHistory.contains(conversationID),
+              let initial = selectedConversation, let knownIDs = loadedMessageIDs[conversationID] else { return nil }
+        let navigation = workspaceNavigationGeneration
+        let edges = try await store.messageBranchEdges(conversationID: conversationID)
+        let persistedBranchIDs = Set(edges.map(\.id))
+        let replies = DirectThreadProjection(messages: initial.messages).replies(to: rootID)
+        let selectedIDs = Set(replies.map(\.id)).intersection(persistedBranchIDs)
+        let existingIDs = Set(initial.messages.map(\.id))
+        guard existingIDs.count == initial.messages.count else { return nil }
+        do {
+            let slice = try await store.messageThreadSlice(conversationID: conversationID, rootID: rootID,
+                expectedEdges: edges, messageIDs: selectedIDs, trackedIDs: existingIDs.union(knownIDs), includeRoot: true)
+            try Task.checkCancellation()
+            guard selection == conversationID, generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                  navigation == workspaceNavigationGeneration, !isConversationWorking(conversationID),
+                  !loadingMessageHistory.contains(conversationID), loadedMessageIDs[conversationID] == knownIDs,
+                  let index = conversations.firstIndex(where: { $0.id == conversationID }),
+                  conversations[index].messages == initial.messages else { return nil }
+            var durable: [UUID: ChatMessage] = [:]
+            for message in slice.messages where message.id != rootID {
+                guard durable.updateValue(message, forKey: message.id) == nil else { return nil }
+            }
+            let current = Dictionary(uniqueKeysWithValues: initial.messages.map { ($0.id, $0) })
+            var next = baseline, replacements: [UUID: ChatMessage] = [:], removals: Set<UUID> = []
+            for (id, old) in baseline {
+                guard let local = current[id], local == old else { continue }
+                if let saved = durable[id] {
+                    // Only text edits of otherwise unchanged plain replies are
+                    // merged; cards, media and structural changes need their
+                    // own lifecycle handling.
+                    var updated = old
+                    updated.text = saved.text
+                    if Self.isPlainThreadText(saved), updated == saved, saved != old {
+                        replacements[id] = saved
+                        next[id] = saved
+                    }
+                } else if slice.ordinals[id] == nil {
+                    removals.insert(id)
+                    next.removeValue(forKey: id)
+                }
+            }
+            for (id, saved) in durable where next[id] == nil && Self.isPlainThreadText(saved) {
+                if current[id] == saved { next[id] = saved }
+            }
+            if !replacements.isEmpty || !removals.isEmpty {
+                conversations[index].messages = initial.messages.compactMap { message in
+                    removals.contains(message.id) ? nil : replacements[message.id] ?? message
+                }
+            }
+            return next
+        } catch is MessageThreadSliceError { return nil }
+    }
+
+    private static func isPlainThreadText(_ message: ChatMessage) -> Bool {
+        message.branched && message.deliveryStatus == .succeeded && message.attachments.isEmpty
+            && message.deliveryError == nil && message.reasoningText.isEmpty && message.toolActivities.isEmpty
+            && message.transcriptCards.isEmpty && message.reactions.isEmpty && message.agentMessageSource == nil
+            && message.externalChannelSource == nil && message.remoteAttachment == nil
+            && message.remoteImages == nil && message.imageGalleryLayout == nil
     }
 
     /// Add newly persisted replies without replacing the

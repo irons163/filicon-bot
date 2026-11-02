@@ -258,6 +258,79 @@ private struct ThreadWindowHost: View {
         expectNoDifference(model.selectedConversation?.messages, before.messages)
     }
 
+    @Test func followingThreadAppliesExternalReplyChangesOnlyWhenLocallyUnchanged() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-external-edits-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root"), edited = row("Old text", reply: root.id, branched: true)
+        let deleted = row("Will be deleted", reply: root.id, branched: true)
+        let conflict = row("Shared original", reply: root.id, branched: true)
+        let deletedConflict = row("Locally edited before external deletion", reply: root.id, branched: true)
+        var actionable = row("Failed reply", reply: root.id, branched: true)
+        actionable.deliveryStatus = .failed
+        let chat = Conversation(messages: [root, edited, deleted, conflict, deletedConflict, actionable])
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        let watching = Task { await model.followDirectThreadReplies(for: chat.id, rootID: root.id, generation: model.directReferenceGeneration) }
+        defer { watching.cancel() }
+        try await Task.sleep(for: .milliseconds(1300))
+        let index = try #require(model.conversations.firstIndex { $0.id == chat.id })
+        let conflictIndex = try #require(model.conversations[index].messages.firstIndex { $0.id == conflict.id })
+        model.conversations[index].messages[conflictIndex].text = "Local edit"
+        let deletedConflictIndex = try #require(model.conversations[index].messages.firstIndex { $0.id == deletedConflict.id })
+        model.conversations[index].messages[deletedConflictIndex].text = "Keep local edit"
+        model.draft = "Keep draft"
+        var external = try #require(try await store.conversation(id: chat.id))
+        let loaded = Set(external.messages.map(\.id))
+        external.messages[try #require(external.messages.firstIndex { $0.id == edited.id })].text = "External edit"
+        external.messages[try #require(external.messages.firstIndex { $0.id == conflict.id })].text = "Conflicting external edit"
+        external.messages.removeAll { $0.id == deleted.id || $0.id == deletedConflict.id || $0.id == actionable.id }
+        try await store.upsert(external, replacingLoadedMessageIDs: loaded, historyComplete: true)
+        let deadline = ContinuousClock.now + .seconds(4)
+        while ContinuousClock.now < deadline {
+            let messages = model.selectedConversation?.messages ?? []
+            if messages.first(where: { $0.id == edited.id })?.text == "External edit",
+               !messages.contains(where: { $0.id == deleted.id }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let messages = try #require(model.selectedConversation?.messages)
+        #expect(messages.first { $0.id == edited.id }?.text == "External edit")
+        #expect(!messages.contains { $0.id == deleted.id })
+        #expect(messages.first { $0.id == conflict.id }?.text == "Local edit")
+        #expect(messages.first { $0.id == deletedConflict.id }?.text == "Keep local edit")
+        #expect(messages.contains { $0.id == actionable.id && $0.deliveryStatus == .failed })
+        #expect(model.draft == "Keep draft")
+    }
+
+    @Test func followingThreadDoesNotAdoptAnAlreadyStaleReplyAsItsBaseline() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-external-stale-baseline-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = row("Root"), reply = row("Original", reply: root.id, branched: true)
+        let chat = Conversation(messages: [root, reply])
+        let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+        try await store.save([chat])
+        let model = AppModel(applicationSupportRoot: directory, bootstrapImmediately: false)
+        await model.bootstrap()
+        var external = try #require(try await store.conversation(id: chat.id))
+        let loaded = Set(external.messages.map(\.id))
+        external.messages[1].text = "Changed before observation"
+        try await store.upsert(external, replacingLoadedMessageIDs: loaded, historyComplete: true)
+        let watching = Task { await model.followDirectThreadReplies(for: chat.id, rootID: root.id, generation: model.directReferenceGeneration) }
+        defer { watching.cancel() }
+        try await Task.sleep(for: .milliseconds(1300))
+        external.messages[1].text = "Changed again"
+        let incoming = row("New reply proves refresh ran", reply: root.id, branched: true)
+        external.messages.append(incoming)
+        try await store.upsert(external, replacingLoadedMessageIDs: loaded, historyComplete: true)
+        let deadline = ContinuousClock.now + .seconds(4)
+        while model.selectedConversation?.messages.contains(where: { $0.id == incoming.id }) != true,
+              ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let messages = try #require(model.selectedConversation?.messages)
+        #expect(messages.contains { $0.id == incoming.id })
+        #expect(messages.first { $0.id == reply.id }?.text == "Original")
+    }
+
     @Test func sparseThreadHydrationKeepsPageOrderAndLocalEdits() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "direct-thread-sparse-pages-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
