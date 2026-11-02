@@ -1982,3 +1982,9 @@
 
 "View thread" = "查看讨论串";
 "Close thread" = "关闭讨论串";
+
+"Include branch protection and active rulesets" = "纳入分支保护和生效中的规则集";
+
+"Reads the target branch's required checks and active rulesets. Incomplete reads prevent a CI result. App-specific requirements need matching check runs; this does not determine mergeability. Repository Administration read permission may be required." = "读取目标分支的必要检查和生效中的规则集。数据读取不完整时不会产生 CI 结果。指定 App 的要求须由匹配的检查执行提供；此功能不判断是否可以合并。可能需要仓库管理权限的读取权。";
+
+"App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries." = "App 检查须匹配完整的检查执行名称和 GitHub App 数字 ID。提交状态无法满足这些项目。";

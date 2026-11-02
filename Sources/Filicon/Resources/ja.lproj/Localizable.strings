@@ -1982,3 +1982,9 @@
 
 "View thread" = "スレッドを表示";
 "Close thread" = "スレッドを閉じる";
+
+"Include branch protection and active rulesets" = "ブランチ保護と有効なルールセットを含める";
+
+"Reads the target branch's required checks and active rulesets. Incomplete reads prevent a CI result. App-specific requirements need matching check runs; this does not determine mergeability. Repository Administration read permission may be required." = "対象ブランチの必須チェックと有効なルールセットを読み取ります。読み取りが不完全な場合、CI の結果は生成されません。アプリ指定の要件には一致するチェック実行が必要です。マージ可能かどうかは判定しません。リポジトリ管理の読み取り権限が必要な場合があります。";
+
+"App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries." = "アプリのチェックには、チェック実行の正確な名前と GitHub App の数値 ID が必要です。コミットステータスでは満たせません。";

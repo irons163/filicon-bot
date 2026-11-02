@@ -1982,3 +1982,9 @@
 
 "View thread" = "View thread";
 "Close thread" = "Close thread";
+
+"Include branch protection and active rulesets" = "Include branch protection and active rulesets";
+
+"Reads the target branch's required checks and active rulesets. Incomplete reads prevent a CI result. App-specific requirements need matching check runs; this does not determine mergeability. Repository Administration read permission may be required." = "Reads the target branch's required checks and active rulesets. Incomplete reads prevent a CI result. App-specific requirements need matching check runs; this does not determine mergeability. Repository Administration read permission may be required.";
+
+"App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries." = "App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries.";

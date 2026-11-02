@@ -144,12 +144,35 @@ struct GitHubCIVerificationTests {
             if mode == "missing-app" { check.removeValue(forKey: "app") }
             if mode == "bad-sha" { check["head_sha"] = String(repeating: "b", count: 40) }
             if mode == "unknown" { check["conclusion"] = "unknown" }
-            var value: [String: Any]
+            var value: Any
+            var headers: [String: String] = [:]
             if path.hasSuffix("/pulls/123") {
                 value = ["number": 123, "state": mode == "pr-closed" ? "closed" : "open",
                     "base": ["ref": mode == "pr-base" ? "wrong" : "feature/ci", "repo": ["full_name": "example/project"]],
                     "head": ["sha": mode == "pr-moved" && index > 1 ? String(repeating: "b", count: 40) : sha,
                              "repo": ["full_name": mode == "pr-fork" ? "fork/project" : "example/project"]]]
+            } else if path.contains("/rules/branches/") {
+                let requiredName = mode == "automatic-missing" ? "not-reported" : "build"
+                let appID = mode == "automatic-wrong-app" ? 999 : 123
+                let required: [String: Any] = ["type": "required_status_checks", "ruleset_id": 42,
+                    "parameters": ["required_status_checks": [["context": requiredName, "integration_id": appID]]]]
+                if mode.hasPrefix("automatic-page"), url.query?.contains("page=2") != true {
+                    let count = mode == "automatic-page-truncated" ? 99 : 100
+                    value = (0..<count).map { ["type": "creation", "ruleset_id": $0] }
+                    if mode != "automatic-page-overflow" {
+                        let host = mode == "automatic-page-forged" ? "evil.invalid" : "api.github.com"
+                        headers["Link"] = "<https://\(host)/repos/example/project/rules/branches/feature%2Fci?per_page=100&page=2>; rel=\"next\""
+                    }
+                } else {
+                    value = [required]
+                    if mode.hasPrefix("automatic-page") {
+                        headers["Link"] = "<https://api.github.com/repos/example/project/rules/branches/feature%2Fci?per_page=100&page=1>; rel=\"prev\""
+                    }
+                }
+            } else if path.contains("/branches/") {
+                let appID = mode == "automatic-changed" && index >= 7 ? 999 : 123
+                value = ["name": "feature/ci", "protected": true, "protection": ["enabled": true,
+                    "required_status_checks": ["contexts": ["build"], "checks": [["context": "build", "app_id": appID]]]]]
             } else if path.contains("/git/ref/") {
                 #expect(path == "/repos/example/project/git/ref/heads/feature/ci")
                 value = ["ref": "refs/heads/feature/ci", "object": ["type": "commit",
@@ -171,10 +194,98 @@ struct GitHubCIVerificationTests {
                          "statuses": mode == "duplicate-status" ? statuses + statuses : statuses]
             }
             let data = mode == "oversized" ? Data(repeating: 65, count: 1_048_577) : try JSONSerialization.data(withJSONObject: value)
-            let headers = mode == "next-page" ? ["Link": "<https://evil.invalid>; rel=\"next\""] : [:]
-            let code = mode == "http-error" || mode == "pending-error" && index >= 5 || mode == "pending-followup-error-once" && index == 9 ? 403 : mode == "redirect" ? 302 : 200
+            if mode == "next-page" { headers["Link"] = "<https://evil.invalid>; rel=\"next\"" }
+            let code = mode == "http-error" || mode == "automatic-forbidden" && path.contains("/rules/branches/") || mode == "pending-error" && index >= 5 || mode == "pending-followup-error-once" && index == 9 ? 403 : mode == "redirect" ? 302 : 200
             return (try #require(HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)), data)
         }
+    }
+
+    @Test(arguments: ["automatic-passing", "automatic-missing", "automatic-wrong-app", "automatic-changed", "automatic-forbidden"])
+    func automaticRequiredChecksUseStableBranchAndRulesetPolicy(mode: String) async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: mode)
+        defer { CIURLProtocol.respond = nil }
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci",
+            tokenReference: "read", automaticRequiredChecks: true)
+        expectNoDifference(try JSONDecoder().decode(GitHubCIConfiguration.self, from: JSONEncoder().encode(config)), config)
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing", githubCI: config)
+        let request = try request(route: route)
+        let event = AutomationEvent(connectorID: route.id, kind: "github", externalEventID: "delivery",
+            payloadJSON: Data(#"{"event":"unknown"}"#.utf8), occurredAt: now)
+        if ["automatic-changed", "automatic-forbidden"].contains(mode) {
+            await #expect(throws: GitHubCIVerificationError.response) {
+                _ = try await GitHubCIVerifier(session: session()).verification(event: event, request: request,
+                    configuration: config, token: "ci-read-fixture")
+            }
+        } else {
+            let result = try await GitHubCIVerifier(session: session()).verification(event: event, request: request,
+                configuration: config, token: "ci-read-fixture")
+            #expect(result.verified == (mode == "automatic-passing"))
+            #expect(result.pending == (mode != "automatic-passing"))
+        }
+        let requests = await recorder.requests
+        #expect(requests.contains { $0.url?.path.contains("/rules/branches/") == true })
+        #expect(requests.contains { $0.url?.path.contains("/branches/") == true && $0.url?.path.contains("/rules/") == false })
+    }
+
+    @Test(arguments: ["automatic-page", "automatic-page-forged", "automatic-page-truncated", "automatic-page-overflow"])
+    func automaticRulesetPaginationRejectsIncompleteOrUntrustedLists(mode: String) async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: mode)
+        defer { CIURLProtocol.respond = nil }
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci",
+            tokenReference: "read", automaticRequiredChecks: true)
+        let route = AutomationIngressRoute(name: "CI", provider: .github, secretReference: "signing", githubCI: config)
+        let request = try request(route: route)
+        let event = AutomationEvent(connectorID: route.id, kind: "github", externalEventID: "delivery",
+            payloadJSON: Data(#"{"event":"unknown"}"#.utf8), occurredAt: now)
+        if mode == "automatic-page" {
+            let result = try await GitHubCIVerifier(session: session()).verification(event: event, request: request,
+                configuration: config, token: "ci-read-fixture")
+            #expect(result.verified)
+            #expect(await recorder.requests.contains { $0.url?.query?.contains("page=2") == true })
+        } else {
+            await #expect(throws: GitHubCIVerificationError.response) {
+                _ = try await GitHubCIVerifier(session: session()).verification(event: event, request: request,
+                    configuration: config, token: "ci-read-fixture")
+            }
+            #expect(!(await recorder.requests).contains { $0.url?.host == "evil.invalid" })
+        }
+    }
+
+    @Test func automaticPolicyRouteRejectsDowngradeAndMissingGuard() throws {
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "main", tokenReference: "read",
+            automaticRequiredChecks: true)
+        #expect(config.requiredCheckNames.isEmpty)
+        #expect(config.requiredContexts?.contains(GitHubCIConfiguration.automaticChecksCompatibilityGuard) == true)
+        var fields = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(config)) as? [String: Any])
+        fields.removeValue(forKey: "automaticRequiredChecks")
+        let stale = try JSONDecoder().decode(GitHubCIConfiguration.self, from: JSONSerialization.data(withJSONObject: fields))
+        #expect(throws: GitHubCIVerificationError.requiredNames) { try stale.validate() }
+        fields["automaticRequiredChecks"] = true
+        fields.removeValue(forKey: "requiredContexts")
+        let missing = try JSONDecoder().decode(GitHubCIConfiguration.self, from: JSONSerialization.data(withJSONObject: fields))
+        #expect(throws: GitHubCIVerificationError.requiredNames) { try missing.validate() }
+    }
+
+    @Test func pullRequestVerificationAppliesTargetBranchAutomaticPolicy() async throws {
+        let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: "automatic-pr")
+        defer { CIURLProtocol.respond = nil }
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci",
+            tokenReference: "read", pullRequestNumber: 123, automaticRequiredChecks: true)
+        let route = AutomationIngressRoute(name: "PR CI", provider: .github, secretReference: "signing", githubCI: config)
+        let event = AutomationEvent(connectorID: route.id, kind: "github", externalEventID: "delivery",
+            payloadJSON: Data(#"{"event":"unknown"}"#.utf8), occurredAt: now)
+        let result = try await GitHubCIVerifier(session: session()).verification(event: event, request: request(route: route, kind: "status"),
+            configuration: config, token: "ci-read-fixture")
+        #expect(result.verified)
+        let payload = try fields(result.event)
+        #expect(payload["event"] as? String == "pr-ci-passed")
+        #expect(payload["pullRequestNumber"] as? Int == 123)
+        let receipt = try #require(payload["ciVerification"] as? [String: Any])
+        #expect(receipt["requiredPolicy"] as? String == "branch-protection-and-active-rulesets")
+        #expect(receipt["scope"] as? String == "pr-head-reported-checks")
+        let requests = await recorder.requests
+        #expect(requests.contains { $0.url?.path.hasSuffix("/pulls/123") == true })
+        #expect(requests.contains { $0.url?.path.hasSuffix("/rules/branches/feature/ci") == true })
     }
 
     @Test(arguments: ["build", "external-ci", "missing", "Build"])
@@ -316,7 +427,8 @@ struct GitHubCIVerificationTests {
         try await restarted.stop()
     }
 
-    @Test func signedPullRequestCITriggersOnlyTheMatchingRoutine() async throws {
+    @Test(arguments: [false, true])
+    func signedPullRequestCITriggersOnlyTheMatchingRoutine(automaticPolicy: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "verified-pr-ci-routine-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root); CIURLProtocol.respond = nil }
         let recorder = CIRequestRecorder(); stub(recorder: recorder, mode: "pr-pass")
@@ -333,13 +445,15 @@ struct GitHubCIVerificationTests {
                 _ = await service.fire(events: [event], executor: CIExecutor(), now: now)
                 return true
             }
-        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read", pullRequestNumber: 123)
+        let config = try GitHubCIConfiguration(repository: "example/project", branch: "feature/ci", tokenReference: "read",
+            pullRequestNumber: 123, automaticRequiredChecks: automaticPolicy)
         let route = try await host.saveRoute(.init(name: "PR CI", provider: .github, secretReference: "signing", githubCI: config))
         let response = await host.process(try request(route: route, kind: "status"))
         #expect(response.status == 202)
         #expect(await service.history(automationID: matching.id).count == 1)
         #expect(await service.history(automationID: foreign.id).isEmpty)
         #expect(await service.history(automationID: branch.id).isEmpty)
+        #expect(await recorder.requests.contains { $0.url?.path.contains("/rules/branches/") == true } == automaticPolicy)
     }
 
     @Test func compatibilityGuardBlocksOlderReadersAndMissingAppRequirements() throws {

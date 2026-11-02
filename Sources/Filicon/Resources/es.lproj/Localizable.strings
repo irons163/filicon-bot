@@ -1982,3 +1982,9 @@
 
 "View thread" = "Ver hilo";
 "Close thread" = "Cerrar hilo";
+
+"Include branch protection and active rulesets" = "Incluir protección de rama y conjuntos de reglas activos";
+
+"Reads the target branch's required checks and active rulesets. Incomplete reads prevent a CI result. App-specific requirements need matching check runs; this does not determine mergeability. Repository Administration read permission may be required." = "Lee las comprobaciones obligatorias y los conjuntos de reglas activos de la rama de destino. Una lectura incompleta impide generar un resultado de CI. Los requisitos de una app necesitan ejecuciones coincidentes; no se determina si se puede fusionar. Puede requerirse permiso de lectura de administración del repositorio.";
+
+"App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries." = "Las comprobaciones de app requieren el nombre exacto de la ejecución y el ID numérico de GitHub App. Los estados de commit no pueden satisfacer estas entradas.";

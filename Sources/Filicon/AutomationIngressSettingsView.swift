@@ -129,8 +129,9 @@ struct GitHubCIVerificationFields: View {
     @Binding var requiredContexts: String
     @Binding var requiredAppChecks: String
     @Binding var pullRequest: String
+    @Binding var automaticRequiredChecks: Bool
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 1) {
             Toggle(l10n("Verify reported GitHub CI checks together"), isOn: $enabled)
             if enabled {
                 TextField(l10n("Repository (owner/repository)"), text: $repository)
@@ -146,6 +147,11 @@ struct GitHubCIVerificationFields: View {
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 SecureField(l10n("GitHub read token"), text: $token)
+                Toggle(l10n("Include branch protection and active rulesets"), isOn: $automaticRequiredChecks)
+                if automaticRequiredChecks {
+                    Text(l10n("Reads the target branch's required checks and active rulesets. Incomplete reads prevent a CI result. App-specific requirements need matching check runs; this does not determine mergeability. Repository Administration read permission may be required."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 Text(l10n("Required check names")).font(.caption.weight(.medium))
                 TextField(l10n("Required check names, one per line (optional)"), text: $requiredContexts, axis: .vertical)
                     .lineLimit(2...5)
@@ -154,14 +160,16 @@ struct GitHubCIVerificationFields: View {
                 Text(l10n("Required app checks")).font(.caption.weight(.medium))
                 TextField(l10n("Required app checks: APP_ID:check name, one per line (optional)"), text: $requiredAppChecks, axis: .vertical)
                     .lineLimit(2...5)
-                Text(l10n("App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge."))
+                Text(l10n(automaticRequiredChecks
+                    ? "App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries."
+                    : "App checks require the exact check-run name and numeric GitHub App ID. Commit statuses cannot satisfy these entries. This does not read branch protection or determine whether a pull request can merge."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Text(l10n("For github.com only. Use a token with read access to Checks, Commit statuses and Contents for this repository. It is stored in Keychain separately from the webhook signing secret."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text(l10n(pullRequest.isEmpty
+                if !automaticRequiredChecks { Text(l10n(pullRequest.isEmpty
                     ? "CI triggers after the branch head's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements."
                     : "PR head CI triggers after that commit's reported checks and statuses have all finished. Pending, incomplete or failed reads emit no CI result. Later checks and reruns can produce a new result; this does not verify branch protection requirements."))
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 Text(l10n("Pending CI is rechecked up to six times, about 10 seconds apart. After a restart, checks resume if the listener is restored within 10 minutes of the notification. Stopping the listener or changing the route cancels them."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -182,6 +190,7 @@ struct AutomationIngressSettingsView: View {
     @State private var githubRequiredContexts = ""
     @State private var githubRequiredAppChecks = ""
     @State private var githubPullRequest = ""
+    @State private var githubAutomaticRequiredChecks = false
     @State private var isSavingRoute = false
     @State private var bindMode: AutomationIngressBindMode = .loopback
     @State private var port = "0"
@@ -227,7 +236,8 @@ struct AutomationIngressSettingsView: View {
             SecureField(l10n("Signing secret"), text: $secret)
             if provider == .github {
                 GitHubCIVerificationFields(enabled: $verifyGitHubCI, repository: $githubRepository, branch: $githubBranch,
-                    token: $githubToken, requiredContexts: $githubRequiredContexts, requiredAppChecks: $githubRequiredAppChecks, pullRequest: $githubPullRequest)
+                    token: $githubToken, requiredContexts: $githubRequiredContexts, requiredAppChecks: $githubRequiredAppChecks,
+                    pullRequest: $githubPullRequest, automaticRequiredChecks: $githubAutomaticRequiredChecks)
             }
             Text(FiliconLocalization.string(provider.authenticationSemantics))
                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -243,6 +253,10 @@ struct AutomationIngressSettingsView: View {
                             if let configuration = route.githubCI {
                                 Text(l10n("Verified CI: \(configuration.repository) · \(configuration.branch)"))
                                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                if configuration.automaticRequiredChecks == true {
+                                    Text(l10n("Include branch protection and active rulesets"))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                                 if let number = configuration.pullRequestNumber {
                                     Text(l10n("Pull request head: #\(number)"))
                                         .font(.caption).foregroundStyle(.secondary)
@@ -319,15 +333,16 @@ struct AutomationIngressSettingsView: View {
     private func addRoute() {
         guard !isSavingRoute else { return }
         isSavingRoute = true
-        let values = (routeName, provider, secret, verifyGitHubCI && provider == .github, githubRepository, githubBranch, githubToken, githubRequiredContexts, githubRequiredAppChecks, githubPullRequest)
+        let values = (routeName, provider, secret, verifyGitHubCI && provider == .github, githubRepository, githubBranch, githubToken, githubRequiredContexts, githubRequiredAppChecks, githubPullRequest, githubAutomaticRequiredChecks)
         let names = values.7.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         Task {
             let saved = await model.saveAutomationIngressRoute(name: values.0, provider: values.1, secret: values.2,
                 githubRepository: values.3 ? values.4 : nil, githubBranch: values.3 ? values.5 : nil,
                 githubToken: values.3 ? values.6 : nil, githubRequiredContexts: values.3 ? names : [],
-                githubRequiredAppChecks: values.3 ? values.8 : "", githubPullRequest: values.3 ? values.9 : "")
-            if saved, routeName == values.0, secret == values.2, githubToken == values.6, githubRequiredContexts == values.7, githubRequiredAppChecks == values.8, githubPullRequest == values.9 {
-                routeName = ""; secret = ""; githubToken = ""; githubRequiredContexts = ""; githubRequiredAppChecks = ""; githubPullRequest = ""
+                githubRequiredAppChecks: values.3 ? values.8 : "", githubPullRequest: values.3 ? values.9 : "",
+                githubAutomaticRequiredChecks: values.3 && values.10)
+            if saved, routeName == values.0, secret == values.2, githubToken == values.6, githubRequiredContexts == values.7, githubRequiredAppChecks == values.8, githubPullRequest == values.9, githubAutomaticRequiredChecks == values.10 {
+                routeName = ""; secret = ""; githubToken = ""; githubRequiredContexts = ""; githubRequiredAppChecks = ""; githubPullRequest = ""; githubAutomaticRequiredChecks = false
             }
             isSavingRoute = false
             await refreshEndpoints()

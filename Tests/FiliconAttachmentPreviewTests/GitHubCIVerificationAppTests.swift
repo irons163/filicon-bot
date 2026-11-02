@@ -16,10 +16,12 @@ struct GitHubCIVerificationAppTests {
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let saved = await model.saveAutomationIngressRoute(name: "Verified CI", provider: .github, secret: "ci-signing-app-fixture",
             githubRepository: "Example/Project", githubBranch: "feature/ci", githubToken: "ci-read-app-fixture",
-            githubRequiredContexts: ["build / tests", "status, one"], githubRequiredAppChecks: "123:build / tests\n456:lint")
+            githubRequiredContexts: ["build / tests", "status, one"], githubRequiredAppChecks: "123:build / tests\n456:lint",
+            githubAutomaticRequiredChecks: true)
         try #require(saved)
         let route = try #require(model.automationIngressRoutes.first)
         let configuration = try #require(route.githubCI)
+        #expect(configuration.automaticRequiredChecks == true)
         expectNoDifference(configuration.requiredCheckNames, ["build / tests", "status, one"])
         expectNoDifference(configuration.appChecks, [.init(name: "build / tests", appID: 123), .init(name: "lint", appID: 456)])
         let signing = CredentialRef(providerID: .init(rawValue: "automation.ingress.\(route.secretReference)"))
@@ -84,7 +86,7 @@ struct GitHubCIVerificationAppTests {
                 try await withUIRenderTurn(language: language) {
                     let content = GitHubCIVerificationFields(enabled: .constant(true), repository: .constant("example/project"),
                         branch: .constant("feature/ci"), token: .constant(""), requiredContexts: .constant("build\ntest"),
-                        requiredAppChecks: .constant("123:build"), pullRequest: .constant(""))
+                        requiredAppChecks: .constant("123:build"), pullRequest: .constant(""), automaticRequiredChecks: .constant(false))
                         .padding(20).frame(width: width).background(FiliconTheme.canvas)
                         .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light)
                     let host = NSHostingView(rootView: content)
@@ -110,7 +112,7 @@ struct GitHubCIVerificationAppTests {
             try await withUIRenderTurn(language: language) {
                 let content = GitHubCIVerificationFields(enabled: .constant(true), repository: .constant("example/project"),
                     branch: .constant("main"), token: .constant(""), requiredContexts: .constant("build"),
-                    requiredAppChecks: .constant("123:build"), pullRequest: .constant("123"))
+                    requiredAppChecks: .constant("123:build"), pullRequest: .constant("123"), automaticRequiredChecks: .constant(true))
                     .padding(20).frame(width: 360).background(FiliconTheme.canvas)
                     .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, dark ? .dark : .light)
                 let host = NSHostingView(rootView: content)

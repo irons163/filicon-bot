@@ -40,28 +40,35 @@ public struct GitHubCIConfiguration: Codable, Hashable, Sendable {
     // characters before querying GitHub, instead of ignoring app identity.
     static let appCheckCompatibilityGuard = "\u{0}filicon-github-app-check-v1"
     static let pullRequestCompatibilityGuard = "\u{0}filicon-github-pr-ci-v1"
+    static let automaticChecksCompatibilityGuard = "\u{0}filicon-github-auto-checks-v1"
     public let repository: String
     public let branch: String
     public let tokenReference: String
     // Optional keeps routes saved before this feature readable.
     public let requiredContexts: [String]?
-    public var requiredCheckNames: [String] { (requiredContexts ?? []).filter { $0 != Self.appCheckCompatibilityGuard && $0 != Self.pullRequestCompatibilityGuard } }
+    public var requiredCheckNames: [String] { (requiredContexts ?? []).filter { $0 != Self.appCheckCompatibilityGuard && $0 != Self.pullRequestCompatibilityGuard && $0 != Self.automaticChecksCompatibilityGuard } }
     public let requiredAppChecks: [GitHubRequiredAppCheck]?
     public var appChecks: [GitHubRequiredAppCheck] { requiredAppChecks ?? [] }
     /// Nil monitors a branch head; a value monitors only this PR's head.
     public let pullRequestNumber: Int?
+    /// Opt in to reading current branch protection and active rulesets.
+    public let automaticRequiredChecks: Bool?
 
     public init(repository: String, branch: String, tokenReference: String, requiredContexts: [String] = [],
-                requiredAppChecks: [GitHubRequiredAppCheck] = [], pullRequestNumber: Int? = nil) throws {
-        guard !requiredContexts.contains(Self.appCheckCompatibilityGuard), !requiredContexts.contains(Self.pullRequestCompatibilityGuard) else { throw GitHubCIVerificationError.requiredNames }
+                requiredAppChecks: [GitHubRequiredAppCheck] = [], pullRequestNumber: Int? = nil,
+                automaticRequiredChecks: Bool = false) throws {
+        guard !requiredContexts.contains(Self.appCheckCompatibilityGuard), !requiredContexts.contains(Self.pullRequestCompatibilityGuard),
+              !requiredContexts.contains(Self.automaticChecksCompatibilityGuard) else { throw GitHubCIVerificationError.requiredNames }
         self.repository = repository.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.branch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
         self.tokenReference = tokenReference
         let guarded = requiredContexts + (requiredAppChecks.isEmpty ? [] : [Self.appCheckCompatibilityGuard])
             + (pullRequestNumber == nil ? [] : [Self.pullRequestCompatibilityGuard])
+            + (automaticRequiredChecks ? [Self.automaticChecksCompatibilityGuard] : [])
         self.requiredContexts = guarded.isEmpty ? nil : guarded
         self.requiredAppChecks = requiredAppChecks.isEmpty ? nil : requiredAppChecks
         self.pullRequestNumber = pullRequestNumber
+        self.automaticRequiredChecks = automaticRequiredChecks ? true : nil
         try validate()
     }
 
@@ -86,6 +93,8 @@ public struct GitHubCIConfiguration: Codable, Hashable, Sendable {
         let prGuards = (requiredContexts ?? []).filter { $0 == Self.pullRequestCompatibilityGuard }.count
         guard prGuards == (pullRequestNumber == nil ? 0 : 1),
               pullRequestNumber.map({ (1...2_147_483_647).contains($0) }) ?? true else { throw GitHubCIVerificationError.pullRequest }
+        let autoGuards = (requiredContexts ?? []).filter { $0 == Self.automaticChecksCompatibilityGuard }.count
+        guard autoGuards == (automaticRequiredChecks == true ? 1 : 0) else { throw GitHubCIVerificationError.requiredNames }
     }
 
     /// The first app-check release did not persist a downgrade guard. Rebuild
@@ -93,7 +102,8 @@ public struct GitHubCIConfiguration: Codable, Hashable, Sendable {
     func addingMissingAppCheckGuard() throws -> Self? {
         guard !appChecks.isEmpty, !(requiredContexts ?? []).contains(Self.appCheckCompatibilityGuard) else { return nil }
         return try .init(repository: repository, branch: branch, tokenReference: tokenReference,
-                         requiredContexts: requiredCheckNames, requiredAppChecks: appChecks, pullRequestNumber: pullRequestNumber)
+                         requiredContexts: requiredCheckNames, requiredAppChecks: appChecks, pullRequestNumber: pullRequestNumber,
+                         automaticRequiredChecks: automaticRequiredChecks == true)
     }
 }
 
@@ -161,13 +171,20 @@ public struct GitHubCIVerifier: Sendable {
         }
         let api = GitHubCIReader(session: session, configuration: configuration, token: token)
         guard try await api.head() == sha else { return try result() }
+        let required = configuration.automaticRequiredChecks == true ? try await api.requiredPolicy() : .init()
         // Two matching bounded snapshots catch a re-run or late status observed
         // during the read. This is not a promise that no future check can start.
-        let first = try await api.snapshot(sha: sha)
+        let first = try await api.snapshot(sha: sha, automaticPolicy: required)
         guard first.settled else { return try result(pendingSHA: sha) }
         if !confirmingPreviousSnapshot {
-            let second = try await api.snapshot(sha: sha)
+            if configuration.automaticRequiredChecks == true, try await api.requiredPolicy() != required {
+                throw GitHubCIVerificationError.response
+            }
+            let second = try await api.snapshot(sha: sha, automaticPolicy: required)
             guard first == second else { throw GitHubCIVerificationError.response }
+        }
+        if configuration.automaticRequiredChecks == true, try await api.requiredPolicy() != required {
+            throw GitHubCIVerificationError.response
         }
         guard try await api.head() == sha else { throw GitHubCIVerificationError.response }
         guard first.count > 0 else { return try result() }
@@ -177,12 +194,18 @@ public struct GitHubCIVerifier: Sendable {
         payload["subjectPresent"] = true
         payload["ciVerification"] = ["headSHA": sha, "checkCount": first.count,
             "scope": configuration.pullRequestNumber == nil ? "reported-checks" : "pr-head-reported-checks"]
+        if configuration.automaticRequiredChecks == true,
+           var receipt = payload["ciVerification"] as? [String: Any] {
+            receipt["requiredPolicy"] = "branch-protection-and-active-rulesets"
+            payload["ciVerification"] = receipt
+        }
         if let number = configuration.pullRequestNumber { payload["pullRequestNumber"] = number }
         let identity = [configuration.repository, configuration.branch, sha] + first.identities
             + configuration.requiredCheckNames.sorted().map { "required:" + $0 }
             + configuration.appChecks.sorted { ($0.name, $0.appID) < ($1.name, $1.appID) }
                 .map { "required-app:\($0.appID):\($0.name)" }
             + (configuration.pullRequestNumber.map { ["pull-request:\($0)"] } ?? [])
+            + (configuration.automaticRequiredChecks == true ? required.identities : [])
         let encoded = try JSONEncoder().encode(identity)
         let digest = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
         return try result("github-ci:" + digest, verifiedSHA: sha)
@@ -217,10 +240,126 @@ private struct GitHubCISnapshot: Equatable {
     let identities: [String]
 }
 
+private struct GitHubRequiredPolicy: Equatable {
+    var names: Set<String> = []
+    var apps: Set<GitHubRequiredAppCheck> = []
+    var identities: [String] {
+        ["automatic-branch-policy-v1"] + names.sorted().map { "policy-name:" + $0 }
+            + apps.sorted { ($0.name, $0.appID) < ($1.name, $1.appID) }.map { "policy-app:\($0.appID):\($0.name)" }
+    }
+}
+
 private struct GitHubCIReader {
     let session: URLSession
     let configuration: GitHubCIConfiguration
     let token: String
+
+    /// Read both legacy branch protection and every active repository or
+    /// organization ruleset. Missing app identity is never silently widened.
+    func requiredPolicy() async throws -> GitHubRequiredPolicy {
+        let (branchValue, branchLinks) = try await getJSON("branches", branch: configuration.branch)
+        guard branchLinks.isEmpty, let branch = branchValue as? [String: Any],
+              branch["name"] as? String == configuration.branch,
+              let protected = branch["protected"] as? NSNumber, CFGetTypeID(protected) == CFBooleanGetTypeID(),
+              let protection = branch["protection"] as? [String: Any],
+              let status = protection["required_status_checks"] as? [String: Any],
+              let contexts = status["contexts"] as? [String] else { throw GitHubCIVerificationError.response }
+        var legacy = status
+        if !contexts.isEmpty && status["checks"] == nil {
+            let (detail, links) = try await getJSON("branches", branch: configuration.branch,
+                suffix: "/protection/required_status_checks")
+            guard links.isEmpty, let object = detail as? [String: Any],
+                  let detailedContexts = object["contexts"] as? [String],
+                  Set(detailedContexts) == Set(contexts) else { throw GitHubCIVerificationError.response }
+            legacy = object
+        }
+        var policy = GitHubRequiredPolicy()
+        try addLegacyChecks(legacy, into: &policy)
+        for rule in try await branchRules() {
+            guard let type = rule["type"] as? String else { throw GitHubCIVerificationError.response }
+            guard type == "required_status_checks" else { continue }
+            guard let parameters = rule["parameters"] as? [String: Any],
+                  let checks = parameters["required_status_checks"] as? [[String: Any]] else {
+                throw GitHubCIVerificationError.response
+            }
+            for check in checks {
+                guard let name = check["context"] as? String else { throw GitHubCIVerificationError.response }
+                try add(name: name, appValue: check["integration_id"], into: &policy)
+            }
+        }
+        guard policy.names.count + policy.apps.count <= 100 else { throw GitHubCIVerificationError.response }
+        return policy
+    }
+
+    private func addLegacyChecks(_ status: [String: Any], into policy: inout GitHubRequiredPolicy) throws {
+        guard let contexts = status["contexts"] as? [String], Set(contexts).count == contexts.count else {
+            throw GitHubCIVerificationError.response
+        }
+        if contexts.isEmpty && status["checks"] == nil { return }
+        guard let checks = status["checks"] as? [[String: Any]], checks.count == contexts.count else {
+            throw GitHubCIVerificationError.response
+        }
+        var seen: Set<String> = []
+        for check in checks {
+            guard let name = check["context"] as? String, contexts.contains(name), seen.insert(name).inserted,
+                  check.keys.contains("app_id") else { throw GitHubCIVerificationError.response }
+            try add(name: name, appValue: check["app_id"], into: &policy)
+        }
+    }
+
+    private func add(name: String, appValue: Any?, into policy: inout GitHubRequiredPolicy) throws {
+        guard !name.isEmpty, name.utf8.count <= 200, name == name.trimmingCharacters(in: .whitespacesAndNewlines),
+              name.rangeOfCharacter(from: .controlCharacters) == nil else { throw GitHubCIVerificationError.response }
+        guard let appValue, !(appValue is NSNull) else { policy.names.insert(name); return }
+        guard let number = appValue as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.rounded() == number.doubleValue,
+              number.doubleValue == -1 || (number.doubleValue > 0 && number.doubleValue <= 9_007_199_254_740_991) else {
+            throw GitHubCIVerificationError.response
+        }
+        if number.intValue == -1 { policy.names.insert(name) }
+        else { policy.apps.insert(.init(name: name, appID: number.intValue)) }
+    }
+
+    private func branchRules() async throws -> [[String: Any]] {
+        var result: [[String: Any]] = []
+        for page in 1...5 {
+            let query = page == 1 ? "per_page=100" : "per_page=100&page=\(page)"
+            let (value, link) = try await getJSON("rules/branches", branch: configuration.branch, query: query)
+            guard let rules = value as? [[String: Any]], rules.count <= 100 else { throw GitHubCIVerificationError.response }
+            result.append(contentsOf: rules)
+            let next = try nextRulesPage(link, current: page)
+            guard !next || rules.count == 100 else { throw GitHubCIVerificationError.response }
+            guard next || rules.count < 100 else { throw GitHubCIVerificationError.response }
+            if !next { return result }
+        }
+        throw GitHubCIVerificationError.response
+    }
+
+    private func nextRulesPage(_ header: String, current: Int) throws -> Bool {
+        var relations: [String: Int] = [:]
+        for part in header.split(separator: ",", omittingEmptySubsequences: true) {
+            let item = part.trimmingCharacters(in: .whitespaces)
+            guard let match = item.wholeMatch(of: #/<([^>]+)>;\s*rel="(next|prev|first|last)"/#),
+                  let url = URLComponents(string: String(match.1)), url.scheme == "https", url.host == "api.github.com",
+                  url.port == nil, url.user == nil, url.password == nil, url.fragment == nil,
+                  validLinkPath(url.path, path: "rules/branches/" + configuration.branch) else { throw GitHubCIVerificationError.response }
+            let items = url.queryItems ?? [], relation = String(match.2)
+            guard items.count == 2, items.filter({ $0.name == "per_page" && $0.value == "100" }).count == 1,
+                  items.filter({ $0.name == "page" }).count == 1,
+                  let number = items.first(where: { $0.name == "page" })?.value.flatMap(Int.init),
+                  (1...5).contains(number), relations.updateValue(number, forKey: relation) == nil else {
+                throw GitHubCIVerificationError.response
+            }
+        }
+        if let next = relations["next"], next != current + 1 { throw GitHubCIVerificationError.response }
+        if let previous = relations["prev"], previous != current - 1 { throw GitHubCIVerificationError.response }
+        if let first = relations["first"], first != 1 { throw GitHubCIVerificationError.response }
+        if let last = relations["last"], last < current || (relations["next"] == nil && last != current) {
+            throw GitHubCIVerificationError.response
+        }
+        guard current == 1 || relations["prev"] != nil else { throw GitHubCIVerificationError.response }
+        return relations["next"] != nil
+    }
 
     func head() async throws -> String {
         if let number = configuration.pullRequestNumber {
@@ -243,7 +382,7 @@ private struct GitHubCIReader {
         return sha
     }
 
-    func snapshot(sha: String) async throws -> GitHubCISnapshot {
+    func snapshot(sha: String, automaticPolicy: GitHubRequiredPolicy = .init()) async throws -> GitHubCISnapshot {
         let prefix = "commits/" + sha
         let (_, suites) = try await list(path: prefix + "/check-suites", key: "check_suites")
         let (_, checks) = try await list(path: prefix + "/check-runs", key: "check_runs", filter: "latest")
@@ -254,8 +393,8 @@ private struct GitHubCIReader {
         var settled = true, failed = false, identities: [String] = [], suiteIDs: Set<Int> = [], checkIDs: Set<Int> = []
         var expectedCounts: [Int: Int] = [:], actualCounts: [Int: Int] = [:], suiteFailures: Set<Int> = []
         var observedRequiredNames: Set<String> = []
-        let requiredNames = Set(configuration.requiredCheckNames)
-        let requiredApps = Set(configuration.appChecks)
+        let requiredNames = Set(configuration.requiredCheckNames).union(automaticPolicy.names)
+        let requiredApps = Set(configuration.appChecks).union(automaticPolicy.apps)
         var observedRequiredApps: Set<GitHubRequiredAppCheck> = []
         let passing: Set<String> = ["success", "neutral", "skipped"]
         let failing: Set<String> = ["failure", "timed_out", "cancelled", "action_required", "stale", "startup_failure"]
@@ -404,10 +543,22 @@ private struct GitHubCIReader {
         return object
     }
     private func getPage(_ path: String, query: String? = nil) async throws -> ([String: Any], String) {
+        let (value, link) = try await getJSON(path, query: query)
+        guard let object = value as? [String: Any] else { throw GitHubCIVerificationError.response }
+        return (object, link)
+    }
+
+    private func getJSON(_ path: String, branch: String? = nil, suffix: String = "", query: String? = nil) async throws -> (Any, String) {
         try Task.checkCancellation()
         var components = URLComponents()
         components.scheme = "https"; components.host = "api.github.com"
         components.path = "/repos/" + configuration.repository + "/" + path
+        if let branch {
+            var allowed = CharacterSet.urlPathAllowed
+            allowed.remove(charactersIn: "/%?#")
+            guard let encoded = branch.addingPercentEncoding(withAllowedCharacters: allowed) else { throw GitHubCIVerificationError.configuration }
+            components.percentEncodedPath += "/" + encoded + suffix
+        } else if !suffix.isEmpty { throw GitHubCIVerificationError.configuration }
         components.percentEncodedQuery = query
         guard let url = components.url else { throw GitHubCIVerificationError.configuration }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
@@ -425,9 +576,7 @@ private struct GitHubCIReader {
                 guard data.count < 1_048_576 else { throw GitHubCIVerificationError.response }
                 data.append(byte)
             }
-            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw GitHubCIVerificationError.response
-            }
+            let object = try JSONSerialization.jsonObject(with: data)
             return (object, response.value(forHTTPHeaderField: "Link") ?? "")
         } catch is CancellationError { throw CancellationError() }
         catch { throw GitHubCIVerificationError.response } // Never expose a token, URL body or remote error in audit.

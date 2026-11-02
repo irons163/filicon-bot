@@ -12,7 +12,7 @@ complete、五項 partial、一項 NA；本表列出五項的現況、程式工�
 | AGENT-01 代理人管理與記憶 | 建立與管理代理人；八類原生狀態路由已盤點；私人／共享／專案記憶、歷史搜尋、自動整理與 episode；工作流程可先讀全文再帶版本提案改寫；群組文字連結會隨成員與代理設定變更撤銷 | 參考狀態操作的其餘差異，以及其餘群組／mailbox 共用 persona、context 生命週期 | 真實模型的完整管理與記憶流程 |
 | AGENT-02 群組訊息 | 群組回覆、引用與同群組討論串分支、選項問題、安全輸入、使用者圖片／PDF、代理人檔案發布、外部送件及反應；人工挑選多則私聊文字分享、獨立群組文字討論分支、私聊同對話討論串面板與輸入、一般及代理人私聊的獨立文字分支，以及人工確認後持續讀取群組文字的成員私聊連結 | 完整 session fork、其他方向的上下文共享及統一 runtime；其餘供應商專用卡片的替代行為需定義 | 真實模型、外部送件及真人互動 |
 | AGENT-04 跨代理協作 | 手動與模型委派、核准、固定收件人、優先中止、群組續接、保存與重開；人工訊息草稿及已保存回覆恢復；同本機資料目錄的跨程序代理執行互斥及優先級讓路 | 其他來源與 host 的上下文共享、hidden fallback、跨程序公平順序及跨主機排程 | 真實多代理工作流與跨主機環境 |
-| AUTO-03 平台事件 | 既有平台事件篩選、簽章／去重、條件編輯、模型提案核准及本機觸發；事件批次依序交接；Slack 名稱解析核准；可選的 GitHub 分支或指定同儲存庫 PR head checks／statuses 彙整、手動指定必要檢查名稱及 GitHub App ID、待查及佇列交接的有限重啟恢復 | GitHub PR 合併提交／自動讀取 required checks 與後續檢查排程差異、Slack 可信人類身分目錄、Teams 已登入使用者驗證與後端對接 | 平台帳號、訂閱及事件端到端驗收 |
+| AUTO-03 平台事件 | 既有平台事件篩選、簽章／去重、條件編輯、模型提案核准及本機觸發；事件批次依序交接；Slack 名稱解析核准；可選的 GitHub 分支或指定同儲存庫 PR head checks／statuses 彙整、手動指定與自動讀取必要檢查及 GitHub App ID、待查及佇列交接的有限重啟恢復 | GitHub PR 合併提交／後續檢查排程差異、Slack 可信人類身分目錄、Teams 已登入使用者驗證與後端對接 | 平台帳號、訂閱及事件端到端驗收 |
 
 原版差異沿用既有固定 commit 的核對；[矩陣](PARITY.md)、
 [協作紀錄](Agent-collaboration-parity.md)、[圖形引擎](Offline-mermaid.md)
@@ -2083,3 +2083,17 @@ macOS 實機驗收仍依上表安排。
 兩項外部 live 測試未啟用。這是新增功能前的基準，新增後的結果
 以上述相關回歸為準。日誌分別使用 `.build/validation/` 下的
 `parity-functional-closeout-` 與 `agent-message-draft-` 前綴。
+
+## GitHub 必要檢查的自動讀取（2026-11-02）
+
+使用者可選擇把目標分支的 legacy branch protection 與作用中的 repository／organization rulesets
+納入既有已回報檢查彙整；PR 使用指定的同儲存庫 PR head 與 base branch。手動指定的檢查仍同時生效。
+會在快照前後重新讀取政策，並拒絕不完整、超出上限或不可信分頁；App 專屬的要求只接受來源相符的
+check run。此功能不判斷 mergeability、merge commit、尚未開始的未來檢查或 GitHub Enterprise。
+舊設定維持原行為；啟用的新設定含相容性防護，避免較舊版本忽略必要條件。
+
+以隔離 HTTP 假資料測試 branch／PR、缺少檢查、App 不符、政策變動、拒絕權限、分頁及損毀／降版設定；
+既有 66 項 CI 核心測試及五項設定測試通過，七語介面尺寸、儲存／重開及憑證分離亦通過。
+公開 GitHub 儲存庫的受保護與未保護分支回應曾作欄位形狀核對；沒有使用真實使用者帳號、token、
+訂閱或 webhook 完成平台端到端驗收。讀取 branch protection 詳細資料有時需要額外的 Administration
+read 權限，無法完整讀取時不產生 CI 結果。AUTO-03 與整體仍為 partial。
