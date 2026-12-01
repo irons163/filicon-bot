@@ -1,9 +1,10 @@
 import Foundation
 import FiliconDomain
 
-public struct CodexCLIProvider: InteractiveToolProvider {
+public struct CodexCLIProvider: AIProvider, DynamicModelCatalogProviding {
     public let descriptor = ProviderDescriptor(
-        id: "codex-cli", displayName: "Codex CLI", requiresAPIKey: false, supportsToolCalling: true
+        id: "codex-cli", displayName: "Codex CLI", requiresAPIKey: false, supportsToolCalling: true,
+        attachmentInput: .init(kinds: [])
     )
     public let executableURL: URL?
     private let runner: any CLIProcessRunning
@@ -22,44 +23,29 @@ public struct CodexCLIProvider: InteractiveToolProvider {
     public var isAvailable: Bool { executableURL != nil }
 
     public func models() async throws -> [AIModel] {
-        guard isAvailable else { return [] }
-        let capabilities = AIModelCapabilities(reasoningEfforts: Set(ReasoningEffort.allCases))
-        return [
-            AIModel(id: "codex-default", displayName: "Codex CLI default", capabilities: capabilities),
-            AIModel(id: "gpt-5.6-sol", displayName: "GPT-5.6 Sol", capabilities: capabilities),
-            AIModel(id: "gpt-5.6-terra", displayName: "GPT-5.6 Terra", capabilities: capabilities),
-            AIModel(id: "gpt-5.6-luna", displayName: "GPT-5.6 Luna", capabilities: capabilities),
-        ]
+        guard let executableURL else { return [] }
+        return try await CodexModelCatalog(executableURL: executableURL, runner: runner).load()
+    }
+
+    public func modelCatalog(forceRefresh: Bool) async -> ProviderModelCatalogSnapshot {
+        do { return .init(models: try await models(), source: .dynamic) }
+        catch {
+            // Stable inference can use its built-in model if the optional
+            // CLI discovery protocol is unavailable.
+            return .init(models: [CodexModelCatalog.defaultModel], source: .builtInFallback,
+                         isStale: true, errorDescription: error.localizedDescription)
+        }
     }
 
     public func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
-        CLIProviderStream.make(request: request) { try invocation(for: request) }
-    }
-
-    public func stream(_ request: InferenceRequest,
-                       executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult)
-        -> AsyncThrowingStream<InferenceEvent, Error> {
-        CodexAppServerBridge(executableURL: executableURL, runner: runner).stream(request, executeTool: executeTool)
-    }
-
-    private func invocation(for request: InferenceRequest) throws -> CLIInvocation {
-        guard let executableURL else { throw ProviderError.transport("Codex CLI is not installed or is not executable") }
-        try CLIProviderStream.validate(request)
-        var arguments = ["exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check"]
-        if request.modelID.rawValue != "codex-default" { arguments += ["--model", request.modelID.rawValue] }
-        if request.reasoningEffort != .disabled {
-            arguments += ["--config", "model_reasoning_effort=\"\(request.reasoningEffort.rawValue)\""]
-        }
-        arguments.append("-")
-        return CLIInvocation(process: .init(executableURL: executableURL, arguments: arguments,
-                                            standardInput: try CLIProviderStream.promptData(request)),
-                             runner: runner, parser: CodexEventParser())
+        CodexExecBridge(executableURL: executableURL, runner: runner).stream(request)
     }
 }
 
 public struct ClaudeCodeCLIProvider: AIProvider {
     public let descriptor = ProviderDescriptor(
-        id: "claude-code-cli", displayName: "Claude Code CLI", requiresAPIKey: false, supportsToolCalling: false
+        id: "claude-code-cli", displayName: "Claude Code CLI", requiresAPIKey: false, supportsToolCalling: false,
+        attachmentInput: .init(kinds: [])
     )
     public let executableURL: URL?
     private let runner: any CLIProcessRunning
@@ -179,7 +165,7 @@ private protocol CLIEventParsing: Sendable {
     mutating func finish() throws -> [InferenceEvent]
 }
 
-private struct JSONLineBuffer: Sendable {
+struct JSONLineBuffer: Sendable {
     private var data = Data()
     mutating func append(_ newData: Data) throws -> [[String: Any]] {
         data.append(newData)
@@ -205,55 +191,6 @@ private struct JSONLineBuffer: Sendable {
             throw ProviderError.malformedEvent(String(trimmed.prefix(512)))
         }
         return object
-    }
-}
-
-private struct CodexEventParser: CLIEventParsing {
-    private var lines = JSONLineBuffer()
-    private var started = false
-    private var terminal = false
-    private var agentText = ""
-    mutating func consume(_ data: Data) throws -> [InferenceEvent] { try lines.append(data).flatMap { try parse($0) } }
-    mutating func finish() throws -> [InferenceEvent] {
-        let events = try lines.finish().flatMap { try parse($0) }
-        guard terminal else { throw ProviderError.truncated("Codex stream ended without turn.completed") }
-        return events
-    }
-    private mutating func parse(_ json: [String: Any]) throws -> [InferenceEvent] {
-        let type = json["type"] as? String ?? ""
-        switch type {
-        case "thread.started":
-            started = true
-            return [.responseStarted(id: json["thread_id"] as? String)]
-        case "item.completed", "item.updated":
-            guard let item = json["item"] as? [String: Any], item["type"] as? String == "agent_message",
-                  let text = item["text"] as? String, !text.isEmpty else { return [] }
-            let delta: String
-            if text.hasPrefix(agentText) { delta = String(text.dropFirst(agentText.count)) }
-            else { delta = text }
-            agentText = text
-            guard !delta.isEmpty else { return [] }
-            if !started { started = true; return [.responseStarted(id: nil), .textDelta(delta)] }
-            return [.textDelta(delta)]
-        case "item.delta":
-            let delta = json["delta"] as? String ?? (json["item"] as? [String: Any])?["delta"] as? String
-            if let delta { agentText += delta; return [.textDelta(delta)] }
-            return []
-        case "turn.completed":
-            terminal = true
-            var result: [InferenceEvent] = []
-            if let usage = json["usage"] as? [String: Any] { result.append(.usage(Self.usage(usage))) }
-            result.append(.completed(.stop)); return result
-        case "turn.failed", "error":
-            let error = json["error"] as? [String: Any]
-            let message = error?["message"] as? String ?? json["message"] as? String ?? "Codex CLI reported an error"
-            throw CLIProviderStream.mapCLIError(message)
-        default: return []
-        }
-    }
-    private static func usage(_ json: [String: Any]) -> Usage {
-        Usage(inputTokens: int(json, "input_tokens"), outputTokens: int(json, "output_tokens"),
-              cacheReadTokens: int(json, "cached_input_tokens"))
     }
 }
 

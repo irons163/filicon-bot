@@ -62,6 +62,39 @@ struct BoundConversationLookupTests {
         expectNoDifference(profile?.notifyOnAgentUpdates, !succeeds)
     }
 
+    @Test(arguments: ["persona", "unrelated"])
+    func bindingAndTurnIdentityBothFenceSidebarSave(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-binding-persona-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "agents.json")
+        let agents = try AgentService(storeURL: file)
+        let agent = try await agents.create(name: "Designer")
+        let turnLease = try await agents.captureDirectTurnIdentity(agent)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        var chat = Conversation(id: UUID(), title: "Designer")
+        chat.agentBinding = .init(accountID: "local", agentID: agent.id)
+        try await store.upsert(chat, replacingLoadedMessageIDs: [], historyComplete: true)
+        let binding = try await store.leaseUniqueBinding(accountID: "local", agentID: agent.id, conversationID: chat.id)
+        defer { binding.close() }
+        let visibility = AgentSidebarVisibility(accountID: "local", agentID: agent.id, conversationID: chat.id, hidden: true)
+        let change = AgentSettingsChange(agentID: agent.id, notifyOnUpdates: !agent.notifyOnAgentUpdates,
+            previousValue: agent.notifyOnAgentUpdates, previousRevision: agent.notificationSettingsRevision,
+            visibility: .init(proposed: visibility, previous: nil))
+        if mode == "persona" {
+            let other = try AgentService(storeURL: file)
+            var changed = agent; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(agent)
+            do { _ = try await agents.create(name: "Conflicting writer"); Issue.record("Expected stale write") }
+            catch { }
+        } else { _ = try await agents.create(name: "Unrelated") }
+        let lifetime = AgentSettingsChangeLifetime(executionLease: turnLease)
+        if mode == "unrelated" { _ = try await agents.applyBoundSettingsChange(change, lifetime: lifetime, bindingLease: binding) }
+        else { await #expect(throws: (any Error).self) { _ = try await agents.applyBoundSettingsChange(change, lifetime: lifetime, bindingLease: binding) } }
+        let reopened = try AgentService(storeURL: file)
+        #expect((await reopened.sidebarVisibility(accountID: "local", agentID: agent.id, conversationID: chat.id) != nil) == (mode == "unrelated"))
+        #expect((await reopened.profile(id: agent.id)?.notifyOnAgentUpdates != agent.notifyOnAgentUpdates) == (mode == "unrelated"))
+    }
+
     @Test func resolvesAllPagesAndRejectsAmbiguousHiddenHistory() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-bound-lookup-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

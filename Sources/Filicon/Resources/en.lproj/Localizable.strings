@@ -29,6 +29,19 @@
 "CI passed" = "CI passed";
 "CI failed" = "CI failed";
 "Slack conversation ID or *" = "Slack conversation ID or *";
+"Slack conversation ID, #channel, or *" = "Slack conversation ID, #channel, or *";
+"Look up #channel through an active Slack connection. The routine saves its conversation ID. * covers connected conversations. Mention targets the connected bot. Keywords allow up to 120 characters. Reactions accept up to 8 emoji names or any emoji if left blank." = "Look up #channel through an active Slack connection. The routine saves its conversation ID. * covers connected conversations. Mention targets the connected bot. Keywords allow up to 120 characters. Reactions accept up to 8 emoji names or any emoji if left blank.";
+"Slack connection" = "Slack connection";
+"Find Slack channel" = "Find Slack channel";
+"Enter a Slack channel name starting with #." = "Enter a Slack channel name starting with #.";
+"Choose an active Slack connection for this routine." = "Choose an active Slack connection for this routine.";
+"The Slack workspace changed. Verify the connection and try again." = "The Slack workspace changed. Verify the connection and try again.";
+"Slack channel lookup requires channels:read and groups:read permissions." = "Slack channel lookup requires channels:read and groups:read permissions.";
+"This Slack connection could not find that channel." = "This Slack connection could not find that channel.";
+"More than one Slack channel has that name. Enter the conversation ID." = "More than one Slack channel has that name. Enter the conversation ID.";
+"The Slack channel list is too large to search here. Enter the conversation ID." = "The Slack channel list is too large to search here. Enter the conversation ID.";
+"Slack lookup failed. Try again or enter the conversation ID." = "Slack lookup failed. Try again or enter the conversation ID.";
+"Find a Slack channel to use its conversation ID." = "Find a Slack channel to use its conversation ID.";
 "Use a conversation ID (C/G/D...), not a channel or user name. * covers connected conversations only. Mention means the connected app or bot. Keyword: up to 120 characters. Reactions: up to 8 emoji names; empty means any. Self-only matching is unavailable. Clear incompatible filters when switching matches." = "Use a conversation ID (C/G/D...), not a channel or user name. * covers connected conversations only. Mention means the connected app or bot. Keyword: up to 120 characters. Reactions: up to 8 emoji names; empty means any. Self-only matching is unavailable. Clear incompatible filters when switching matches.";
 "Select at least one event. CI requires one exact branch and ignores allowed users; each completed push workflow is separate, not an all-checks summary. Optional users: up to 50 logins, comma-separated. They filter PR owners, review actors and PR owners together, or the actor assigning an issue (not the assignee). Empty means any." = "Select at least one event. CI requires one exact branch and ignores allowed users; each completed push workflow is separate, not an all-checks summary. Optional users: up to 50 logins, comma-separated. They filter PR owners, review actors and PR owners together, or the actor assigning an issue (not the assignee). Empty means any.";
 "Use 1 to 8 flat cron, GitHub, Slack, Linear, Sentry or PagerDuty conditions. Any one can trigger the same task. Nested groups and other platforms are not supported. No invalid condition is ignored." = "Use 1 to 8 flat cron, GitHub, Slack, Linear, Sentry or PagerDuty conditions. Any one can trigger the same task. Nested groups and other platforms are not supported. No invalid condition is ignored.";
@@ -242,6 +255,22 @@
 "Character" = "Character";
 "Character (up to 2)" = "Character (up to 2)";
 "Check Now" = "Check Now";
+"Updating Filicon requires macOS {0} or later." = "Updating Filicon requires macOS {0} or later.";
+"Filicon is on a read-only disk. Copy it to Applications and open that copy." = "Filicon is on a read-only disk. Copy it to Applications and open that copy.";
+"Filicon cannot update in this folder. Move it to a folder you can write to and reopen it." = "Filicon cannot update in this folder. Move it to a folder you can write to and reopen it.";
+"Free up space on the disk where Filicon is installed, then retry the installation." = "Free up space on the disk where Filicon is installed, then retry the installation.";
+"Filicon's installation location is unavailable. Reopen the installed app and try again." = "Filicon's installation location is unavailable. Reopen the installed app and try again.";
+"Retry Installation" = "Retry Installation";
+"Check Model List" = "Check Model List";
+"Checks the model list with the saved key without sending a chat message." = "Checks the model list with the saved key without sending a chat message.";
+"Model list loaded ({0})" = "Model list loaded ({0})";
+"Could not load the model list. Check the saved key and connection, then retry." = "Could not load the model list. Check the saved key and connection, then retry.";
+"The saved key changed. Check the model list again." = "The saved key changed. Check the model list again.";
+"Remove Saved API Key" = "Remove Saved API Key";
+"Remove Saved API Key?" = "Remove Saved API Key?";
+"Enter the key again to use {0} in Filicon." = "Enter the key again to use {0} in Filicon.";
+"Saved API key removed." = "Saved API key removed.";
+"A compatible version that meets the requirement is unavailable." = "A compatible version that meets the requirement is unavailable.";
 "Checking for updates…" = "Checking for updates…";
 "Choose Source…" = "Choose Source…";
 "Choose a SKILL.md directory or archive" = "Choose a SKILL.md directory or archive";
@@ -377,6 +406,7 @@
 "Downloading" = "Downloading";
 "Downloading computer image" = "Downloading computer image";
 "Downloading update…" = "Downloading update…";
+"Verifying update…" = "Verifying update…";
 "Download…" = "Download…";
 "Draft" = "Draft";
 "Draft · {0}" = "Draft · {0}";
@@ -681,6 +711,7 @@
 "No plugins match these filters." = "No plugins match these filters.";
 "No provider usage has been recorded on this Mac." = "No provider usage has been recorded on this Mac.";
 "No response was delivered." = "No response was delivered.";
+"The model completed without sending a reply. You can resend this message." = "The model completed without sending a reply. You can resend this message.";
 "No runs yet" = "No runs yet";
 "No scheduled instant exists within 366 days." = "No scheduled instant exists within 366 days.";
 "No shared rooms" = "No shared rooms";
@@ -760,6 +791,8 @@
 "Pin" = "Pin";
 "Pinned" = "Pinned";
 "Plugin catalogs must use an HTTPS URL." = "Plugin catalogs must use an HTTPS URL.";
+"Plugin catalogs require an HTTPS URL without embedded credentials or fragments." = "Plugin catalogs require an HTTPS URL without embedded credentials or fragments.";
+"Some previous MCP credentials could not be removed. Cleanup will retry when they are no longer in use." = "Some previous MCP credentials could not be removed. Cleanup will retry when they are no longer in use.";
 "Plugin “{0}” is not available in the configured catalogs." = "Plugin “{0}” is not available in the configured catalogs.";
 "Plugins" = "Plugins";
 "Policy v{0} · {1}" = "Policy v{0} · {1}";
@@ -1302,6 +1335,9 @@
 "Update extraction failed: {0}" = "Update extraction failed: {0}";
 "Update failed" = "Update failed";
 "Update failed — Retry" = "Update failed — Retry";
+"Cannot reach the update server" = "Cannot reach the update server";
+"Update download interrupted" = "Update download interrupted";
+"Retry download" = "Retry download";
 "Update installation failed: {0}" = "Update installation failed: {0}";
 "Update server returned HTTP {0}" = "Update server returned HTTP {0}";
 "Update {0}" = "Update {0}";
@@ -1326,7 +1362,7 @@
 "User control" = "User control";
 "User present" = "User present";
 "User-owned" = "User-owned";
-"Uses a single-use IPv4 loopback callback. Refresh tokens are not retained." = "Uses a single-use IPv4 loopback callback. Refresh tokens are not retained.";
+"Uses a single-use IPv4 loopback callback. Refresh tokens, when provided, are stored in Keychain." = "Uses a single-use IPv4 loopback callback. Refresh tokens, when provided, are stored in Keychain.";
 "VNC allows only loopback HTTP or the exact HTTPS origin you entered, with a matching session token." = "VNC allows only loopback HTTP or the exact HTTPS origin you entered, with a matching session token.";
 "VNC connection" = "VNC connection";
 "VNC renderer stopped repeatedly" = "VNC renderer stopped repeatedly";
@@ -1527,7 +1563,7 @@
 "PagerDuty supports incidentTriggered, incidentAcknowledged, incidentResolved, incidentEscalated or incidentAny, with optional serviceIds (up to 50 exact case-sensitive ID strings, 1 to 200 characters each). Empty means any service. No name lookup or wildcard IDs. Whitespace, control characters, unknown fields and invalid filters are rejected." = "PagerDuty supports incidentTriggered, incidentAcknowledged, incidentResolved, incidentEscalated or incidentAny, with optional serviceIds (up to 50 exact case-sensitive ID strings, 1 to 200 characters each). Empty means any service. No name lookup or wildcard IDs. Whitespace, control characters, unknown fields and invalid filters are rejected.";
 "PagerDuty requires existing authenticated ingress; no webhook or connection is installed or started. Supports incident triggering, acknowledgment, resolution and escalation; incidentAny matches these four cases only. Service filters use exact case-sensitive IDs with no name lookup; empty means any service. Replay protection is bounded; occurred_at is event time, not delivery freshness. Queued events may trigger after approval and incur model costs." = "PagerDuty requires existing authenticated ingress; no webhook or connection is installed or started. Supports incident triggering, acknowledgment, resolution and escalation; incidentAny matches these four cases only. Service filters use exact case-sensitive IDs with no name lookup; empty means any service. Replay protection is bounded; occurred_at is event time, not delivery freshness. Queued events may trigger after approval and incur model costs.";
 "Teams outgoing webhook Authorization: HMAC base64(HMAC(rawBody)); signing key is base64 text or decoded bytes. HMAC verifies transport, not Filicon user sign-in. Replay protection is bounded; no signed timestamp proves freshness." = "Teams outgoing webhook Authorization: HMAC base64(HMAC(rawBody)); signing key is base64 text or decoded bytes. HMAC verifies transport, not Filicon user sign-in. Replay protection is bounded; no signed timestamp proves freshness.";
-"Teams native ingress supports only outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Signed-in-user matching and root-post classification are unavailable. This editor keeps blockUnauthenticatedUsers enabled, so Teams event conditions do not run. No account, Graph subscription or webhook is installed." = "Teams native ingress supports only outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Signed-in-user matching and root-post classification are unavailable. This editor keeps blockUnauthenticatedUsers enabled, so Teams event conditions do not run. No account, Graph subscription or webhook is installed.";
+"Teams ingress supports outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Restricted events require a signed Teams route and a Microsoft account linked to the current Filicon account. Only messages from that user can run; root-post classification is unavailable. Saving installs no webhook or login." = "Teams ingress supports outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Restricted events require a signed Teams route and a Microsoft account linked to the current Filicon account. Only messages from that user can run; root-post classification is unavailable. Saving installs no webhook or login.";
 "Issue created" = "Issue created";
 "Issue status changed" = "Issue status changed";
 "Cycle completed" = "Cycle completed";
@@ -1612,11 +1648,11 @@
 "No channel connection owned by this agent is available for that platform." = "No channel connection owned by this agent is available for that platform.";
 "This agent has multiple connections on that platform. Choose the exact connection in Channels instead." = "This agent has multiple connections on that platform. Choose the exact connection in Channels instead.";
 "Channel data changed while awaiting approval. Request approval again." = "Channel data changed while awaiting approval. Request approval again.";
-"Teams event execution unavailable" = "Teams event execution unavailable";
+"Teams event requirements" = "Teams event requirements";
 "Tenant UUID" = "Tenant UUID";
 "Graph UUIDs or exact Bot team IDs, comma-separated" = "Graph UUIDs or exact Bot team IDs, comma-separated";
 "Literal message filter (required, up to 120 characters)" = "Literal message filter (required, up to 120 characters)";
-"Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. Saving does not enable Teams event execution." = "Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. Saving does not enable Teams event execution.";
+"Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. A signed route and linked Microsoft account are required for restricted events." = "Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. A signed route and linked Microsoft account are required for restricted events.";
 "Teams needs one tenant UUID and 1 to 50 team IDs. Channel IDs are optional (up to 50). Use Graph team UUIDs or exact Bot team IDs; no name lookup. IDs must be 1 to 200 UTF-8 bytes, without whitespace, control characters, commas or wildcards. Empty comma items are invalid." = "Teams needs one tenant UUID and 1 to 50 team IDs. Channel IDs are optional (up to 50). Use Graph team UUIDs or exact Bot team IDs; no name lookup. IDs must be 1 to 200 UTF-8 bytes, without whitespace, control characters, commas or wildcards. Empty comma items are invalid.";
 "Enter a literal Teams message filter of 1 to 120 characters, without control characters. Empty filters and regular expressions cannot be edited here." = "Enter a literal Teams message filter of 1 to 120 characters, without control characters. Empty filters and regular expressions cannot be edited here.";
 "This editor preserves the Teams signed-in-user restriction and supports literal text only. Existing conditions with a different policy or regex remain read-only; name and instruction edits preserve them." = "This editor preserves the Teams signed-in-user restriction and supports literal text only. Existing conditions with a different policy or regex remain read-only; name and instruction edits preserve them.";
@@ -1648,10 +1684,10 @@
 
 /* Bounded Teams model proposals: definitions do not enable Teams execution. */
 "Routine create needs name, prompt and either schedule or a supported trigger, never both. Update needs your own id and at least one changed field. Only name, prompt, schedule, trigger and boolean enabled are supported." = "Routine create needs name, prompt and either schedule or a supported trigger, never both. Update needs your own id and at least one changed field. Only name, prompt, schedule, trigger and boolean enabled are supported.";
-"Use 1 to 8 flat supported conditions. Executable branches use OR; restricted Teams conditions cannot execute. Nested groups and unsupported platforms are rejected. No invalid condition is ignored." = "Use 1 to 8 flat supported conditions. Executable branches use OR; restricted Teams conditions cannot execute. Nested groups and unsupported platforms are rejected. No invalid condition is ignored.";
+"Use 1 to 8 flat supported conditions. Branches use OR; restricted Teams conditions require a signed route and linked Microsoft account. Nested groups and unsupported platforms are rejected. No invalid condition is ignored." = "Use 1 to 8 flat supported conditions. Branches use OR; restricted Teams conditions require a signed route and linked Microsoft account. Nested groups and unsupported platforms are rejected. No invalid condition is ignored.";
 "Routine writes support valid time schedules, supported platform events and restricted Teams definitions. Groups allow up to eight flat conditions. Time zones must be valid, with a next run within 366 days; intervals must be between one minute and 366 days." = "Routine writes support valid time schedules, supported platform events and restricted Teams definitions. Groups allow up to eight flat conditions. Time zones must be valid, with a next run within 366 days; intervals must be between one minute and 366 days.";
 "Teams proposals need a tenant UUID, 1 to 50 exact team IDs, up to 50 channel IDs and literal text of 1 to 120 characters. No regex, wildcards, control characters, guessed IDs or relaxed sign-in policy. Teams events cannot execute until trusted user identity is available." = "Teams proposals need a tenant UUID, 1 to 50 exact team IDs, up to 50 channel IDs and literal text of 1 to 120 characters. No regex, wildcards, control characters, guessed IDs or relaxed sign-in policy. Teams events cannot execute until trusted user identity is available.";
-"Approval saves a Teams definition only. Teams events cannot run because trusted user identity is unavailable; the signed-in-user restriction stays on and regex stays off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. No connection, login or tool permissions are granted." = "Approval saves a Teams definition only. Teams events cannot run because trusted user identity is unavailable; the signed-in-user restriction stays on and regex stays off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. No connection, login or tool permissions are granted.";
+"Approval saves a Teams definition. Restricted events require an existing signed Teams route and a Microsoft account linked to the current Filicon account; regex remains off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. Approval grants no connection, login or tool permissions." = "Approval saves a Teams definition. Restricted events require an existing signed Teams route and a Microsoft account linked to the current Filicon account; regex remains off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. Approval grants no connection, login or tool permissions.";
 "Replying to" = "Replying to";
 "Original message unavailable" = "Original message unavailable";
 "View original message" = "View original message";
@@ -1832,3 +1868,304 @@
 "Only the first image is sent to the channel. The remaining images are not sent." = "Only the first image is sent to the channel. The remaining images are not sent.";
 "Images not sent" = "Images not sent";
 "External channel message" = "External channel message";
+
+"The saved message is waiting for storage to recover. Try again shortly." = "The saved message is waiting for storage to recover. Try again shortly.";
+
+"Wait for attachments to finish importing before sending." = "Wait for attachments to finish importing before sending.";
+"Could not save the draft. Check storage and try editing again." = "Could not save the draft. Check storage and try editing again.";
+"Could not restore draft attachments. Check storage and try again." = "Could not restore draft attachments. Check storage and try again.";
+"Some draft attachments could not be read. Remove them or repair the files before sending." = "Some draft attachments could not be read. Remove them or repair the files before sending.";
+"File unavailable. Remove or repair it." = "File unavailable. Remove or repair it.";
+"Choose a model and provider that accept attachments." = "Choose a model and provider that accept attachments.";
+"“{0}” cannot be sent by this model or provider. Change the model or remove the file." = "“{0}” cannot be sent by this model or provider. Change the model or remove the file.";
+"The selected model or provider does not accept audio." = "The selected model or provider does not accept audio.";
+"Unsupported by this model or provider" = "Unsupported by this model or provider";
+"“{0}” is missing or damaged. Attach a working copy to send it." = "“{0}” is missing or damaged. Attach a working copy to send it.";
+"“{0}” cannot be resent by this model or provider. Choose a compatible model." = "“{0}” cannot be resent by this model or provider. Choose a compatible model.";
+"Remove attachment" = "Remove attachment";
+
+"An older draft is available. Choose this account to recover it." = "An older draft is available. Choose this account to recover it.";
+"Recover older draft" = "Recover older draft";
+"Saved draft copy" = "Saved draft copy";
+"Reply target saved" = "Reply target saved";
+"Remove saved copy" = "Remove saved copy";
+"Remove saved draft copy?" = "Remove saved draft copy?";
+"The older app may still keep its original draft." = "The older app may still keep its original draft.";
+"Earlier draft saved" = "Earlier draft saved";
+"More saved drafts are available." = "More saved drafts are available.";
+"Restoring saves the current draft as another copy." = "Restoring saves the current draft as another copy.";
+"Scroll to see all saved drafts." = "Scroll to see all saved drafts.";
+
+"Reasoning level: model default" = "Model default";
+"Reasoning level: minimal" = "Minimal";
+"Reasoning level: low" = "Low";
+"Reasoning level: medium" = "Medium";
+"Reasoning level: high" = "High";
+"Reasoning level: extra high" = "Extra high";
+"Reasoning level: maximum" = "Maximum";
+"These draft images are no longer available. Select them again." = "These draft images are no longer available. Select them again.";
+"Too many draft images are open. Remove some and try again." = "Too many draft images are open. Remove some and try again.";
+"Workflow actions awaiting review" = "Workflow actions awaiting review";
+"Agent ID" = "Agent ID";
+"Conversation ID" = "Conversation ID";
+"Run ID" = "Run ID";
+"Step" = "Step";
+"Expires" = "Expires";
+"Draft to save for review" = "Draft to save for review";
+"Approve draft" = "Approve draft";
+"This saves a separate draft. It does not send a message or replace your current draft." = "This saves a separate draft. It does not send a message or replace your current draft.";
+"Without reviewed session consent, prompt steps are text-only. Draft actions require separate approval; other workflow actions remain unavailable." = "Without reviewed session consent, prompt steps are text-only. Draft actions require separate approval; other workflow actions remain unavailable.";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; draft actions require separate approval." = "A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; draft actions require separate approval.";
+"Draft saved for review." = "Draft saved for review.";
+"The workflow action review is no longer available." = "The workflow action review is no longer available.";
+"The workflow action payload is invalid." = "The workflow action payload is invalid.";
+"Prepare draft for conversation" = "Prepare draft for conversation";
+"No matching conversations loaded" = "No matching conversations loaded";
+"Choosing a conversation replaces this step's action and payload. Enter the draft text in the JSON field named text." = "Choosing a conversation replaces this step's action and payload. Enter the draft text in the JSON field named text.";
+"Enter a valid conversation ID and nonempty draft text before running this action." = "Enter a valid conversation ID and nonempty draft text before running this action.";
+"Notification title" = "Notification title";
+"Notification body" = "Notification body";
+"Approve notification" = "Approve notification";
+"This submits a local notification; macOS notification settings control its presentation." = "This submits a local notification; macOS notification settings control its presentation.";
+"Prepare local notification" = "Prepare local notification";
+"Enter a nonempty notification title and body before running this action." = "Enter a nonempty notification title and body before running this action.";
+"Without reviewed session consent, prompt steps are text-only. Draft and notification actions require separate approval; transcript notes remain unavailable." = "Without reviewed session consent, prompt steps are text-only. Draft and notification actions require separate approval; transcript notes remain unavailable.";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; draft and notification actions require separate approval." = "A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; draft and notification actions require separate approval.";
+"Notification submitted." = "Notification submitted.";
+"Local notifications are unavailable for this account." = "Local notifications are unavailable for this account.";
+"Allow notifications in macOS settings before running this action." = "Allow notifications in macOS settings before running this action.";
+"Preparing an action replaces this step's action and payload. Enter the draft text or notification title and body in the JSON fields." = "Preparing an action replaces this step's action and payload. Enter the draft text or notification title and body in the JSON fields.";
+"Workflow note" = "Workflow note";
+"Note to append" = "Note to append";
+"Approve note" = "Approve note";
+"This adds a local note to the conversation. It does not send a message or add model instructions." = "This adds a local note to the conversation. It does not send a message or add model instructions.";
+"Prepare note for conversation" = "Prepare note for conversation";
+"Enter a valid conversation ID and nonempty note text before running this action." = "Enter a valid conversation ID and nonempty note text before running this action.";
+"Preparing an action replaces this step's action and payload. Enter the draft or note text, or the notification title and body, in the JSON fields." = "Preparing an action replaces this step's action and payload. Enter the draft or note text, or the notification title and body, in the JSON fields.";
+"Without reviewed session consent, prompt steps are text-only. Each workflow action requires separate approval." = "Without reviewed session consent, prompt steps are text-only. Each workflow action requires separate approval.";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; each action requires separate approval." = "A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; each action requires separate approval.";
+"Note added to conversation." = "Note added to conversation.";
+"Choose an action" = "Choose an action";
+"Create draft" = "Create draft";
+"Add conversation note" = "Add conversation note";
+"Send local notification" = "Send local notification";
+"Choosing an action replaces this step's current action and content." = "Choosing an action replaces this step's current action and content.";
+"Edit advanced action" = "Edit advanced action";
+"Edit action details" = "Edit action details";
+"This conversation is not available for the selected agent." = "This conversation is not available for the selected agent.";
+
+"Pending automation events" = "Pending automation events";
+"Unavailable connection" = "Unavailable connection";
+"Waiting for delivery" = "Waiting for delivery";
+"Source changed" = "Source changed";
+"pending events" = "pending events";
+"Skip pending events" = "Skip pending events";
+"Skip these pending events?" = "Skip these pending events?";
+"Skip events" = "Skip events";
+"Skipping removes these events from the delivery queue. Work already accepted may still run. This cannot be undone." = "Skipping removes these events from the delivery queue. Work already accepted may still run. This cannot be undone.";
+
+"Cloud cancellation could not be confirmed. The remote task may still be running." = "Cloud cancellation could not be confirmed. The remote task may still be running.";
+
+"Previous cloud runs need review" = "Previous cloud runs need review";
+"Some saved runs cannot be verified against the current account, service, or credential. They will not resume automatically." = "Some saved runs cannot be verified against the current account, service, or credential. They will not resume automatically.";
+"Review previous run" = "Review previous run";
+"Resume this previous cloud run?" = "Resume this previous cloud run?";
+"Resume previous run" = "Resume previous run";
+"Only continue if this run belongs to the displayed account and service. It will use the current credential." = "Only continue if this run belongs to the displayed account and service. It will use the current credential.";
+"Remote run ID" = "Remote run ID";
+"The saved cloud run or service settings changed. Review it again." = "The saved cloud run or service settings changed. Review it again.";
+
+"Credential reference" = "Credential reference";
+"Configure an available cloud credential to review saved runs." = "Configure an available cloud credential to review saved runs.";
+"Cloud recovery could not be saved. The remote task may still be running." = "Cloud recovery could not be saved. The remote task may still be running.";
+"The current account is not available for cloud tasks." = "The current account is not available for cloud tasks.";
+"The cloud start could not be confirmed. A remote task may have started, but its ID is unavailable." = "The cloud start could not be confirmed. A remote task may have started, but its ID is unavailable.";
+"Unconfirmed cloud starts" = "Unconfirmed cloud starts";
+"A cloud start is in progress or its outcome is unknown. If the app stops before a run ID is received, it will not retry the request automatically." = "A cloud start is in progress or its outcome is unknown. If the app stops before a run ID is received, it will not retry the request automatically.";
+"Review request" = "Review request";
+"Cloud request needs review" = "Cloud request needs review";
+"This request may belong to an earlier credential. Check the correct cloud service using this request ID. Marking it reviewed removes this record but does not stop any remote task." = "This request may belong to an earlier credential. Check the correct cloud service using this request ID. Marking it reviewed removes this record but does not stop any remote task.";
+"Request ID" = "Request ID";
+"Mark reviewed" = "Mark reviewed";
+"Review unavailable" = "Review unavailable";
+"A cloud start for this agent is still in progress or needs review." = "A cloud start for this agent is still in progress or needs review.";
+"Task added to history; your input is kept." = "Task added to history; your input is kept.";
+
+"Connect Gmail (developer preview)" = "Connect Gmail (developer preview)";
+"Requires Google Workspace Developer Preview access, a Google Cloud project with Gmail MCP enabled, and a desktop OAuth client marked for an AI agent." = "Requires Google Workspace Developer Preview access, a Google Cloud project with Gmail MCP enabled, and a desktop OAuth client marked for an AI agent.";
+"Google Gmail MCP setup guide" = "Google Gmail MCP setup guide";
+"Google desktop OAuth client ID" = "Google desktop OAuth client ID";
+"Allow drafts (also grants Gmail send permission)" = "Allow drafts (also grants Gmail send permission)";
+"Connecting Gmail…" = "Connecting Gmail…";
+"Connect Gmail" = "Connect Gmail";
+"Read-only access is requested by default. A successful browser sign-in and server connection are still required." = "Read-only access is requested by default. A successful browser sign-in and server connection are still required.";
+
+"Some Gmail actions may require server confirmation that Filicon does not yet support." = "Some Gmail actions may require server confirmation that Filicon does not yet support.";
+
+"MCP server request" = "MCP server request";
+"This information will be sent to the server. Do not enter passwords, access tokens, or payment credentials." = "This information will be sent to the server. Do not enter passwords, access tokens, or payment credentials.";
+"The server sent this request while the tool was running. Its connection to this specific call cannot be verified." = "The server sent this request while the tool was running. Its connection to this specific call cannot be verified.";
+"Check the requested fields and try again." = "Check the requested fields and try again.";
+"Select an option" = "Select an option";
+"Yes" = "Yes";
+"No" = "No";
+
+"Browse resources…" = "Browse resources…";
+"Server resources" = "Server resources";
+"Choose a resource to read. Its contents remain in this window and are not sent to a conversation." = "Choose a resource to read. Its contents remain in this window and are not sent to a conversation.";
+"This resource session is no longer available. Close and reopen it." = "This resource session is no longer available. Close and reopen it.";
+"No resources available." = "No resources available.";
+"Select a resource to read." = "Select a resource to read.";
+"Binary content (Base64)" = "Binary content (Base64)";
+"Preview limited to the first 100,000 characters. Copy includes the full content." = "Preview limited to the first 100,000 characters. Copy includes the full content.";
+"The server sent this request while the resource was being read. Its connection to this specific read cannot be verified." = "The server sent this request while the resource was being read. Its connection to this specific read cannot be verified.";
+"This resource returned no content." = "This resource returned no content.";
+
+/* MCP prompt browser */
+"Browse prompts…" = "Browse prompts…";
+"Server prompts" = "Server prompts";
+"Content type" = "Content type";
+"Resources" = "Resources";
+"Prompts" = "Prompts";
+"Choose a prompt and provide its arguments. Review the result before copying it into a conversation." = "Choose a prompt and provide its arguments. Review the result before copying it into a conversation.";
+"No prompts available." = "No prompts available.";
+"Required argument" = "Required argument";
+"Value" = "Value";
+"Get prompt" = "Get prompt";
+"Select a prompt to fill in its arguments." = "Select a prompt to fill in its arguments.";
+"Copy all as JSON" = "Copy all as JSON";
+
+/* MCP argument completion */
+"Get suggestions" = "Get suggestions";
+"No suggestions available." = "No suggestions available.";
+"More suggestions may be available." = "More suggestions may be available.";
+"Requesting suggestions sends entered argument values to this server." = "Requesting suggestions sends entered argument values to this server.";
+
+/* MCP resource templates */
+"Resource templates" = "Resource templates";
+"No resource templates available." = "No resource templates available.";
+"Select a resource template to fill in its variables." = "Select a resource template to fill in its variables.";
+"Include variable" = "Include variable";
+"Value type" = "Value type";
+"List (JSON)" = "List (JSON)";
+"Object (JSON)" = "Object (JSON)";
+"Use a JSON list or object containing only string values." = "Use a JSON list or object containing only string values.";
+"Resolved URI" = "Resolved URI";
+"Read resource" = "Read resource";
+"Requesting suggestions sends entered text values to this server." = "Requesting suggestions sends entered text values to this server.";
+"Text value" = "Text value";
+
+/* MCP composer source */
+"Add MCP content" = "Add MCP content";
+"Browse MCP resources and prompts" = "Browse MCP resources and prompts";
+"Review the result. Adding it as JSON changes the draft but does not send it." = "Review the result. Adding it as JSON changes the draft but does not send it.";
+"Added to draft." = "Added to draft.";
+"The draft or server session changed. Reopen the browser and try again." = "The draft or server session changed. Reopen the browser and try again.";
+"Add prompt JSON to draft" = "Add prompt JSON to draft";
+"Roles and media remain JSON in one user message; they are not inserted as separate turns." = "Roles and media remain JSON in one user message; they are not inserted as separate turns.";
+"Add resource JSON to draft" = "Add resource JSON to draft";
+"Binary data is added as Base64 text, not as a file attachment." = "Binary data is added as Base64 text, not as a file attachment.";
+"Add binary as file attachment" = "Add binary as file attachment";
+"File added to draft." = "File added to draft.";
+"Could not add this file. Check the selected model, content type, and session." = "Could not add this file. Check the selected model, content type, and session.";
+"File support depends on the selected model and provider." = "File support depends on the selected model and provider.";
+"Adding a file also adds its source and attachment details to the draft. File support depends on the selected model and provider." = "Adding a file also adds its source and attachment details to the draft. File support depends on the selected model and provider.";
+
+/* MCP prompt turns */
+"MCP prompt message" = "MCP prompt message";
+"Insert prompt turns into conversation" = "Insert prompt turns into conversation";
+"Prompt turns inserted into the conversation." = "Prompt turns inserted into the conversation.";
+"The conversation or server session changed. Reopen the browser and try again." = "The conversation or server session changed. Reopen the browser and try again.";
+"This prompt contains content the selected model or attachment store cannot accept." = "This prompt contains content the selected model or attachment store cannot accept.";
+"Could not save the prompt turns. Your conversation was not changed." = "Could not save the prompt turns. Your conversation was not changed.";
+"Could not verify whether the prompt was saved. Check the conversation before retrying." = "Could not verify whether the prompt was saved. Check the conversation before retrying.";
+"Prompt turns were saved, but some attachments need storage recovery." = "Prompt turns were saved, but some attachments need storage recovery.";
+"Inserts all roles as conversation turns without sending. Assistant turns come from the server, not the model." = "Inserts all roles as conversation turns without sending. Assistant turns come from the server, not the model.";
+"Embedded resources become text or attachments; resource links remain JSON text." = "Embedded resources become text or attachments; resource links remain JSON text.";
+"Could not save the prompt turns." = "Could not save the prompt turns.";
+"Prompt turns were saved, but storage recovery is needed." = "Prompt turns were saved, but storage recovery is needed.";
+"Some providers do not support every role and media combination." = "Some providers do not support every role and media combination.";
+"Preview limited to the first 100,000 characters. Copy and insertion include the full content." = "Preview limited to the first 100,000 characters. Copy and insertion include the full content.";
+"A newer message uses this address. Reload the conversation and try again." = "A newer message uses this address. Reload the conversation and try again.";
+"Review the result. Inserting turns saves them to this conversation but does not send them." = "Review the result. Inserting turns saves them to this conversation but does not send them.";
+
+"This conversation's owner or visibility changed. Reload the conversation before sending." = "This conversation's owner or visibility changed. Reload the conversation before sending.";
+
+"The server list may have changed. Review it before using it." = "The server list may have changed. Review it before using it.";
+
+"This resource may have changed. Read it again to review the latest content." = "This resource may have changed. Read it again to review the latest content.";
+
+"Checking returned resources for changes. The server may request input again." = "Checking returned resources for changes. The server may request input again.";
+
+"Some resource changes cannot be monitored. Read again before using the contents." = "Some resource changes cannot be monitored. Read again before using the contents.";
+
+"Live list updates are unavailable. Refresh to check for changes." = "Live list updates are unavailable. Refresh to check for changes.";
+
+"Review all arguments below. Values under sensitive keys are hidden." = "Review all arguments below. Values under sensitive keys are hidden.";
+
+"Malformed annotations" = "Malformed annotations";
+
+"Unknown annotation fields" = "Unknown annotation fields";
+
+"Read-only and destructive hints conflict" = "Read-only and destructive hints conflict";
+
+"MCP tool arguments are too large or complex to review." = "MCP tool arguments are too large or complex to review.";
+"Teams signed-in user" = "Teams signed-in user";
+"Link your current Filicon account to your Microsoft work or school account. Only matching signed Teams messages can start restricted routines." = "Link your current Filicon account to your Microsoft work or school account. Only matching signed Teams messages can start restricted routines.";
+"Restore Microsoft sign-in after restart" = "Restore Microsoft sign-in after restart";
+"This option saves the short-lived Microsoft access token in Keychain. Restore requires the same Filicon sign-in and an unexpired token." = "This option saves the short-lived Microsoft access token in Keychain. Restore requires the same Filicon sign-in and an unexpired token.";
+"Sign in to Filicon again to enable Microsoft sign-in restoration." = "Sign in to Filicon again to enable Microsoft sign-in restoration.";
+"Microsoft tenant ID" = "Microsoft tenant ID";
+"Microsoft application client ID" = "Microsoft application client ID";
+"Registered callback port" = "Registered callback port";
+"Register this public-client redirect URI in the Microsoft application manifest using the same port." = "Register this public-client redirect URI in the Microsoft application manifest using the same port.";
+"Microsoft user ID" = "Microsoft user ID";
+"Microsoft verification expires" = "Microsoft verification expires";
+"The linked sign-in expired or is unavailable. Reconnect to resume restricted routines." = "The linked sign-in expired or is unavailable. Reconnect to resume restricted routines.";
+"Connect Microsoft account" = "Connect Microsoft account";
+"Sign in to Filicon and enter a tenant ID, client ID, and registered callback port." = "Sign in to Filicon and enter a tenant ID, client ID, and registered callback port.";
+"Microsoft sign-in failed. Check the app registration and try again." = "Microsoft sign-in failed. Check the app registration and try again.";
+"Website requested by this server" = "Website requested by this server";
+"Review the full address before opening it. The page opens in your browser; Filicon cannot verify whether the interaction succeeds." = "Review the full address before opening it. The page opens in your browser; Filicon cannot verify whether the interaction succeeds.";
+"This address contains an internationalized domain. Check it carefully." = "This address contains an internationalized domain. Check it carefully.";
+"Continue after finishing" = "Continue after finishing";
+"Open in browser" = "Open in browser";
+"Could not open this MCP request. It may have expired or been cancelled." = "Could not open this MCP request. It may have expired or been cancelled.";
+"After the required steps, continuing will retry the original request. Verify the external step before continuing." = "After the required steps, continuing will retry the original request. Verify the external step before continuing.";
+
+"The server reports this step is complete. Verify it before continuing." = "The server reports this step is complete. Verify it before continuing.";
+"Filicon Limited Beta" = "Filicon Limited Beta";
+"Limited beta: chat and attachments are available. Choose a provider and enter its API key; Demo is offline. Integrations are disabled." = "Limited beta: chat and attachments are available. Choose a provider and enter its API key; Demo is offline. Integrations are disabled.";
+
+"The model catalog did not respond. Check Keychain access and your connection, then retry." = "The model catalog did not respond. Check Keychain access and your connection, then retry.";
+"A remote tool's outcome is unknown. It may still be running; check before retrying." = "A remote tool's outcome is unknown. It may still be running; check before retrying.";
+"The final conversation state was not saved." = "The final conversation state was not saved.";
+"Allow Slack channel lookup" = "Allow Slack channel lookup";
+"Routine run history" = "Routine run history";
+"Deleted routine runs" = "Deleted routine runs";
+"Show more runs" = "Show more runs";
+"Delete this routine?" = "Delete this routine?";
+"Deleting the routine removes its future triggers and keeps its recorded runs in history." = "Deleting the routine removes its future triggers and keeps its recorded runs in history.";
+"Allow Keychain Access" = "Allow Keychain Access";
+"Keychain access confirmed." = "Keychain access confirmed.";
+"This API key needs Keychain permission. In Settings, select the provider and choose Allow Keychain Access." = "This API key needs Keychain permission. In Settings, select the provider and choose Allow Keychain Access.";
+"Finish the open Keychain prompt, then try again." = "Finish the open Keychain prompt, then try again.";
+"Choose Always Allow in the macOS prompt to use this saved key for later requests." = "Choose Always Allow in the macOS prompt to use this saved key for later requests.";
+"Active update server" = "Active update server";
+"Use Default Update Source" = "Use Default Update Source";
+"Add an API key for this provider in Settings." = "Add an API key for this provider in Settings.";
+"Open AI Provider Settings" = "Open AI Provider Settings";
+"The attached documents exceed this provider’s upload limit. Remove some files and try again." = "The attached documents exceed this provider’s upload limit. Remove some files and try again.";
+
+// ChatGPT plan accounts
+"ChatGPT plan" = "ChatGPT plan";
+"Continue with ChatGPT" = "Continue with ChatGPT";
+"Add ChatGPT account" = "Add ChatGPT account";
+"Waiting for ChatGPT sign-in…" = "Waiting for ChatGPT sign-in…";
+"Manage ChatGPT usage" = "Manage ChatGPT usage";
+"Remove saved ChatGPT connection?" = "Remove saved ChatGPT connection?";
+"Filicon will remove this saved registration. Reconnecting will require a new sign-in." = "Filicon will remove this saved registration. Reconnecting will require a new sign-in.";
+"ChatGPT account" = "ChatGPT account";
+"Allow ChatGPT plan usage to send messages." = "Allow ChatGPT plan usage to send messages.";
+"Use this account" = "Use this account";
+"Signed out on this Mac. ChatGPT did not confirm remote sign-out." = "Signed out on this Mac. ChatGPT did not confirm remote sign-out.";

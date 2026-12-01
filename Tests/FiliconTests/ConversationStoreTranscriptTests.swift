@@ -64,9 +64,14 @@ final class ConversationStoreTranscriptTests: XCTestCase {
         await XCTAssertStoreThrowsErrorAsync { try await iterator.next() }
 
         let fresh = message(.user, "fresh")
-        try await store.upsert(Conversation(id: id, messages: [fresh]), replacingLoadedMessageIDs: [], historyComplete: true)
+        let token = try await store.recreateDeletedConversation(Conversation(id: id, messages: [fresh]))
+        await XCTAssertStoreThrowsErrorAsync {
+            try await store.upsert(Conversation(id: id, messages: [message(.user, "old")]), replacingLoadedMessageIDs: [], historyComplete: true)
+        }
+        var updated = fresh; updated.text = "fresh update"
+        try await store.upsert(Conversation(id: id, messages: [updated]), replacingLoadedMessageIDs: [fresh.id], historyComplete: true, recreationToken: token)
         let recreated = try await store.subscribeTranscript(conversationID: id)
-        XCTAssertEqual(recreated.snapshot.messages, [fresh])
+        XCTAssertEqual(recreated.snapshot.messages, [updated])
         XCTAssertNotEqual(recreated.snapshot.fence.generation, subscription.snapshot.fence.generation)
     }
 

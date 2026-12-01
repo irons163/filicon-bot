@@ -6,9 +6,9 @@ require 'rubygems/package'
 require 'zlib'
 require 'fileutils'
 
-version = '0.16.45'
-integrity = 'pQpZbdBu7wCTmQUh7ufPmLr0pFoObnGUoL/yhtwJDgmmQpbkg/0HSVti25Fu4rmd1oCR6NGWe9vqTWuWv3GcNA=='
-abort 'usage: ruby scripts/import-katex.rb /explicit/path/katex-0.16.45.tgz' unless ARGV.length == 1
+version = '0.19.1'
+integrity = 'jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA=='
+abort 'usage: ruby scripts/import-katex.rb /explicit/path/katex-0.19.1.tgz' unless ARGV.length == 1
 archive = File.binread(ARGV.fetch(0))
 abort 'KaTeX archive integrity mismatch' unless [Digest::SHA512.digest(archive)].pack('m0') == integrity
 files = {}
@@ -38,7 +38,7 @@ manifest = {
   'source' => "https://registry.npmjs.org/katex/-/katex-#{version}.tgz",
   'integrity' => "sha512-#{integrity}", 'license' => 'MIT',
   'referenceCommit' => 'a9f633e09d49a85829b8236331b9e21f7e612634',
-  'provenance' => 'Public package pinned by reference package-lock.json; not copied from opaque recovered app assets.',
+  'provenance' => 'Security-updated public package; not copied from opaque recovered app assets or the historical reference lock.',
   'files' => {}
 }
 destinations = files.keys.map { |original| File.join(root, original.sub(%r{\Apackage/(?:dist/)?}, '')) }

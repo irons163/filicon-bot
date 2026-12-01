@@ -67,6 +67,25 @@ struct TranscriptPresentationTests {
         #expect(merged.map(\.text) == ["0", "locally edited", "2"])
     }
 
+    @Test func fullHistoryMergeAnchorsConcurrentRowsAndPreservesLocalEditsAndDeletions() {
+        let older = ChatMessage(role: .user, text: "older")
+        let first = ChatMessage(role: .assistant, text: "first")
+        let middle = ChatMessage(role: .user, text: "concurrent middle")
+        let deleted = ChatMessage(role: .assistant, text: "locally deleted")
+        let last = ChatMessage(role: .user, text: "last")
+        let newer = ChatMessage(role: .assistant, text: "concurrent tail")
+        let local = ChatMessage(role: .user, text: "local new")
+        var edited = first; edited.text = "local edit"
+        let canonical = [older, first, middle, deleted, last, newer]
+        let merged = ConversationPageMerge.canonical(canonical, into: [edited, last, local],
+                                                      loadedIDs: [first.id, deleted.id, last.id])
+        #expect(merged.map(\.id) == [older.id, first.id, middle.id, last.id, newer.id, local.id])
+        #expect(merged[1].text == "local edit")
+        #expect(!merged.contains(where: { $0.id == deleted.id }))
+        let noAnchor = ConversationPageMerge.canonical([older, first], into: [local], loadedIDs: [])
+        #expect(noAnchor.map(\.id) == [older.id, first.id, local.id])
+    }
+
     @Test func latestPageCollapsesDuplicateRowsWithoutReordering() {
         let first = ChatMessage(role: .user, text: "first")
         let second = ChatMessage(role: .assistant, text: "second")

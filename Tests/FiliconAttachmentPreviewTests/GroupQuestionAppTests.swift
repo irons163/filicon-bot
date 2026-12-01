@@ -53,7 +53,7 @@ private struct AppQuestionProvider: InteractiveToolProvider {
 @MainActor struct MailboxQuestionAppTests {
     @Test(arguments: ["answer", "account", "archived"])
     func mailboxCardResumesOnlyItsAskerWithFreshApprovals(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mailbox-question-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-mailbox-question-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let sender = try #require(await model.createAgent(name: "Sender", summary: "", instructions: "", providerID: "question-fixture", modelID: "test"))
@@ -123,7 +123,7 @@ private struct AppQuestionProvider: InteractiveToolProvider {
 @Suite("Group question app integration", .timeLimit(.minutes(1)))
 @MainActor struct GroupQuestionAppTests {
     private func fixture(swallow: Bool = false) async throws -> (URL, AppModel, AgentGroup, AppQuestionProbe, RoomMessage) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-question-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-question-app-\(UUID())")
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let engineer = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "", providerID: "question-fixture", modelID: "test"))
         let designer = try #require(await model.createAgent(name: "Designer", summary: "", instructions: "", providerID: "question-fixture", modelID: "test"))

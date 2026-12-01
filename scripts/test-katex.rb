@@ -35,7 +35,7 @@ class KaTeXResourceTest < Minitest::Test
     assert status.success?, stderr
     assert_includes stdout, '20 fonts and MIT notice'
     assert_equal 24, Dir.glob(File.join(@root, '**', '*')).count { |p| File.file?(p) }
-    assert_equal 'd4b959a788c2804d10b996b32be1eaf83f997eaf917b4a7767e0aaf26d6a7ee9',
+    assert_equal 'c207e9bda327b32c463078fbbe4ae2cd7094d9302a40b3b9360a840f18352723',
                  Digest::SHA256.file(File.join(@root, 'manifest.json')).hexdigest
   end
 

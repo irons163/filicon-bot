@@ -68,6 +68,33 @@ struct ExternalChannelTranscriptTests {
         value.agentBinding = owner
         return value
     }
+
+    @Test func recreatedOutgoingTranscriptRequiresCurrentIncarnationOnWriteAndReplay() async throws {
+        let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "outgoing-incarnation.sqlite3")
+        let stale = try ConversationRepository(databaseURL: url), current = try ConversationRepository(databaseURL: url)
+        let original = chat(), value = publication()
+        try await stale.save([original])
+        let oldLease = try await stale.leaseUniqueBinding(accountID: owner.accountID, agentID: owner.agentID, conversationID: original.id)
+        try await current.delete(id: original.id)
+        let token = try await current.recreateDeletedConversation(original)
+        let freshLease = try await current.leaseUniqueBinding(accountID: owner.accountID, agentID: owner.agentID, conversationID: original.id)
+        #expect(freshLease.recreationToken == token)
+        await #expect(throws: (any Error).self) {
+            _ = try await stale.publishExternalChannel(value, expectedHiddenAt: nil, activityAt: date,
+                recreationToken: oldLease.recreationToken, commit: { try oldLease.withValidBinding($0) })
+        }
+        let saved = try await current.publishExternalChannel(value, expectedHiddenAt: nil, activityAt: date,
+            recreationToken: freshLease.recreationToken, commit: { try freshLease.withValidBinding($0) })
+        #expect(saved.messages.contains { $0.id == value.deliveryID })
+        let replay = try await current.publishExternalChannel(value, expectedHiddenAt: nil, activityAt: date,
+            recreationToken: freshLease.recreationToken, commit: { try freshLease.withValidBinding($0) })
+        #expect(replay == saved)
+        await #expect(throws: (any Error).self) {
+            _ = try await stale.publishExternalChannel(value, expectedHiddenAt: nil, activityAt: date,
+                recreationToken: oldLease.recreationToken, commit: { try oldLease.withValidBinding($0) })
+        }
+    }
     private func sql(_ statement: String, at url: URL) throws {
         var handle: OpaquePointer?
         try #require(sqlite3_open(url.path, &handle) == SQLITE_OK)

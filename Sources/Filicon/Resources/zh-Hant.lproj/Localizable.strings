@@ -29,6 +29,19 @@
 "CI passed" = "CI 通過";
 "CI failed" = "CI 失敗";
 "Slack conversation ID or *" = "Slack 對話 ID 或 *";
+"Slack conversation ID, #channel, or *" = "Slack 對話 ID、#頻道名稱或 *";
+"Look up #channel through an active Slack connection. The routine saves its conversation ID. * covers connected conversations. Mention targets the connected bot. Keywords allow up to 120 characters. Reactions accept up to 8 emoji names or any emoji if left blank." = "透過啟用中的 Slack 連線查詢 #頻道名稱。Routine 會儲存該對話 ID。* 涵蓋已連線的對話。提及條件會比對已連線的機器人。關鍵字最多 120 字元。表情回應最多可填 8 個表情名稱，留空時比對所有表情。";
+"Slack connection" = "Slack 連線";
+"Find Slack channel" = "查找 Slack 頻道";
+"Enter a Slack channel name starting with #." = "請輸入以 # 開頭的 Slack 頻道名稱。";
+"Choose an active Slack connection for this routine." = "請為這個 Routine 選擇一條啟用中的 Slack 連線。";
+"The Slack workspace changed. Verify the connection and try again." = "Slack 工作區已變更。請確認連線後再試一次。";
+"Slack channel lookup requires channels:read and groups:read permissions." = "查找 Slack 頻道需要 channels:read 與 groups:read 權限。";
+"This Slack connection could not find that channel." = "這條 Slack 連線找不到該頻道。";
+"More than one Slack channel has that name. Enter the conversation ID." = "有多個同名的 Slack 頻道。請輸入對話 ID。";
+"The Slack channel list is too large to search here. Enter the conversation ID." = "Slack 頻道清單太長，請直接輸入對話 ID。";
+"Slack lookup failed. Try again or enter the conversation ID." = "無法查找 Slack 頻道。請重試或輸入對話 ID。";
+"Find a Slack channel to use its conversation ID." = "請先查找 Slack 頻道以取得對話 ID。";
 "Use a conversation ID (C/G/D...), not a channel or user name. * covers connected conversations only. Mention means the connected app or bot. Keyword: up to 120 characters. Reactions: up to 8 emoji names; empty means any. Self-only matching is unavailable. Clear incompatible filters when switching matches." = "請使用對話 ID（C/G/D…），不是頻道或使用者名稱。* 僅涵蓋已連線的對話。「提及」指已連線的 App 或機器人。關鍵字最多 120 字元；表情最多 8 個名稱，留白代表不限。不支援僅限本人。切換比對模式時，請清除不相容的篩選。";
 "Select at least one event. CI requires one exact branch and ignores allowed users; each completed push workflow is separate, not an all-checks summary. Optional users: up to 50 logins, comma-separated. They filter PR owners, review actors and PR owners together, or the actor assigning an issue (not the assignee). Empty means any." = "請至少勾選一種事件。CI 必須指定單一精確分支，且不套用使用者篩選；每次 push 工作流程完成會分別判定，並非所有檢查的彙整結果。可選填最多 50 個登入名稱，以逗號分隔。依事件篩選 PR 作者、同時篩選審查操作者與 PR 作者，或指派議題的操作者（不是受指派者）。留白代表不限。";
 "Use 1 to 8 flat cron, GitHub, Slack, Linear, Sentry or PagerDuty conditions. Any one can trigger the same task. Nested groups and other platforms are not supported. No invalid condition is ignored." = "請使用 1 至 8 個平面 cron、GitHub、Slack、Linear、Sentry 或 PagerDuty 條件。任一條件都可觸發同一項任務。不支援巢狀群組及其他平台；任何無效條件都不會被忽略。";
@@ -242,6 +255,22 @@
 "Character" = "文字";
 "Character (up to 2)" = "文字（最多 2 個字元）";
 "Check Now" = "立即檢查";
+"Updating Filicon requires macOS {0} or later." = "更新 Filicon 需要 macOS {0} 或以上版本。";
+"Filicon is on a read-only disk. Copy it to Applications and open that copy." = "Filicon 位於唯讀磁碟。請將它複製到「應用程式」，然後開啟該副本。";
+"Filicon cannot update in this folder. Move it to a folder you can write to and reopen it." = "Filicon 無法在此資料夾更新。請移到你有寫入權限的資料夾，再重新開啟。";
+"Free up space on the disk where Filicon is installed, then retry the installation." = "請釋放 Filicon 安裝磁碟的空間，再重試安裝。";
+"Filicon's installation location is unavailable. Reopen the installed app and try again." = "目前無法存取 Filicon 的安裝位置。請重新開啟已安裝的 App，再試一次。";
+"Retry Installation" = "重試安裝";
+"Check Model List" = "檢查模型清單";
+"Checks the model list with the saved key without sending a chat message." = "使用已儲存的金鑰取得模型清單，不會傳送聊天訊息。";
+"Model list loaded ({0})" = "已載入模型清單（{0}）";
+"Could not load the model list. Check the saved key and connection, then retry." = "無法載入模型清單。請確認已儲存的金鑰和網路連線，再試一次。";
+"The saved key changed. Check the model list again." = "已儲存的金鑰已變更。請重新檢查模型清單。";
+"Remove Saved API Key" = "移除已儲存的 API 金鑰";
+"Remove Saved API Key?" = "要移除已儲存的 API 金鑰嗎？";
+"Enter the key again to use {0} in Filicon." = "如要在 Filicon 使用 {0}，請重新輸入金鑰。";
+"Saved API key removed." = "已移除儲存的 API 金鑰。";
+"A compatible version that meets the requirement is unavailable." = "目前沒有符合最低版本要求、且與這台 Mac 相容的更新。";
 "Checking for updates…" = "正在檢查更新⋯";
 "Choose Source…" = "選擇源...";
 "Choose a SKILL.md directory or archive" = "選擇一個SKILL.md 目錄或存檔";
@@ -309,7 +338,7 @@
 "Copy SHA-256" = "複製SHA-256";
 "Copy Version Info" = "複製版本資訊";
 "Copy invite" = "複製邀請";
-"Copy request ID" = "複製請求ID";
+"Copy request ID" = "複製請求 ID";
 "Could not open the OAuth authorization page." = "無法開啟OAuth授權頁。";
 "Could not start the OAuth callback listener on this Mac." = "無法在此 Mac 上啟動 OAuth 呼叫重聽器 。";
 "Create" = "建立";
@@ -373,6 +402,7 @@
 "Downloading" = "正在下載";
 "Downloading computer image" = "正在下載計算機影象";
 "Downloading update…" = "正在下載更新...";
+"Verifying update…" = "正在驗證更新…";
 "Download…" = "下載...";
 "Draft" = "草案";
 "Draft · {0}" = "第{0}號草案";
@@ -449,8 +479,8 @@
 "Filicon {0}" = "Filicon {0}";
 "Filter" = "過濾器";
 "Finalizing…" = "最終...";
-"Find in Chat" = "在聊天中尋找";
-"Find in Chat (⌘F)" = "在聊天中查詢 (QQF)";
+"Find in Chat" = "在對話中搜尋";
+"Find in Chat (⌘F)" = "在對話中搜尋 (⌘F)";
 "Find in this chat" = "在此聊天中查詢";
 "Finding {0}" = "審查結果 {0}";
 "Finish" = "完成";
@@ -462,7 +492,7 @@
 "Forward" = "前進";
 "French" = "法文";
 "From" = "寄件者";
-"Full conversation" = "完全對話";
+"Full conversation" = "完整對話";
 "Generic HMAC" = "通用 HMAC";
 "GitHub" = "GitHub";
 "Give Back" = "歸還控制權";
@@ -539,7 +569,7 @@
 "Japanese" = "日文";
 "Join a room" = "加入聊天室";
 "Join requests" = "加入申請";
-"Jump to replied message" = "跳轉到已回覆信件";
+"Jump to replied message" = "跳至原始訊息";
 "Keep running" = "繼續執行";
 "Keychain account" = "金鑰鏈賬戶";
 "Keychain error {0}." = "鑰匙圈錯誤 {0}。";
@@ -676,7 +706,8 @@
 "No output." = "無輸出 。";
 "No plugins match these filters." = "沒有符合篩選條件的外掛。";
 "No provider usage has been recorded on this Mac." = "這台 Mac 尚未記錄任何供應商用量。";
-"No response was delivered." = "沒有作出任何答覆。";
+"No response was delivered." = "沒有收到回覆。";
+"The model completed without sending a reply. You can resend this message." = "模型已完成處理，但沒有送出回覆。你可以重新傳送這則訊息。";
 "No runs yet" = "尚未執行";
 "No scheduled instant exists within 366 days." = "366天之內沒有預定的即時性。";
 "No shared rooms" = "尚無共享聊天室";
@@ -756,6 +787,8 @@
 "Pin" = "釘選";
 "Pinned" = "已釘選";
 "Plugin catalogs must use an HTTPS URL." = "外掛目錄必須使用HTTPS URL.";
+"Plugin catalogs require an HTTPS URL without embedded credentials or fragments." = "外掛目錄必須使用 HTTPS 網址，且不得包含帳密或網址片段。";
+"Some previous MCP credentials could not be removed. Cleanup will retry when they are no longer in use." = "部分舊 MCP 憑證無法移除。未再使用時，系統會重試清理。";
 "Plugin “{0}” is not available in the configured catalogs." = "配置的目錄中沒有“{0}”外掛。";
 "Plugins" = "外掛";
 "Policy v{0} · {1}" = "政策 v{0} · {1}";
@@ -1257,7 +1290,7 @@
 "Try again" = "再試一次";
 "Two active agents required" = "需要兩個使用中的代理人";
 "Type" = "類型";
-"Type / after a space to reference an enabled workflow" = "型別 / 在引用啟用的工作流程的空格之後";
+"Type / after a space to reference an enabled workflow" = "在空格後輸入 /，即可引用已啟用的工作流程";
 "Typing" = "輸入中";
 "Unavailable" = "無法使用";
 "Unavailable: {0}" = "無法獲取 :{0}";
@@ -1298,6 +1331,9 @@
 "Update extraction failed: {0}" = "更新提取失敗: {0}";
 "Update failed" = "更新失敗";
 "Update failed — Retry" = "更新失敗 — 重試";
+"Cannot reach the update server" = "無法連上更新伺服器";
+"Update download interrupted" = "更新下載已中斷";
+"Retry download" = "重試下載";
 "Update installation failed: {0}" = "更新安裝失敗: {0}";
 "Update server returned HTTP {0}" = "更新伺服器返回 HTTP {0}";
 "Update {0}" = "更新{0}";
@@ -1322,7 +1358,7 @@
 "User control" = "使用者控制";
 "User present" = "使用者在場";
 "User-owned" = "使用者擁有";
-"Uses a single-use IPv4 loopback callback. Refresh tokens are not retained." = "使用 IPv4 回回撥 。 重新整理符號不被保留 。";
+"Uses a single-use IPv4 loopback callback. Refresh tokens, when provided, are stored in Keychain." = "使用一次性的 IPv4 本機回呼。若服務提供更新權杖，會將其存入鑰匙圈。";
 "VNC allows only loopback HTTP or the exact HTTPS origin you entered, with a matching session token." = "VNC只允許回溯HTTP或輸入的準確的HTTPS源,並帶有匹配的會話符號.";
 "VNC connection" = "VNC 連線";
 "VNC renderer stopped repeatedly" = "VNC 顯示程序反覆停止";
@@ -1527,7 +1563,7 @@
 "PagerDuty supports incidentTriggered, incidentAcknowledged, incidentResolved, incidentEscalated or incidentAny, with optional serviceIds (up to 50 exact case-sensitive ID strings, 1 to 200 characters each). Empty means any service. No name lookup or wildcard IDs. Whitespace, control characters, unknown fields and invalid filters are rejected." = "PagerDuty 支援 incidentTriggered、incidentAcknowledged、incidentResolved、incidentEscalated 或 incidentAny，可選填 serviceIds（最多 50 個區分大小寫的精確 ID 字串，每個 1 至 200 字元）。空白表示任意服務。不提供名稱查找或萬用字元 ID。空白字元、控制字元、未知欄位及無效篩選條件均會被拒絕。";
 "PagerDuty requires existing authenticated ingress; no webhook or connection is installed or started. Supports incident triggering, acknowledgment, resolution and escalation; incidentAny matches these four cases only. Service filters use exact case-sensitive IDs with no name lookup; empty means any service. Replay protection is bounded; occurred_at is event time, not delivery freshness. Queued events may trigger after approval and incur model costs." = "PagerDuty 需要既有且通過驗證的事件入口；不會安裝或啟動 webhook 或連線。支援事故觸發、確認、解決及升級；incidentAny 僅涵蓋這四種事件。服務篩選採用區分大小寫的精確 ID，不查找名稱；空白表示任意服務。防重播有時限；occurred_at 是事件時間，不能證明送達是新近發生。已排入佇列的事件可能在核准後觸發，並產生模型費用。";
 "Teams outgoing webhook Authorization: HMAC base64(HMAC(rawBody)); signing key is base64 text or decoded bytes. HMAC verifies transport, not Filicon user sign-in. Replay protection is bounded; no signed timestamp proves freshness." = "Teams 傳出 webhook 使用 Authorization: HMAC base64(HMAC(rawBody))；簽章金鑰可為 base64 文字或已解碼位元組。HMAC 僅驗證傳輸來源，不代表使用者已登入 Filicon。重放防護有範圍限制；沒有已簽章時間戳可證明新鮮度。";
-"Teams native ingress supports only outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Signed-in-user matching and root-post classification are unavailable. This editor keeps blockUnauthenticatedUsers enabled, so Teams event conditions do not run. No account, Graph subscription or webhook is installed." = "Teams 原生事件入口僅支援設有明確文字篩選的傳出頻道訊息。Graph 團隊 UUID 需要 aadGroupId；Bot 團隊 ID 屬於不同命名空間。目前不支援已登入使用者比對及主文分類。此編輯器保留啟用 blockUnauthenticatedUsers，因此 Teams 事件條件不會執行。不會安裝帳號連線、Graph 訂閱或 webhook。";
+"Teams ingress supports outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Restricted events require a signed Teams route and a Microsoft account linked to the current Filicon account. Only messages from that user can run; root-post classification is unavailable. Saving installs no webhook or login." = "Teams 入口支援設有文字篩選的傳出頻道訊息。Graph 團隊 UUID 需要 aadGroupId；Bot 團隊 ID 屬於不同命名空間。受限事件需要已簽章的 Teams 路由，以及與目前 Filicon 帳號連結的 Microsoft 帳號。只有該使用者的訊息可以執行；目前無法判斷主文。儲存不會安裝 webhook 或登入。";
 "Issue created" = "問題已建立";
 "Issue status changed" = "問題狀態已變更";
 "Cycle completed" = "週期已完成";
@@ -1612,11 +1648,11 @@
 "No channel connection owned by this agent is available for that platform." = "此平台沒有屬於這位代理人的可用頻道連線。";
 "This agent has multiple connections on that platform. Choose the exact connection in Channels instead." = "此代理人在該平台有多個連線，請到「頻道」選擇要斷開的確切連線。";
 "Channel data changed while awaiting approval. Request approval again." = "等候核准期間頻道資料已變更，請重新請求核准。";
-"Teams event execution unavailable" = "Teams 事件執行目前無法使用";
+"Teams event requirements" = "Teams 事件需求";
 "Tenant UUID" = "租用戶 UUID";
 "Graph UUIDs or exact Bot team IDs, comma-separated" = "Graph UUID 或精確的 Bot 團隊 ID，以逗號分隔";
 "Literal message filter (required, up to 120 characters)" = "訊息文字篩選（必填，最多 120 字元）";
-"Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. Saving does not enable Teams event execution." = "每個 ID 清單在去除重複前最多 50 筆。頻道 ID 留空表示所選團隊的所有頻道。UUID 不區分大小寫；Bot 與頻道 ID 需精確相符。文字以不區分大小寫的子字串比對，也包含回覆，不支援正規表示式。儲存不會啟用 Teams 事件執行。";
+"Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. A signed route and linked Microsoft account are required for restricted events." = "每個 ID 清單在去除重複前最多 50 筆。頻道 ID 留空表示選取團隊中的所有頻道。UUID 不區分大小寫；Bot 與頻道 ID 須精確相符。文字以不區分大小寫的子字串比對，包括回覆，不支援正規表示式。受限事件需要已簽章的路由與已連結的 Microsoft 帳號。";
 "Teams needs one tenant UUID and 1 to 50 team IDs. Channel IDs are optional (up to 50). Use Graph team UUIDs or exact Bot team IDs; no name lookup. IDs must be 1 to 200 UTF-8 bytes, without whitespace, control characters, commas or wildcards. Empty comma items are invalid." = "Teams 需要一個租用戶 UUID 與 1 到 50 個團隊 ID。頻道 ID 可留空，最多 50 個。請用 Graph 團隊 UUID 或精確的 Bot 團隊 ID，不會查詢名稱。ID 長度須為 1 到 200 個 UTF-8 位元組，不可包含空白、控制字元、逗號或萬用字元。逗號之間不可有空項目。";
 "Enter a literal Teams message filter of 1 to 120 characters, without control characters. Empty filters and regular expressions cannot be edited here." = "請輸入 1 到 120 字元的 Teams 訊息文字篩選，不可含控制字元。此處無法編輯空白篩選或正規表示式。";
 "This editor preserves the Teams signed-in-user restriction and supports literal text only. Existing conditions with a different policy or regex remain read-only; name and instruction edits preserve them." = "此編輯器保留 Teams 已登入使用者限制，且只支援文字比對。採用不同政策或正規表示式的既有條件維持唯讀；修改名稱與指示時會原樣保留。";
@@ -1648,10 +1684,10 @@
 
 /* Bounded Teams model proposals: definitions do not enable Teams execution. */
 "Routine create needs name, prompt and either schedule or a supported trigger, never both. Update needs your own id and at least one changed field. Only name, prompt, schedule, trigger and boolean enabled are supported." = "建立排程需提供名稱、任務內容，以及時間排程或支援的觸發條件，兩者不可並用。更新需使用自己的排程 ID，且至少變更一個欄位。僅支援名稱、任務內容、時間排程、觸發條件及布林啟用狀態。";
-"Use 1 to 8 flat supported conditions. Executable branches use OR; restricted Teams conditions cannot execute. Nested groups and unsupported platforms are rejected. No invalid condition is ignored." = "請使用 1 至 8 個平面支援條件。可執行的分支採任一符合（OR）；受限的 Teams 條件無法執行。不支援巢狀群組或未支援的平台，不會忽略任何無效條件。";
+"Use 1 to 8 flat supported conditions. Branches use OR; restricted Teams conditions require a signed route and linked Microsoft account. Nested groups and unsupported platforms are rejected. No invalid condition is ignored." = "請使用 1 至 8 個平面支援條件。分支採任一符合（OR）；受限的 Teams 條件需要已簽章的路由與已連結的 Microsoft 帳號。不接受巢狀群組或不支援的平台，也不會忽略無效條件。";
 "Routine writes support valid time schedules, supported platform events and restricted Teams definitions. Groups allow up to eight flat conditions. Time zones must be valid, with a next run within 366 days; intervals must be between one minute and 366 days." = "排程寫入支援有效的時間排程、支援的平台事件及受限的 Teams 定義。群組最多八個平面條件。時區必須有效，下次執行須在 366 天內；間隔須介於一分鐘與 366 天之間。";
 "Teams proposals need a tenant UUID, 1 to 50 exact team IDs, up to 50 channel IDs and literal text of 1 to 120 characters. No regex, wildcards, control characters, guessed IDs or relaxed sign-in policy. Teams events cannot execute until trusted user identity is available." = "Teams 提案需要租用戶 UUID、1 至 50 個精確團隊 ID、最多 50 個頻道 ID，以及 1 至 120 字的純文字篩選。不可使用正規表示式、萬用字元、控制字元、猜測的 ID 或放寬登入限制。在取得可信使用者身分之前，Teams 事件無法執行。";
-"Approval saves a Teams definition only. Teams events cannot run because trusted user identity is unavailable; the signed-in-user restriction stays on and regex stays off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. No connection, login or tool permissions are granted." = "核准只會儲存 Teams 定義。由於尚無可信的使用者身分驗證，Teams 事件無法執行；登入使用者限制保持開啟，正規表示式保持關閉。請使用精確 ID 與純文字；頻道 ID 留空表示所選團隊的所有頻道。其他 OR 條件及明確的「立即執行」仍可能執行並產生模型費用。此操作不授予連線、登入或工具權限。";
+"Approval saves a Teams definition. Restricted events require an existing signed Teams route and a Microsoft account linked to the current Filicon account; regex remains off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. Approval grants no connection, login or tool permissions." = "批准會儲存 Teams 定義。受限事件需要現有的已簽章 Teams 路由，以及與目前 Filicon 帳號連結的 Microsoft 帳號；正規表示式保持關閉。請使用精確 ID 與純文字；頻道 ID 留空表示選取團隊中的所有頻道。其他 OR 條件和「立即執行」仍可能執行並產生模型費用。批准不授予連線、登入或工具權限。";
 "Replying to" = "回覆對象";
 "Original message unavailable" = "原始訊息無法使用";
 "View original message" = "查看原始訊息";
@@ -1832,3 +1868,304 @@
 "Only the first image is sent to the channel. The remaining images are not sent." = "只會將第一張圖片傳送到頻道，其餘圖片不會傳送。";
 "Images not sent" = "不會傳送的圖片";
 "External channel message" = "外部頻道訊息";
+
+"The saved message is waiting for storage to recover. Try again shortly." = "已儲存的訊息正在等待儲存空間恢復，請稍後再試。";
+
+"Wait for attachments to finish importing before sending." = "請等附件匯入完成後再傳送。";
+"Could not save the draft. Check storage and try editing again." = "無法儲存草稿。請檢查儲存空間，然後再次編輯以重試。";
+"Could not restore draft attachments. Check storage and try again." = "無法恢復草稿附件。請檢查儲存空間後再試一次。";
+"Some draft attachments could not be read. Remove them or repair the files before sending." = "部分草稿附件無法讀取。請先移除附件或修復檔案，再進行傳送。";
+"File unavailable. Remove or repair it." = "檔案無法讀取，請移除或修復。";
+"Choose a model and provider that accept attachments." = "請選擇支援附件的模型和供應商。";
+"“{0}” cannot be sent by this model or provider. Change the model or remove the file." = "目前選取的模型或供應商無法傳送「{0}」。請切換模型或移除該檔案。";
+"The selected model or provider does not accept audio." = "目前選取的模型或供應商不支援音訊。";
+"Unsupported by this model or provider" = "此模型或供應商不支援";
+"“{0}” is missing or damaged. Attach a working copy to send it." = "「{0}」已遺失或損壞。若要傳送，請重新附上可讀取的檔案。";
+"“{0}” cannot be resent by this model or provider. Choose a compatible model." = "目前選取的模型或供應商無法重送「{0}」。請選擇相容的模型。";
+"Remove attachment" = "移除附件";
+
+"An older draft is available. Choose this account to recover it." = "有一份舊草稿可用。選擇將它還原至此帳號。";
+"Recover older draft" = "還原舊草稿";
+"Saved draft copy" = "已保存的草稿副本";
+"Reply target saved" = "已保存回覆目標";
+"Remove saved copy" = "移除已保存的副本";
+"Remove saved draft copy?" = "移除已保存的草稿副本？";
+"The older app may still keep its original draft." = "舊版 App 可能仍保留原始草稿。";
+"Earlier draft saved" = "已保存較早的草稿";
+"More saved drafts are available." = "還有其他已保存的草稿。";
+"Restoring saves the current draft as another copy." = "還原時會將目前草稿另存為副本。";
+"Scroll to see all saved drafts." = "捲動以查看所有已保存的草稿。";
+
+"Reasoning level: model default" = "模型預設";
+"Reasoning level: minimal" = "最低";
+"Reasoning level: low" = "低";
+"Reasoning level: medium" = "中";
+"Reasoning level: high" = "高";
+"Reasoning level: extra high" = "特高";
+"Reasoning level: maximum" = "最高";
+"These draft images are no longer available. Select them again." = "這些草稿圖片已無法使用，請重新選取。";
+"Too many draft images are open. Remove some and try again." = "開啟的草稿圖片過多，請移除部分圖片後再試。";
+"Workflow actions awaiting review" = "待審核的工作流程動作";
+"Agent ID" = "代理人 ID";
+"Conversation ID" = "對話 ID";
+"Run ID" = "執行 ID";
+"Step" = "步驟";
+"Expires" = "到期時間";
+"Draft to save for review" = "待儲存的草稿";
+"Approve draft" = "核准草稿";
+"This saves a separate draft. It does not send a message or replace your current draft." = "這會另存一份草稿，不會傳送訊息或取代目前的草稿。";
+"Without reviewed session consent, prompt steps are text-only. Draft actions require separate approval; other workflow actions remain unavailable." = "未審核並同意對話時，提示詞步驟只能產生文字。草稿動作需要另外核准；其他工作流程動作尚未開放。";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; draft actions require separate approval." = "問題送出後，剩餘工作流程步驟會停止。請在對話中回答；後續步驟不會自動接續。此次對話核准不授權工作流程動作；草稿動作需要另外核准。";
+"Draft saved for review." = "草稿已儲存，等待檢視。";
+"The workflow action review is no longer available." = "此工作流程動作審核已無法使用。";
+"The workflow action payload is invalid." = "工作流程動作的內容格式無效。";
+"Prepare draft for conversation" = "為對話準備草稿";
+"No matching conversations loaded" = "尚未載入符合的對話";
+"Choosing a conversation replaces this step's action and payload. Enter the draft text in the JSON field named text." = "選擇對話會取代此步驟的動作及內容。請在 JSON 的 text 欄位輸入草稿文字。";
+"Enter a valid conversation ID and nonempty draft text before running this action." = "執行前請輸入有效的對話 ID 與非空白草稿文字。";
+"Notification title" = "通知標題";
+"Notification body" = "通知內容";
+"Approve notification" = "核准通知";
+"This submits a local notification; macOS notification settings control its presentation." = "這會送交本機通知；顯示方式由 macOS 通知設定控制。";
+"Prepare local notification" = "準備本機通知";
+"Enter a nonempty notification title and body before running this action." = "執行前請輸入非空白的通知標題與內容。";
+"Without reviewed session consent, prompt steps are text-only. Draft and notification actions require separate approval; transcript notes remain unavailable." = "未審核並同意對話時，提示詞步驟只能產生文字。草稿和通知動作需要另外核准；對話註記尚未開放。";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; draft and notification actions require separate approval." = "問題送出後，剩餘工作流程步驟會停止。請在對話中回答；後續步驟不會自動接續。此次對話核准不授權工作流程動作；草稿和通知動作需要另外核准。";
+"Notification submitted." = "通知已送交系統。";
+"Local notifications are unavailable for this account." = "此帳號無法使用本機通知。";
+"Allow notifications in macOS settings before running this action." = "執行前請在 macOS 設定中允許通知。";
+"Preparing an action replaces this step's action and payload. Enter the draft text or notification title and body in the JSON fields." = "準備動作會取代此步驟原有的動作及內容。請在 JSON 欄位輸入草稿文字，或通知的標題與內容。";
+"Workflow note" = "工作流程註記";
+"Note to append" = "要附加的註記";
+"Approve note" = "核准註記";
+"This adds a local note to the conversation. It does not send a message or add model instructions." = "這會在對話中新增本機註記，不會傳送訊息或加入模型指令。";
+"Prepare note for conversation" = "為對話準備註記";
+"Enter a valid conversation ID and nonempty note text before running this action." = "執行前請輸入有效的對話 ID 與非空白註記。";
+"Preparing an action replaces this step's action and payload. Enter the draft or note text, or the notification title and body, in the JSON fields." = "準備動作會取代此步驟原有的動作及內容。請在 JSON 欄位輸入草稿或註記文字，或通知的標題與內容。";
+"Without reviewed session consent, prompt steps are text-only. Each workflow action requires separate approval." = "未審核並同意對話時，提示詞步驟只能產生文字。每個工作流程動作都需要另外核准。";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; each action requires separate approval." = "問題送出後，剩餘工作流程步驟會停止。請在對話中回答；後續步驟不會自動接續。此次對話核准不授權工作流程動作；每個動作都需要另外核准。";
+"Note added to conversation." = "已在對話中新增註記。";
+"Choose an action" = "選擇動作";
+"Create draft" = "建立草稿";
+"Add conversation note" = "新增對話註記";
+"Send local notification" = "傳送本機通知";
+"Choosing an action replaces this step's current action and content." = "選擇動作會取代此步驟目前的動作和內容。";
+"Edit advanced action" = "編輯進階動作";
+"Edit action details" = "編輯動作內容";
+"This conversation is not available for the selected agent." = "所選代理人無法使用此對話。";
+
+"Pending automation events" = "待交接的自動化事件";
+"Unavailable connection" = "無法使用的連線";
+"Waiting for delivery" = "等待交接";
+"Source changed" = "來源已變更";
+"pending events" = "個待處理事件";
+"Skip pending events" = "跳過待處理事件";
+"Skip these pending events?" = "要跳過這些待處理事件嗎？";
+"Skip events" = "跳過事件";
+"Skipping removes these events from the delivery queue. Work already accepted may still run. This cannot be undone." = "跳過會將這些事件從交接佇列移除。已接受的工作可能仍會執行，此操作無法復原。";
+
+"Cloud cancellation could not be confirmed. The remote task may still be running." = "無法確認雲端工作已取消。遠端工作可能仍在執行。";
+
+"Previous cloud runs need review" = "先前的雲端工作需要確認";
+"Some saved runs cannot be verified against the current account, service, or credential. They will not resume automatically." = "部分已儲存工作無法確認是否符合目前的帳號、服務或憑證，因此不會自動恢復。";
+"Review previous run" = "檢查先前的工作";
+"Resume this previous cloud run?" = "要恢復這個先前的雲端工作嗎？";
+"Resume previous run" = "恢復先前的工作";
+"Only continue if this run belongs to the displayed account and service. It will use the current credential." = "請確認這個工作屬於顯示的帳號與服務後再繼續。恢復時會使用目前的憑證。";
+"Remote run ID" = "遠端工作 ID";
+"The saved cloud run or service settings changed. Review it again." = "儲存的雲端工作或服務設定已變更，請重新檢查。";
+
+"Credential reference" = "憑證參照";
+"Configure an available cloud credential to review saved runs." = "請設定可用的雲端憑證，以檢視已儲存的工作。";
+"Cloud recovery could not be saved. The remote task may still be running." = "無法儲存雲端恢復記錄。遠端工作可能仍在執行。";
+"The current account is not available for cloud tasks." = "目前帳號無法執行雲端工作。";
+"The cloud start could not be confirmed. A remote task may have started, but its ID is unavailable." = "無法確認雲端工作是否已啟動。遠端工作可能已開始，但無法取得其 ID。";
+"Unconfirmed cloud starts" = "尚未確認的雲端啟動";
+"A cloud start is in progress or its outcome is unknown. If the app stops before a run ID is received, it will not retry the request automatically." = "雲端工作正在啟動，或啟動結果尚不明確。若應用程式在收到工作 ID 前停止，將不會自動重試此請求。";
+"Review request" = "檢查請求";
+"Cloud request needs review" = "雲端請求需要確認";
+"This request may belong to an earlier credential. Check the correct cloud service using this request ID. Marking it reviewed removes this record but does not stop any remote task." = "此請求可能使用先前的憑證。請用此請求 ID 在正確的雲端服務確認。標記為已確認會移除此紀錄，但不會停止任何遠端工作。";
+"Request ID" = "請求 ID";
+"Mark reviewed" = "標記為已確認";
+"Review unavailable" = "目前無法確認";
+"A cloud start for this agent is still in progress or needs review." = "此代理人的雲端啟動仍在進行，或需要先確認。";
+"Task added to history; your input is kept." = "工作已加入紀錄；輸入內容會保留。";
+
+"Connect Gmail (developer preview)" = "連接 Gmail（開發者預覽）";
+"Requires Google Workspace Developer Preview access, a Google Cloud project with Gmail MCP enabled, and a desktop OAuth client marked for an AI agent." = "需要 Google Workspace 開發者預覽資格、已啟用 Gmail MCP 的 Google Cloud 專案，以及標記供 AI 代理人使用的桌面 OAuth 用戶端。";
+"Google Gmail MCP setup guide" = "Google Gmail MCP 設定指南";
+"Google desktop OAuth client ID" = "Google 桌面 OAuth 用戶端 ID";
+"Allow drafts (also grants Gmail send permission)" = "允許草稿（也會授予 Gmail 傳送權限）";
+"Connecting Gmail…" = "正在連接 Gmail…";
+"Connect Gmail" = "連接 Gmail";
+"Read-only access is requested by default. A successful browser sign-in and server connection are still required." = "預設只要求讀取權限。仍須完成瀏覽器登入並成功連接伺服器。";
+
+"Some Gmail actions may require server confirmation that Filicon does not yet support." = "部分 Gmail 操作可能需要伺服器確認，Filicon 目前尚未支援。";
+
+"MCP server request" = "MCP 伺服器請求";
+"This information will be sent to the server. Do not enter passwords, access tokens, or payment credentials." = "這些資訊將傳送給伺服器。請勿輸入密碼、存取權杖或付款憑證。";
+"The server sent this request while the tool was running. Its connection to this specific call cannot be verified." = "伺服器在工具執行期間送出了此請求，但無法驗證它與這次呼叫的關聯。";
+"Check the requested fields and try again." = "請檢查要求的欄位後再試一次。";
+"Select an option" = "選擇一個選項";
+"Yes" = "是";
+"No" = "否";
+
+"Browse resources…" = "瀏覽資源…";
+"Server resources" = "伺服器資源";
+"Choose a resource to read. Its contents remain in this window and are not sent to a conversation." = "選擇要讀取的資源。內容只保留在此視窗，不會傳送到對話。";
+"This resource session is no longer available. Close and reopen it." = "此資源工作階段已無法使用。請關閉後重新開啟。";
+"No resources available." = "沒有可用的資源。";
+"Select a resource to read." = "選擇要讀取的資源。";
+"Binary content (Base64)" = "二進位內容（Base64）";
+"Preview limited to the first 100,000 characters. Copy includes the full content." = "預覽僅顯示前 100,000 個字元。複製會包含完整內容。";
+"The server sent this request while the resource was being read. Its connection to this specific read cannot be verified." = "伺服器在讀取資源時送出此請求，無法驗證它是否與這次讀取相關。";
+"This resource returned no content." = "此資源沒有回傳內容。";
+
+/* MCP prompt browser */
+"Browse prompts…" = "瀏覽提示範本…";
+"Server prompts" = "伺服器提示範本";
+"Content type" = "內容類型";
+"Resources" = "資源";
+"Prompts" = "提示範本";
+"Choose a prompt and provide its arguments. Review the result before copying it into a conversation." = "選擇提示範本並填入參數。複製到對話前，請先檢視結果。";
+"No prompts available." = "沒有可用的提示範本。";
+"Required argument" = "必填參數";
+"Value" = "輸入值";
+"Get prompt" = "取得提示";
+"Select a prompt to fill in its arguments." = "選擇提示範本以填入參數。";
+"Copy all as JSON" = "以 JSON 複製全部內容";
+
+/* MCP argument completion */
+"Get suggestions" = "取得建議";
+"No suggestions available." = "沒有可用的建議。";
+"More suggestions may be available." = "可能還有更多建議。";
+"Requesting suggestions sends entered argument values to this server." = "取得建議時，已輸入的參數值會傳送給此伺服器。";
+
+/* MCP resource templates */
+"Resource templates" = "資源範本";
+"No resource templates available." = "沒有可用的資源範本。";
+"Select a resource template to fill in its variables." = "選擇資源範本以填入變數。";
+"Include variable" = "包含此變數";
+"Value type" = "值的類型";
+"List (JSON)" = "清單（JSON）";
+"Object (JSON)" = "物件（JSON）";
+"Use a JSON list or object containing only string values." = "請使用僅包含字串值的 JSON 清單或物件。";
+"Resolved URI" = "展開後的 URI";
+"Read resource" = "讀取資源";
+"Requesting suggestions sends entered text values to this server." = "取得建議時，已輸入的文字值會傳送給此伺服器。";
+"Text value" = "文字值";
+
+/* MCP composer source */
+"Add MCP content" = "加入 MCP 內容";
+"Browse MCP resources and prompts" = "瀏覽 MCP 資源和提示";
+"Review the result. Adding it as JSON changes the draft but does not send it." = "請先檢視結果。加入 JSON 會變更草稿，但不會傳送。";
+"Added to draft." = "已加入草稿。";
+"The draft or server session changed. Reopen the browser and try again." = "草稿或伺服器工作階段已變更。請重新開啟瀏覽器後再試。";
+"Add prompt JSON to draft" = "將提示 JSON 加入草稿";
+"Roles and media remain JSON in one user message; they are not inserted as separate turns." = "角色與媒體會保留為單一使用者訊息中的 JSON，不會插入為獨立回合。";
+"Add resource JSON to draft" = "將資源 JSON 加入草稿";
+"Binary data is added as Base64 text, not as a file attachment." = "二進位資料會以 Base64 文字加入，不會成為檔案附件。";
+"Add binary as file attachment" = "將二進位資料加入為檔案附件";
+"File added to draft." = "已將檔案加入草稿。";
+"Could not add this file. Check the selected model, content type, and session." = "無法加入此檔案。請檢查所選模型、內容類型及工作階段。";
+"File support depends on the selected model and provider." = "檔案支援情況取決於所選模型與供應商。";
+"Adding a file also adds its source and attachment details to the draft. File support depends on the selected model and provider." = "加入檔案時，也會將來源與附件詳細資料加入草稿。檔案支援情況取決於所選模型與供應商。";
+
+/* MCP prompt turns */
+"MCP prompt message" = "MCP 提示訊息";
+"Insert prompt turns into conversation" = "將提示回合加入對話";
+"Prompt turns inserted into the conversation." = "已將提示回合加入對話。";
+"The conversation or server session changed. Reopen the browser and try again." = "對話或伺服器工作階段已變更。請重新開啟瀏覽器後再試。";
+"This prompt contains content the selected model or attachment store cannot accept." = "此提示包含所選模型或附件儲存空間無法接受的內容。";
+"Could not save the prompt turns. Your conversation was not changed." = "無法儲存提示回合，對話未變更。";
+"Could not verify whether the prompt was saved. Check the conversation before retrying." = "無法確認提示是否已儲存，請先檢查對話再重試。";
+"Prompt turns were saved, but some attachments need storage recovery." = "提示回合已儲存，但部分附件需要儲存空間復原。";
+"Inserts all roles as conversation turns without sending. Assistant turns come from the server, not the model." = "以對話回合加入所有角色，但不會傳送。助理回合由伺服器提供，並非模型產生。";
+"Embedded resources become text or attachments; resource links remain JSON text." = "內嵌資源會轉為文字或附件；資源連結保留為 JSON 文字。";
+"Could not save the prompt turns." = "無法儲存提示回合。";
+"Prompt turns were saved, but storage recovery is needed." = "提示回合已儲存，但需要復原儲存資料。";
+"Some providers do not support every role and media combination." = "部分供應商不支援所有角色與媒體的組合。";
+"Preview limited to the first 100,000 characters. Copy and insertion include the full content." = "預覽僅顯示前 100,000 個字元；複製與加入對話都包含完整內容。";
+"A newer message uses this address. Reload the conversation and try again." = "較新的訊息已使用此識別碼。請重新載入對話後再試。";
+"Review the result. Inserting turns saves them to this conversation but does not send them." = "請先檢視結果。加入回合會儲存至此對話，但不會傳送。";
+
+"This conversation's owner or visibility changed. Reload the conversation before sending." = "此對話的擁有者或可見狀態已變更。請重新載入對話後再傳送。";
+
+"The server list may have changed. Review it before using it." = "伺服器清單可能已變更。使用前請先檢視。";
+
+"This resource may have changed. Read it again to review the latest content." = "此資源可能已變更。請重新讀取以查看最新內容。";
+
+"Checking returned resources for changes. The server may request input again." = "正在確認回傳資源是否有變更。伺服器可能再次要求輸入。";
+
+"Some resource changes cannot be monitored. Read again before using the contents." = "無法監看部分資源的變更。使用內容前請重新讀取。";
+
+"Live list updates are unavailable. Refresh to check for changes." = "無法即時更新清單。請重新整理以檢查變更。";
+
+"Review all arguments below. Values under sensitive keys are hidden." = "請檢閱下方所有參數。敏感欄位的值已隱藏。";
+
+"Malformed annotations" = "註記格式錯誤";
+
+"Unknown annotation fields" = "未知的註記欄位";
+
+"Read-only and destructive hints conflict" = "唯讀與破壞性提示互相衝突";
+
+"MCP tool arguments are too large or complex to review." = "MCP 工具參數過大或過於複雜，無法檢閱。";
+"Teams signed-in user" = "Teams 已登入使用者";
+"Link your current Filicon account to your Microsoft work or school account. Only matching signed Teams messages can start restricted routines." = "將目前的 Filicon 帳號連結至 Microsoft 公司或學校帳號。只有符合身分的已簽署 Teams 訊息才能啟動受限例行工作。";
+"Restore Microsoft sign-in after restart" = "重啟後還原 Microsoft 登入";
+"This option saves the short-lived Microsoft access token in Keychain. Restore requires the same Filicon sign-in and an unexpired token." = "此選項會將短效 Microsoft 存取權杖儲存至鑰匙圈。還原需要同一次 Filicon 登入及仍有效的權杖。";
+"Sign in to Filicon again to enable Microsoft sign-in restoration." = "請重新登入 Filicon 以啟用 Microsoft 登入還原。";
+"Microsoft tenant ID" = "Microsoft 租用戶 ID";
+"Microsoft application client ID" = "Microsoft 應用程式用戶端 ID";
+"Registered callback port" = "已註冊的回呼連接埠";
+"Register this public-client redirect URI in the Microsoft application manifest using the same port." = "請在 Microsoft 應用程式 manifest 中，以相同連接埠註冊以下公用用戶端重新導向 URI。";
+"Microsoft user ID" = "Microsoft 使用者 ID";
+"Microsoft verification expires" = "Microsoft 驗證到期時間";
+"The linked sign-in expired or is unavailable. Reconnect to resume restricted routines." = "連結的登入已到期或無法使用。請重新連結以恢復受限自動化。";
+"Connect Microsoft account" = "連結 Microsoft 帳號";
+"Sign in to Filicon and enter a tenant ID, client ID, and registered callback port." = "請先登入 Filicon，並輸入租用戶 ID、用戶端 ID 與已註冊的回呼連接埠。";
+"Microsoft sign-in failed. Check the app registration and try again." = "Microsoft 登入失敗。請檢查應用程式註冊後重試。";
+"Website requested by this server" = "此伺服器要求的網站";
+"Review the full address before opening it. The page opens in your browser; Filicon cannot verify whether the interaction succeeds." = "開啟前請檢查完整網址。網頁會在瀏覽器中開啟；Filicon 無法確認操作是否成功。";
+"This address contains an internationalized domain. Check it carefully." = "此網址包含國際化網域名稱，請仔細確認。";
+"Continue after finishing" = "完成後繼續";
+"Open in browser" = "在瀏覽器中開啟";
+"Could not open this MCP request. It may have expired or been cancelled." = "無法開啟此 MCP 請求，可能已過期或取消。";
+"After the required steps, continuing will retry the original request. Verify the external step before continuing." = "完成必要步驟後繼續，將重試原始請求。繼續前請先確認外部操作。";
+
+"The server reports this step is complete. Verify it before continuing." = "伺服器回報此步驟已完成。繼續前請先確認。";
+"Filicon Limited Beta" = "Filicon 限量測試版";
+"Limited beta: chat and attachments are available. Choose a provider and enter its API key; Demo is offline. Integrations are disabled." = "限量測試版提供聊天與附件功能。請選擇供應商並輸入 API 金鑰；示範模式為離線模式。整合功能已停用。";
+
+"The model catalog did not respond. Check Keychain access and your connection, then retry." = "模型目錄沒有回應。請檢查鑰匙圈存取與網路連線後重試。";
+"A remote tool's outcome is unknown. It may still be running; check before retrying." = "遠端工具的執行結果未知，可能仍在執行；請先確認結果再重試。";
+"The final conversation state was not saved." = "對話的最終狀態未儲存。";
+"Allow Slack channel lookup" = "允許查找 Slack 頻道";
+"Routine run history" = "Routine 執行歷史";
+"Deleted routine runs" = "已刪除 Routine 的執行紀錄";
+"Show more runs" = "顯示更多執行紀錄";
+"Delete this routine?" = "要刪除這個 Routine 嗎？";
+"Deleting the routine removes its future triggers and keeps its recorded runs in history." = "刪除後會移除這個 Routine 的後續觸發條件，已記錄的執行結果會留在歷史中。";
+"Allow Keychain Access" = "允許鑰匙圈存取";
+"Keychain access confirmed." = "已確認可存取鑰匙圈。";
+"This API key needs Keychain permission. In Settings, select the provider and choose Allow Keychain Access." = "此 API 金鑰需要鑰匙圈授權。請在設定選擇供應商，再按「允許鑰匙圈存取」。";
+"Finish the open Keychain prompt, then try again." = "請先處理已開啟的鑰匙圈提示，再試一次。";
+"Choose Always Allow in the macOS prompt to use this saved key for later requests." = "若要讓 Filicon 日後使用這把已儲存的金鑰，請在 macOS 提示中選擇「永遠允許」。";
+"Active update server" = "目前使用的更新伺服器";
+"Use Default Update Source" = "使用預設更新來源";
+"Add an API key for this provider in Settings." = "請在設定中為這個供應商新增 API 金鑰。";
+"Open AI Provider Settings" = "開啟 AI 供應商設定";
+"The attached documents exceed this provider’s upload limit. Remove some files and try again." = "附件中的文件超出此供應商的上傳上限。請移除部分檔案後再試。";
+
+// ChatGPT plan accounts
+"ChatGPT plan" = "ChatGPT 方案";
+"Continue with ChatGPT" = "使用 ChatGPT 繼續";
+"Add ChatGPT account" = "新增 ChatGPT 帳號";
+"Waiting for ChatGPT sign-in…" = "正在等待 ChatGPT 登入…";
+"Manage ChatGPT usage" = "管理 ChatGPT 用量";
+"Remove saved ChatGPT connection?" = "移除已儲存的 ChatGPT 連線？";
+"Filicon will remove this saved registration. Reconnecting will require a new sign-in." = "Filicon 會移除這筆已儲存的連線。重新連線時需要再次登入。";
+"ChatGPT account" = "ChatGPT 帳號";
+"Allow ChatGPT plan usage to send messages." = "請允許使用 ChatGPT 方案用量，才能傳送訊息。";
+"Use this account" = "使用此帳號";
+"Signed out on this Mac. ChatGPT did not confirm remote sign-out." = "已在這台 Mac 登出。ChatGPT 尚未確認遠端登出。";

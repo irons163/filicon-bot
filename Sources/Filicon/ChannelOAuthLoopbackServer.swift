@@ -33,7 +33,9 @@ final class ChannelOAuthLoopbackServer: @unchecked Sendable {
     private var terminalError: Error?
     private var redirectURI: URL?
 
-    func start() async throws -> URL {
+    /// A fixed port lets providers require an exact registered IPv4 redirect.
+    /// Zero keeps the existing ephemeral-port behavior for other providers.
+    func start(port: UInt16 = 0) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
             lock.lock()
             guard listener == nil, terminalError == nil else {
@@ -46,12 +48,16 @@ final class ChannelOAuthLoopbackServer: @unchecked Sendable {
 
             do {
                 let parameters = NWParameters.tcp
-                parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+                parameters.allowLocalEndpointReuse = false
+                parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port) ?? .any)
                 let listener = try NWListener(using: parameters)
-                lock.lock(); self.listener = listener; lock.unlock()
+                lock.lock()
+                guard terminalError == nil else { lock.unlock(); listener.cancel(); return }
+                self.listener = listener
                 listener.stateUpdateHandler = { [weak self] state in self?.handle(state) }
                 listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
                 listener.start(queue: queue)
+                lock.unlock()
             } catch {
                 fail(error)
             }

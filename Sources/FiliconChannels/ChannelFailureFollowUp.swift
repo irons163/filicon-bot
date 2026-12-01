@@ -26,6 +26,8 @@ public enum ChannelFailureReason: String, Codable, Hashable, Sendable {
             case .unknownConnector: return .connectorUnavailable
             case .unsupportedCapability: return .unsupportedCapability
             case .invalidConnection, .invalidEnvelope, .invalidOutbound: return .invalidPublication
+            case .concurrentUpdate: return .configurationChanged
+            case .handoffQueueFull: return .transportFailed
             }
         }
         if let error = error as? ChannelPublicationError {

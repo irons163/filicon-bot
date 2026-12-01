@@ -14,6 +14,36 @@ struct AgentMemoryEpisodeRunnerTests {
         UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", value))!
     }
 
+    @Test func externalCleanupRevokesSuspendedSummaryEvenAfterRefresh() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "episode-external-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "agents.json"), date = Date(timeIntervalSince1970: 1_900_000_000)
+        let service = try AgentService(storeURL: url)
+        let agent = try await service.create(name: "Fixture", at: date)
+        let initial = try await service.memoryEpisodeSettings(accountID: "local", agentID: agent.id)
+        try await service.setMemoryEpisodesEnabled(true, expected: initial, lifetime: .init())
+        let settings = try await service.memoryEpisodeSettings(accountID: "local", agentID: agent.id)
+        let origin = id(100)
+        for n in 1...6 {
+            try await service.recordMemoryEpisode(settings: settings, originID: origin, exchangeID: id(n),
+                at: date, user: "Design an accessible site", assistant: "Agreed on keyboard navigation", lifetime: .init())
+        }
+        let calls = EpisodeCalls()
+        await #expect(throws: (any Error).self) {
+            _ = try await service.runMemoryEpisode(settings: settings, originID: origin, lifetime: .init()) { stage, _, _ in
+                await calls.add(stage)
+                let other = try AgentService(storeURL: url)
+                try await other.clearMemoryEpisodeOrigin(accountID: "local", originID: origin, lifetime: .init())
+                #expect(try await service.memoryEpisodeProgress(settings: settings, originID: origin) == nil)
+                return "Agreed to build an accessible site with keyboard navigation."
+            }
+        }
+        #expect(await calls.stages.count == 1)
+        #expect(await service.memories(accountID: "local", agentID: agent.id).isEmpty)
+        let reopened = try AgentService(storeURL: url)
+        #expect(await reopened.memories(accountID: "local", agentID: agent.id).isEmpty)
+    }
+
     @Test(arguments: ["success", "none", "rejected", "invalid", "failure", "cancelled", "disabled", "deleted", "arrival"])
     func oneAttemptIsFencedAndDoesNotReplay(mode: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "episode-run-\(UUID())")

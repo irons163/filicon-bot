@@ -4,7 +4,12 @@ import FiliconDomain
 public protocol AIProvider: Sendable {
     var descriptor: ProviderDescriptor { get }
     func models() async throws -> [AIModel]
+    func supportsToolCalling(for modelID: ModelID) async -> Bool
     func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error>
+}
+
+public extension AIProvider {
+    func supportsToolCalling(for modelID: ModelID) async -> Bool { descriptor.supportsToolCalling }
 }
 
 /// A provider with an interactive protocol that waits for host-owned tool results.
@@ -15,7 +20,24 @@ public protocol InteractiveToolProvider: AIProvider {
         -> AsyncThrowingStream<InferenceEvent, Error>
 }
 
-public enum ProviderError: LocalizedError, Sendable, Equatable {
+public enum ProviderCredentialIssue: Hashable, Sendable {
+    case missing, keychainPermissionRequired, keychainAuthorizationInProgress
+
+    public var message: String {
+        switch self {
+        case .missing: "Add an API key for this provider in Settings."
+        case .keychainPermissionRequired:
+            "This API key needs Keychain permission. In Settings, select the provider and choose Allow Keychain Access."
+        case .keychainAuthorizationInProgress: "Finish the open Keychain prompt, then try again."
+        }
+    }
+}
+
+public protocol ProviderCredentialFailure: Error, Sendable {
+    var providerCredentialIssue: ProviderCredentialIssue? { get }
+}
+
+public enum ProviderError: LocalizedError, ProviderCredentialFailure, Equatable {
     case missingCredential(ProviderID)
     case authentication(String)
     case rateLimit(String)
@@ -26,9 +48,15 @@ public enum ProviderError: LocalizedError, Sendable, Equatable {
     case http(status: Int, message: String)
     case malformedEvent(String)
     case unsupportedAttachment(String)
+    case documentInputLimit
     case unsupportedReasoningEffort(model: ModelID, effort: ReasoningEffort)
     case modelUnavailable(ModelID)
     case catalog(String)
+
+    public var providerCredentialIssue: ProviderCredentialIssue? {
+        if case .missingCredential = self { return .missing }
+        return nil
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -42,6 +70,7 @@ public enum ProviderError: LocalizedError, Sendable, Equatable {
         case .http(let status, let message): "Provider HTTP \(status): \(message)"
         case .malformedEvent(let message): "Malformed provider event: \(message)"
         case .unsupportedAttachment(let name): "This provider cannot send attachment \(name)."
+        case .documentInputLimit: "The attached documents exceed this provider’s upload limit. Remove some files and try again."
         case .unsupportedReasoningEffort(let model, let effort): "Model \(model.rawValue) does not support reasoning effort \(effort.rawValue)."
         case .modelUnavailable(let model): "Model \(model.rawValue) is not present in the current provider catalog."
         case .catalog(let message): "Provider model catalog failed: \(message)"
@@ -65,10 +94,13 @@ public struct ProviderModelCatalogSnapshot: Hashable, Sendable {
     public var fetchedAt: Date
     public var isStale: Bool
     public var errorDescription: String?
+    public var credentialIssue: ProviderCredentialIssue?
     public init(models: [AIModel], source: ProviderCatalogSource, fetchedAt: Date = .now,
-                isStale: Bool = false, errorDescription: String? = nil) {
+                isStale: Bool = false, errorDescription: String? = nil,
+                credentialIssue: ProviderCredentialIssue? = nil) {
         self.models = models; self.source = source; self.fetchedAt = fetchedAt
         self.isStale = isStale; self.errorDescription = errorDescription
+        self.credentialIssue = credentialIssue
     }
 }
 
@@ -78,8 +110,17 @@ public protocol DynamicModelCatalogProviding: Sendable {
 
 public actor ProviderRegistry {
     private var providers: [ProviderID: any AIProvider] = [:]
+    private var replacements: [ProviderID: (generation: UInt64, providerID: ProviderID?)] = [:]
     public init() {}
     public func register(_ provider: any AIProvider) { providers[provider.descriptor.id] = provider }
+    public func replaceProvider(group: ProviderID, generation: UInt64, with provider: (any AIProvider)?) {
+        if let previous = replacements[group] {
+            guard generation >= previous.generation else { return }
+            if let id = previous.providerID { providers.removeValue(forKey: id) }
+        }
+        if let provider { register(provider) }
+        replacements[group] = (generation, provider?.descriptor.id)
+    }
     public func provider(id: ProviderID) -> (any AIProvider)? { providers[id] }
     public func descriptors() -> [ProviderDescriptor] { providers.values.map(\.descriptor).sorted { $0.displayName < $1.displayName } }
     /// App integration entry point. Dynamic providers expose refresh/staleness details;
@@ -88,7 +129,11 @@ public actor ProviderRegistry {
         guard let provider = providers[providerID] else { return nil }
         if let dynamic = provider as? any DynamicModelCatalogProviding { return await dynamic.modelCatalog(forceRefresh: forceRefresh) }
         do { return .init(models: try await provider.models(), source: .builtIn) }
-        catch { return .init(models: [], source: .builtInFallback, isStale: true, errorDescription: String(describing: error)) }
+        catch {
+            return .init(models: [], source: .builtInFallback, isStale: true,
+                errorDescription: String(describing: error),
+                credentialIssue: (error as? any ProviderCredentialFailure)?.providerCredentialIssue)
+        }
     }
 }
 

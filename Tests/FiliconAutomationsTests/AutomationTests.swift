@@ -10,9 +10,14 @@ private struct EchoAutomationExecutor: AutomationExecutor {
 
 private actor BlockingAutomationExecutor: AutomationExecutor {
     private var continuation: CheckedContinuation<AutomationExecutionResult, Never>?
+    private let started = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
-        await withCheckedContinuation { continuation = $0 }
+        await withCheckedContinuation {
+            continuation = $0
+            started.continuation.finish()
+        }
     }
+    func waitUntilStarted() async { for await _ in started.stream {} }
     func release() { continuation?.resume(returning: .init(detail: "late")); continuation = nil }
 }
 
@@ -143,6 +148,24 @@ struct AutomationTests {
         #expect(await hub.queuedCount() == 0)
     }
 
+    @Test func eventHandoffRetainsTheSuppliedAccountFence() async throws {
+        let (root, service) = try sandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let connector = UUID()
+        let listener = try await service.save(.init(agentID: UUID(), name: "Webhook", prompt: "event",
+            trigger: .event(.init(connectorID: connector, kind: "deploy"))))
+        let hub = AutomationTriggerHub(service: service, executor: EchoAutomationExecutor(), debounce: .milliseconds(10))
+        let event = AutomationEvent(connectorID: connector, kind: "deploy", externalEventID: "evt-1", payloadJSON: Data("{}".utf8))
+        let stale = AutomationEventScope(accountID: "old-account", commit: { _ in throw CancellationError() })
+        #expect(!(await hub.ingest(event, scope: stale)))
+        #expect(await hub.queuedCount() == 0)
+        #expect(await service.history(automationID: listener.id).isEmpty)
+        #expect(await hub.ingest(event, scope: .init(accountID: "new-account")))
+        await hub.waitUntilIdle()
+        // The default executor is scoped to local, so it cannot execute work
+        // accepted under the new account.
+        #expect(await service.history(automationID: listener.id).isEmpty)
+    }
+
     @Test func eventBatcherDebouncesDedupesCapsAndChunks() async throws {
         let probe = EventBatchProbe(), automationID = UUID(), connectorID = UUID()
         let batcher = AutomationEventBatcher(debounce: .milliseconds(10)) { _, events in await probe.record(events) }
@@ -171,7 +194,7 @@ struct AutomationTests {
         #expect(await probe.sinkWasCancelled == false)
     }
 
-    @Test func restartMarksRunningInterruptedWithoutRerun() async throws {
+    @Test func reopeningDoesNotInterruptAnExecutorThatIsStillRunning() async throws {
         let (root, service) = try sandbox(); defer { try? FileManager.default.removeItem(at: root) }
         let automation = try await service.save(.init(agentID: UUID(), name: "Block", prompt: "wait", trigger: .cron(expression: "@daily", timeZoneIdentifier: "UTC")))
         let blocker = BlockingAutomationExecutor()
@@ -186,9 +209,130 @@ struct AutomationTests {
         }
         #expect(observedRunning)
         let reopened = try AutomationService(storeURL: root.appending(path: "automations.json"))
-        #expect(await reopened.history(automationID: automation.id).first?.status == .interrupted)
-        #expect(await reopened.pendingWakes().first?.status == .interrupted)
+        #expect(await reopened.history(automationID: automation.id).first?.status == .running)
+        #expect(await reopened.pendingWakes().isEmpty)
         await blocker.release(); _ = try await task.value
+        #expect(await reopened.history(automationID: automation.id).first?.status == .ok)
+    }
+
+    @Test(arguments: [false, true])
+    func deletionPreservesScopedHistoryAndAGlobalBusyAgent(approved: Bool) async throws {
+        let (root, first) = try sandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = UUID()
+        let trigger = AutomationTrigger.cron(expression: "@daily", timeZoneIdentifier: "UTC")
+        let creation = Date(timeIntervalSinceReferenceDate: 785_000_001.1234568)
+        let old = try await first.save(.init(agentID: agent, name: "Original", prompt: "private", trigger: trigger, createdAt: creation))
+        let next = try await first.save(.init(agentID: agent, name: "Next", prompt: "check", trigger: trigger))
+        let blocker = BlockingAutomationExecutor()
+        let ownScope = AutomationEventScope(accountID: "account-a")
+        let otherScope = AutomationEventScope(accountID: "account-b")
+        let task = Task { try await first.runNow(id: old.id, executor: blocker, scope: ownScope) }
+        defer { Task { await blocker.release() } }
+        await blocker.waitUntilStarted()
+
+        let peer = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        #expect(await peer.list().first(where: { $0.id == old.id })?.createdAt != old.createdAt)
+        if approved {
+            let lifetime = AutomationStateChangeLifetime()
+            _ = try await peer.applyStateChange(.init(operation: .delete, automation: old), lifetime: lifetime)
+        } else {
+            try await peer.delete(id: old.id)
+        }
+        let live = try await peer.historySnapshot(accountID: ownScope.accountID)
+        #expect(live.definitions.map(\.id) == [next.id])
+        #expect(live.archivedRuns.first?.routineName == old.name)
+        #expect(live.archivedRuns.first?.run.status == .running)
+        #expect(try await peer.historySnapshot(accountID: otherScope.accountID).archivedRuns.isEmpty)
+        await #expect(throws: AutomationServiceError.agentBusy(agent)) {
+            _ = try await peer.runNow(id: next.id, executor: EchoAutomationExecutor(), scope: otherScope)
+        }
+
+        await blocker.release()
+        let completed = try await task.value
+        let reopened = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let historical = try await reopened.historySnapshot(accountID: ownScope.accountID)
+        #expect(historical.archivedRuns.map(\.run) == [completed])
+        #expect(historical.wakes.first?.detail == "late")
+        #expect(try await reopened.historySnapshot(accountID: otherScope.accountID).wakes.isEmpty)
+        let wakeID = try #require(historical.wakes.first?.id)
+        try await reopened.acknowledgeWake(id: wakeID, scope: otherScope)
+        #expect(try await reopened.historySnapshot(accountID: ownScope.accountID).wakes.map(\.id) == [wakeID])
+        try await reopened.acknowledgeWake(id: wakeID, scope: ownScope)
+        #expect(try await reopened.historySnapshot(accountID: ownScope.accountID).wakes.isEmpty)
+        #expect(try await reopened.runNow(id: next.id, executor: EchoAutomationExecutor(), scope: otherScope).status == .ok)
+        #expect(try await reopened.historySnapshot(accountID: ownScope.accountID).recentRuns[next.id] == nil)
+    }
+
+    @Test func trimmedRunsRetainTheAccountOfTheirPendingResults() async throws {
+        let (root, service) = try sandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let base = Date(timeIntervalSince1970: 10_000)
+        let routine = try await service.save(.init(agentID: UUID(), name: "History", prompt: "output",
+            trigger: .cron(expression: "@daily", timeZoneIdentifier: "UTC"), createdAt: base), now: base)
+        let scope = AutomationEventScope(accountID: "private")
+        let earliest = try await service.runNow(id: routine.id, executor: EchoAutomationExecutor(), now: base, scope: scope)
+        for offset in 1...AutomationService.maximumHistory {
+            _ = try await service.runNow(id: routine.id, executor: EchoAutomationExecutor(), now: base.addingTimeInterval(Double(offset)), scope: scope)
+        }
+        let restored = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let history = try await restored.historySnapshot(accountID: scope.accountID)
+        #expect(history.recentRuns[routine.id]?.count == AutomationService.maximumHistory)
+        #expect(history.recentRuns[routine.id]?.contains(where: { $0.id == earliest.id }) == false)
+        #expect(try await restored.historySnapshot(accountID: "other").wakes.isEmpty)
+        let wake = try #require(history.wakes.first(where: { $0.runID == earliest.id }))
+        try await restored.acknowledgeWake(id: wake.id, scope: scope)
+        let again = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        #expect(try await again.historySnapshot(accountID: scope.accountID).wakes.count == AutomationService.maximumHistory)
+    }
+
+    @Test func earlierHistoryDoesNotGuessWhichAccountOwnsOutput() async throws {
+        let (root, service) = try sandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let routine = try await service.save(.init(agentID: UUID(), name: "Earlier", prompt: "Prompt",
+            trigger: .cron(expression: "@daily", timeZoneIdentifier: "UTC")))
+        let run = AutomationRun(automationID: routine.id, trigger: .event, status: .ok,
+            detail: "Unattributed text", coalescedEventIDs: ["Unattributed event"], inputTokens: 6)
+        let file = root.appending(path: "automations.json")
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .millisecondsSince1970
+        var payload = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        payload["runs"] = [try JSONSerialization.jsonObject(with: encoder.encode(run))]
+        try JSONSerialization.data(withJSONObject: payload).write(to: file, options: .atomic)
+        let reopened = try AutomationService(storeURL: file)
+        let history = try await reopened.historySnapshot(accountID: "local")
+        let row = try #require(history.recentRuns[routine.id]?.first)
+        #expect(row.status == .ok && row.detail == nil && row.coalescedEventIDs.isEmpty && row.inputTokens == nil)
+        #expect(await reopened.history(automationID: routine.id).first?.detail == run.detail)
+        try await reopened.delete(id: routine.id)
+        #expect(try await reopened.historySnapshot(accountID: "local").archivedRuns.isEmpty)
+    }
+
+    @Test func aStoppedIndependentProcessIsRecoveredAsInterrupted() async throws {
+        let (root, service) = try sandbox(); defer { try? FileManager.default.removeItem(at: root) }
+        let automation = try await service.save(.init(agentID: UUID(), name: "Orphan", prompt: "No inference",
+            trigger: .cron(expression: "@daily", timeZoneIdentifier: "UTC")))
+        let file = root.appending(path: "automations.json"), owner = UUID()
+        let directory = root.appending(path: ".automations.json.sessions")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let child = Process(), input = Pipe(), output = Pipe()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        child.arguments = ["-c", "import fcntl,os,sys; fd=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR,0o600); fcntl.flock(fd,fcntl.LOCK_EX); print('ready',flush=True); sys.stdin.readline(); os.close(fd)", directory.appending(path: "\(owner.uuidString).lock").path]
+        child.standardInput = input; child.standardOutput = output
+        try child.run()
+        defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+        let ready = try #require(try output.fileHandleForReading.read(upToCount: 6))
+        #expect(String(decoding: ready, as: UTF8.self) == "ready\n")
+        var run = AutomationRun(automationID: automation.id, trigger: .manual)
+        run.executionOwnerID = owner
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .millisecondsSince1970
+        let encodedRun = try JSONSerialization.jsonObject(with: encoder.encode(run))
+        var payload = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        payload["runs"] = [encodedRun]
+        try JSONSerialization.data(withJSONObject: payload).write(to: file, options: .atomic)
+        let peer = try AutomationService(storeURL: file)
+        #expect(await peer.history(automationID: automation.id).first?.status == .running)
+        try input.fileHandleForWriting.write(contentsOf: Data("\n".utf8))
+        try input.fileHandleForWriting.close(); child.waitUntilExit()
+        #expect(child.terminationStatus == 0)
+        #expect(await peer.history(automationID: automation.id).first?.status == .interrupted)
+        #expect(await peer.pendingWakes().first?.status == .interrupted)
     }
 
     @Test func spendGuardThresholdsAndResumeOwnership() async throws {

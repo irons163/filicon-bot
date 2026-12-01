@@ -18,7 +18,12 @@ private final class ServiceDelegate: NSObject, NSXPCListenerDelegate {
 private enum ClientSignatureGate {
     static func accepts(_ connection: NSXPCConnection) -> Bool {
         guard connection.effectiveUserIdentifier == getuid(), connection.processIdentifier > 1 else { return false }
-        let attributes = [kSecGuestAttributePid as String: NSNumber(value: connection.processIdentifier)] as CFDictionary
+        // Read the live signature so the service can authenticate its client
+        // even when the sandbox cannot open the enclosing app on disk.
+        let attributes = [
+            kSecGuestAttributePid as String: NSNumber(value: connection.processIdentifier),
+            kSecGuestAttributeDynamicCode as String: NSNumber(value: true)
+        ] as CFDictionary
         var guest: SecCode?
         guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &guest) == errSecSuccess,
               let guest,

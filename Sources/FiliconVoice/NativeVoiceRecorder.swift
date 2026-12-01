@@ -8,6 +8,10 @@ public final class NativeVoiceRecorder: VoiceRecordingDriver {
 
     public init() {}
 
+    static func recordingURL(in directory: URL) -> URL {
+        directory.appending(path: "voice-\(UUID().uuidString).m4a")
+    }
+
     public func requestPermission() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: return true
@@ -22,7 +26,7 @@ public final class NativeVoiceRecorder: VoiceRecordingDriver {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: "FiliconVoiceRecordings", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appending(path: "voice-(UUID().uuidString).m4a")
+        let url = Self.recordingURL(in: directory)
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
             AVSampleRateKey: 44_100,

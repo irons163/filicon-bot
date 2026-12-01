@@ -10,7 +10,7 @@ die() {
 }
 
 usage() {
-  print -u2 -- "usage: $script_name --app PATH --version VERSION --build BUILD_NUMBER [--xcode-debug]"
+  print -u2 -- "usage: $script_name --app PATH --version VERSION --build BUILD_NUMBER [--xcode-debug] [--limited-beta]"
   exit 2
 }
 
@@ -18,6 +18,7 @@ app_input=
 expected_version=
 expected_build=
 xcode_debug=false
+limited_beta=false
 while (( $# > 0 )); do
   case "$1" in
     --app)
@@ -39,8 +40,12 @@ while (( $# > 0 )); do
       xcode_debug=true
       shift
       ;;
+    --limited-beta)
+      limited_beta=true
+      shift
+      ;;
     -h|--help)
-      print "usage: $script_name --app PATH --version VERSION --build BUILD_NUMBER [--xcode-debug]"
+      print "usage: $script_name --app PATH --version VERSION --build BUILD_NUMBER [--xcode-debug] [--limited-beta]"
       exit 0
       ;;
     *)
@@ -98,7 +103,13 @@ lint_plist "$info_plist"
   || die "missing or symlinked XPC bundle: $xpc_bundle"
 lint_plist "$xpc_info"
 
-expect_plist_value "$info_plist" CFBundleIdentifier com.filicon.app
+if $limited_beta; then
+  expect_plist_value "$info_plist" CFBundleIdentifier com.filicon.limited-beta
+  expect_plist_value "$info_plist" FiliconLimitedBeta true
+  if /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "$info_plist" >/dev/null 2>&1; then die "limited beta must not register URL schemes"; fi
+else
+  expect_plist_value "$info_plist" CFBundleIdentifier com.filicon.app
+fi
 expect_plist_value "$info_plist" CFBundleName Filicon
 expect_plist_value "$info_plist" CFBundleExecutable Filicon
 expect_plist_value "$info_plist" CFBundlePackageType APPL

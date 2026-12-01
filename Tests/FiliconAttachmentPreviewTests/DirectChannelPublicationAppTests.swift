@@ -120,9 +120,9 @@ private struct DirectChannelProvider: AIProvider {
         }
     }
 
-    @Test(arguments: ["approve", "deny", "stop", "account", "binding-ABA", "route-ABA", "archive", "delete", "connection", "connector", "navigation"], [false, true])
+    @Test(arguments: ["approve", "deny", "stop", "account", "binding-ABA", "route-ABA", "external-persona-ABA", "archive", "delete", "connection", "connector", "navigation"], [false, true])
     func boundConversationReviewsWholeOutgoingTextBeforeQueueing(mode: String, automaticReviewEnabled: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-channel-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-direct-channel-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let probe = DirectChannelProbe(), channels = try ChannelService(storeURL: root.appending(path: "channels.json"))
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
@@ -162,6 +162,11 @@ private struct DirectChannelProvider: AIProvider {
         if mode == "account" { await model.cancelAutoReviewApprovals(nextAccountID: "other") }
         if mode == "archive" { await model.archiveAgent(id: sender.id) }
         if mode == "delete" { model.deleteConversation(id: id) }
+        if mode == "external-persona-ABA" {
+            let other = try AgentService(storeURL: root.appending(path: "agents.json"))
+            var changed = sender; changed.instructions = "Temporary external persona"
+            try await other.update(changed); try await other.update(sender)
+        }
         if mode == "binding-ABA" {
             let original = model.conversations[index].agentBinding
             model.conversations[index].agentBinding = nil
@@ -212,6 +217,12 @@ private struct DirectChannelProvider: AIProvider {
             let saved = try #require(try await ConversationStore(fileURL: root.appending(path: "conversations.json")).conversation(id: id))
             expectNoDifference(saved.messages.filter { $0.externalChannelPublication != nil }.map(\.text), succeeds ? [content] : [])
             #expect(saved.messages.filter { $0.role == .assistant && $0.externalChannelPublication == nil }.allSatisfy { $0.text.isEmpty })
+            if mode == "external-persona-ABA" {
+                for card in saved.messages.flatMap(\.transcriptCards) {
+                    guard case .autoReview(let review) = card.payload, review.reviewID == pending.id else { continue }
+                    #expect(card.lifecycle != .waiting && card.lifecycle != .running)
+                }
+            }
         }
     }
 
@@ -440,6 +451,7 @@ private struct DirectChannelProvider: AIProvider {
         f.model.handleTranscriptCardIntent(.approveReview(reviewID: send.id))
         try await eventually { !f.model.running.contains(f.id) }
         await f.model.reconcileChannelPublications()
+        f.model.selectRoute(.conversation(f.id))
         let row = try #require(f.model.conversations.first { $0.id == f.id }?.messages.first { $0.externalChannelPublication != nil })
         let publication = try #require(row.externalChannelPublication), file = try #require(publication.files.first)
         let location = ExternalChannelAttachmentLocation.direct(conversationID: f.id, messageID: row.id)
@@ -750,7 +762,7 @@ private struct DirectChannelProvider: AIProvider {
     }
 
     private func temporaryRoot(_ label: String) -> URL {
-        FileManager.default.temporaryDirectory.appending(path: "filicon-direct-channel-\(label)-\(UUID())")
+        TestScratch.directory.appending(path: "filicon-direct-channel-\(label)-\(UUID())")
     }
 
     private func start(_ f: Fixture) { f.model.draft = "Review this external publication"; f.model.send() }

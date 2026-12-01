@@ -14,6 +14,9 @@ AI services:
 - Ollama on the local Mac
 
 Cloud API keys are stored in macOS Keychain. Ollama does not require a key.
+Filicon reads each Ollama model's capabilities before offering local tools.
+Tool calls use the same workspace grants and approval checks as other
+providers. Text-only Ollama models can still chat.
 Filicon does not read credentials belonging to Codex, Claude Code, Cursor, or
 other applications.
 
@@ -57,7 +60,11 @@ separate preview approval that identifies the group and its members. The saved
 reply survives Stop, later inference failure and restart; it does not add
 responders or automatically resend images to other models. Group-target image
 broadcasts, arbitrary paths, URLs and generated images remain unsupported.
-Imported blobs are not yet automatically cleaned up when removed from a draft.
+Group and mailbox image drafts stay in bounded memory until sending. Removing or
+replacing a draft releases its copy without deleting shared saved images. Before
+a send installs any image, the whole selection is validated and its total quota
+is reserved. An interrupted storage operation can still leave a charged orphan;
+previously imported unreferenced blobs are not automatically deleted.
 
 These bounded image inputs reject animated GIF/WebP images. Gemini converts only its
 transient GIF inference payload to PNG; saved images, previews and reviewed
@@ -82,9 +89,13 @@ ordinary user message retires the question; the default is false.
 
 A question answer is **not tool approval** and must not contain passwords or
 API keys. Writes, image publication and delegation retain their separate gates.
-Question widgets are not yet available in mailbox/direct-chat peer wakes. A
-supervised background wake **inside a group** may save one necessary choice
-question; answering later starts a new human group turn for its asker only.
+Supported direct-chat delegations and manual or reviewed routine peer wakes can
+show a saved question in the recipient agent's own chat. An answer or dismissal
+starts a fresh, scoped turn for that agent; later external actions still need
+their own approvals. Other inbound and background hosts are not yet fully
+validated. A supervised background wake **inside a group** may also save one
+necessary choice question; answering later starts a new human group turn for its
+asker only.
 
 Normal group agents can quote a prior message with
 `SendMessage(text:"…", reply_to:"<shortAddress or UUID from the reply directory>")`.
@@ -450,6 +461,12 @@ user filter is ignored for CI. Other GitHub events filter PR owners, both review
 actors and PR owners, or the actor assigning an issue, not the assignee. These
 controls disclose their existing-ingress requirements and do not connect accounts.
 
+GitHub routine events check the action and required subject fields in the signed
+payload. The ingress replay cache and retained routine receipts use a digest of
+that payload. The webhook audit keeps the GitHub delivery ID for correlation.
+Receipts saved before this change keep their original IDs and have no payload
+digest for matching a redelivery.
+
 In **Automations → Edit**, change a saved routine's name and instruction, plus
 cron/interval, generic connector events, supported GitHub/Slack/Linear/Sentry/PagerDuty conditions,
 the restricted Teams conditions described below, or a flat OR of up to eight of
@@ -615,12 +632,34 @@ fixtures; it does not create a connection or public listener.
 
 Teams outgoing-webhook ingress now distinguishes transport authenticity from
 application-user authentication. HMAC and `from.aadObjectId` do **not** establish
-that a sender is signed in to Filicon. Conditions with
-`blockUnauthenticatedUsers: true` therefore fail closed, including previously
-queued payloads claiming `authenticated: true`. Existing definitions are not
-rewritten or relaxed. **The manual Teams editor retains this default, so its
-Teams event conditions currently cannot run**; the editor prominently discloses this.
-Other listeners in an OR routine and explicit manual runs are not disabled.
+that a sender is signed in to Filicon by themselves. To run a condition with
+`blockUnauthenticatedUsers: true`, sign in to Filicon, configure a signed Teams
+route, and link the current Filicon account to a Microsoft work or school
+account in webhook ingress settings. The app verifies the Microsoft user and
+tenant through Graph and accepts only signed Teams messages from that same user
+and tenant. Payload flags such as `authenticated: true` cannot grant this
+authority. Other listeners in an OR routine and explicit manual runs remain
+independent.
+
+Within the replay retention window, a route rejects repeat deliveries of the
+same supported Teams activity, including reordered JSON and retries after app
+restart. The activity identity includes its tenant, team, channel and conversation.
+
+The Microsoft public-client registration must permit the displayed fixed IPv4
+loopback callback, registered in its application manifest. The app requests
+only Graph `User.Read`. The link usually lasts for the current app session.
+If you enable **Restore Microsoft sign-in after restart** when linking, Filicon
+saves the original short-lived Microsoft access token in Keychain and verifies
+it with Graph again after restart under the same Filicon sign-in. Reconnect
+after either sign-in expires or disconnects. Queued restricted routines and
+workflows can resume while the original route, login, deadline, and
+execution approvals remain valid. A later sign-in cannot authorize
+pending restricted events from an earlier sign-in. Revocation also
+fences work waiting for an agent lane and inherited direct/group session
+handoffs. A request already handed to a provider cannot be recalled. The
+webhook HMAC secret remains sensitive: anyone who knows it can impersonate the
+configured sender. No real Microsoft account or app registration has been used
+to validate this flow yet.
 
 Manual creation and **Automations → Edit** share strict Teams scope validation:
 one tenant UUID, 1–50 Graph UUIDs or exact opaque Bot team IDs, and optionally
@@ -635,8 +674,9 @@ Conditions using regex, allowing unauthenticated users, empty filters or invalid
 scope remain read-only, including their containing OR group. Name/instruction
 edits preserve the original trigger. Unchanged members stay intact; changed
 conditions are checked again at the atomic manual-save boundary. This adds no
-policy-relaxation switch, account connection or event
-execution capability, and does not migrate existing definitions.
+policy-relaxation switch, account connection or webhook, and does not migrate
+existing definitions. Matching restricted events can run when the required
+signed route and linked identity already exist.
 
 Group/mailbox agents may now propose their own Teams routine creation or update
 through `update_state`, using `type: "microsoftTeams"`, `tenantId`, `teamId` and/or
@@ -648,15 +688,18 @@ channel lists have the same limit. UUIDs normalize; opaque IDs retain exact case
 the whole proposal, including a mixed OR. Full before/after approval is required;
 the durable boundary revalidates the policy and preserves history, spend guards,
 owner identity, revision and cancellation fences. Legacy relaxed/regex definitions
-cannot be converted by the model. Approval and tool results explicitly disclose
-that this saves a **definition, not an executable Teams listener**. Other approved
-OR branches and explicit Run Now can still run and incur model costs. This does
+cannot be converted by the model. Approval and tool results disclose the signed
+route and linked identity required for restricted events. Other approved OR
+branches and explicit Run Now can still run and incur model costs. Approval does
 not connect an account, grant tools, authenticate users or start external services.
 
 The native adapter only classifies bounded `message` activities from `msteams`
 channel conversations with tenant, team, channel, conversation, sender and
 activity IDs plus string text (up to 4,000 characters). Edits, deletions, invokes,
 other activity types and incomplete contexts cannot trigger a Teams condition.
+After accepting the delivery, Filicon returns a Teams text acknowledgement with
+fixed content. A temporarily unavailable linked sign-in produces HTTP 503 while
+Filicon checks the link in the background. The sender can retry that delivery.
 Graph UUID filters use `channelData.team.aadGroupId` when supplied; legacy Bot
 Framework team filters still use `channelData.team.id`. These are separate
 namespaces, with no name lookup or inference when Graph metadata is missing.
@@ -681,9 +724,10 @@ again; optional Graph metadata does not alter its identity. Invalid supplied
 activity IDs are rejected rather than truncated. Identity is bounded and
 connector-scoped; there is no permanent deduplication after cache/history expiry,
 signed delivery freshness, or migration of old receipts. Seven-language notices
-explain these limits. This does not add a user
-authentication control, account login, Graph polling/subscriptions or a public
-webhook, and has not been validated against a live Teams account.
+explain these limits. The linked identity is a short-lived delegated Graph
+verification, not continuous remote revocation monitoring. This does not add
+Graph polling/subscriptions or a public webhook, and has not been validated
+against a live Teams account.
 
 All native webhook providers share the same admission boundary. After secret
 lookup, the listener rechecks the route revision and listener generation, then
@@ -944,8 +988,14 @@ It never changes the original app or accesses your workspace data.
 For all Swift package unit/integration tests, use the full Xcode toolchain:
 
 ```sh
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
+./scripts/test-macos.sh
 ```
+
+The runner removes the app integration suite's private fixture directory after
+SwiftPM and its test process exit, including when tests fail.
+The test and packaging scripts use the checked-in pins. CustomDump selects
+Swift Issue Reporting on Swift 6.4 and XCTest Dynamic Overlay on earlier
+compatible toolchains, so both dependency versions are pinned.
 
 Keep the Mac unlocked while running persistence/attachment tests: fixtures use
 protected files, and reopening them while the session is locked can fail with
@@ -958,7 +1008,7 @@ the actual cancellation, ordering and timeout assertions. For a serial diagnosti
 comparison, use:
 
 ```sh
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --no-parallel
+./scripts/test-macos.sh --no-parallel
 ```
 
 A serial pass does not replace a failed parallel run. Two live Codex integration
@@ -1014,7 +1064,84 @@ acceptance boundaries and security invariants.
 
 ## Current limitations
 
-Explicit transcript math now uses offline KaTeX 0.16.45 with bundled fonts,
+Cloud task recovery stores a separate opaque remote ID per task, scoped to the
+workspace path, account, endpoint and a Keychain-protected credential binding.
+Older unscoped records and records for another credential are retained for
+explicit review and are never resumed automatically. Managed credential writes
+change the binding even when a previous secret is restored. External writers
+that change a secret and restore the same value without changing its Keychain
+metadata cannot be distinguished from no change. If a
+remote cancellation cannot be confirmed, its ID is retained and the app warns
+that the task may still run. Before sending a start request, the app durably
+records its opaque request ID without the prompt or credential. If the remote
+ID is never received, the request remains available for explicit review after a
+restart; it is not replayed on restart and cannot be attached without a remote
+ID. Transient retries within the original execution reuse the same request ID.
+Marking
+the request reviewed only removes the local marker; it does not cancel a remote
+task. New starts for that agent and service scope are blocked while a request
+is in progress or awaiting review, including concurrent starts from cooperating
+processes. Looking
+up or safely replaying it depends on the live service's idempotency contract.
+Scoped recovery slots are migrated from user defaults into a SQLite store with
+full synchronous commits and a kernel-held lock per slot. A returned run ID is
+saved before the next poll; a failed save triggers a cancellation attempt and
+reports the ID. Cooperating app
+instances using the same workspace cannot attach to the same slot concurrently;
+an instance retries when another owner releases a previously discovered slot.
+Automatic recovery starts only after account restoration and requires the saved
+account scope to match the current signed-in account or the local profile.
+Interrupted database transactions and process-exit lock release are covered by
+local tests. A crash before a returned ID is persisted leaves the request marker
+for review; interrupted power-loss behavior has not been verified on deployed
+hardware. Older app versions do not participate in the
+new locks; cross-workspace handling of old unscoped records also remains
+unverified.
+The local fixtures do not establish compatibility with a live cloud service.
+
+Attachment recovery treats unexpired staged uploads as live references. It
+keeps their bytes available during reconciliation and garbage collection, even
+when another upload for the same content is cancelled. Cooperating lifecycle
+instances using the same attachment directory and index serialize file/index
+transitions through a persistent directory lock, including across processes.
+Before adding a reference to an existing active or quarantined blob, the
+lifecycle checks its size and SHA-256 through pinned file descriptors; received
+bytes are checked against their declared size and digest before installation.
+When a matching blob already exists, its bytes are compared with the incoming
+data in bounded chunks before reuse. Direct file imports pin the source and
+storage directories, reject unsafe links and check that the source did not
+change during the copy.
+Draft handoff, staged-upload commit and interrupted-send recovery check the
+stored bytes again before changing their durable ownership. A failed check keeps
+the staged upload or recovery marker so it can be retried after repair. Recovery
+continues for unrelated claims and reports the first integrity error. Per-chat
+draft recovery only examines that account and conversation; startup does not run
+attachment cleanup in a pass that found a corrupt blob.
+When both active and quarantined copies exist, neither is discarded until both
+are verified as safe regular files matching the attachment's content hash.
+Lock acquisition times out after 30 seconds by default. Direct file or database
+edits, older app versions that do not take the lock, and removal or replacement
+of the lock file while the app is running are outside that coordination.
+Cooperating quota-ledger instances coordinate reservations and reject stale
+authoritative scans. User-selected files and agent images, clipboard attachments,
+peer image projections and channel attachments reserve quota before installation.
+State records remain limited to 8 MiB; selected attachments use their format
+limits of 25 MiB or 200 MiB for video, within the shared 256 MiB total. Channel
+attachments retain their 25 MiB transport limit.
+Some attachment lifecycle transitions still operate without an app-wide
+reservation, so the total is not yet enforced across every path. Scans hold the
+cooperating attachment lifecycle lock, but later transitions can leave the
+ledger stale until another scan; other stores have their own coordination limits.
+Restaging an already-accounted quarantined attachment uses a durable quota
+transfer while the lifecycle verifies and reuses its existing bytes.
+Accounted blob operations that
+fail after starting retain a conservative charge until a later scan verifies the
+actual files. Other operations that throw
+after partial changes still need their caller's recovery or a later scan. Other
+app stores also lack cross-process coordination, so use one app instance per
+data root.
+
+Explicit transcript math now uses offline KaTeX 0.19.1 with bundled fonts,
 multiline sizing, static HTML/MathML and isolated per-message macros. The previous
 small TeX subset is no longer used. Trust-requiring links/HTML/images fall back
 to source, and page scripts/network access remain disabled. Inline formulas now
@@ -1023,7 +1150,7 @@ narrows. Human accessibility/link-gesture acceptance, exact upstream layout and
 the complete diagram runtime remain separate gaps; see
 [offline math and its validation boundaries](docs/Offline-math.md).
 
-The clean public Mermaid 11.16.0 engine and 72 dependency notices are bundled
+The clean public Mermaid 12.3.0 engine and 74 dependency notices are bundled
 and verified offline. A serialized, cancellable renderer supplies independently
 validated SVG to direct/group transcripts and the native zoom/pan/fit viewer,
 with bounded source, output, queue and cache. Twelve diagram families have real
@@ -1037,8 +1164,153 @@ Group chat uses the same registered local/MCP tools and approval gates as direct
 chat when the selected provider supports tool calling. Execution badges come
 from host tool results; an ordinary text reply (including older history) is not
 proof that an action ran. Text-only providers cannot use Filicon tools. Gmail
-installation/connect cards are not implemented; configure integrations through
-MCP Servers or Plugins instead of asking the model to emit an installation card.
+installation/connect cards are not implemented in chat. MCP Servers includes
+an opt-in setup for Google's Gmail MCP developer preview; it requires the user's
+Google Cloud project, preview access, and a desktop OAuth client marked for an
+AI agent. The setup requests read-only access by default; selecting drafts also
+requests a scope that permits sending. Standard HTTP servers can request a form
+confirmation during an authorized tool call; real Gmail access and confirmation
+have not been verified.
+
+MCP account OAuth uses PKCE and a loopback callback. The authorization and
+token endpoint URLs may include provider-specific query parameters, but must not
+predefine protocol fields such as `state`, `redirect_uri` or `code`; enter the
+client ID and scopes in the corresponding fields. Token exchanges refuse
+redirects, limit responses to 1 MiB, and stop after 30 seconds. The coordinator
+rechecks cancellation, generation and expiry after the exchange; the App also
+revalidates the account before storing the token. When supplied, the refresh
+token and access token are stored together in Keychain and bound to the configured
+MCP endpoint. New manual authorization headers are also bound to that endpoint;
+legacy plain credentials remain usable without this binding. Filicon refreshes before
+the reported expiry or after a 401 response; supported read/discovery requests
+can be retried once, while tool calls are never automatically replayed. Existing
+OAuth accounts created before endpoint binding must authorize again. Providers
+that do not issue a refresh token still require reauthorization
+when the access token expires. This does not revoke a token already issued by
+the provider, and a configured MCP server and real provider authorization are
+still required.
+
+Credentialed MCP requests refuse redirects. This prevents a configured server
+from forwarding a bound credential to another path; servers that require such
+redirects need a direct endpoint instead.
+
+The default MCP HTTP loader limits each response to 4 MiB while receiving it and
+enforces the request deadline. Supported HTTP and stdio tool calls can request a
+form: the original conversation shows the server, account, tool, message and
+requested fields, with submit, decline and cancel actions. Form values are checked
+before sending; unsupported schema constraints are rejected. Legacy stdio cannot
+prove which concurrent call originated a form, so Filicon serializes its calls
+and identifies the association as inferred. A legacy-SSE configuration first
+tries standard HTTP discovery and then 2025 initialization; either successful
+standard HTTP path supports interactive forms and URLs. The 2024 HTTP-plus-SSE
+fallback does not advertise or support interactive forms or URLs. For URL-mode
+elicitation during supported HTTP and stdio calls, Filicon shows the requesting
+server, the complete address and
+its host before the user chooses whether to open it in their system browser.
+The user can decline or cancel, or continue after completing the external step;
+Filicon does not inspect the browser or verify the external outcome. Request,
+account, conversation and connection revocation are checked at browser
+handoff. Links are not preloaded; HTTPS and loopback HTTP are accepted. The
+2025 URL_ELICITATION_REQUIRED responses are reviewed one URL at a time. After
+all required steps, continuing explicitly retries the original request once;
+declining, cancellation or revocation prevents that retry. A matching 2025
+completion notification can show that the server reports the step complete;
+it does not verify success or trigger a retry, so users continue manually.
+Unknown and repeated identifiers are ignored. Each connection tracks at most
+1,024 distinct identifiers; further interactions remain usable without the
+optional completion indication. Live server/browser behavior has not been
+verified.
+
+The 2024 protocol does not define elicitation forms or URLs. Its optional
+client-side roots and sampling capabilities are not advertised by Filicon.
+
+The approval card lets the user scroll through the complete non-sensitive tool
+arguments; values under sensitive keys are hidden. Calls too large or complex to
+review are rejected before approval and dispatch. The default HTTP and stdio
+transports order authorized tool starts against conversation cancellation,
+authorization revocation and connection invalidation. Custom connections and
+HTTP loaders must enforce the authority at their own I/O handoff. Tool approval
+is bound to the server settings and discovery version, so changed settings or a
+newly discovered connection require a fresh catalog and approval. Errors and
+cancellation cannot undo an action already performed by the server; check the
+remote outcome before retrying.
+
+The stdio transport accepts supported server notifications. For initialized
+2025-11-25 HTTP connections, the default loader also opens a standalone SSE
+stream when the server supports it. Its reconnects use the last processed event
+ID and the server's retry delay; unrelated server form requests are cancelled
+without showing a conversation prompt. When either transport reports that the
+tool list changed, Filicon retires the connection and requires a fresh catalog
+and approval. The default listener bounds each event to 4 MiB without buffering
+the entire stream or imposing a fixed total response deadline. Network idle and
+resource timeouts can still end the connection. Resource and prompt list changes
+refresh the browser, and watched resource updates invalidate the displayed result.
+When reliable idle notifications are unavailable, the browser reports that limit
+and Filicon rechecks mutable tool definitions before dispatch. That recheck cannot
+prove the server did not change a tool again before receiving the call.
+For 2025-11-25 sessions, the default loader can resume an interrupted tool POST
+response stream with a GET when the server supplied an event ID. It never
+repeats the tool POST, retains the original deadline and authority, and cannot
+recover messages the server does not replay. Custom HTTP loaders must implement
+the respective streaming interfaces to support background events or resumption.
+The default loader can refresh a rejected OAuth credential on a background
+stream or a resumption GET without repeating the original tool POST. Repeated
+401 responses stop the affected connection rather than repeatedly rotating
+credentials. A prompt received after refresh uses the updated credential, and
+the original call's authorization remains required when sending its reply.
+
+When a server returns HTTP 404 for an identified MCP session, Filicon retires
+that connection and rediscovers the server on the next catalog refresh or use;
+the new catalog requires fresh approval. The default HTTP loader fences pending
+authorized sends as soon as it receives the 404 headers. Custom loaders that do
+not implement session-aware loading can only report expiry after their response
+returns. An action already sent may have an unknown remote outcome.
+
+Refresh and logout coordinate within one running Filicon instance. A provider
+can rotate a refresh token before a response is lost or a Keychain write fails;
+if the new token cannot be recovered, especially after a crash or restart,
+reauthorization may be required. Independent processes do not share the refresh
+coordination and must not use the same rotating credential concurrently.
+
+MCP account changes save account metadata before retiring an old credential.
+Cleanup that cannot safely complete is recorded and retried on later startup,
+account reload, refresh, or configuration changes. A removed account's runtime
+identifier is retained to prevent an old configuration from recreating it;
+explicitly adding the server again permits reuse. These protections coordinate
+one account library with its shared configuration store in the same process,
+not independent processes or programs editing the files directly. The account
+file upgrades to schema version 2 when saved; older application versions cannot
+read that format. Back up the data before downgrading.
+
+Plugin catalog archives are downloaded over HTTPS into a private temporary
+directory with a 100 MiB streaming limit. ZIP and tar.gz imports use bounded
+archive snapshots. ZIP preflight checks local and central records, validates
+stored or deflated payload sizes and checksums, and rejects unlisted local data;
+tar entries are checked for paths, types, expanded size and compression ratio.
+Both checks run before extraction. ZIP64, encrypted entries and nonstandard
+prefixed ZIPs are unsupported. Local plugin imports stage and validate the
+same contents they install. These checks do not authenticate a catalog artifact:
+catalog installs currently compare its plugin ID and version without verifying a
+signature or digest. Real catalog redirects, external connectors and Gmail setup
+still require separate end-to-end validation.
+
+Catalog responses are capped at 10 MiB while received, with a 60-second total
+deadline and at most five same-origin HTTPS redirects. Explicit refresh reports
+errors; ordinary browsing can fall back to cached entries for transient network
+failures. Clearing the cache cancels current waiters and prevents the old fetch
+from repopulating it. A previously displayed or cached entry is not proof that a
+marketplace policy or artifact remains current or authentic.
+
+Installing a plugin refuses to overwrite an unregistered item or change an
+installed plugin's ownership. Updates preserve the previous plugin directory in
+`plugins/.Replaced`; removals keep a copy in `plugins/.Removed`. These recovery
+copies can contain plugin files and consume disk space until manually managed.
+Required team plugins cannot be downgraded to an optional policy. A team update
+must match its recorded team ID; legacy managed installs without a recorded team
+ID cannot be updated through this path until their provenance is established.
+Team IDs are metadata and do not authenticate a catalog or artifact. Rollback
+handles reported errors within this process, not power loss or independent
+processes modifying the same plugin files and stores.
 
 Channel storage now rolls back failed writes before reporting success. Removing
 or disabling a connection stops its listener only after persistence succeeds;
@@ -1070,26 +1342,39 @@ durable receipt is recorded; failures roll back. Replay protection and the
 four-change budget are shared with other agent state changes. Other channel
 operations and platforms remain unsupported by this model route.
 
-Codex CLI now uses its interactive **app-server dynamic-tool protocol** for
-Filicon tool turns (verified with Codex CLI 0.144.4). It retains the selected
-model and CLI-owned sign-in. Existing groups work without recreation. Only
-Filicon's registered tools are supplied, and their existing review, workspace
-authorization and permission checks still apply. Native CLI shell/browser/apps,
-hooks, plugins and inherited MCP servers are disabled for this ephemeral turn;
-unsupported server requests fail closed. No user Codex configuration is changed.
-Older CLIs that lack the experimental dynamic-tool protocol must be updated;
-protocol errors are surfaced, never silently replaced with a text-only reply.
-Claude Code CLI remains text-only. This does not add a Gmail connector or grant
-browser/email access: the required Filicon integration must actually be configured.
+Codex CLI uses [`codex exec`](https://learn.chatgpt.com/docs/non-interactive-mode)
+with an ephemeral working directory and structured output. It retains explicit
+model choices and CLI-owned sign-in. The default uses the installed CLI's
+built-in model. The picker still reads the installed CLI's experimental
+app-server catalog and falls back to the built-in model if discovery fails.
+An entry is a model choice whose account entitlement is
+verified by a successful request.
 
-The offline suite covers the bidirectional codec, denied/cancelled approvals,
-duplicate calls, cross-thread/cross-turn rejection, and startup timeout. An
-opt-in smoke test uses the installed Codex CLI and account with synthetic data:
+Codex can propose a Filicon tool call and receives the result on the next CLI
+invocation. Filicon validates the proposal, checks the current workspace grant,
+and uses the existing approval flow before executing it. The CLI's native tool
+features are disabled, user configuration is skipped for inference, and invalid
+or incomplete responses stop the turn. Claude Code CLI supports text chat.
+
+**Settings → ChatGPT plan** connects a ChatGPT account for account-specific model
+choices and streamed Responses API replies. Sign in in the browser, authorize
+plan usage, and choose the connected provider when starting a conversation.
+Filicon saves each registration's session in a separate Keychain item and binds
+saved model choices to that registration. The settings link opens ChatGPT usage
+controls. Availability follows OpenAI's plan and app eligibility.
+[Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source)
+
+The offline suite exercises the structured output decoder, successful and denied
+tool results, rejected native operations, and process cancellation. The live
+checks use a signed-in Codex CLI and synthetic data.
 
 ```sh
 FILICON_CODEX_LIVE_TEST=1 swift test --filter CodexToolBridgeTests/installedCodexExecutesAnIsolatedHostTool
 FILICON_CODEX_LIVE_TEST=1 swift test --filter GroupToolApprovalIntegrationTests/installedCodexResumesAfterStaleReadOnlyReplyAndRequestsWriteApproval
 ```
+
+Set `FILICON_CODEX_LIVE_MODEL` to run the checks with a specific model offered to
+the signed-in account.
 
 The second regression uses a temporary group and file, seeds a stale read-only
 claim, then verifies a resumed task requests real host approvals before writing.

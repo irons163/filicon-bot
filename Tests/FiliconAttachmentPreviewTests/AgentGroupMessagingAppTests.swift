@@ -57,7 +57,7 @@ private actor BroadcastGate {
         let tester: AgentProfile
     }
     private func fixture() async throws -> Fixture {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-broadcast-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-broadcast-app-\(UUID())")
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let sender = try #require(await model.createAgent(name: "Engineer", summary: "Implementation", instructions: "ENGINEER_PRIVATE_PERSONA", providerID: "broadcast-fixture", modelID: "test"))
         let designer = try #require(await model.createAgent(name: "Designer", summary: "Visual review", instructions: "DESIGNER_PRIVATE_PERSONA", providerID: "broadcast-fixture", modelID: "test"))

@@ -54,8 +54,15 @@ public actor SubagentService {
     private var runtimes: [UUID: any SubagentRuntime] = [:]
     private var pendingSteers: [UUID: String] = [:]
     private var cancelling: Set<UUID> = []
+    private var terminalizing: Set<UUID> = []
     private var executing: Set<UUID> = []
     private var parentScopes: [UUID: SubagentExecutionScope] = [:]
+    private var taskParents: [UUID: UUID] = [:]
+    private var launchReservations: [UUID: UUID] = [:]
+    private var parentCancellationGenerations: [UUID: UInt64] = [:]
+    private var steerAdmissions: [UUID: UUID] = [:]
+    private var steerAdmissionGenerations: [UUID: UInt64] = [:]
+    private var steerWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     private var cancellationGeneration: UInt64 = 0
 
     public init(agents: AgentService, scheduler: AgentExecutionScheduler = AgentExecutionScheduler()) {
@@ -91,17 +98,16 @@ public actor SubagentService {
            typedRuntime.taskKind != spec.taskKind {
             throw AgentServiceError.invalidSubagent
         }
+        guard tasks.count + launchReservations.count < Self.maximumConcurrent,
+              taskParents.values.filter({ $0 == parentRunID }).count
+                + launchReservations.values.filter({ $0 == parentRunID }).count < Self.maximumConcurrentPerParent else {
+            throw AgentServiceError.concurrencyLimit
+        }
+        let reservation = UUID(), parentGeneration = parentCancellationGenerations[parentRunID, default: 0]
+        launchReservations[reservation] = parentRunID
+        defer { launchReservations.removeValue(forKey: reservation) }
         guard await agents.profile(id: spec.agentID)?.archivedAt == nil else {
             throw AgentServiceError.unknownAgent(spec.agentID)
-        }
-        guard tasks.count < Self.maximumConcurrent else {
-            throw AgentServiceError.concurrencyLimit
-        }
-        let parentCount = await agents.subagents(parentRunID: parentRunID).filter {
-            $0.status == .queued || $0.status == .running || $0.status == .awaitingInput
-        }.count
-        guard parentCount < Self.maximumConcurrentPerParent else {
-            throw AgentServiceError.concurrencyLimit
         }
 
         let record = SubagentRecord(
@@ -113,15 +119,17 @@ public actor SubagentService {
             taskKind: spec.taskKind,
             parentAgentID: spec.parentAgentID
         )
-        guard generation == cancellationGeneration else { throw CancellationError() }
+        guard generation == cancellationGeneration,
+              parentGeneration == parentCancellationGenerations[parentRunID, default: 0] else { throw CancellationError() }
         try await agents.registerSubagent(record)
-        guard generation == cancellationGeneration, !Task.isCancelled else {
-            try? await agents.settleSubagent(id: record.id, status: .cancelled,
-                                            result: "Stopped before execution.", usage: .init())
+        guard generation == cancellationGeneration,
+              parentGeneration == parentCancellationGenerations[parentRunID, default: 0], !Task.isCancelled else {
+            await finish(id: record.id, status: .cancelled, result: "Stopped before execution.", usage: .init())
             throw CancellationError()
         }
         runtimes[record.id] = runtime
         parentScopes[record.id] = parentScope
+        taskParents[record.id] = parentRunID
         tasks[record.id] = Task { [weak self] in
             await self?.execute(id: record.id, spec: spec, runtime: runtime)
         }
@@ -141,11 +149,18 @@ public actor SubagentService {
         guard !message.isEmpty, message.count <= Self.maximumSteerCharacters else {
             throw AgentServiceError.invalidSubagent
         }
-        guard let runtime = runtimes[id], tasks[id] != nil, !cancelling.contains(id) else {
+        guard let runtime = runtimes[id], tasks[id] != nil, !cancelling.contains(id), !terminalizing.contains(id) else {
             throw AgentServiceError.subagentNotRunning(id)
         }
+        guard steerAdmissions[id] == nil else { throw AgentServiceError.concurrentUpdate }
+        let admission = UUID()
+        steerAdmissionGenerations[id, default: 0] &+= 1
+        steerAdmissions[id] = admission
+        defer { finishSteerAdmission(id: id, admission: admission) }
+        try await updateActiveSubagent(id: id, status: .awaitingInput)
+        guard tasks[id] != nil, !cancelling.contains(id), !terminalizing.contains(id) else { throw CancellationError() }
         pendingSteers[id] = message
-        try await agents.updateSubagent(id: id, status: .awaitingInput)
+        finishSteerAdmission(id: id, admission: admission)
         if executing.contains(id) { await runtime.interrupt(reason: "Steering message from the parent agent.") }
     }
 
@@ -163,6 +178,7 @@ public actor SubagentService {
     }
 
     public func cancel(parentRunID: UUID) async {
+        parentCancellationGenerations[parentRunID, default: 0] &+= 1
         let ids = await agents.subagents(parentRunID: parentRunID)
             .filter { $0.status == .queued || $0.status == .running || $0.status == .awaitingInput }
             .map(\.id)
@@ -189,6 +205,7 @@ public actor SubagentService {
                     return try await runtime.run(prompt: effectivePrompt, scope: spec.scope)
                 }
                 executing.remove(id)
+                await waitForSteerAdmission(id: id)
                 if cancelling.contains(id) || Task.isCancelled {
                     await finish(id: id, status: .cancelled, result: "Stopped by the parent agent.", usage: cumulativeUsage)
                     return
@@ -207,7 +224,7 @@ public actor SubagentService {
                 // bypass cancellation or the cumulative token budget above.
                 if let steer = pendingSteers.removeValue(forKey: id) {
                     prompt = "A parent agent sent this steering message. Preserve prior context and continue:\n\n\(steer)"
-                    try await agents.updateSubagent(id: id, status: .queued)
+                    try await updateActiveSubagent(id: id, status: .queued)
                     continue
                 }
                 switch outcome {
@@ -233,24 +250,70 @@ public actor SubagentService {
     }
 
     private func beginExecution(id: UUID, prompt: String) async throws -> String {
+        while true {
+            await waitForSteerAdmission(id: id)
+            try Task.checkCancellation()
+            guard !cancelling.contains(id) else { throw CancellationError() }
+            let observed = steerAdmissionGenerations[id, default: 0]
+            try await updateActiveSubagent(id: id, status: .running)
+            await waitForSteerAdmission(id: id)
+            if steerAdmissionGenerations[id, default: 0] == observed { break }
+        }
         try Task.checkCancellation()
         guard !cancelling.contains(id) else { throw CancellationError() }
         executing.insert(id)
-        try await agents.updateSubagent(id: id, status: .running)
-        try Task.checkCancellation()
         if let steer = pendingSteers.removeValue(forKey: id) {
             return "\(prompt)\n\nThe parent updated this queued task before execution:\n\(steer)"
         }
         return prompt
     }
 
+    private func updateActiveSubagent(id: UUID, status: AgentRunStatus) async throws {
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            guard !cancelling.contains(id), tasks[id] != nil else { throw CancellationError() }
+            do { try await agents.updateSubagent(id: id, status: status); return }
+            catch AgentServiceError.concurrentUpdate where attempt < 2 { continue }
+        }
+        throw AgentServiceError.concurrentUpdate
+    }
+
+    private func waitForSteerAdmission(id: UUID) async {
+        while steerAdmissions[id] != nil {
+            await withCheckedContinuation { steerWaiters[id, default: []].append($0) }
+        }
+    }
+
+    private func finishSteerAdmission(id: UUID, admission: UUID) {
+        guard steerAdmissions[id] == admission else { return }
+        steerAdmissions.removeValue(forKey: id)
+        for waiter in steerWaiters.removeValue(forKey: id) ?? [] { waiter.resume() }
+    }
+
     private func finish(id: UUID, status: AgentRunStatus, result: String, usage: Usage) async {
-        try? await agents.settleSubagent(id: id, status: status, result: result, usage: usage)
+        terminalizing.insert(id)
+        await waitForSteerAdmission(id: id)
+        var saved = false
+        for _ in 0..<3 {
+            do {
+                try await agents.settleSubagent(id: id, status: status, result: result, usage: usage)
+                saved = true
+                break
+            } catch AgentServiceError.concurrentUpdate {
+                // The agent service has reloaded the latest state; retry the
+                // same terminal result only while this task still owns it.
+                continue
+            } catch { break }
+        }
+        if !saved { await agents.abandonSubagentLease(id: id) }
         tasks[id] = nil
         runtimes[id] = nil
         pendingSteers[id] = nil
         cancelling.remove(id)
+        terminalizing.remove(id)
         executing.remove(id)
         parentScopes[id] = nil
+        taskParents[id] = nil
+        steerAdmissionGenerations[id] = nil
     }
 }

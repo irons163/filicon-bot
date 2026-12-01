@@ -1,4 +1,5 @@
 import CryptoKit
+import CoreFoundation
 import Foundation
 
 public enum MCPOAuthFlowError: Error, LocalizedError, Equatable, Sendable {
@@ -42,8 +43,10 @@ public struct MCPOAuthConfiguration: Hashable, Sendable {
               !clientID.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
             throw MCPOAuthFlowError.invalidConfiguration("client ID")
         }
-        try Self.requireSecureEndpoint(authorizationEndpoint, label: "authorization endpoint")
-        try Self.requireSecureEndpoint(tokenEndpoint, label: "token endpoint")
+        try Self.requireSecureEndpoint(authorizationEndpoint, label: "authorization endpoint", reserved: [
+            "client_id", "redirect_uri", "response_type", "state", "code_challenge", "code_challenge_method", "scope", "audience"
+        ])
+        try Self.requireSecureEndpoint(tokenEndpoint, label: "token endpoint", reserved: MCPOAuthEndpointPolicy.tokenParameters)
         guard scopes.count <= 64,
               scopes.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 256 && !$0.contains(where: \.isWhitespace) }) else {
             throw MCPOAuthFlowError.invalidConfiguration("scopes")
@@ -60,9 +63,8 @@ public struct MCPOAuthConfiguration: Hashable, Sendable {
         self.audience = audience?.isEmpty == true ? nil : audience
     }
 
-    private static func requireSecureEndpoint(_ url: URL, label: String) throws {
-        guard url.scheme?.lowercased() == "https", url.host != nil,
-              url.user == nil, url.password == nil, url.fragment == nil else {
+    private static func requireSecureEndpoint(_ url: URL, label: String, reserved: Set<String>) throws {
+        guard MCPOAuthEndpointPolicy.secure(url), MCPOAuthEndpointPolicy.safeQuery(url, reserved: reserved) else {
             throw MCPOAuthFlowError.invalidConfiguration(label)
         }
     }
@@ -73,6 +75,7 @@ public struct MCPOAuthPreparedRequest: Hashable, Sendable {
     public let authorizationURL: URL
     fileprivate let verifier: String
     fileprivate let expiresAt: Date
+    fileprivate let configuration: MCPOAuthConfiguration
 }
 
 public struct MCPOAuthToken: Hashable, Sendable {
@@ -80,6 +83,7 @@ public struct MCPOAuthToken: Hashable, Sendable {
     public let refreshToken: String?
     public let tokenType: String
     public let scope: String?
+    public let expiresIn: TimeInterval?
 
     public var authorizationHeaderValue: String { "\(tokenType) \(accessToken)" }
 }
@@ -100,29 +104,25 @@ public protocol MCPOAuthTokenTransport: Sendable {
     func exchange(request: URLRequest, expectedEndpoint: URL) async throws -> MCPOAuthHTTPResponse
 }
 
-private final class MCPOAuthNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
-    }
-}
-
 public struct URLSessionMCPOAuthTokenTransport: MCPOAuthTokenTransport {
     public static let maximumResponseBytes = 1_048_576
     private let session: URLSession
+    private let resourceTimeout: TimeInterval
 
     public init(session: URLSession? = nil) {
+        self.init(session: session, resourceTimeout: 30)
+    }
+
+    init(session: URLSession?, resourceTimeout: TimeInterval) {
+        self.resourceTimeout = resourceTimeout
         if let session { self.session = session }
         else {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.timeoutIntervalForRequest = 20
             configuration.timeoutIntervalForResource = 30
             configuration.httpCookieStorage = nil
+            configuration.httpShouldSetCookies = false
+            configuration.urlCredentialStorage = nil
             configuration.urlCache = nil
             configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             self.session = URLSession(configuration: configuration)
@@ -130,25 +130,24 @@ public struct URLSessionMCPOAuthTokenTransport: MCPOAuthTokenTransport {
     }
 
     public func exchange(request: URLRequest, expectedEndpoint: URL) async throws -> MCPOAuthHTTPResponse {
+        guard let requestedURL = request.url, MCPOAuthEndpointPolicy.secureTokenEndpoint(expectedEndpoint),
+              MCPOAuthEndpointPolicy.sameEndpoint(requestedURL, expectedEndpoint),
+              request.httpMethod?.uppercased() == "POST", resourceTimeout.isFinite,
+              resourceTimeout > 0, resourceTimeout <= 3_600 else { throw MCPOAuthFlowError.insecureRedirect }
         do {
-            let (data, response) = try await session.data(for: request, delegate: MCPOAuthNoRedirectDelegate())
-            guard data.count <= Self.maximumResponseBytes else { throw MCPOAuthFlowError.responseTooLarge }
-            guard let http = response as? HTTPURLResponse, let finalURL = http.url,
-                  Self.sameEndpoint(finalURL, expectedEndpoint) else {
-                throw MCPOAuthFlowError.insecureRedirect
-            }
-            return .init(statusCode: http.statusCode, finalURL: finalURL, body: data)
+            var safeRequest = request
+            safeRequest.httpShouldHandleCookies = false
+            safeRequest.setValue(nil, forHTTPHeaderField: "Cookie")
+            let transfer = MCPOAuthTokenTransfer(endpoint: expectedEndpoint, maximumBytes: Self.maximumResponseBytes, timeout: resourceTimeout)
+            return try await transfer.perform(safeRequest, in: session)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let error as MCPOAuthFlowError {
             throw error
         } catch {
+            if Task.isCancelled { throw CancellationError() }
             throw MCPOAuthFlowError.transport
         }
-    }
-
-    private static func sameEndpoint(_ lhs: URL, _ rhs: URL) -> Bool {
-        lhs.scheme?.lowercased() == rhs.scheme?.lowercased()
-            && lhs.host?.lowercased() == rhs.host?.lowercased()
-            && lhs.port == rhs.port && lhs.path == rhs.path && lhs.query == rhs.query
     }
 }
 
@@ -209,7 +208,8 @@ public actor MCPOAuthFlowCoordinator {
             pending: pending,
             authorizationURL: authorizationURL,
             verifier: verifier,
-            expiresAt: now().addingTimeInterval(lifetime)
+            expiresAt: now().addingTimeInterval(lifetime),
+            configuration: configuration
         )
     }
 
@@ -218,6 +218,8 @@ public actor MCPOAuthFlowCoordinator {
         request prepared: MCPOAuthPreparedRequest,
         configuration: MCPOAuthConfiguration
     ) async throws -> MCPOAuthToken {
+        guard prepared.configuration == configuration else { throw MCPOAuthFlowError.invalidConfiguration("authorization changed during the request") }
+        try Task.checkCancellation()
         guard now() <= prepared.expiresAt,
               let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
               callbackURL.fragment == nil else { throw MCPOAuthFlowError.expired }
@@ -253,7 +255,56 @@ public actor MCPOAuthFlowCoordinator {
             "redirect_uri": prepared.pending.callbackURL.absoluteString,
             "code_verifier": prepared.verifier,
         ])
-        let response = try await transport.exchange(request: tokenRequest, expectedEndpoint: configuration.tokenEndpoint)
+        let response: MCPOAuthHTTPResponse
+        do {
+            response = try await transport.exchange(request: tokenRequest, expectedEndpoint: configuration.tokenEndpoint)
+        } catch {
+            try Task.checkCancellation()
+            try await pendingCoordinator.validateGeneration(serverID: prepared.pending.serverID,
+                                                            accountKey: prepared.pending.accountKey,
+                                                            generation: prepared.pending.generation)
+            throw error
+        }
+        try Task.checkCancellation()
+        try await pendingCoordinator.validateGeneration(serverID: prepared.pending.serverID,
+                                                        accountKey: prepared.pending.accountKey,
+                                                        generation: prepared.pending.generation)
+        guard now() <= prepared.expiresAt else { throw MCPOAuthFlowError.expired }
+        let token = try Self.parseTokenResponse(response, endpoint: configuration.tokenEndpoint)
+        try await pendingCoordinator.validateGeneration(serverID: prepared.pending.serverID,
+                                                        accountKey: prepared.pending.accountKey,
+                                                        generation: prepared.pending.generation)
+        try Task.checkCancellation()
+        guard now() <= prepared.expiresAt else { throw MCPOAuthFlowError.expired }
+        return token
+    }
+
+    /// Exchanges an already-authorized public client's refresh token. A
+    /// successful response may rotate the refresh token; callers must durably
+    /// save the entire response before exposing its new access token.
+    public func refresh(tokenEndpoint: URL, clientID: String, refreshToken: String) async throws -> MCPOAuthToken {
+        guard MCPOAuthEndpointPolicy.secureTokenEndpoint(tokenEndpoint),
+              !clientID.isEmpty, clientID.utf8.count <= 1_024,
+              !clientID.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !refreshToken.isEmpty, refreshToken.utf8.count <= 65_536,
+              !refreshToken.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw MCPOAuthFlowError.invalidConfiguration("refresh request")
+        }
+        try Task.checkCancellation()
+        var request = URLRequest(url: tokenEndpoint, timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = Self.form(["grant_type": "refresh_token", "client_id": clientID, "refresh_token": refreshToken])
+        let response = try await transport.exchange(request: request, expectedEndpoint: tokenEndpoint)
+        // Do not discard a successful rotated token merely because the caller
+        // was cancelled after the provider returned it.
+        return try Self.parseTokenResponse(response, endpoint: tokenEndpoint)
+    }
+
+    private static func parseTokenResponse(_ response: MCPOAuthHTTPResponse, endpoint: URL) throws -> MCPOAuthToken {
+        guard MCPOAuthEndpointPolicy.sameEndpoint(response.finalURL, endpoint),
+              !(300..<400).contains(response.statusCode) else { throw MCPOAuthFlowError.insecureRedirect }
         guard response.body.count <= URLSessionMCPOAuthTokenTransport.maximumResponseBytes else {
             throw MCPOAuthFlowError.responseTooLarge
         }
@@ -263,8 +314,8 @@ public actor MCPOAuthFlowCoordinator {
             throw MCPOAuthFlowError.provider(label)
         }
         guard let accessToken = json["access_token"] as? String,
-              !accessToken.isEmpty, accessToken.utf8.count <= 65_536,
-              !accessToken.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+              !accessToken.isEmpty, accessToken.utf8.count <= 8_185,
+              accessToken.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value <= 0x7e }) else {
             throw MCPOAuthFlowError.provider("missing or invalid access token")
         }
         let tokenType = (json["token_type"] as? String ?? "Bearer").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -272,15 +323,24 @@ public actor MCPOAuthFlowCoordinator {
             throw MCPOAuthFlowError.provider("unsupported token type")
         }
         let refreshToken = json["refresh_token"] as? String
-        guard refreshToken?.utf8.count ?? 0 <= 65_536,
+        guard (json["refresh_token"] == nil || refreshToken != nil),
+              refreshToken.map({ !$0.isEmpty }) != false, refreshToken?.utf8.count ?? 0 <= 65_536,
               refreshToken?.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) != true else {
             throw MCPOAuthFlowError.provider("invalid refresh token")
+        }
+        var expiresIn: TimeInterval?
+        if let raw = json["expires_in"] {
+            guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite, number.doubleValue >= 0,
+                  number.doubleValue <= 3_155_760_000 else { throw MCPOAuthFlowError.provider("invalid token expiry") }
+            expiresIn = number.doubleValue
         }
         return .init(
             accessToken: accessToken,
             refreshToken: refreshToken,
             tokenType: "Bearer",
-            scope: (json["scope"] as? String).map { String($0.prefix(4_096)) }
+            scope: (json["scope"] as? String).map { String($0.prefix(4_096)) },
+            expiresIn: expiresIn
         )
     }
 
@@ -290,8 +350,12 @@ public actor MCPOAuthFlowCoordinator {
     }
 
     private static func safeProviderError(_ value: String) -> String {
-        let clean = value.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
-        return String(String.UnicodeScalarView(clean).prefix(256))
+        // A provider's arbitrary error field could echo a credential. Expose
+        // only standard OAuth error codes, never untrusted descriptions.
+        let known: Set<String> = ["invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
+                                  "unsupported_grant_type", "invalid_scope", "access_denied", "server_error",
+                                  "temporarily_unavailable", "unsupported_response_type"]
+        return known.contains(value) ? value : "provider error"
     }
 
     private static func randomURLSafe(byteCount: Int) -> String {
@@ -305,8 +369,7 @@ public actor MCPOAuthFlowCoordinator {
     }
 
     private static func formComponent(_ value: String) -> String {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._~")
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
     }
 }

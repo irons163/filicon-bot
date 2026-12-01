@@ -10,16 +10,32 @@ public struct ReleaseVersion: Comparable, Equatable, Sendable {
     }
 
     public init(_ value: String) throws {
-        let withoutBuild = value.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)[0]
+        // This value also becomes part of an on-disk staging directory name.
+        // Validate the entire version, including build metadata, before it can
+        // be used as a path; metadata does not affect version ordering.
+        guard !value.isEmpty, value.utf8.count <= 200,
+              value.utf8.allSatisfy({ byte in
+                  (48...57).contains(byte) || (65...90).contains(byte) ||
+                  (97...122).contains(byte) || byte == 45 || byte == 46 || byte == 43
+              }) else { throw UpdateError.invalidVersion(value) }
+        let sections = value.split(separator: "+", omittingEmptySubsequences: false)
+        guard sections.count <= 2 else { throw UpdateError.invalidVersion(value) }
+        if sections.count == 2 {
+            let identifiers = sections[1].split(separator: ".", omittingEmptySubsequences: false)
+            guard identifiers.allSatisfy({ !$0.isEmpty }) else { throw UpdateError.invalidVersion(value) }
+        }
+        let withoutBuild = sections[0]
         let pieces = withoutBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
         let coreParts = pieces[0].split(separator: ".", omittingEmptySubsequences: false)
         guard !coreParts.isEmpty, coreParts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) else {
             throw UpdateError.invalidVersion(value)
         }
-        core = try coreParts.map {
+        var components = try coreParts.map {
             guard let number = Int($0) else { throw UpdateError.invalidVersion(value) }
             return number
         }
+        while components.last == 0 { components.removeLast() }
+        core = components
         if pieces.count == 2 {
             guard !pieces[1].isEmpty else { throw UpdateError.invalidVersion(value) }
             prerelease = try pieces[1].split(separator: ".", omittingEmptySubsequences: false).map { part in
@@ -62,24 +78,37 @@ public enum UpdateSelector {
         installed: InstalledVersion,
         systemVersion: String
     ) throws -> UpdateRelease? {
+        try selection(in: feed, channel: channel, installed: installed, systemVersion: systemVersion).release
+    }
+
+    static func selection(
+        in feed: UpdateFeed,
+        channel: UpdateChannel,
+        installed: InstalledVersion,
+        systemVersion: String,
+        minimumRequiredVersion: String? = nil
+    ) throws -> (release: UpdateRelease?, requiredSystemVersion: String?) {
         guard feed.schemaVersion == 1 else { throw UpdateError.invalidFeedSchema(feed.schemaVersion) }
         guard feed.channel == channel else { throw UpdateError.channelMismatch }
-        let installedVersion = try ReleaseVersion(installed.version)
+        let current = (try ReleaseVersion(installed.version), installed.build)
         let osVersion = try ReleaseVersion(systemVersion)
+        var newest: (release: UpdateRelease, order: (ReleaseVersion, Int))?
+        var lowestIncompatible: (label: String, version: ReleaseVersion)?
 
-        return try feed.releases
-            .filter { release in
-                let minimum = try ReleaseVersion(release.minimumSystemVersion)
-                guard minimum <= osVersion else { return false }
-                let candidate = try ReleaseVersion(release.version)
-                return candidate > installedVersion || (candidate == installedVersion && release.build > installed.build)
+        for release in feed.releases {
+            let minimum = try ReleaseVersion(release.minimumSystemVersion)
+            let candidate = (try ReleaseVersion(release.version), release.build)
+            guard candidate > current, UpdateRequirementEvaluator.permitsCandidate(
+                version: release.version, minimumRequiredVersion: minimumRequiredVersion
+            ) else { continue }
+            if minimum > osVersion {
+                if lowestIncompatible.map({ minimum < $0.version }) ?? true {
+                    lowestIncompatible = (release.minimumSystemVersion, minimum)
+                }
+            } else if newest.map({ candidate > $0.order }) ?? true {
+                newest = (release, candidate)
             }
-            .sorted { left, right in
-                let leftVersion = try ReleaseVersion(left.version)
-                let rightVersion = try ReleaseVersion(right.version)
-                if leftVersion != rightVersion { return leftVersion > rightVersion }
-                return left.build > right.build
-            }
-            .first
+        }
+        return (newest?.release, lowestIncompatible?.label)
     }
 }

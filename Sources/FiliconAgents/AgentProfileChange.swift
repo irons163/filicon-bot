@@ -43,21 +43,39 @@ public final class AgentProfileChangeLifetime: @unchecked Sendable {
     private let lock = NSLock()
     private var active = true
     private var committed: [(AgentProfileChange, AgentProfile)] = []
-    public init() {}
+    private let parent: AgentProfileChangeLifetime?
+    private let executionLease: AgentWorkflowExecutionScope.Lease?
+    public init(parent: AgentProfileChangeLifetime? = nil, executionLease: AgentWorkflowExecutionScope.Lease? = nil) {
+        self.parent = parent; self.executionLease = executionLease
+    }
     public func close() { lock.withLock { active = false } }
     public func check() throws {
-        try lock.withLock { if !active { throw CancellationError() } }
-        try Task.checkCancellation()
+        try combinedExecutionLease()?.check()
+        try withActive { }
     }
     /// A receipt is recorded only after the profile is durably saved. Ancillary
     /// failures (for example quota bookkeeping) must not invite duplicate writes.
     public func committedProfile(for change: AgentProfileChange) -> AgentProfile? {
         lock.withLock { committed.last(where: { $0.0 == change })?.1 }
     }
+    func combinedExecutionLease() throws -> AgentWorkflowExecutionScope.Lease? {
+        let ancestor = try parent?.combinedExecutionLease()
+        guard let executionLease else { return ancestor }
+        return try ancestor.map { try $0.inheriting(executionLease) } ?? executionLease
+    }
+    private func withActive<Value>(_ operation: () throws -> Value) throws -> Value {
+        func own() throws -> Value {
+            try lock.withLock {
+                guard active else { throw CancellationError() }
+                try Task.checkCancellation()
+                return try operation()
+            }
+        }
+        if let parent { return try parent.withActive { try own() } }
+        return try own()
+    }
     func commit(_ change: AgentProfileChange, operation: () throws -> AgentProfile) throws -> AgentProfile {
-        try lock.withLock {
-            guard active else { throw CancellationError() }
-            try Task.checkCancellation()
+        try withActive {
             let profile = try operation()
             committed.append((change, profile))
             return profile

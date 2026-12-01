@@ -7,7 +7,10 @@ import FiliconChannels
 public struct AgentGroupDispatch: Sendable {
     public let audience: AgentGroupAudience
     public let message: RoomMessage
-    public init(audience: AgentGroupAudience, message: RoomMessage) { self.audience = audience; self.message = message }
+    public let executionLease: AgentWorkflowExecutionScope.Lease?
+    public init(audience: AgentGroupAudience, message: RoomMessage, executionLease: AgentWorkflowExecutionScope.Lease? = nil) {
+        self.audience = audience; self.message = message; self.executionLease = executionLease
+    }
 }
 
 /// One host dispatch, not a model-selected route or inherited foreground grant.
@@ -69,7 +72,7 @@ public actor AgentMessagingSession {
     private let authorizeGroup: GroupAuthorizer
     private let postGroup: GroupPoster?
     private let runGroup: GroupRunner?
-    private let finishGroup: @Sendable (UUID, Bool) async -> Void
+    private let finishGroup: @Sendable (UUID, Bool, ToolRemoteOutcomeUnknown?) async -> Void
     private let groupLifetime = AgentGroupPostLifetime()
     private var groupQueue: [AgentGroupDispatch] = []
     private var groupPosts: [UUID: AgentGroupDispatch] = [:]
@@ -77,6 +80,10 @@ public actor AgentMessagingSession {
     private var activeGroupID: UUID?
     private let accountID: String
     private let directOriginBinding: DirectConversationAgentBinding?
+    private let originExecutionLease: AgentWorkflowExecutionScope.Lease?
+    /// Account-generation fence for recording a late outcome after Stop.
+    /// This lease does not grant permission to execute or repeat a tool.
+    private let outcomeObservationLease: AgentWorkflowExecutionScope.Lease?
     /// Host-owned current human-request directory. Re-evaluated after approval;
     /// never used by peer wakes or human question/credential response sessions.
     private let directRequestImages: (@Sendable () async throws -> [AttachmentMetadata])?
@@ -102,18 +109,20 @@ public actor AgentMessagingSession {
     private let mailboxGallery: (@Sendable (AgentMessage) -> AgentMailboxGalleryServices?)?
     /// Explicit host acquisition for this inbound delivery, never the saved
     /// group's foreground factory or SendToAgent's already-consumed approval.
-    public typealias MailboxChannelPublisherFactory = @Sendable (AgentMessage, AgentProfile, ChannelPublicationLifetime) async throws -> AgentChannelPublicationTransaction?
+    public typealias MailboxChannelPublisherFactory = @Sendable (AgentMessage, AgentProfile, ChannelPublicationLifetime, AgentWorkflowExecutionScope.Lease?) async throws -> AgentChannelPublicationTransaction?
     private let mailboxChannelPublisherFactory: MailboxChannelPublisherFactory?
     /// A fresh native executor for one admitted delivery. The host must acquire
     /// its recipient destination/binding and fence commits with this lifetime;
     /// absence never falls back to the origin or selected conversation.
-    public typealias MailboxReactionFactory = @Sendable (AgentMessage, AgentProfile, ToolContext, [ChatMessage], AgentPublicationLifetime) async throws -> AgentMessageReactionTool?
+    public typealias MailboxReactionFactory = @Sendable (AgentMessage, AgentProfile, ToolContext, [ChatMessage], AgentPublicationLifetime, AgentWorkflowExecutionScope.Lease?) async throws -> AgentMessageReactionTool?
     private let mailboxReactionFactory: MailboxReactionFactory?
     private let publicationLifetime = AgentPublicationLifetime()
     private let onChange: @Sendable () async -> Void
     private let turnTimeout: Duration
     private var queue: [AgentMessage] = []
     private var accepted: [UUID: AgentMessage] = [:]
+    private var deliveryPersonaLeases: [UUID: AgentWorkflowExecutionScope.Lease] = [:]
+    private var deliveryTurnPersonaLeases: [UUID: AgentWorkflowExecutionScope.Lease] = [:]
     private var ownHistories: [UUID: [ChatMessage]] = [:]
     private var conversationIDs: [UUID: UUID] = [:]
     private var closed = false
@@ -148,6 +157,8 @@ public actor AgentMessagingSession {
                 registry: ProviderRegistry, coordinator: TurnCoordinator, turnTimeout: Duration = .seconds(180),
                 conversations: AgentConversationStore? = nil, accountID: String = "local", management: AgentManagementSession? = nil,
                 directOriginBinding: DirectConversationAgentBinding? = nil,
+                originExecutionLease: AgentWorkflowExecutionScope.Lease? = nil,
+                outcomeObservationLease: AgentWorkflowExecutionScope.Lease? = nil,
                 directRequestImages: (@Sendable () async throws -> [AttachmentMetadata])? = nil,
                 memoryExtractor: AgentMemorySuggestionExtractor? = nil,
                 memorySynthesis: AgentMemorySynthesisTransport? = nil,
@@ -159,7 +170,7 @@ public actor AgentMessagingSession {
                 groups: GroupService? = nil,
                 authorizeGroup: @escaping GroupAuthorizer = { _, _, _, _, _ in throw AgentMessagingError.approvalRequired },
                 postGroup: GroupPoster? = nil, runGroup: GroupRunner? = nil,
-                finishGroup: @escaping @Sendable (UUID, Bool) async -> Void = { _, _ in },
+                finishGroup: @escaping @Sendable (UUID, Bool, ToolRemoteOutcomeUnknown?) async -> Void = { _, _, _ in },
                 imageStore: AgentImageStore? = nil,
                 importGalleryImage: AgentGalleryImageImporter? = nil,
                 authorizeImages: @escaping ImageAuthorizer = { _, _, _, _, _, _ in throw AgentMessagingError.approvalRequired },
@@ -180,6 +191,8 @@ public actor AgentMessagingSession {
         self.agents = agents; self.messenger = messenger; self.registry = registry; self.coordinator = coordinator
         self.conversations = conversations; self.accountID = accountID
         self.directOriginBinding = directOriginBinding
+        self.originExecutionLease = originExecutionLease
+        self.outcomeObservationLease = outcomeObservationLease
         self.directRequestImages = directRequestImages
         self.supportsMailboxQuestions = supportsMailboxQuestions
         self.publishSecret = publishSecret
@@ -211,8 +224,8 @@ public actor AgentMessagingSession {
         SendToAgentTool(session: self, senderID: senderID, replyTo: nil, groupUserMessageID: groupUserMessageID)
     }
 
-    public nonisolated func tools(for senderID: UUID, groupUserMessageID: UUID? = nil, memoryQuery: String = "") -> [any ToolExecutor] {
-        [tool(for: senderID, groupUserMessageID: groupUserMessageID)] + (management?.tools(for: senderID, memoryQuery: memoryQuery) ?? [])
+    public nonisolated func tools(for senderID: UUID, groupUserMessageID: UUID? = nil, memoryQuery: String = "", executionLease: AgentWorkflowExecutionScope.Lease? = nil) -> [any ToolExecutor] {
+        [tool(for: senderID, groupUserMessageID: groupUserMessageID)] + (management?.tools(for: senderID, memoryQuery: memoryQuery, executionLease: executionLease) ?? [])
     }
 
     public func groupPublisher(for senderID: UUID, userMessageID: UUID,
@@ -368,7 +381,7 @@ public actor AgentMessagingSession {
     }
 
     private func makeMailboxGalleryPublication(inbound: AgentMessage, sender: AgentProfile,
-                                               output: AgentInboundOutput) -> AgentGalleryPublicationTransaction? {
+                                               output: AgentInboundOutput, publicationLifetime: AgentPublicationLifetime) -> AgentGalleryPublicationTransaction? {
         guard supportsMailboxQuestions, let capability = mailboxGallery?(inbound) else { return nil }
         let validate: @Sendable () async throws -> Void = { [self] in
             try await checkOpen()
@@ -403,7 +416,7 @@ public actor AgentMessagingSession {
     }
 
     private func makeMailboxRemotePublication(inbound: AgentMessage, sender: AgentProfile,
-                                             output: AgentInboundOutput) -> AgentRemotePublicationTransaction? {
+                                             output: AgentInboundOutput, publicationLifetime: AgentPublicationLifetime) -> AgentRemotePublicationTransaction? {
         guard supportsMailboxQuestions, let capability = mailboxRemote?(inbound) else { return nil }
         let validate: @Sendable () async throws -> Void = { [self] in
             try await checkOpen()
@@ -431,7 +444,7 @@ public actor AgentMessagingSession {
     }
 
     private func makeMailboxFilePublication(inbound: AgentMessage, sender: AgentProfile,
-                                           output: AgentInboundOutput) -> AgentFilePublicationTransaction? {
+                                           output: AgentInboundOutput, publicationLifetime: AgentPublicationLifetime) -> AgentFilePublicationTransaction? {
         guard supportsMailboxQuestions, let capability = mailboxFiles?(inbound) else { return nil }
         let validate: @Sendable () async throws -> Void = { [self] in
             try await checkOpen()
@@ -745,13 +758,37 @@ public actor AgentMessagingSession {
 
     /// Only the host's explicit Send button may call this entry point. Model
     /// tools always use `send`, including its recipient/payload approval gate.
+    private func captureHumanDeliveryPersonas(senderID: UUID, recipientID: UUID) async throws -> (queued: AgentWorkflowExecutionScope.Lease, turn: AgentWorkflowExecutionScope.Lease) {
+        guard let sender = await agents.profile(id: senderID), sender.archivedAt == nil,
+              let recipient = await agents.profile(id: recipientID), recipient.archivedAt == nil else {
+            throw AgentMessagingError.invalidRecipient
+        }
+        let senderLease = try await agents.captureQueuedTurnIdentity(sender)
+        let recipientLease = try await agents.captureQueuedTurnIdentity(recipient)
+        let senderTurn = try await agents.captureDirectTurnIdentity(sender)
+        let recipientTurn = try await agents.captureDirectTurnIdentity(recipient)
+        var queued = try senderLease.inheriting(recipientLease)
+        var turn = try senderTurn.inheriting(recipientTurn)
+        if let originExecutionLease {
+            queued = try queued.inheriting(originExecutionLease)
+            turn = try turn.inheriting(originExecutionLease)
+        }
+        return (queued, turn)
+    }
+
     public func enqueueUserMessage(senderID: UUID, recipientID: UUID, text: String,
-                                   priority: AgentMessagePriority = .normal, images: [AttachmentMetadata] = []) async throws {
+                                   priority: AgentMessagePriority = .normal, images: [AttachmentMetadata] = [],
+                                   initialQueuedLease: AgentWorkflowExecutionScope.Lease? = nil,
+                                   initialTurnLease: AgentWorkflowExecutionScope.Lease? = nil) async throws {
         try checkOpen()
+        guard (initialQueuedLease == nil) == (initialTurnLease == nil) else { throw AgentMessagingError.scopeMismatch }
         guard directOriginBinding == nil else { throw AgentMessagingError.scopeMismatch }
         guard accepted.isEmpty, groupPosts.isEmpty, reservations.isEmpty, !hostEnqueueReserved else { throw AgentMessagingError.limitReached }
         hostEnqueueReserved = true
         defer { hostEnqueueReserved = false }
+        var lease = try await captureHumanDeliveryPersonas(senderID: senderID, recipientID: recipientID)
+        if let initialQueuedLease { lease.queued = try lease.queued.inheriting(initialQueuedLease) }
+        if let initialTurnLease { lease.turn = try lease.turn.inheriting(initialTurnLease) }
         if !images.isEmpty {
             guard let imageStore else { throw AgentImageError.unavailable }
             _ = try await imageStore.load(images)
@@ -760,12 +797,15 @@ public actor AgentMessagingSession {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let message = AgentMessage(senderID: senderID, recipientID: recipientID, text: trimmed, priority: priority,
                                    delivery: .init(chainID: id, originConversationID: originConversationID), images: images)
-        try await messenger.sendUserMessage(message, accountID: accountID, lifetime: publicationLifetime)
+        let lifetime = AgentPublicationLifetime(parent: publicationLifetime, executionLease: lease.queued)
+        try await messenger.sendUserMessage(message, accountID: accountID, lifetime: lifetime)
         if closed || Task.isCancelled {
             try await messenger.updateDelivery(id: message.id, state: .cancelled)
             throw CancellationError()
         }
         accepted[message.id] = message
+        deliveryPersonaLeases[message.id] = lease.queued
+        deliveryTurnPersonaLeases[message.id] = lease.turn
         userMessageID = message.id
         queue.append(message)
         await onChange()
@@ -780,14 +820,21 @@ public actor AgentMessagingSession {
               reservations.isEmpty, !hostEnqueueReserved else { throw AgentQuestionError.unavailable }
         hostEnqueueReserved = true
         defer { hostEnqueueReserved = false }
+        guard let incoming = await messenger.allMessages().first(where: { $0.id == incomingID }) else { throw AgentQuestionError.unavailable }
+        let lease: (queued: AgentWorkflowExecutionScope.Lease, turn: AgentWorkflowExecutionScope.Lease)
+        do { lease = try await captureHumanDeliveryPersonas(senderID: incoming.senderID, recipientID: incoming.recipientID) }
+        catch AgentMessagingError.invalidRecipient { throw AgentQuestionError.unavailable }
+        let lifetime = AgentPublicationLifetime(parent: publicationLifetime, executionLease: lease.queued)
         let response = try await messenger.answerQuestion(replyingTo: incomingID, publicationID: publicationID,
             answer: answer, accountID: accountID, originID: originConversationID,
-            chainID: id, directOriginBinding: directOriginBinding, lifetime: publicationLifetime)
+            chainID: id, directOriginBinding: directOriginBinding, lifetime: lifetime)
         if closed || Task.isCancelled {
             try await messenger.updateDelivery(id: response.id, state: .cancelled)
             throw CancellationError()
         }
         accepted[response.id] = response
+        deliveryPersonaLeases[response.id] = lease.queued
+        deliveryTurnPersonaLeases[response.id] = lease.turn
         userMessageID = response.id
         queue.append(response)
         await onChange()
@@ -801,22 +848,29 @@ public actor AgentMessagingSession {
               submission.destination.conversationID == originConversationID else { throw AgentSecretRequestError.unavailable }
         hostEnqueueReserved = true
         defer { hostEnqueueReserved = false }
+        guard let incoming = await messenger.allMessages().first(where: { $0.id == incomingID }) else { throw AgentSecretRequestError.unavailable }
+        let lease: (queued: AgentWorkflowExecutionScope.Lease, turn: AgentWorkflowExecutionScope.Lease)
+        do { lease = try await captureHumanDeliveryPersonas(senderID: incoming.senderID, recipientID: incoming.recipientID) }
+        catch AgentMessagingError.invalidRecipient { throw AgentSecretRequestError.unavailable }
+        let lifetime = AgentPublicationLifetime(parent: publicationLifetime, executionLease: lease.queued)
         let response: AgentMessage
         if provided {
             response = try await submission.recordMailboxReceipt(incomingMessageID: incomingID,
-                messenger: messenger, chainID: id, directOriginBinding: directOriginBinding, lifetime: publicationLifetime)
+                messenger: messenger, chainID: id, directOriginBinding: directOriginBinding, lifetime: lifetime)
         } else {
             if case .stored = submission.state { throw AgentSecretRequestError.unavailable }
             response = try await messenger.resolveSecretRequest(replyingTo: incomingID, publicationID: submission.id,
                 provided: false, accountID: accountID, originID: originConversationID,
                 connectionID: submission.destination.connectionID, chainID: id,
-                directOriginBinding: directOriginBinding, lifetime: publicationLifetime)
+                directOriginBinding: directOriginBinding, lifetime: lifetime)
         }
         if closed || Task.isCancelled {
             try await messenger.updateDelivery(id: response.id, state: .cancelled)
             throw CancellationError()
         }
         accepted[response.id] = response
+        deliveryPersonaLeases[response.id] = lease.queued
+        deliveryTurnPersonaLeases[response.id] = lease.turn
         userMessageID = response.id
         queue.append(response)
         await onChange()
@@ -863,8 +917,9 @@ public actor AgentMessagingSession {
         """
     }
 
-    fileprivate func send(_ call: NormalizedToolCall, context: ToolContext, senderID: UUID, replyTo: AgentMessage?, groupUserMessageID: UUID?) async throws -> NormalizedToolResult {
+    fileprivate func send(_ call: NormalizedToolCall, context: ToolContext, senderID: UUID, replyTo: AgentMessage?, groupUserMessageID: UUID?, inheritedExecutionLease: AgentWorkflowExecutionScope.Lease?) async throws -> NormalizedToolResult {
         try checkOpen()
+        try inheritedExecutionLease?.check()
         guard context.conversationID == originConversationID, call.name == "SendToAgent" else { throw AgentMessagingError.scopeMismatch }
         guard call.argumentsJSON.count <= 40_000,
               let object = try JSONSerialization.jsonObject(with: call.argumentsJSON) as? [String: Any],
@@ -893,7 +948,7 @@ public actor AgentMessagingSession {
         if let groups, await groups.list().contains(where: { $0.id == args.recipientID }) {
             guard images.isEmpty else { throw AgentImageError.group }
             guard !args.priority else { throw AgentMessagingError.groupPriorityUnsupported }
-            return try await sendGroup(call, context: context, senderID: senderID, groupID: args.recipientID, text: text)
+            return try await sendGroup(call, context: context, senderID: senderID, groupID: args.recipientID, text: text, inheritedExecutionLease: inheritedExecutionLease)
         }
         let fingerprint = "\(senderID):\(args.recipientID):" + text.split(whereSeparator: \.isWhitespace).joined(separator: " ") + ":images:" + args.images.sorted().joined(separator: ",")
         let key = CallKey(runID: context.runID, callID: call.id)
@@ -919,6 +974,11 @@ public actor AgentMessagingSession {
               let recipient = await agents.profile(id: args.recipientID), recipient.archivedAt == nil else {
             throw AgentMessagingError.invalidRecipient
         }
+        let senderLease = try await agents.captureQueuedTurnIdentity(sender)
+        let recipientLease = try await agents.captureQueuedTurnIdentity(recipient)
+        var authorizationLease = try senderLease.inheriting(recipientLease)
+        if let originExecutionLease { authorizationLease = try authorizationLease.inheriting(originExecutionLease) }
+        if let inheritedExecutionLease { authorizationLease = try authorizationLease.inheriting(inheritedExecutionLease) }
         let isReply = replyTo.map {
             accepted[$0.id] == $0 && $0.questionResponse == nil && $0.secretResponse == nil
                 && $0.recipientID == senderID && $0.senderID == recipient.id && !repliedTo.contains($0.id)
@@ -943,13 +1003,14 @@ public actor AgentMessagingSession {
         let message = AgentMessage(senderID: senderID, recipientID: recipient.id, text: text, priority: args.priority ? .priority : .normal,
                                    delivery: .init(chainID: id, originConversationID: originConversationID,
                                                    directOriginBinding: directOriginBinding), images: images)
-        try await messenger.send(message)
+        try await messenger.send(message, executionLease: authorizationLease)
         // Cancellation during the store hop must never acknowledge or wake work.
         if closed || Task.isCancelled {
             try await messenger.updateDelivery(id: message.id, state: .cancelled)
             throw CancellationError()
         }
         accepted[message.id] = message
+        deliveryPersonaLeases[message.id] = authorizationLease
         if args.priority {
             let index = queue.lastIndex(where: { $0.id == userMessageID || $0.priority == .priority }).map { $0 + 1 } ?? 0
             queue.insert(message, at: index)
@@ -959,7 +1020,7 @@ public actor AgentMessagingSession {
         return acknowledgement(callID: call.id, messageID: message.id)
     }
 
-    private func sendGroup(_ call: NormalizedToolCall, context: ToolContext, senderID: UUID, groupID: UUID, text: String) async throws -> NormalizedToolResult {
+    private func sendGroup(_ call: NormalizedToolCall, context: ToolContext, senderID: UUID, groupID: UUID, text: String, inheritedExecutionLease: AgentWorkflowExecutionScope.Lease?) async throws -> NormalizedToolResult {
         try checkOpen()
         guard let groups, let postGroup, runGroup != nil else { throw AgentGroupPostError.unavailable }
         if ["PASS", "(PASS)"].contains(text.uppercased()) {
@@ -984,15 +1045,24 @@ public actor AgentMessagingSession {
         }
         let audience = try await groups.audience(groupID: groupID, senderID: senderID)
         guard let sender = await agents.profile(id: senderID), sender.archivedAt == nil else { throw AgentGroupPostError.unavailable }
+        var audienceLease: AgentWorkflowExecutionScope.Lease?
+        for member in audience.members {
+            guard let profile = await agents.profile(id: member.id), GroupMemberIdentity(profile) == member else { throw AgentGroupPostError.changed }
+            let lease = try await agents.captureQueuedTurnIdentity(profile)
+            if let current = audienceLease { audienceLease = try current.inheriting(lease) } else { audienceLease = lease }
+        }
+        guard var authorizationLease = audienceLease else { throw AgentGroupPostError.unavailable }
+        if let originExecutionLease { authorizationLease = try authorizationLease.inheriting(originExecutionLease) }
+        if let inheritedExecutionLease { authorizationLease = try authorizationLease.inheriting(inheritedExecutionLease) }
         try await authorizeGroup(sender, audience, text, call, context)
         try checkOpen()
-        let dispatch = AgentGroupDispatch(audience: audience, message: .init(groupID: groupID, senderID: senderID, text: text))
-        try await postGroup(dispatch, groupLifetime)
+        let dispatch = AgentGroupDispatch(audience: audience, message: .init(groupID: groupID, senderID: senderID, text: text), executionLease: authorizationLease)
+        try await postGroup(dispatch, .init(parent: groupLifetime, executionLease: authorizationLease))
         // A successful post is durable, even if Stop arrives before its wake.
         groupPosts[dispatch.message.id] = dispatch
         calls[key] = (fingerprint, dispatch.message.id); committed = true
         if closed || Task.isCancelled {
-            await finishGroup(groupID, true)
+            await finishGroup(groupID, true, nil)
             return .init(callID: call.id, content: [.text("Posted group message \(dispatch.message.id). Reply work was cancelled; the post was kept. Do not resend automatically.")])
         } else { groupQueue.append(dispatch) }
         return groupAcknowledgement(callID: call.id, messageID: dispatch.message.id)
@@ -1002,7 +1072,7 @@ public actor AgentMessagingSession {
         .init(callID: callID, content: [.text("Posted group message \(messageID). Member work is queued, NOT completed; replies appear in that shared room. Stop may cancel queued work without deleting the post. Do not poll or resend.")])
     }
 
-    private func makeMailboxChannelPublication(inbound: AgentMessage, sender: AgentProfile) async throws -> AgentChannelPublicationTransaction? {
+    private func makeMailboxChannelPublication(inbound: AgentMessage, sender: AgentProfile, executionLease: AgentWorkflowExecutionScope.Lease?) async throws -> AgentChannelPublicationTransaction? {
         // A host's explicitly acquired channel publisher is independent of
         // mailbox question/local-receipt support. No factory still means no grant.
         guard let factory = mailboxChannelPublisherFactory, let conversations else { return nil }
@@ -1014,7 +1084,7 @@ public actor AgentMessagingSession {
         let child = ChannelPublicationLifetime(parent: channelPublicationLifetime)
         var handedOff = false
         defer { if !handedOff { child.close() } }
-        guard let transaction = try await factory(inbound, sender, child) else { return nil }
+        guard let transaction = try await factory(inbound, sender, child, executionLease) else { return nil }
         do {
             try checkOpen()
             // A trusted host may bind the visible transcript to an already
@@ -1044,18 +1114,27 @@ public actor AgentMessagingSession {
             if queue.isEmpty {
                 let dispatch = groupQueue.removeFirst()
                 activeGroupID = dispatch.audience.id
-                do { try await runGroup?(dispatch, self) }
+                do { try dispatch.executionLease?.check(); try await runGroup?(dispatch, self) }
                 catch {
-                    await finishGroup(dispatch.audience.id, true)
+                    await finishGroup(dispatch.audience.id, true, error as? ToolRemoteOutcomeUnknown)
                     activeGroupID = nil
+                    if let unknown = error as? ToolRemoteOutcomeUnknown { throw unknown }
                     if closed || Task.isCancelled || error is CancellationError { throw CancellationError() }
                     continue
                 }
-                await finishGroup(dispatch.audience.id, false)
+                await finishGroup(dispatch.audience.id, false, nil)
                 activeGroupID = nil
                 continue
             }
             let inbound = queue.removeFirst()
+            let queuedLease = deliveryPersonaLeases.removeValue(forKey: inbound.id)
+            let personaLease = deliveryTurnPersonaLeases.removeValue(forKey: inbound.id) ?? queuedLease
+            do { try queuedLease?.check() } catch {
+                try await messenger.updateDelivery(id: inbound.id, state: .cancelled)
+                await onChange()
+                continue
+            }
+            let publicationLifetime = AgentPublicationLifetime(parent: self.publicationLifetime, executionLease: personaLease)
             guard let agent = await agents.profile(id: inbound.recipientID), agent.archivedAt == nil else {
                 try await messenger.updateDelivery(id: inbound.id, state: .failed)
                 await onChange()
@@ -1125,13 +1204,13 @@ public actor AgentMessagingSession {
                     return saved
                 }
             } else { cloudPublisher = nil }
-            let filePublication = makeMailboxFilePublication(inbound: inbound, sender: agent, output: output)
-            let remotePublication = makeMailboxRemotePublication(inbound: inbound, sender: agent, output: output)
-            let galleryPublication = makeMailboxGalleryPublication(inbound: inbound, sender: agent, output: output)
+            let filePublication = makeMailboxFilePublication(inbound: inbound, sender: agent, output: output, publicationLifetime: publicationLifetime)
+            let remotePublication = makeMailboxRemotePublication(inbound: inbound, sender: agent, output: output, publicationLifetime: publicationLifetime)
+            let galleryPublication = makeMailboxGalleryPublication(inbound: inbound, sender: agent, output: output, publicationLifetime: publicationLifetime)
             var activePublisher: AgentUserMessageTool?
             var activeReaction: AgentMessageReactionTool?
             do {
-                let channelPublication = try await makeMailboxChannelPublication(inbound: inbound, sender: agent)
+                let channelPublication = try await makeMailboxChannelPublication(inbound: inbound, sender: agent, executionLease: personaLease)
                 let publisher = AgentUserMessageTool(conversationID: originConversationID,
                     availableImages: inbound.images ?? [], imageStore: imageStore,
                     authorizeImages: { [self] text, images, call, context in
@@ -1157,7 +1236,9 @@ public actor AgentMessagingSession {
                 conversationIDs[agent.id] = conversationID
                 activeConversationID = conversationID
                 guard let provider = await registry.provider(id: agent.providerID) else { throw ProviderError.invalidResponse }
-                let capability = provider.descriptor.supportsToolCalling && coordinator.supportsToolExecution
+                let modelSupportsTools = await provider.supportsToolCalling(for: agent.modelID)
+                try checkOpen()
+                let capability = modelSupportsTools && coordinator.supportsToolExecution
                 await output.setExplicitPublicationRequired(capability)
                 var history = (stored?.messages ?? []) + (ownHistories[agent.id] ?? [])
                 // Old system messages are rebuilt from this agent's current profile.
@@ -1201,22 +1282,22 @@ public actor AgentMessagingSession {
                     attachments[imageMessage.id] = bytes
                 }
                 let request = InferenceRequest(conversationID: conversationID, modelID: agent.modelID, messages: transportMessages, attachmentsByMessageID: attachments)
-                let tool = SendToAgentTool(session: self, senderID: agent.id, replyTo: inbound)
+                let tool = SendToAgentTool(session: self, senderID: agent.id, replyTo: inbound, inheritedExecutionLease: personaLease)
                 let toolContext = ToolContext(conversationID: originConversationID)
                 if capability, let mailboxReactionFactory {
                     try checkOpen()
-                    activeReaction = try await mailboxReactionFactory(inbound, agent, toolContext, messages, publicationLifetime)
+                    activeReaction = try await mailboxReactionFactory(inbound, agent, toolContext, messages, publicationLifetime, personaLease)
                     try checkOpen()
                 }
                 var additionalTools: [any ToolExecutor] = [tool, publisher]
                 if let activeReaction { additionalTools.append(activeReaction) }
-                additionalTools += management?.tools(for: agent.id, memoryQuery: inbound.text) ?? []
+                additionalTools += management?.tools(for: agent.id, memoryQuery: inbound.text, executionLease: personaLease) ?? []
                 do { try await coordinator.send(request: request, providerID: agent.providerID,
                     additionalTools: additionalTools, toolContext: toolContext,
                     agentID: agent.id, agentLane: inbound.id == userMessageID ? .user : .background,
                     priority: inbound.priority == .priority, executionTimeout: turnTimeout, onStart: { [messenger, onChange, accountID, originConversationID] in
                         try await self.checkOpen()
-                        try await messenger.updateDelivery(id: inbound.id, state: .running)
+                        try await messenger.updateDelivery(id: inbound.id, state: .running, executionLease: queuedLease)
                         if let peerProjection, !isHumanResponse {
                             let source = try AgentMessageSource(accountID: accountID, originConversationID: originConversationID,
                                 deliveryID: inbound.id, senderAgentID: inbound.senderID, recipientAgentID: inbound.recipientID, kind: .incoming)
@@ -1229,6 +1310,7 @@ public actor AgentMessagingSession {
                         await onAgentChange(agent.id)
                         try await self.checkOpen()
                     }) { event in
+                    try personaLease?.check()
                     try await output.consume(event)
                 }
                 } catch is ToolTurnSuspension {
@@ -1237,12 +1319,13 @@ public actor AgentMessagingSession {
                     try checkOpen()
                 }
                 try checkOpen()
+                try personaLease?.check()
                 try await output.recordExternalPublications(publisher.savedExternalMessages())
                 await publisher.close()
                 await activeReaction?.close()
                 let text = await output.report
                 if let conversations {
-                    try await conversations.appendExchange(accountID: accountID, originID: originConversationID, agentID: agent.id, incoming: incoming, response: text)
+                    try await conversations.appendExchange(accountID: accountID, originID: originConversationID, agentID: agent.id, incoming: incoming, response: text, executionLease: personaLease)
                 } else {
                     ownHistories[agent.id] = history + [incoming, .init(role: .assistant, text: text)]
                 }
@@ -1250,7 +1333,7 @@ public actor AgentMessagingSession {
                 try await output.finish()
                 let finalPublication = await output.textOnlyPublication
                 try await messenger.updateDelivery(id: inbound.id, state: .completed, response: text,
-                                                   finalPublication: finalPublication)
+                                                   finalPublication: finalPublication, executionLease: personaLease)
                 // Text-only providers have no SendMessage receipt. Mirror their
                 // final report only after the canonical delivery is committed.
                 if let report = finalPublication {
@@ -1264,12 +1347,35 @@ public actor AgentMessagingSession {
                     await activePublisher.close()
                 }
                 let cancelled = closed || Task.isCancelled || error is CancellationError || error is AgentExecutionSuperseded
+                let remoteOutcome = error as? ToolRemoteOutcomeUnknown
                 let publishedReport = await output.publishedReport
                 // A secondary room projection must not prevent the canonical
                 // mailbox from recording a terminal result or keeping a receipt.
                 try? await output.finish(failed: true, cancelled: cancelled)
-                try await messenger.updateDelivery(id: inbound.id, state: cancelled ? .cancelled : .failed,
-                                                   response: publishedReport.isEmpty ? error.localizedDescription : publishedReport)
+                do {
+                    let state: AgentMessageDelivery.State = cancelled ? .cancelled : .failed
+                    let response = publishedReport.isEmpty ? error.localizedDescription : publishedReport
+                    if let remoteOutcome, let outcomeObservationLease {
+                        // Cleanup can arrive on a cancelled task. Detaching only
+                        // this fixed metadata save permits Stop to retain the
+                        // observation; the lease atomically rejects old accounts.
+                        let mailbox = messenger, deliveryID = inbound.id
+                        try await Task.detached {
+                            try await mailbox.updateDelivery(id: deliveryID, state: state, response: response,
+                                executionLease: outcomeObservationLease, remoteOutcome: remoteOutcome)
+                        }.value
+                    } else {
+                        try await messenger.updateDelivery(id: inbound.id, state: state, response: response,
+                                                           remoteOutcome: remoteOutcome)
+                    }
+                } catch {
+                    if remoteOutcome != nil { throw ToolRemoteOutcomeUnknown(finalStateUnsaved: true) }
+                    throw error
+                }
+                if let remoteOutcome {
+                    await onChange()
+                    throw remoteOutcome
+                }
                 if cancelled && !(error is AgentExecutionSuperseded) { throw CancellationError() }
                 try checkOpen()
             }
@@ -1290,9 +1396,11 @@ public actor AgentMessagingSession {
         await memoryExtractor?.cancel(sessionID: id)
         await memorySynthesis?.cancel(sessionID: id, lifetime: memorySuggestionLifetime)
         queue.removeAll()
+        deliveryPersonaLeases.removeAll()
+        deliveryTurnPersonaLeases.removeAll()
         let pendingGroups = groupQueue
         groupQueue.removeAll()
-        for dispatch in pendingGroups { await finishGroup(dispatch.audience.id, true) }
+        for dispatch in pendingGroups { await finishGroup(dispatch.audience.id, true, nil) }
         if let activeGroupID {
             await groups?.stop(groupID: activeGroupID)
             await coordinator.cancel(conversationID: activeGroupID)
@@ -1304,6 +1412,7 @@ public actor AgentMessagingSession {
 
     private func checkOpen() throws {
         try Task.checkCancellation()
+        try originExecutionLease?.check()
         guard !closed else { throw AgentMessagingError.closed }
         if let binding = directOriginBinding {
             guard binding.accountID == accountID,
@@ -1336,6 +1445,7 @@ private struct SendToAgentTool: ToolExecutor, ToolRuntimeContextProviding {
     let senderID: UUID
     let replyTo: AgentMessage?
     var groupUserMessageID: UUID? = nil
+    var inheritedExecutionLease: AgentWorkflowExecutionScope.Lease? = nil
     var descriptor: ToolDescriptor {
         .init(name: "SendToAgent", description: "Queue a task or useful result for an active peer or a listed group you belong to. Group posts require full audience approval and replies appear in that shared room. Returns an asynchronous acknowledgement, never a completed result. Never poll or send courtesy acknowledgements.",
               inputSchema: Data(#"{"type":"object","properties":{"recipientID":{"type":"string","description":"Exact active agent or available group UUID from the directory."},"message":{"type":"string","minLength":1,"maxLength":8000},"priority":{"type":"boolean","description":"Urgent single-peer message, always requires approval. May interrupt background work after the source response ends; never user work. Default false; not supported for groups."},"images":{"type":"array","maxItems":4,"uniqueItems":true,"items":{"type":"string"},"description":"Exact image IDs from the current host-provided human/channel/peer image directory only. Always requires preview approval; never URLs or paths. Not supported for group targets."}},"required":["recipientID","message"],"additionalProperties":false}"#.utf8), parallelSafe: false)
@@ -1346,7 +1456,7 @@ private struct SendToAgentTool: ToolExecutor, ToolRuntimeContextProviding {
         return try await session.directory(senderID: senderID, images: images)
     }
     func execute(_ call: NormalizedToolCall, context: ToolContext) async throws -> NormalizedToolResult {
-        do { return try await session.send(call, context: context, senderID: senderID, replyTo: replyTo, groupUserMessageID: groupUserMessageID) }
+        do { return try await session.send(call, context: context, senderID: senderID, replyTo: replyTo, groupUserMessageID: groupUserMessageID, inheritedExecutionLease: inheritedExecutionLease) }
         catch {
             try Task.checkCancellation()
             if error is CancellationError || (error as? AgentMessagingError) == .closed || (error as? AgentMessagingError) == .scopeMismatch { throw error }

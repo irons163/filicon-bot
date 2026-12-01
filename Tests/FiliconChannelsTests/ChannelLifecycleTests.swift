@@ -457,11 +457,11 @@ struct ChannelLifecycleTests {
         await f.service.flush(now: date.addingTimeInterval(100))
         let sent = await probe.messages
         expectNoDifference(sent, ["first"])
-        // Existing restart recovery retries an indeterminate send with the same
-        // idempotency key. This is not an exactly-once transport guarantee.
+        // A known outcome is retained in memory and saved on a later flush.
+        // A process crash before that save remains an indeterminate send.
         let reopened = try ChannelService(storeURL: f.file)
         let recovered = try #require(await reopened.delivery(id: queued.id))
-        expectNoDifference(recovered.status, .retrying)
+        expectNoDifference(recovered.status, fail ? .retrying : .delivered)
         expectNoDifference(recovered.idempotencyKey, queued.idempotencyKey)
         expectNoDifference(recovered.attemptCount, 1)
     }

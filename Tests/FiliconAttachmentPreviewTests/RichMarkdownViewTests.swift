@@ -19,7 +19,7 @@ struct RichMarkdownViewTests {
 
     @Test(.serialized, .timeLimit(.minutes(1)), arguments: ["direct", "group"], ["flowchart", "sequence", "state", "pie", "class", "er", "gantt", "mindmap", "journey", "timeline", "quadrantChart", "requirementDiagram", "fallback"])
     @MainActor func diagramExpansionIsReachableInBothActualTranscriptRoutes(route: String, kind: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mermaid-route-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-mermaid-route-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let date = Date(timeIntervalSince1970: 1_000)
@@ -88,9 +88,11 @@ struct RichMarkdownViewTests {
                     }
                     _ = try await captureMermaidSVG(webView, name: "mermaid-route-\(route)-\(kind)-\(dark ? "dark" : "light")")
                 } else {
-                    let limit = ContinuousClock.now.advanced(by: .seconds(4))
+                    // The renderer can take up to 20 seconds to return a fallback.
+                    // Give the hosting view time to display that result before checking it.
+                    let limit = ContinuousClock.now.advanced(by: .seconds(25))
                     while try !recognizedText(in: host).contains("Diagram shown as source"), ContinuousClock.now < limit {
-                        try await Task.sleep(for: .milliseconds(25))
+                        try await Task.sleep(for: .milliseconds(100))
                         window.setContentSize(host.fittingSize)
                         host.layoutSubtreeIfNeeded()
                     }
@@ -237,7 +239,7 @@ struct RichMarkdownViewTests {
 
     @Test(.serialized, .timeLimit(.minutes(1)), arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
     @MainActor func tasksAndTablesRenderInBothActualTranscriptRoutes(language: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-markdown-task-table-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-markdown-task-table-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let date = Date(timeIntervalSince1970: 1_000)

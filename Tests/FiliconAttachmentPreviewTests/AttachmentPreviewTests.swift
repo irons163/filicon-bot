@@ -8,7 +8,7 @@ import FiliconAppServices
 @Suite("Attachment Quick Look preview")
 struct AttachmentPreviewTests {
     @Test func materializesUsingOriginalFilenameAndCleansUp() throws {
-        let sandbox = FileManager.default.temporaryDirectory
+        let sandbox = TestScratch.directory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         let bytes = Data("preview contents".utf8)
@@ -33,7 +33,7 @@ struct AttachmentPreviewTests {
     }
 
     @Test func rejectsFilenameThatCouldEscapePreviewDirectory() throws {
-        let sandbox = FileManager.default.temporaryDirectory
+        let sandbox = TestScratch.directory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         let metadata = AttachmentMetadata(
@@ -52,9 +52,9 @@ struct AttachmentPreviewTests {
     }
 
     @Test func cleanupCannotDeleteDirectoryOutsidePreviewRoot() throws {
-        let sandbox = FileManager.default.temporaryDirectory
+        let sandbox = TestScratch.directory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        let outside = FileManager.default.temporaryDirectory
+        let outside = TestScratch.directory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer {
             try? FileManager.default.removeItem(at: sandbox)
@@ -72,7 +72,7 @@ struct AttachmentPreviewTests {
     }
 
     @Test func missingStoredAttachmentFailsExplicitly() async throws {
-        let sandbox = FileManager.default.temporaryDirectory
+        let sandbox = TestScratch.directory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         let identifier = String(repeating: "c", count: 64)

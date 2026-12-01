@@ -54,6 +54,7 @@ public actor TurnCoordinator {
         let priority: Bool
         let groupMemberAttempt: GroupMemberExecutionAttempt?
         let executionTimeout: Duration?
+        let providerHandoff: ProviderHandoffFence
         let onStart: @Sendable () async throws -> Void
         let onEvent: @Sendable (InferenceEvent) async throws -> Void
         let continuation: CheckedContinuation<Void, any Error>
@@ -88,6 +89,7 @@ public actor TurnCoordinator {
         priority: Bool = false,
         groupMemberAttempt: GroupMemberExecutionAttempt? = nil,
         executionTimeout: Duration? = nil,
+        providerHandoff: @escaping ProviderHandoffFence = { try $0() },
         onStart: @escaping @Sendable () async throws -> Void = {},
         onEvent: @escaping @Sendable (InferenceEvent) async throws -> Void
     ) async throws {
@@ -113,6 +115,7 @@ public actor TurnCoordinator {
                     priority: priority,
                     groupMemberAttempt: groupMemberAttempt,
                     executionTimeout: executionTimeout,
+                    providerHandoff: providerHandoff,
                     onStart: onStart,
                     onEvent: onEvent,
                     continuation: continuation
@@ -185,14 +188,31 @@ public actor TurnCoordinator {
         try Task.checkCancellation()
         try await submission.onStart()
         if let timeout = submission.executionTimeout {
-            try await withThrowingTaskGroup(of: Void.self) { tasks in
-                tasks.addTask { try await consume(submission, catalog: catalog) }
+            try await withThrowingTaskGroup(of: TimedTurnResult.self) { tasks in
                 tasks.addTask {
-                    try await Task.sleep(for: timeout)
-                    throw AgentTurnTimeout()
+                    do { try await consume(submission, catalog: catalog); return .work(.success(())) }
+                    catch { return .work(.failure(error)) }
                 }
-                defer { tasks.cancelAll() }
-                _ = try await tasks.next()
+                tasks.addTask {
+                    do { try await Task.sleep(for: timeout); return .timerExpired }
+                    catch { return .timerCancelled }
+                }
+                guard let first = try await tasks.next() else { throw CancellationError() }
+                tasks.cancelAll()
+                var unknown: ToolRemoteOutcomeUnknown?
+                if case .work(.failure(let error)) = first { unknown = error as? ToolRemoteOutcomeUnknown }
+                while let result = try await tasks.next() {
+                    if case .work(.failure(let error)) = result, let outcome = error as? ToolRemoteOutcomeUnknown {
+                        unknown = .init(finalStateUnsaved: (unknown?.finalStateUnsaved ?? false) || outcome.finalStateUnsaved)
+                    }
+                }
+                if let unknown { throw unknown }
+                switch first {
+                case .work(.success): try Task.checkCancellation()
+                case .work(.failure(let error)): throw error
+                case .timerExpired: throw AgentTurnTimeout()
+                case .timerCancelled: throw CancellationError()
+                }
             }
         } else { try await consume(submission, catalog: catalog) }
     }
@@ -201,12 +221,20 @@ public actor TurnCoordinator {
         try Task.checkCancellation()
         let stream: AsyncThrowingStream<InferenceEvent, Error>
         let toolRun: ToolLoopRun?
-        if let catalog, submission.provider.descriptor.supportsToolCalling {
+        if let catalog, await submission.provider.supportsToolCalling(for: submission.request.modelID) {
+            try Task.checkCancellation()
             let run = await ToolLoop(provider: submission.provider, catalog: catalog, additionalTools: submission.additionalTools).start(
-                submission.request, context: submission.toolContext, onEvent: submission.onEvent
+                submission.request, context: submission.toolContext, providerHandoff: submission.providerHandoff, onEvent: submission.onEvent
             )
             toolRun = run; stream = run.events
-        } else { toolRun = nil; stream = submission.provider.stream(submission.request) }
+        } else {
+            try Task.checkCancellation()
+            toolRun = nil
+            var handedOff: AsyncThrowingStream<InferenceEvent, Error>?
+            try submission.providerHandoff { handedOff = submission.provider.stream(submission.request) }
+            guard let handedOff else { throw CancellationError() }
+            stream = handedOff
+        }
         var completion = InferenceResponseCompletion()
         do {
             for try await event in stream {
@@ -222,7 +250,7 @@ public actor TurnCoordinator {
             if toolRun == nil { try completion.finish() }
             await toolRun?.finish()
         } catch {
-            await toolRun?.cancelAndWait()
+            if let unknown = await toolRun?.cancelAndWait() { throw unknown }
             throw error
         }
     }
@@ -258,6 +286,12 @@ public actor TurnCoordinator {
         }
         submission.continuation.resume(throwing: CancellationError())
     }
+}
+
+private enum TimedTurnResult: Sendable {
+    case work(Result<Void, any Error>)
+    case timerExpired
+    case timerCancelled
 }
 
 private struct AgentTurnTimeout: LocalizedError {

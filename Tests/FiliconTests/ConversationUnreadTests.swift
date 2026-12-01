@@ -38,6 +38,155 @@ struct ConversationUnreadTests {
             answeredAt: answer == nil ? nil : now.addingTimeInterval(2), acknowledgmentID: id(1003))
     }
 
+    @Test func unrelatedRecreatedConversationDoesNotBlockActivityPublication() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let repo = try ConversationRepository(databaseURL: root.appending(path: "conversations.sqlite3"))
+        let target = chat()
+        let unrelated = Conversation(title: "Other", messages: [message(50)])
+        try await repo.save([target, unrelated])
+        try await repo.delete(id: unrelated.id)
+        let token = try await repo.recreateDeletedConversation(unrelated)
+        let saved = try await repo.publishAutomationActivity(activityPublication(), expectedHiddenAt: nil, activityAt: now)
+        #expect(saved.messages.count == 1)
+        let other = try #require(try await repo.conversationWithIncarnation(id: unrelated.id))
+        #expect(other.recreationToken == token)
+        #expect(other.conversation.messages.map(\.text) == ["Published result"])
+    }
+
+    @Test func activityPublicationRejectsAConcurrentTargetChangeAtCommit() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "conversations.sqlite3")
+        let repo = try ConversationRepository(databaseURL: url)
+        let target = chat()
+        try await repo.save([target])
+        let path = url.path, id = target.id
+        await #expect(throws: (any Error).self) {
+            _ = try await repo.publishAutomationActivity(activityPublication(), expectedHiddenAt: nil, activityAt: now, commit: { operation in
+                var raw: OpaquePointer?
+                guard sqlite3_open(path, &raw) == SQLITE_OK else { throw CancellationError() }
+                defer { sqlite3_close_v2(raw) }
+                guard sqlite3_exec(raw, "UPDATE conversations SET title='Concurrent edit' WHERE id='\(id.uuidString)'", nil, nil, nil) == SQLITE_OK else { throw CancellationError() }
+                try operation()
+            })
+        }
+        let saved = try #require(try await repo.conversation(id: id))
+        #expect(saved.title == "Concurrent edit")
+        #expect(saved.messages.isEmpty)
+    }
+
+    @Test(arguments: ["hide", "rebind", "duplicate"])
+    func activityProjectionRejectsOwnerChangedAndRestoredAcrossInstances(mode: String) async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "activity-owner.sqlite3")
+        let original = try ConversationRepository(databaseURL: url), other = try ConversationRepository(databaseURL: url)
+        let target = chat(); try await original.save([target])
+        let observation = try #require(try await original.observeUniqueUnreadState(accountID: binding.accountID, agentID: binding.agentID))
+        let version = try #require(observation.ownerVersion)
+        var changed = target
+        switch mode {
+        case "hide": changed.hiddenAt = now; try await other.save([changed]); try await other.save([target])
+        case "rebind": changed.agentBinding = .init(accountID: "other", agentID: id(2)); try await other.save([changed]); try await other.save([target])
+        default: try await other.save([target, chat(11)]); try await other.save([target])
+        }
+        await #expect(throws: (any Error).self) {
+            _ = try await original.publishAutomationActivity(activityPublication(), expectedHiddenAt: nil,
+                activityAt: now, expectedOwnerVersion: version)
+        }
+        let saved = try #require(try await other.conversation(id: target.id))
+        #expect(saved.messages.isEmpty)
+    }
+
+    @Test func activityReplayChecksOriginalOwnerEvenWhenNoRowsWouldChange() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "activity-owner-replay.sqlite3")
+        let first = try ConversationRepository(databaseURL: url), other = try ConversationRepository(databaseURL: url)
+        try await first.save([chat()])
+        let observation = try #require(try await first.observeUniqueUnreadState(accountID: binding.accountID, agentID: binding.agentID))
+        let version = try #require(observation.ownerVersion)
+        let saved = try await first.publishAutomationActivity(activityPublication(), expectedHiddenAt: nil,
+            activityAt: now, expectedOwnerVersion: version)
+        let replay = try await first.publishAutomationActivity(activityPublication(), expectedHiddenAt: nil,
+            activityAt: now, expectedOwnerVersion: version)
+        expectNoDifference(replay, saved)
+        var hidden = saved; hidden.hiddenAt = now
+        try await other.save([hidden]); try await other.save([saved])
+        await #expect(throws: (any Error).self) {
+            _ = try await first.publishAutomationActivity(activityPublication(), expectedHiddenAt: nil,
+                activityAt: now, expectedOwnerVersion: version)
+        }
+        let unchanged = try await other.conversation(id: saved.id)
+        expectNoDifference(unchanged, saved)
+    }
+
+    @Test func activityOwnerVersionIsCheckedInsideFinalTransaction() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "activity-owner-fence.sqlite3")
+        let repository = try ConversationRepository(databaseURL: url)
+        try await repository.save([chat()])
+        let observation = try #require(try await repository.observeUniqueUnreadState(accountID: binding.accountID, agentID: binding.agentID))
+        let version = try #require(observation.ownerVersion), account = binding.accountID, agent = binding.agentID.uuidString
+        await #expect(throws: (any Error).self) {
+            _ = try await repository.publishAutomationActivity(activityPublication(), expectedHiddenAt: nil,
+                activityAt: now, expectedOwnerVersion: version, commit: { operation in
+                    var raw: OpaquePointer?
+                    guard sqlite3_open(url.path, &raw) == SQLITE_OK else { throw CancellationError() }
+                    defer { sqlite3_close_v2(raw) }
+                    let statement = "UPDATE conversation_owner_epochs SET epoch=epoch+1 WHERE account_id='\(account)' AND agent_id='\(agent)'"
+                    guard sqlite3_exec(raw, statement, nil, nil, nil) == SQLITE_OK else { throw CancellationError() }
+                    try operation()
+                })
+        }
+        #expect(try await repository.conversation(id: id(10))?.messages.isEmpty == true)
+    }
+
+    @Test func recreatedActivityRequiresCurrentIncarnationForWritesAndReplays() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "activity-incarnation.sqlite3")
+        let stale = try ConversationRepository(databaseURL: url), current = try ConversationRepository(databaseURL: url)
+        let target = chat()
+        try await stale.save([target])
+        let oldLease = try await stale.leaseUniqueBinding(accountID: binding.accountID, agentID: binding.agentID, conversationID: target.id)
+        try await current.delete(id: target.id)
+        let token = try await current.recreateDeletedConversation(target)
+        let freshLease = try await current.leaseUniqueBinding(accountID: binding.accountID, agentID: binding.agentID, conversationID: target.id)
+        #expect(freshLease.recreationToken == token)
+        await #expect(throws: (any Error).self) {
+            _ = try await stale.publishAutomationActivity(activityPublication(), expectedHiddenAt: nil, activityAt: now,
+                recreationToken: oldLease.recreationToken, commit: { try oldLease.withValidBinding($0) })
+        }
+        let saved = try await current.publishAutomationActivity(activityPublication(), expectedHiddenAt: nil, activityAt: now,
+            recreationToken: freshLease.recreationToken, commit: { try freshLease.withValidBinding($0) })
+        #expect(saved.messages.count == 1)
+        let replay = try await current.publishAutomationActivity(activityPublication(), expectedHiddenAt: nil, activityAt: now,
+            recreationToken: freshLease.recreationToken, commit: { try freshLease.withValidBinding($0) })
+        #expect(replay == saved)
+        await #expect(throws: (any Error).self) {
+            _ = try await stale.publishAutomationActivity(activityPublication(), expectedHiddenAt: nil, activityAt: now,
+                recreationToken: oldLease.recreationToken, commit: { try oldLease.withValidBinding($0) })
+        }
+    }
+
+    @Test func recreatedReadStateRejectsStaleIncarnation() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "read-incarnation.sqlite3")
+        let stale = try ConversationRepository(databaseURL: url), current = try ConversationRepository(databaseURL: url)
+        let target = chat()
+        try await stale.save([target])
+        let oldLease = try await stale.leaseUniqueBinding(accountID: binding.accountID, agentID: binding.agentID, conversationID: target.id)
+        try await current.delete(id: target.id)
+        let token = try await current.recreateDeletedConversation(target)
+        let newLease = try await current.leaseUniqueBinding(accountID: binding.accountID, agentID: binding.agentID, conversationID: target.id)
+        #expect(newLease.recreationToken == token)
+        await #expect(throws: CancellationError.self) {
+            _ = try await stale.updateReadState(conversationID: target.id, action: .unread, at: now,
+                expectedBinding: binding, commit: { try oldLease.withValidBinding($0) })
+        }
+        #expect(try await current.unreadState(conversationID: target.id)?.isManuallyUnread == false)
+        let updated = try await current.updateReadState(conversationID: target.id, action: .unread, at: now,
+            expectedBinding: binding, recreationToken: newLease.recreationToken, commit: { try newLease.withValidBinding($0) })
+        #expect(updated.isManuallyUnread)
+    }
+
     @Test func activityEntriesPreserveCanonicalHistoryReactionsSearchAndUnreadOnReplay() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
@@ -167,6 +316,132 @@ struct ConversationUnreadTests {
         _ = try await repo.updateReadState(conversationID: value.id, action: .viewed(preserveManualUnread: true),
             at: now.addingTimeInterval(4), expectedBinding: binding)
         expectNoDifference(try observation.withReadState { $0 }, manual)
+    }
+
+    @Test func unreadObservationReadsAnotherRepositorysLatestState() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "cross-instance-unread.sqlite3")
+        let first = try ConversationRepository(databaseURL: url), second = try ConversationRepository(databaseURL: url)
+        var value = chat(); value.messages = [message()]
+        try await first.save([value], activityAt: now)
+        let observation = try #require(try await first.observeUniqueUnreadState(accountID: binding.accountID, agentID: binding.agentID))
+        let read = try await second.updateReadState(conversationID: value.id, action: .read,
+            at: now.addingTimeInterval(5), expectedBinding: binding)
+        #expect(try observation.withReadState { $0 } == read)
+        let unread = try await second.updateReadState(conversationID: value.id, action: .unread,
+            at: now.addingTimeInterval(6), expectedBinding: binding)
+        #expect(try observation.withReadState { $0 } == unread)
+    }
+
+    @Test(arguments: ["rebind", "hide", "recreate", "duplicate"])
+    func unreadObservationRejectsCrossInstanceOwnerCycles(change: String) async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "cross-instance-owner.sqlite3")
+        let first = try ConversationRepository(databaseURL: url), second = try ConversationRepository(databaseURL: url)
+        let original = chat()
+        try await first.save([original], activityAt: now)
+        let observation = try #require(try await first.observeUniqueUnreadState(accountID: binding.accountID, agentID: binding.agentID))
+        var changed = original
+        switch change {
+        case "rebind":
+            changed.agentBinding = .init(accountID: "different", agentID: binding.agentID)
+            try await second.save([changed])
+            try await second.save([original])
+        case "hide":
+            changed.hiddenAt = now
+            try await second.save([changed])
+            try await second.save([original])
+        case "duplicate":
+            try await second.save([original, chat(11)])
+            try await second.save([original])
+        default:
+            try await second.delete(id: original.id)
+            _ = try await second.recreateDeletedConversation(original)
+        }
+        #expect(throws: CancellationError.self) { try observation.withReadState { $0 } }
+        let fresh = try #require(try await first.observeUniqueUnreadState(accountID: binding.accountID, agentID: binding.agentID))
+        #expect(fresh !== observation)
+        _ = try fresh.withReadState { $0 }
+    }
+
+    @Test func oldUnreadObservationCannotFollowDatabaseSalvage() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "observation-salvage.sqlite3")
+        let repository = try ConversationRepository(databaseURL: url)
+        let value = chat()
+        try await repository.save([value])
+        var rebound = value; rebound.agentBinding = .init(accountID: "other", agentID: binding.agentID)
+        try await repository.save([rebound]); try await repository.save([value])
+        let observation = try #require(try await repository.observeUniqueUnreadState(accountID: binding.accountID, agentID: binding.agentID))
+        #expect((observation.ownerEpoch ?? 0) > 1)
+        try sql("PRAGMA ignore_check_constraints=ON; UPDATE conversation_read_state SET unread_count=-1 WHERE conversation_id='\(value.id.uuidString)'; PRAGMA ignore_check_constraints=OFF", at: url)
+        let recovered = try ConversationRepository(databaseURL: url)
+        #expect(recovered.initialRecoveryReport?.kind == .salvaged)
+        var called = false
+        #expect(throws: CancellationError.self) { try observation.withReadState { _ in called = true } }
+        #expect(!called)
+        let fresh = try #require(try await recovered.observeUniqueUnreadState(accountID: binding.accountID, agentID: binding.agentID))
+        #expect(fresh.ownerEpoch == observation.ownerEpoch)
+        _ = try fresh.withReadState { $0 }
+    }
+
+    @Test func unrelatedOwnerChangesDoNotInvalidateObservation() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "other-owner-epoch.sqlite3")
+        let first = try ConversationRepository(databaseURL: url), second = try ConversationRepository(databaseURL: url)
+        let original = chat()
+        try await first.save([original])
+        let observation = try #require(try await first.observeUniqueUnreadState(accountID: binding.accountID, agentID: binding.agentID))
+        var peer = chat(11); peer.agentBinding = .init(accountID: "other", agentID: id(2))
+        try await second.save([original, peer])
+        peer.hiddenAt = now
+        try await second.save([original, peer])
+        #expect(observation.isActive)
+        _ = try observation.withReadState { $0 }
+    }
+
+    @Test func competingVersion20OwnerEpochMigrationsKeepHistory() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "owner-epoch-migration.sqlite3")
+        let repository = try ConversationRepository(databaseURL: url)
+        var value = chat(); value.messages = [message()]
+        try await repository.save([value], activityAt: now)
+        try sql("BEGIN IMMEDIATE; DROP TRIGGER conversation_owner_epoch_insert; DROP TRIGGER conversation_owner_epoch_delete; DROP TRIGGER conversation_owner_epoch_update; DROP TABLE conversation_owner_epochs; UPDATE schema_version SET version=20 WHERE singleton=1; COMMIT", at: url)
+        async let first = Task.detached { try ConversationRepository(databaseURL: url) }.value
+        async let second = Task.detached { try ConversationRepository(databaseURL: url) }.value
+        let (a, b) = try await (first, second)
+        #expect(try await a.schemaVersion() == ConversationRepository.currentSchemaVersion)
+        #expect(try await b.conversation(id: value.id)?.messages.first?.id == value.messages.first?.id)
+        let observation = try #require(try await a.observeUniqueUnreadState(accountID: binding.accountID, agentID: binding.agentID))
+        var changed = value; changed.agentBinding = .init(accountID: "other", agentID: binding.agentID)
+        try await b.save([changed]); try await b.save([value])
+        #expect(throws: CancellationError.self) { try observation.withReadState { $0 } }
+    }
+
+    @Test func unreadDecisionHoldsSQLiteFenceAgainstAnotherProcess() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "unread-process-fence.sqlite3")
+        let repository = try ConversationRepository(databaseURL: url)
+        let value = chat()
+        try await repository.save([value], activityAt: now)
+        let observation = try #require(try await repository.observeUniqueUnreadState(accountID: binding.accountID, agentID: binding.agentID))
+        func attemptExternalWrite() throws -> Int32 {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+            process.arguments = [url.path, "PRAGMA busy_timeout=0; UPDATE conversation_read_state SET unread_count=unread_count+1 WHERE conversation_id='\(value.id.uuidString)'"]
+            process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
+            try process.run(); process.waitUntilExit()
+            return process.terminationStatus
+        }
+        let initial = try observation.withReadState { state in
+            // The child process attempts its write while the guarded decision
+            // holds its transaction. It must fail quickly with SQLITE_BUSY.
+            let blocked = try attemptExternalWrite()
+            #expect(blocked != 0)
+            return state.unreadCount
+        }
+        #expect(try attemptExternalWrite() == 0)
+        #expect(try observation.withReadState { $0.unreadCount } == initial + 1)
     }
 
     @Test(arguments: ["rebind-cycle", "duplicate", "delete", "hide"])
@@ -335,6 +610,8 @@ struct ConversationUnreadTests {
         if reason == .rebindCycle || reason == .deleted {
             expectNoDifference(observation.isActive, false)
             #expect(throws: CancellationError.self) { try observation.withReadState { $0 } }
+        } else if damaged {
+            #expect(throws: PersistenceError.self) { try observation.withReadState { $0 } }
         } else {
             expectNoDifference(try observation.withReadState { $0 }, manual)
         }
@@ -516,7 +793,7 @@ struct ConversationUnreadTests {
         try sql("DROP TABLE conversation_read_state; DROP TABLE conversation_activity_receipts; ALTER TABLE messages DROP COLUMN external_channel_source_json; UPDATE schema_version SET version=16", at: url)
         let migrated = try ConversationRepository(databaseURL: url)
         let schema = try await migrated.schemaVersion(), migratedState = try await migrated.unreadState(conversationID: value.id)
-        expectNoDifference(schema, 18); expectNoDifference(migratedState, .init())
+        expectNoDifference(schema, ConversationRepository.currentSchemaVersion); expectNoDifference(migratedState, .init())
         try await migrated.save([value], activityAt: now.addingTimeInterval(1))
         let unchanged = try await migrated.unreadState(conversationID: value.id)
         expectNoDifference(unchanged, .init())

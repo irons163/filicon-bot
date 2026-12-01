@@ -60,7 +60,7 @@ private struct SecretAppProvider: InteractiveToolProvider {
 struct MailboxSecretAppTests {
     @Test(arguments: ["provided", "dismissed", "receipt-failure", "account", "archived", "archived-sender", "stop"])
     func modelToCardToFreshHumanTurn(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "mailbox-secret-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "mailbox-secret-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let date = Date(timeIntervalSince1970: 1_000)

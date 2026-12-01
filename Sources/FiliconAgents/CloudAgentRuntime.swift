@@ -113,6 +113,9 @@ public enum CloudAgentError: LocalizedError, Equatable, Sendable {
     case disconnected
     case httpStatus(Int)
     case replayedRevision
+    case startIntentPersistence
+    case pendingStartExists
+    case recoveryPersistence(String)
     case remoteFailed(String)
     case remoteCancelled
 
@@ -131,6 +134,9 @@ public enum CloudAgentError: LocalizedError, Equatable, Sendable {
         case .disconnected: "The cloud-agent service is temporarily unavailable."
         case .httpStatus(let code): "The cloud-agent service returned HTTP \(code)."
         case .replayedRevision: "The cloud-agent service replayed an older run state."
+        case .startIntentPersistence: "The cloud task was not started because its recovery record could not be saved."
+        case .pendingStartExists: "A cloud start for this agent is still in progress or needs review."
+        case .recoveryPersistence(let id): "Cloud run \(id) could not be saved for recovery."
         case .remoteFailed(let message): "The cloud agent failed: \(message)"
         case .remoteCancelled: "The cloud-agent run was cancelled."
         }
@@ -387,6 +393,8 @@ public struct CloudAgentRunState: Hashable, Sendable {
     public let revision: UInt64?
     public let generation: UInt64
     public let isDisconnected: Bool
+    public let isStartPending: Bool
+    public let isStartOutcomeUnknown: Bool
 }
 
 /// Owns exactly one active remote run. Generation and revision fences prevent late responses from
@@ -396,6 +404,9 @@ public actor CloudAgentRunCoordinator {
     private let agentID: String
     private let policy: CloudAgentPollingPolicy
     private let sleeper: any CloudAgentSleeper
+    private let onStartPrepared: @Sendable (UUID) throws -> Void
+    private let onStartDefinitelyLocal: @Sendable (UUID) throws -> Void
+    private let onStarted: @Sendable (String, UUID) throws -> Void
     private var generation: UInt64 = 0
     private var remoteRunID: String?
     private var status: CloudAgentRemoteStatus?
@@ -403,47 +414,118 @@ public actor CloudAgentRunCoordinator {
     private var lastSnapshot: CloudAgentRemoteRun?
     private var disconnected = false
     private var cancellationRequested = false
+    private var pendingStartGeneration: UInt64?
+    private var cancelledStartGeneration: UInt64?
+    private var startOutcomeUnknown = false
+    private var hasBegun = false
 
     public init(backend: CloudAgentBackend, agentID: String, policy: CloudAgentPollingPolicy = .init(),
-                sleeper: any CloudAgentSleeper = SystemCloudAgentSleeper()) {
+                sleeper: any CloudAgentSleeper = SystemCloudAgentSleeper(),
+                onStartPrepared: @escaping @Sendable (UUID) throws -> Void = { _ in },
+                onStartDefinitelyLocal: @escaping @Sendable (UUID) throws -> Void = { _ in },
+                onStarted: @escaping @Sendable (String, UUID) throws -> Void = { _, _ in }) {
         self.backend = backend; self.agentID = agentID; self.policy = policy; self.sleeper = sleeper
+        self.onStartPrepared = onStartPrepared; self.onStartDefinitelyLocal = onStartDefinitelyLocal
+        self.onStarted = onStarted
     }
 
     public func state() -> CloudAgentRunState {
         .init(remoteRunID: remoteRunID, status: status, revision: revision,
-              generation: generation, isDisconnected: disconnected)
+              generation: generation, isDisconnected: disconnected, isStartPending: pendingStartGeneration != nil,
+              isStartOutcomeUnknown: startOutcomeUnknown)
     }
 
     public func run(prompt: String, scope: SubagentExecutionScope) async throws -> SubagentTurnOutcome {
+        if !hasBegun && cancellationRequested { hasBegun = true; return .interrupted }
+        hasBegun = true
         let supersededRunID = status?.isTerminal == true ? nil : remoteRunID
         generation &+= 1
         let currentGeneration = generation
         remoteRunID = nil; status = nil; revision = nil; lastSnapshot = nil
         disconnected = false; cancellationRequested = false
+        pendingStartGeneration = nil; cancelledStartGeneration = nil
+        startOutcomeUnknown = false
         if let supersededRunID {
             _ = try? await backend.cancel(runID: supersededRunID, idempotencyKey: UUID())
             guard generation == currentGeneration, !cancellationRequested else { return .interrupted }
         }
         let deadline = Date().addingTimeInterval(policy.deadline)
         let key = UUID()
+        try Task.checkCancellation()
+        guard generation == currentGeneration, !cancellationRequested else { return .interrupted }
+        do { try onStartPrepared(key) }
+        catch let error as CloudAgentError where error == .pendingStartExists { throw error }
+        catch { throw CloudAgentError.startIntentPersistence }
         var delay = policy.initialDelay
         var disconnects = 0
         var initial: CloudAgentRemoteRun?
         while initial == nil {
             try Task.checkCancellation()
+            guard generation == currentGeneration, !cancellationRequested else { return .interrupted }
             guard Date() < deadline else { throw CloudAgentError.deadlineExceeded }
+            let previouslyUnknown = startOutcomeUnknown
             do {
+                pendingStartGeneration = currentGeneration
+                startOutcomeUnknown = true
+                defer { if pendingStartGeneration == currentGeneration { pendingStartGeneration = nil } }
                 let started = try await backend.start(agentID: agentID, prompt: prompt, scope: scope, idempotencyKey: key)
+                if pendingStartGeneration == currentGeneration { startOutcomeUnknown = false }
                 guard generation == currentGeneration, !cancellationRequested else {
-                    _ = try? await backend.cancel(runID: started.id, idempotencyKey: UUID())
+                    // A stop can race the response that first reveals the remote ID.
+                    // Retain it unless the service confirms a terminal result.
+                    let ownsCancelledStart = cancelledStartGeneration == currentGeneration && cancellationRequested
+                    var persistenceFailed = false
+                    if ownsCancelledStart {
+                        remoteRunID = started.id; status = started.status; revision = started.revision; lastSnapshot = started
+                        do { try onStarted(started.id, key) } catch { persistenceFailed = true }
+                    }
+                    if !started.status.isTerminal {
+                        let backend = self.backend
+                        // The parent task may already be cancelled; still attempt remote cancellation.
+                        let cancellation = Task.detached { try? await backend.cancel(runID: started.id, idempotencyKey: UUID()) }
+                        let result = await cancellation.value
+                        if ownsCancelledStart, cancelledStartGeneration == currentGeneration,
+                           cancellationRequested, remoteRunID == started.id, let result, result.agentID == agentID,
+                           result.revision > started.revision || result == started {
+                            status = result.status; revision = result.revision; lastSnapshot = result
+                        }
+                    }
+                    if persistenceFailed { throw CloudAgentError.recoveryPersistence(started.id) }
                     return .interrupted
+                }
+                // Persist the ID synchronously before any further network request.
+                // A crash before the start response remains a service-level ambiguity.
+                try accept(started)
+                do { try onStarted(started.id, key) }
+                catch {
+                    if !started.status.isTerminal {
+                        let backend = self.backend
+                        let cancellation = Task.detached { try? await backend.cancel(runID: started.id, idempotencyKey: UUID()) }
+                        let result = await cancellation.value
+                        if generation == currentGeneration, !cancellationRequested,
+                           remoteRunID == started.id, let result, result.agentID == agentID,
+                           result.revision > started.revision || result == started {
+                            status = result.status; revision = result.revision; lastSnapshot = result
+                        }
+                    }
+                    throw CloudAgentError.recoveryPersistence(started.id)
                 }
                 initial = started
                 disconnected = false
             } catch let error as CloudAgentError where Self.transient(error) {
+                guard generation == currentGeneration, !cancellationRequested else { return .interrupted }
                 disconnects += 1; disconnected = true
                 guard disconnects <= policy.maximumConsecutiveDisconnects else { throw CloudAgentError.disconnected }
                 try await sleeper.sleep(seconds: delay); delay = min(policy.maximumDelay, max(0.01, delay * 2))
+            } catch let error as CloudAgentError {
+                if Self.definitelyLocal(error),
+                   generation == currentGeneration || (cancelledStartGeneration == currentGeneration && cancellationRequested) {
+                    startOutcomeUnknown = previouslyUnknown
+                    if !previouslyUnknown {
+                        do { try onStartDefinitelyLocal(key) } catch { throw CloudAgentError.startIntentPersistence }
+                    }
+                }
+                throw error
             }
         }
         return try await observe(try requireCurrent(initial!, generation: currentGeneration),
@@ -452,11 +534,15 @@ public actor CloudAgentRunCoordinator {
 
     /// Reattaches to a known remote run after local disconnection/restart. It never starts local work.
     public func resume(remoteRunID: String) async throws -> SubagentTurnOutcome {
+        if !hasBegun && cancellationRequested { hasBegun = true; return .interrupted }
+        hasBegun = true
         let supersededRunID = self.remoteRunID != remoteRunID && status?.isTerminal != true ? self.remoteRunID : nil
         generation &+= 1
         let currentGeneration = generation
         self.remoteRunID = remoteRunID; status = nil; revision = nil; lastSnapshot = nil
         disconnected = true; cancellationRequested = false
+        pendingStartGeneration = nil; cancelledStartGeneration = nil
+        startOutcomeUnknown = false
         if let supersededRunID {
             _ = try? await backend.cancel(runID: supersededRunID, idempotencyKey: UUID())
             guard generation == currentGeneration, !cancellationRequested else { return .interrupted }
@@ -484,10 +570,12 @@ public actor CloudAgentRunCoordinator {
 
     public func cancel() async {
         cancellationRequested = true
+        if remoteRunID == nil, let pendingStartGeneration { cancelledStartGeneration = pendingStartGeneration }
         generation &+= 1
         guard let remoteRunID else { return }
         if let cancelled = try? await backend.cancel(runID: remoteRunID, idempotencyKey: UUID()),
-           cancelled.id == remoteRunID {
+           cancelled.id == remoteRunID, cancelled.agentID == agentID,
+           revision.map({ cancelled.revision > $0 || cancelled == lastSnapshot }) ?? true {
             status = cancelled.status
             revision = max(revision ?? 0, cancelled.revision)
             lastSnapshot = cancelled
@@ -544,6 +632,7 @@ public actor CloudAgentRunCoordinator {
     }
 
     private func accept(_ snapshot: CloudAgentRemoteRun) throws {
+        guard snapshot.agentID == agentID else { throw CloudAgentError.invalidSchema }
         if let currentID = remoteRunID, currentID != snapshot.id { throw CloudAgentError.invalidSchema }
         if let revision, snapshot.revision < revision { throw CloudAgentError.replayedRevision }
         if let revision, snapshot.revision == revision {
@@ -561,6 +650,15 @@ public actor CloudAgentRunCoordinator {
             return false
         }()
     }
+
+    private static func definitelyLocal(_ error: CloudAgentError) -> Bool {
+        switch error {
+        case .unconfigured, .invalidEndpoint, .credentialUnavailable, .invalidCredential, .invalidIdentifier:
+            true
+        default:
+            false
+        }
+    }
 }
 
 public actor CloudAgentRuntime: AgentAsyncTaskRuntime {
@@ -568,6 +666,7 @@ public actor CloudAgentRuntime: AgentAsyncTaskRuntime {
     private let coordinator: CloudAgentRunCoordinator
     private let resumeRunID: String?
     private var didRun = false
+    private var interrupted = false
 
     public init(coordinator: CloudAgentRunCoordinator, resumeRemoteRunID: String? = nil) {
         self.coordinator = coordinator; self.resumeRunID = resumeRemoteRunID
@@ -575,11 +674,12 @@ public actor CloudAgentRuntime: AgentAsyncTaskRuntime {
 
     public func run(prompt: String, scope: SubagentExecutionScope) async throws -> SubagentTurnOutcome {
         guard !didRun else { throw CloudAgentError.replayedRevision }
+        guard !interrupted else { throw CancellationError() }
         didRun = true
         if let resumeRunID { return try await coordinator.resume(remoteRunID: resumeRunID) }
         return try await coordinator.run(prompt: prompt, scope: scope)
     }
 
-    public func interrupt(reason: String) async { await coordinator.cancel() }
+    public func interrupt(reason: String) async { interrupted = true; await coordinator.cancel() }
     public func state() async -> CloudAgentRunState { await coordinator.state() }
 }

@@ -197,6 +197,41 @@ final class AutoReviewTests: XCTestCase {
         XCTAssertTrue(remaining.isEmpty)
     }
 
+    func testAlreadyCancelledCallerCannotRegisterAnApproval() async throws {
+        let broker = PendingApprovalBroker()
+        let request = PendingApproval(id: "cancel-before-registration", action: makeAction(summary: "read"),
+                                      reason: "test", expiresAt: Date().addingTimeInterval(60))
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await broker.waitForApproval(request)
+        }
+        await assertVoidTask(task, throws: .cancelled(request.id))
+        let remaining = await broker.pendingApprovals
+        XCTAssertTrue(remaining.isEmpty)
+        do {
+            try await broker.resolve(reviewID: request.id, resolution: .approve, fence: request.fence)
+            XCTFail("cancelled approval unexpectedly succeeded")
+        } catch let error as PendingApprovalError {
+            XCTAssertEqual(error, .replay(request.id))
+        }
+    }
+
+    func testCancelledDuplicateCannotCancelOrPoisonOriginalApproval() async throws {
+        let broker = PendingApprovalBroker()
+        let request = PendingApproval(id: "duplicate-cancellation", action: makeAction(summary: "read"),
+                                      reason: "test", expiresAt: Date().addingTimeInterval(60))
+        let original = Task { try await broker.waitForApprovalToExecute(request) }
+        defer { original.cancel() }
+        _ = try await waitForPending(broker)
+        let duplicate = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await broker.waitForApprovalToExecute(request)
+        }
+        await assertVoidTask(duplicate, throws: .cancelled(request.id))
+        try await broker.resolve(reviewID: request.id, resolution: .approve, fence: request.fence)
+        try await original.value
+    }
+
     func testGenerationSwitchCancelsOldApproval() async throws {
         let broker = PendingApprovalBroker()
         let old = makeFence(generation: 1)

@@ -62,11 +62,13 @@ enum SpreadsheetPreviewLimits {
 
 /// Parses a verified attachment snapshot without reopening its original path.
 struct AttachmentSpreadsheetSnapshotParser {
+    var xlsxParser = XLSXPreviewParser()
+
     func parse(data: Data, filename: String) throws -> SpreadsheetPreview {
         switch (filename as NSString).pathExtension.lowercased() {
         case "csv": return try DelimitedTextPreviewParser().parse(data: data, delimiter: ",", name: filename)
         case "tsv": return try DelimitedTextPreviewParser().parse(data: data, delimiter: "\t", name: filename)
-        case "xlsx": return try XLSXPreviewParser().parse(data: data)
+        case "xlsx": return try xlsxParser.parse(data: data)
         default: throw SpreadsheetPreviewError.malformedWorkbook
         }
     }
@@ -229,10 +231,15 @@ struct XLSXArchivePolicy {
 struct XLSXPreviewParser {
     private let fileManager = FileManager.default
     private let policy = XLSXArchivePolicy()
+    private let temporaryRoot: URL
+
+    init(temporaryRoot: URL = FileManager.default.temporaryDirectory) {
+        self.temporaryRoot = temporaryRoot
+    }
 
     func parse(data: Data) throws -> SpreadsheetPreview {
         guard data.count <= SpreadsheetPreviewLimits.archiveBytes else { throw SpreadsheetPreviewError.archiveTooLarge }
-        var template = Array(fileManager.temporaryDirectory.appending(path: "FiliconXLSXSnapshot-XXXXXX").path.utf8CString)
+        var template = Array(temporaryRoot.appending(path: "FiliconXLSXSnapshot-XXXXXX").path.utf8CString)
         let root = try template.withUnsafeMutableBufferPointer { buffer -> URL in
             guard let pointer = buffer.baseAddress, mkdtemp(pointer) != nil else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -279,7 +286,7 @@ struct XLSXPreviewParser {
         }
         try policy.validate(entries: entries, archiveBytes: archiveBytes)
 
-        let root = fileManager.temporaryDirectory
+        let root = temporaryRoot
             .appending(path: "FiliconXLSX-\(UUID().uuidString)", directoryHint: .isDirectory)
         let expanded = root.appending(path: "expanded", directoryHint: .isDirectory)
         defer { try? fileManager.removeItem(at: root) }

@@ -49,14 +49,6 @@ public actor ChannelInboundReplyNudge {
     public nonisolated static func combinedUsage(_ first: Usage?, _ second: Usage?) -> Usage? {
         guard let first else { return second }
         guard let second else { return first }
-        func sum<Value: FixedWidthInteger>(_ lhs: Value, _ rhs: Value) -> Value {
-            let result = lhs.addingReportingOverflow(rhs)
-            return result.overflow ? .max : result.partialValue
-        }
-        return .init(inputTokens: sum(first.inputTokens, second.inputTokens),
-            outputTokens: sum(first.outputTokens, second.outputTokens),
-            cacheReadTokens: sum(first.cacheReadTokens, second.cacheReadTokens),
-            cacheWriteTokens: sum(first.cacheWriteTokens, second.cacheWriteTokens),
-            costMicros: sum(first.costMicros, second.costMicros))
+        return first.addingRequest(second)
     }
 }

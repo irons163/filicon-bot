@@ -1,6 +1,7 @@
 import CustomDump
 import Foundation
 import Testing
+import FiliconAgents
 import FiliconChannels
 import FiliconDomain
 @testable import FiliconAppServices
@@ -37,6 +38,20 @@ struct AgentSecretSubmissionTests {
     private let connectionID = UUID(uuidString: "00000000-0000-0000-0000-000000000003")!
     private let requestID = UUID(uuidString: "00000000-0000-0000-0000-000000000004")!
     private let sentinel = "FAKE-ONLY-credential-sentinel"
+
+    @Test func hostFenceEnclosesTheCredentialWriteAndCannotSkipIt() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let probe = SecretWriteProbe()
+        await #expect(throws: CancellationError.self) {
+            try await f.submission.submit(AgentSecretValue(sentinel), accountID: "A", agentID: owner,
+                conversationID: scope, channels: f.channels, write: probe.write, commit: { _ in })
+        }
+        #expect(probe.count == 0 && f.submission.state == .pending)
+        let lease = try AgentWorkflowExecutionScope().capture()
+        let receipt = try await f.submission.submit(AgentSecretValue(sentinel), accountID: "A", agentID: owner,
+            conversationID: scope, channels: f.channels, write: probe.write, commit: { try lease.commit($0) })
+        #expect(probe.count == 1 && f.submission.state == .stored(receipt))
+    }
     private struct Fixture {
         let root: URL
         let channels: ChannelService
@@ -179,7 +194,7 @@ struct AgentSecretSubmissionTests {
     func queuedWriteCannotOutliveStopOrTaskCancellation(cancelTask: Bool) async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         let gate = SecretSnapshotGate(), probe = SecretWriteProbe()
-        let holder = Task { await f.channels.withCredentialSnapshot { _ in gate.hold() } }
+        let holder = Task { try await f.channels.withCredentialSnapshot { _ in gate.hold() } }
         defer { gate.release() }
         for _ in 0..<400 where !gate.isEntered { try await Task.sleep(for: .milliseconds(5)) }
         try #require(gate.isEntered)
@@ -191,7 +206,7 @@ struct AgentSecretSubmissionTests {
         // its destination validation and writer cannot yet have executed.
         if cancelTask { submission.cancel() } else { f.submission.close() }
         gate.release()
-        await holder.value
+        try await holder.value
         await #expect(throws: (any Error).self) { try await submission.value }
         expectNoDifference(probe.count, 0)
         if !cancelTask { expectNoDifference(f.submission.state, .cancelled) }

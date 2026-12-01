@@ -110,8 +110,8 @@ public actor AgentMessenger {
         state = loaded
     }
 
-    public func send(_ message: AgentMessage) async throws {
-        try await sendValidated(message, movingOnAccount: nil, lifetime: .init())
+    public func send(_ message: AgentMessage, executionLease: AgentWorkflowExecutionScope.Lease? = nil) async throws {
+        try await sendValidated(message, movingOnAccount: nil, lifetime: .init(), executionLease: executionLease)
     }
 
     /// Only a new human message retires dismiss-on-move-on questions. Peer sends
@@ -121,11 +121,11 @@ public actor AgentMessenger {
         guard !accountID.isEmpty, message.delivery?.originConversationID != nil else {
             throw AgentQuestionError.unavailable
         }
-        try await sendValidated(message, movingOnAccount: accountID, lifetime: lifetime)
+        try await sendValidated(message, movingOnAccount: accountID, lifetime: lifetime, executionLease: nil)
     }
 
     private func sendValidated(_ message: AgentMessage, movingOnAccount: String?,
-                               lifetime: AgentPublicationLifetime) async throws {
+                               lifetime: AgentPublicationLifetime, executionLease: AgentWorkflowExecutionScope.Lease?) async throws {
         guard message.questionResponse == nil, message.secretResponse == nil else { throw AgentQuestionError.unavailable }
         guard message.senderID != message.recipientID else { throw AgentServiceError.selfMessage }
         guard message.text.count <= 8_000 else { throw AgentServiceError.messageTooLong }
@@ -134,7 +134,7 @@ public actor AgentMessenger {
         guard let recipient = await service.profile(id: message.recipientID), recipient.archivedAt == nil else { throw AgentServiceError.unknownAgent(message.recipientID) }
         try Task.checkCancellation()
         guard !containsMessageID(message.id) else { throw AgentServiceError.duplicateMessage(message.id) }
-        try lifetime.commit {
+        try lifetime.withValidPublication(inheriting: executionLease) {
             var next = state
             if let movingOnAccount {
                 for index in next.messages.indices where next.messages[index].delivery?.originConversationID == message.delivery?.originConversationID {
@@ -564,10 +564,25 @@ public actor AgentMessenger {
     }
 
     public func updateDelivery(id: UUID, state deliveryState: AgentMessageDelivery.State, response: String? = nil,
-                               finalPublication: RoomMessage? = nil, at: Date = Date()) throws {
+                               finalPublication: RoomMessage? = nil, at: Date = Date(),
+                               executionLease: AgentWorkflowExecutionScope.Lease? = nil,
+                               remoteOutcome: ToolRemoteOutcomeUnknown? = nil) throws {
         guard let index = state.messages.firstIndex(where: { $0.id == id }), state.messages[index].delivery != nil else { return }
         let previous = state.messages[index]
         // Terminal results cannot be resurrected by a late provider event.
+        if previous.delivery?.state == .cancelled || previous.delivery?.state == .failed {
+            // Stop may have committed the terminal state before remote cleanup
+            // reports uncertainty. Only attach trusted metadata; never revive
+            // the delivery or alter its existing publications.
+            guard let remoteOutcome else { return }
+            state.messages[index].delivery?.remoteOutcomeUnknown = true
+            if remoteOutcome.finalStateUnsaved { state.messages[index].delivery?.remoteOutcomeFinalStateUnsaved = true }
+            do {
+                if let executionLease { try executionLease.commit { try persist() } }
+                else { try persist() }
+            } catch { state.messages[index] = previous; throw error }
+            return
+        }
         guard previous.delivery?.state == .queued || previous.delivery?.state == .running else { return }
         if let report = finalPublication {
             guard previous.delivery?.state == .running, deliveryState == .completed,
@@ -583,6 +598,10 @@ public actor AgentMessenger {
                   !containsMessageID(report.id) else { throw AgentPublicationError.invalid }
         }
         state.messages[index].delivery?.state = deliveryState
+        if let remoteOutcome {
+            state.messages[index].delivery?.remoteOutcomeUnknown = true
+            if remoteOutcome.finalStateUnsaved { state.messages[index].delivery?.remoteOutcomeFinalStateUnsaved = true }
+        }
         if deliveryState == .running, previous.delivery?.startedAt == nil {
             state.messages[index].delivery?.startedAt = at
         }
@@ -600,7 +619,10 @@ public actor AgentMessenger {
         if let publications = previous.delivery?.publications, !publications.isEmpty {
             state.messages[index].delivery?.response = String(publications.map(\.text).joined(separator: "\n\n").prefix(8_000))
         } else if let response { state.messages[index].delivery?.response = String(response.prefix(8_000)) }
-        do { try persist() } catch { state.messages[index] = previous; throw error }
+        do {
+            if let executionLease { try executionLease.commit { try persist() } }
+            else { try persist() }
+        } catch { state.messages[index] = previous; throw error }
     }
 
     /// Read-only recovery input. The host must separately validate the current
@@ -774,7 +796,11 @@ public enum AgentPublicationError: String, LocalizedError, Sendable {
 public final class AgentPublicationLifetime: @unchecked Sendable {
     private let lock = NSLock()
     private var active = true
-    public init() {}
+    private let parent: AgentPublicationLifetime?
+    private let executionLease: AgentWorkflowExecutionScope.Lease?
+    public init(parent: AgentPublicationLifetime? = nil, executionLease: AgentWorkflowExecutionScope.Lease? = nil) {
+        self.parent = parent; self.executionLease = executionLease
+    }
     public func close() { lock.withLock { active = false } }
     /// Read-only validity check for native host factories. This does not grant
     /// publication or replace the atomic lifetime fence at the final commit.
@@ -787,11 +813,23 @@ public final class AgentPublicationLifetime: @unchecked Sendable {
     /// The synchronous operation must not re-enter this lifetime (including
     /// messenger publication) or suspend. This is not a tool approval: callers
     /// must separately hold the destination binding/account/host permissions.
-    public func withValidPublication<Value>(_ operation: () throws -> Value) throws -> Value {
-        try lock.withLock {
-            guard active else { throw CancellationError() }
-            try Task.checkCancellation()
-            return try operation()
+    public func withValidPublication<Value>(inheriting extra: AgentWorkflowExecutionScope.Lease? = nil,
+                                            _ operation: () throws -> Value) throws -> Value {
+        var chain: [AgentPublicationLifetime] = [], current: AgentPublicationLifetime? = self
+        var combined = extra
+        while let scope = current {
+            chain.append(scope)
+            if let lease = scope.executionLease {
+                if let existing = combined { combined = try existing.inheriting(lease) } else { combined = lease }
+            }
+            current = scope.parent
         }
+        let ordered = chain.sorted { UInt(bitPattern: ObjectIdentifier($0)) < UInt(bitPattern: ObjectIdentifier($1)) }
+        for scope in ordered { scope.lock.lock() }
+        defer { for scope in ordered.reversed() { scope.lock.unlock() } }
+        guard ordered.allSatisfy(\.active) else { throw CancellationError() }
+        try Task.checkCancellation()
+        if let combined { return try combined.commit(operation) }
+        return try operation()
     }
 }

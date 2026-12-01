@@ -73,9 +73,8 @@ private struct LocalFormatPreviewGate: Sendable {
             let expectedData = try #require(expectedPixels.dataProvider?.data as Data?)
             expectNoDifference(actualData, expectedData)
             if language == "zh-Hant" {
-                let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
                 let output = try #require(NSBitmapImageRep(cgImage: actualPixels).representation(using: .png, properties: [:]))
-                try output.write(to: root.appending(path: ".build/validation/local-gallery-\(type)-\(Int(width)).png"))
+                try saveGalleryReviewPNG(output, named: "local-gallery-\(type)-\(Int(width)).png")
             }
         }
     }
@@ -123,7 +122,7 @@ private struct LocalFormatPreviewGate: Sendable {
     }
 
     private func fixture(type: String) async throws -> (root: URL, model: AppModel, metadata: AttachmentMetadata, bytes: Data) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-local-gallery-playback-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-local-gallery-playback-\(UUID())")
         var prepared = false
         defer { if !prepared { try? FileManager.default.removeItem(at: root) } }
         let bytes = try LocalGalleryFormatFixture.bytes(type: type)

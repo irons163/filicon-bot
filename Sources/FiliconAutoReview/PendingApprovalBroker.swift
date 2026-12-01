@@ -61,12 +61,14 @@ public actor PendingApprovalBroker {
         let request: PendingApproval
         let continuation: CheckedContinuation<Void, Error>
         let requiresExecutionClaim: Bool
+        let owner: UUID
     }
+    private struct Approved { let request: PendingApproval; let owner: UUID }
 
     public let maximumPendingPerAgent: Int
     private var pending: [String: Entry] = [:]
     private var completed: Set<String> = []
-    private var approvedAwaitingExecution: [String: PendingApproval] = [:]
+    private var approvedAwaitingExecution: [String: Approved] = [:]
     private var activeFenceByAgent: [String: ApprovalFence] = [:]
     private var activeAccountID: String?
 
@@ -104,7 +106,7 @@ public actor PendingApprovalBroker {
         }
         for id in obsolete { finish(id: id, error: PendingApprovalError.cancelled(id)) }
         for id in approvedAwaitingExecution.values.compactMap({
-            $0.fence.accountID != accountID ? $0.id : nil
+            $0.request.fence.accountID != accountID ? $0.request.id : nil
         }) { invalidate(id: id) }
         activeFenceByAgent = activeFenceByAgent.filter { $0.value.accountID == accountID }
         activeAccountID = accountID
@@ -116,7 +118,7 @@ public actor PendingApprovalBroker {
         }
         for id in ids { finish(id: id, error: PendingApprovalError.cancelled(id)) }
         for id in approvedAwaitingExecution.values.compactMap({
-            $0.fence.agentID == agentID ? $0.id : nil
+            $0.request.fence.agentID == agentID ? $0.request.id : nil
         }) { invalidate(id: id) }
         activeFenceByAgent.removeValue(forKey: agentID)
     }
@@ -144,19 +146,32 @@ public actor PendingApprovalBroker {
         requiresExecutionClaim: Bool,
         onRegistered: @escaping RegistrationHandler
     ) async throws {
+        let owner = UUID()
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                // The cancellation callback may reach this actor before the
+                // registration does. In that ordering there is no pending
+                // entry for cancel() to remove, so refuse to register an
+                // already-cancelled caller instead of leaving it until expiry.
+                if Task.isCancelled {
+                    if pending[request.id] == nil, approvedAwaitingExecution[request.id] == nil {
+                        rememberCompleted(request.id)
+                    }
+                    continuation.resume(throwing: PendingApprovalError.cancelled(request.id))
+                    return
+                }
                 register(
                     request,
                     continuation: continuation,
-                    requiresExecutionClaim: requiresExecutionClaim
+                    requiresExecutionClaim: requiresExecutionClaim,
+                    owner: owner
                 )
-                if pending[request.id] != nil {
+                if pending[request.id]?.owner == owner {
                     Task { await onRegistered(request) }
                 }
             }
         } onCancel: {
-            Task { await self.cancel(reviewID: request.id, fence: request.fence) }
+            Task { await self.cancelOwned(reviewID: request.id, owner: owner) }
         }
     }
 
@@ -183,13 +198,21 @@ public actor PendingApprovalBroker {
 
     public func cancel(reviewID: String, fence: ApprovalFence) {
         guard let entry = pending[reviewID] else {
-            if approvedAwaitingExecution[reviewID]?.fence == fence {
+            if approvedAwaitingExecution[reviewID]?.request.fence == fence {
                 invalidate(id: reviewID)
             }
             return
         }
         guard entry.request.fence == fence else { return }
         finish(id: reviewID, error: PendingApprovalError.cancelled(reviewID))
+    }
+
+    private func cancelOwned(reviewID: String, owner: UUID) {
+        if pending[reviewID]?.owner == owner {
+            finish(id: reviewID, error: PendingApprovalError.cancelled(reviewID))
+        } else if approvedAwaitingExecution[reviewID]?.owner == owner {
+            invalidate(id: reviewID)
+        }
     }
 
     public func expire(now: Date = Date()) {
@@ -200,7 +223,8 @@ public actor PendingApprovalBroker {
     private func register(
         _ request: PendingApproval,
         continuation: CheckedContinuation<Void, Error>,
-        requiresExecutionClaim: Bool
+        requiresExecutionClaim: Bool,
+        owner: UUID
     ) {
         if completed.contains(request.id) {
             continuation.resume(throwing: PendingApprovalError.replay(request.id)); return
@@ -232,7 +256,8 @@ public actor PendingApprovalBroker {
         pending[request.id] = Entry(
             request: request,
             continuation: continuation,
-            requiresExecutionClaim: requiresExecutionClaim
+            requiresExecutionClaim: requiresExecutionClaim,
+            owner: owner
         )
         let delay = max(0, request.expiresAt.timeIntervalSinceNow)
         Task { [weak self] in
@@ -248,7 +273,7 @@ public actor PendingApprovalBroker {
             entry.continuation.resume(throwing: error)
         } else {
             if entry.requiresExecutionClaim {
-                approvedAwaitingExecution[id] = entry.request
+                approvedAwaitingExecution[id] = Approved(request: entry.request, owner: entry.owner)
             }
             entry.continuation.resume()
         }
@@ -259,7 +284,7 @@ public actor PendingApprovalBroker {
     }
 
     private func claimExecution(reviewID: String, fence: ApprovalFence) throws {
-        guard let request = approvedAwaitingExecution.removeValue(forKey: reviewID) else {
+        guard let request = approvedAwaitingExecution.removeValue(forKey: reviewID)?.request else {
             throw PendingApprovalError.cancelled(reviewID)
         }
         guard request.fence == fence,
@@ -273,8 +298,9 @@ public actor PendingApprovalBroker {
     }
 
     private func invalidateApproved(except fence: ApprovalFence, agentID: String) {
-        for id in approvedAwaitingExecution.values.compactMap({ request in
-            request.fence.agentID == agentID && request.fence != fence ? request.id : nil
+        for id in approvedAwaitingExecution.values.compactMap({ approved in
+            let request = approved.request
+            return request.fence.agentID == agentID && request.fence != fence ? request.id : nil
         }) { invalidate(id: id) }
     }
 

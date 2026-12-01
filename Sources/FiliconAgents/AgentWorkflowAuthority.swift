@@ -20,11 +20,13 @@ public struct AgentWorkflowPromptRequest: Hashable, Sendable {
     public var referencedWorkflows: [AgentWorkflow]
     public var priorOutputs: [String]
     public var executionLease: AgentWorkflowExecutionScope.Lease?
+    public var eventSession: AgentWorkflowEventSession?
 
     public init(workflowID: String, agentID: UUID? = nil, runID: UUID, prompt: String,
                 referencedWorkflows: [AgentWorkflow], priorOutputs: [String],
                 executionLease: AgentWorkflowExecutionScope.Lease? = nil,
-                workflow: AgentWorkflow? = nil, origin: AgentWorkflowRunOrigin = .manual, stepIndex: Int = 0) {
+                workflow: AgentWorkflow? = nil, origin: AgentWorkflowRunOrigin = .manual, stepIndex: Int = 0,
+                eventSession: AgentWorkflowEventSession? = nil) {
         self.workflowID = workflowID
         self.agentID = agentID
         self.runID = runID
@@ -35,6 +37,7 @@ public struct AgentWorkflowPromptRequest: Hashable, Sendable {
         self.referencedWorkflows = referencedWorkflows
         self.priorOutputs = priorOutputs
         self.executionLease = executionLease
+        self.eventSession = eventSession
     }
 }
 
@@ -44,18 +47,37 @@ public protocol AgentWorkflowPromptExecuting: Sendable {
 
 public struct AgentWorkflowActionRequest: Hashable, Sendable {
     public var workflowID: String
+    public var agentID: UUID?
     public var runID: UUID
+    public var generation: UInt64
+    public var stepIndex: Int
+    public var workflow: AgentWorkflow?
+    public var origin: AgentWorkflowRunOrigin
     public var action: AgentWorkflowAllowedAction
     public var payload: String
+    public var referencedWorkflows: [AgentWorkflow]
     public var priorOutputs: [String]
+    public var executionLease: AgentWorkflowExecutionScope.Lease?
+    public var definitionLease: AgentWorkflowDefinitionLease?
 
     public init(workflowID: String, runID: UUID, action: AgentWorkflowAllowedAction,
-                payload: String, priorOutputs: [String]) {
+                payload: String, priorOutputs: [String], agentID: UUID? = nil, generation: UInt64 = 0,
+                stepIndex: Int = 0, workflow: AgentWorkflow? = nil, origin: AgentWorkflowRunOrigin = .manual,
+                referencedWorkflows: [AgentWorkflow] = [], executionLease: AgentWorkflowExecutionScope.Lease? = nil,
+                definitionLease: AgentWorkflowDefinitionLease? = nil) {
         self.workflowID = workflowID
+        self.agentID = agentID
         self.runID = runID
+        self.generation = generation
+        self.stepIndex = stepIndex
+        self.workflow = workflow
+        self.origin = origin
         self.action = action
         self.payload = payload
+        self.referencedWorkflows = referencedWorkflows
         self.priorOutputs = priorOutputs
+        self.executionLease = executionLease
+        self.definitionLease = definitionLease
     }
 }
 
@@ -102,7 +124,7 @@ public struct AuthorizedAgentWorkflowExecutor: AgentWorkflowStepExecutor {
                 referencedWorkflows: request.referencedWorkflows,
                 priorOutputs: request.priorOutputs,
                 executionLease: request.executionLease,
-                workflow: request.workflow, origin: request.origin, stepIndex: request.stepIndex
+                workflow: request.workflow, origin: request.origin, stepIndex: request.stepIndex, eventSession: request.eventSession
             ))
         case .action(let name, let payload):
             guard let action = AgentWorkflowAllowedAction(rawValue: name) else {
@@ -113,7 +135,11 @@ public struct AuthorizedAgentWorkflowExecutor: AgentWorkflowStepExecutor {
                 runID: request.runID,
                 action: action,
                 payload: payload,
-                priorOutputs: request.priorOutputs
+                priorOutputs: request.priorOutputs,
+                agentID: request.agentID, generation: request.generation, stepIndex: request.stepIndex,
+                workflow: request.workflow, origin: request.origin,
+                referencedWorkflows: request.referencedWorkflows, executionLease: request.executionLease,
+                definitionLease: request.definitionLease
             )
             guard await actionAuthorizer.authorize(actionRequest) else {
                 throw AgentWorkflowError.actionDenied(name)

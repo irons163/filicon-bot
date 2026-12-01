@@ -1,4 +1,5 @@
 import Foundation
+import FiliconAgents
 import FiliconDomain
 import FiliconPersistence
 
@@ -127,18 +128,22 @@ public actor AgentConversationStore {
         try save(next)
     }
 
-    public func appendExchange(accountID: String, originID: UUID, agentID: UUID, incoming: ChatMessage, response: String) throws {
-        _ = try context(accountID: accountID, originID: originID, agentID: agentID)
-        guard let index = state.records.firstIndex(where: { $0.accountID == accountID && $0.originID == originID && $0.agentID == agentID }) else { return }
-        // A repeated completion cannot duplicate the same inbound exchange.
-        guard !state.records[index].context.messages.contains(where: { $0.id == incoming.id }) else { return }
-        var next = state
-        next.records[index].context.messages += [
-            .init(id: incoming.id, role: .assistant, text: String(incoming.text.prefix(10_000)), createdAt: incoming.createdAt),
-            .init(role: .assistant, text: String(response.prefix(8_000)))
-        ]
-        next.records[index].context.messages = Array(next.records[index].context.messages.suffix(30))
-        try save(next)
+    public func appendExchange(accountID: String, originID: UUID, agentID: UUID, incoming: ChatMessage, response: String,
+                               executionLease: AgentWorkflowExecutionScope.Lease? = nil) throws {
+        func append() throws {
+            _ = try context(accountID: accountID, originID: originID, agentID: agentID)
+            guard let index = state.records.firstIndex(where: { $0.accountID == accountID && $0.originID == originID && $0.agentID == agentID }) else { return }
+            // A repeated completion cannot duplicate the same inbound exchange.
+            guard !state.records[index].context.messages.contains(where: { $0.id == incoming.id }) else { return }
+            var next = state
+            next.records[index].context.messages += [
+                .init(id: incoming.id, role: .assistant, text: String(incoming.text.prefix(10_000)), createdAt: incoming.createdAt),
+                .init(role: .assistant, text: String(response.prefix(8_000)))
+            ]
+            next.records[index].context.messages = Array(next.records[index].context.messages.suffix(30))
+            try save(next)
+        }
+        if let executionLease { try executionLease.commit { try append() } } else { try append() }
     }
 
     private func save(_ next: State) throws {

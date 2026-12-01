@@ -110,6 +110,42 @@ struct AgentImageAvatarChangeTests {
         session.close()
     }
 
+    @Test(arguments: ["before-read", "before-commit", "unrelated"])
+    func imageAvatarTurnFenceCoversSourceReadAndInstallation(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-image-persona-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "agents.json")
+        let agents = try AgentService(storeURL: file)
+        let owner = try await agents.create(name: "Owner", avatar: .pet(.dewey))
+        let lease = try await agents.captureDirectTurnIdentity(owner)
+        let other = try AgentService(storeURL: file)
+        let store = AgentAvatarStore(rootURL: root.appending(path: "avatars"))
+        let prepared = try image(store)
+        let trace = ImageAvatarTrace()
+        let changePersona: @Sendable () async throws -> Void = {
+            var changed = owner; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(owner)
+            do { _ = try await agents.create(name: "Conflicting writer"); Issue.record("Expected stale write") }
+            catch { }
+        }
+        if mode == "before-read" { try await changePersona() }
+        let context = ToolContext(conversationID: UUID())
+        let session = AgentManagementSession(originID: context.conversationID, agents: agents,
+            commitAvatar: { change, lifetime in
+                if mode == "before-commit" { try await changePersona() }
+                if mode == "unrelated" { _ = try await agents.create(name: "Unrelated") }
+                return try await agents.applyAvatarChange(change, lifetime: lifetime, imageStore: store)
+            }, prepareAvatarImage: { _, _, _, _ in await trace.append("read"); return prepared },
+            authorizeAvatarImage: { _, _, _, _ in })
+        let tool = session.tools(for: owner.id, executionLease: lease)[2]
+        if mode == "unrelated" { _ = try await tool.execute(request(), context: context) }
+        else { await #expect(throws: (any Error).self) { _ = try await tool.execute(request(), context: context) } }
+        #expect((await trace.events.contains("read")) == (mode != "before-read"))
+        #expect((store.imageURL(for: prepared.avatar) != nil) == (mode == "unrelated"))
+        let reopened = try AgentService(storeURL: file)
+        #expect((await reopened.profile(id: owner.id)?.avatar == prepared.avatar) == (mode == "unrelated"))
+    }
+
     @Test(arguments: [0, 1, 2, 3, 4, 5, 6, 7])
     func capabilityRequiresAllThreeHostAdapters(mask: Int) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-image-capability-\(UUID())")

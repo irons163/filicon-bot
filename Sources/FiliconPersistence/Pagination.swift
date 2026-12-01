@@ -39,12 +39,15 @@ public struct ConversationPage: Codable, Hashable, Sendable {
     public let items: [Conversation]
     public let nextCursor: ConversationCursor?
     public let hasMore: Bool
+    /// Incarnations captured in the same SQLite snapshot as the metadata.
+    public let recreationTokens: [UUID: UUID]?
 
-    public init(fence: PaginationFence, items: [Conversation], nextCursor: ConversationCursor?, hasMore: Bool) {
+    public init(fence: PaginationFence, items: [Conversation], nextCursor: ConversationCursor?, hasMore: Bool, recreationTokens: [UUID: UUID]? = nil) {
         self.fence = fence
         self.items = items
         self.nextCursor = nextCursor
         self.hasMore = hasMore
+        self.recreationTokens = recreationTokens
     }
 }
 

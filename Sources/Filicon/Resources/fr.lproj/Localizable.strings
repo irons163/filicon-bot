@@ -29,6 +29,19 @@
 "CI passed" = "CI réussie";
 "CI failed" = "CI en échec";
 "Slack conversation ID or *" = "ID de conversation Slack ou *";
+"Slack conversation ID, #channel, or *" = "ID de conversation Slack, #canal ou *";
+"Look up #channel through an active Slack connection. The routine saves its conversation ID. * covers connected conversations. Mention targets the connected bot. Keywords allow up to 120 characters. Reactions accept up to 8 emoji names or any emoji if left blank." = "Recherchez un #canal via une connexion Slack active. La routine enregistre son ID de conversation. * couvre les conversations connectées. Les mentions ciblent le bot connecté. Les mots-clés sont limités à 120 caractères. Indiquez jusqu’à 8 noms d’émojis ou laissez le champ vide pour accepter tous les émojis.";
+"Slack connection" = "Connexion Slack";
+"Find Slack channel" = "Rechercher un canal Slack";
+"Enter a Slack channel name starting with #." = "Saisissez un nom de canal Slack commençant par #.";
+"Choose an active Slack connection for this routine." = "Choisissez une connexion Slack active pour cette routine.";
+"The Slack workspace changed. Verify the connection and try again." = "L’espace de travail Slack a changé. Vérifiez la connexion, puis réessayez.";
+"Slack channel lookup requires channels:read and groups:read permissions." = "La recherche de canaux Slack nécessite les autorisations channels:read et groups:read.";
+"This Slack connection could not find that channel." = "Cette connexion Slack n’a pas trouvé ce canal.";
+"More than one Slack channel has that name. Enter the conversation ID." = "Plusieurs canaux Slack portent ce nom. Saisissez l’ID de conversation.";
+"The Slack channel list is too large to search here. Enter the conversation ID." = "La liste des canaux Slack est trop longue. Saisissez l’ID de conversation.";
+"Slack lookup failed. Try again or enter the conversation ID." = "La recherche Slack a échoué. Réessayez ou saisissez l’ID de conversation.";
+"Find a Slack channel to use its conversation ID." = "Recherchez le canal Slack pour obtenir son ID de conversation.";
 "Use a conversation ID (C/G/D...), not a channel or user name. * covers connected conversations only. Mention means the connected app or bot. Keyword: up to 120 characters. Reactions: up to 8 emoji names; empty means any. Self-only matching is unavailable. Clear incompatible filters when switching matches." = "Utilisez un ID de conversation (C/G/D…), pas un nom de canal ou d’utilisateur. * couvre uniquement les conversations connectées. Mention désigne l’app ou le bot connecté. Mot-clé : 120 caractères maximum. Réactions : 8 noms d’émojis maximum ; vide = tous. Le filtre limité à vous-même est indisponible. Effacez les filtres incompatibles lors du changement de mode.";
 "Select at least one event. CI requires one exact branch and ignores allowed users; each completed push workflow is separate, not an all-checks summary. Optional users: up to 50 logins, comma-separated. They filter PR owners, review actors and PR owners together, or the actor assigning an issue (not the assignee). Empty means any." = "Sélectionnez au moins un événement. La CI exige une branche exacte et ignore les utilisateurs autorisés ; chaque workflow de push terminé est distinct, sans synthèse de tous les contrôles. Utilisateurs facultatifs : 50 identifiants maximum, séparés par des virgules. Le filtre vise les auteurs de PR, à la fois les acteurs de revue et les auteurs de PR, ou l’acteur qui attribue un ticket (pas son destinataire). Vide = tous.";
 "Use 1 to 8 flat cron, GitHub, Slack, Linear, Sentry or PagerDuty conditions. Any one can trigger the same task. Nested groups and other platforms are not supported. No invalid condition is ignored." = "Utilisez 1 à 8 conditions cron, GitHub, Slack, Linear, Sentry ou PagerDuty non imbriquées. Chacune peut déclencher la même tâche. Les groupes imbriqués et les autres plateformes ne sont pas pris en charge. Aucune condition invalide n’est ignorée.";
@@ -242,6 +255,22 @@
 "Character" = "Caractère";
 "Character (up to 2)" = "Caractère (2 max.)";
 "Check Now" = "Vérifiez maintenant";
+"Updating Filicon requires macOS {0} or later." = "La mise à jour de Filicon nécessite macOS {0} ou une version ultérieure.";
+"Filicon is on a read-only disk. Copy it to Applications and open that copy." = "Filicon se trouve sur un disque en lecture seule. Copiez-le dans Applications et ouvrez cette copie.";
+"Filicon cannot update in this folder. Move it to a folder you can write to and reopen it." = "Filicon ne peut pas se mettre à jour dans ce dossier. Déplacez-le dans un dossier où vous pouvez écrire, puis rouvrez-le.";
+"Free up space on the disk where Filicon is installed, then retry the installation." = "Libérez de l’espace sur le disque où Filicon est installé, puis relancez l’installation.";
+"Filicon's installation location is unavailable. Reopen the installed app and try again." = "L’emplacement d’installation de Filicon est indisponible. Rouvrez l’application installée et réessayez.";
+"Retry Installation" = "Relancer l’installation";
+"Check Model List" = "Vérifier la liste des modèles";
+"Checks the model list with the saved key without sending a chat message." = "Récupère la liste des modèles avec la clé enregistrée sans envoyer de message.";
+"Model list loaded ({0})" = "Liste des modèles chargée ({0})";
+"Could not load the model list. Check the saved key and connection, then retry." = "Impossible de charger la liste des modèles. Vérifiez la clé enregistrée et la connexion, puis réessayez.";
+"The saved key changed. Check the model list again." = "La clé enregistrée a changé. Vérifiez à nouveau la liste des modèles.";
+"Remove Saved API Key" = "Supprimer la clé API enregistrée";
+"Remove Saved API Key?" = "Supprimer la clé API enregistrée ?";
+"Enter the key again to use {0} in Filicon." = "Saisissez de nouveau la clé pour utiliser {0} dans Filicon.";
+"Saved API key removed." = "La clé API enregistrée a été supprimée.";
+"A compatible version that meets the requirement is unavailable." = "Aucune mise à jour compatible avec ce Mac ne satisfait à la version minimale requise.";
 "Checking for updates…" = "Vérification des mises à jour...";
 "Choose Source…" = "Choisir la source...";
 "Choose a SKILL.md directory or archive" = "Choisissez un répertoire ou une archive SKILL.md";
@@ -373,6 +402,7 @@
 "Downloading" = "Téléchargement";
 "Downloading computer image" = "Téléchargement de l'image de l'ordinateur";
 "Downloading update…" = "Téléchargement de la mise à jour...";
+"Verifying update…" = "Vérification de la mise à jour…";
 "Download…" = "Télécharger...";
 "Draft" = "Projet";
 "Draft · {0}" = "Projet · {0}";
@@ -450,7 +480,7 @@
 "Filter" = "Filtre";
 "Finalizing…" = "Finalisation...";
 "Find in Chat" = "Rechercher dans le chat";
-"Find in Chat (⌘F)" = "Trouver dans Chat (-)";
+"Find in Chat (⌘F)" = "Rechercher dans le chat (⌘F)";
 "Find in this chat" = "Rechercher dans ce chat";
 "Finding {0}" = "Constat {0}";
 "Finish" = "Finition";
@@ -539,7 +569,7 @@
 "Japanese" = "Japonais";
 "Join a room" = "Rejoindre un salon";
 "Join requests" = "Demandes d’accès";
-"Jump to replied message" = "Sauter au message répondu";
+"Jump to replied message" = "Aller au message d’origine";
 "Keep running" = "Continuer l’exécution";
 "Keychain account" = "Compte porte-clés";
 "Keychain error {0}." = "Erreur de porte-clés {0}.";
@@ -677,6 +707,7 @@
 "No plugins match these filters." = "Aucun plugin ne correspond à ces filtres.";
 "No provider usage has been recorded on this Mac." = "Aucune utilisation du fournisseur n'a été enregistrée sur ce Mac.";
 "No response was delivered." = "Aucune réponse n'a été donnée.";
+"The model completed without sending a reply. You can resend this message." = "Le modèle a terminé sans envoyer de réponse. Vous pouvez renvoyer ce message.";
 "No runs yet" = "Pas encore de course";
 "No scheduled instant exists within 366 days." = "Aucun instant prévu n'existe dans les 366 jours.";
 "No shared rooms" = "Pas de chambres communes";
@@ -756,6 +787,8 @@
 "Pin" = "Épingler";
 "Pinned" = "Épinglés";
 "Plugin catalogs must use an HTTPS URL." = "Les catalogues de plugins doivent utiliser une URL HTTPS.";
+"Plugin catalogs require an HTTPS URL without embedded credentials or fragments." = "Les catalogues de plugins exigent une URL HTTPS sans identifiants intégrés ni fragment.";
+"Some previous MCP credentials could not be removed. Cleanup will retry when they are no longer in use." = "Certains anciens identifiants MCP n’ont pas pu être supprimés. La suppression sera réessayée lorsqu’ils ne seront plus utilisés.";
 "Plugin “{0}” is not available in the configured catalogs." = "Le plugin {0} n'est pas disponible dans les catalogues configurés.";
 "Plugins" = "Extensions";
 "Policy v{0} · {1}" = "Politique v{0} · {1}";
@@ -1257,7 +1290,7 @@
 "Try again" = "Essaie encore";
 "Two active agents required" = "Deux agents actifs requis";
 "Type" = "Type";
-"Type / after a space to reference an enabled workflow" = "Type / après un espace pour référencer un workflow activé";
+"Type / after a space to reference an enabled workflow" = "Saisissez / après un espace pour faire référence à un workflow activé";
 "Typing" = "Dactylographie";
 "Unavailable" = "Indisponible";
 "Unavailable: {0}" = "Indisponible: {0}";
@@ -1298,6 +1331,9 @@
 "Update extraction failed: {0}" = "La mise à jour de l'extraction a échoué : {0}";
 "Update failed" = "La mise à jour a échoué";
 "Update failed — Retry" = "La mise à jour a échoué — Réessayer";
+"Cannot reach the update server" = "Serveur de mise à jour inaccessible";
+"Update download interrupted" = "Téléchargement de la mise à jour interrompu";
+"Retry download" = "Réessayer le téléchargement";
 "Update installation failed: {0}" = "L'installation de mise à jour a échoué : {0}";
 "Update server returned HTTP {0}" = "Serveur de mise à jour retourné HTTP {0}";
 "Update {0}" = "Mise à jour {0}";
@@ -1322,7 +1358,7 @@
 "User control" = "Contrôle de l'utilisateur";
 "User present" = "Utilisateur présent";
 "User-owned" = "Propriété de l'utilisateur";
-"Uses a single-use IPv4 loopback callback. Refresh tokens are not retained." = "Utilise un callback en boucle IPv4 à usage unique. Les jetons de rechange ne sont pas conservés.";
+"Uses a single-use IPv4 loopback callback. Refresh tokens, when provided, are stored in Keychain." = "Utilise un rappel local IPv4 à usage unique. Les jetons d’actualisation fournis sont stockés dans le trousseau.";
 "VNC allows only loopback HTTP or the exact HTTPS origin you entered, with a matching session token." = "VNC permet uniquement le loopback HTTP ou l'origine exacte HTTPS que vous avez entrée, avec un jeton de session correspondant.";
 "VNC connection" = "VNC connexion";
 "VNC renderer stopped repeatedly" = "VNC rendu arrêté à plusieurs reprises";
@@ -1527,7 +1563,7 @@
 "PagerDuty supports incidentTriggered, incidentAcknowledged, incidentResolved, incidentEscalated or incidentAny, with optional serviceIds (up to 50 exact case-sensitive ID strings, 1 to 200 characters each). Empty means any service. No name lookup or wildcard IDs. Whitespace, control characters, unknown fields and invalid filters are rejected." = "PagerDuty prend en charge incidentTriggered, incidentAcknowledged, incidentResolved, incidentEscalated ou incidentAny, avec serviceIds facultatif (50 identifiants exacts maximum, sensibles à la casse, de 1 à 200 caractères chacun). Une liste vide signifie tout service. Aucune recherche par nom ni identifiant générique. Les espaces, caractères de contrôle, champs inconnus et filtres invalides sont refusés.";
 "PagerDuty requires existing authenticated ingress; no webhook or connection is installed or started. Supports incident triggering, acknowledgment, resolution and escalation; incidentAny matches these four cases only. Service filters use exact case-sensitive IDs with no name lookup; empty means any service. Replay protection is bounded; occurred_at is event time, not delivery freshness. Queued events may trigger after approval and incur model costs." = "PagerDuty nécessite une réception d’événements authentifiée existante ; aucun webhook ni connexion n’est installé ou démarré. Le déclenchement, l’acquittement, la résolution et l’escalade d’incidents sont pris en charge ; incidentAny couvre uniquement ces quatre cas. Les filtres utilisent des identifiants de service exacts et sensibles à la casse, sans recherche par nom ; une liste vide signifie tout service. La protection contre le rejeu est limitée dans le temps ; occurred_at est l’heure de l’événement, pas une preuve de livraison récente. Des événements en attente peuvent se déclencher après approbation et entraîner des coûts de modèle.";
 "Teams outgoing webhook Authorization: HMAC base64(HMAC(rawBody)); signing key is base64 text or decoded bytes. HMAC verifies transport, not Filicon user sign-in. Replay protection is bounded; no signed timestamp proves freshness." = "Le webhook sortant Teams utilise Authorization: HMAC base64(HMAC(rawBody)) ; la clé de signature peut être du texte base64 ou des octets décodés. HMAC authentifie le transport, pas la connexion d’un utilisateur à Filicon. La protection contre le rejeu est limitée ; aucun horodatage signé ne prouve la fraîcheur.";
-"Teams native ingress supports only outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Signed-in-user matching and root-post classification are unavailable. This editor keeps blockUnauthenticatedUsers enabled, so Teams event conditions do not run. No account, Graph subscription or webhook is installed." = "L’entrée native Teams ne prend en charge que les messages sortants de canal avec un filtre de texte explicite. Les UUID d’équipe Graph exigent aadGroupId ; les ID d’équipe Bot sont distincts. L’identification des utilisateurs connectés et des publications racines est indisponible. Cet éditeur conserve blockUnauthenticatedUsers activé : les conditions d’événement Teams ne s’exécutent donc pas. Aucune connexion de compte, aucun abonnement Graph ni webhook n’est installé.";
+"Teams ingress supports outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Restricted events require a signed Teams route and a Microsoft account linked to the current Filicon account. Only messages from that user can run; root-post classification is unavailable. Saving installs no webhook or login." = "Les événements Teams utilisent des messages de canal sortants avec un filtre de texte. Les UUID de groupe Graph exigent aadGroupId ; les identifiants Bot sont distincts. Les événements restreints exigent une route Teams signée et un compte Microsoft lié au compte Filicon actuel. Seuls les messages de cet utilisateur peuvent lancer la routine ; la classification des messages racine est indisponible. Enregistrer ne crée ni webhook ni connexion.";
 "Issue created" = "Ticket créé";
 "Issue status changed" = "Statut du ticket modifié";
 "Cycle completed" = "Cycle terminé";
@@ -1612,11 +1648,11 @@
 "No channel connection owned by this agent is available for that platform." = "Aucune connexion de canal appartenant à cet agent n’est disponible pour cette plateforme.";
 "This agent has multiple connections on that platform. Choose the exact connection in Channels instead." = "Cet agent possède plusieurs connexions sur cette plateforme. Choisissez la connexion exacte dans Canaux.";
 "Channel data changed while awaiting approval. Request approval again." = "Les données des canaux ont changé pendant l’attente. Demandez une nouvelle approbation.";
-"Teams event execution unavailable" = "Exécution des événements Teams indisponible";
+"Teams event requirements" = "Conditions des événements Teams";
 "Tenant UUID" = "UUID du locataire";
 "Graph UUIDs or exact Bot team IDs, comma-separated" = "UUID Graph ou ID exacts d’équipe Bot, séparés par des virgules";
 "Literal message filter (required, up to 120 characters)" = "Filtre de texte littéral (obligatoire, 120 caractères maximum)";
-"Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. Saving does not enable Teams event execution." = "Chaque liste accepte jusqu’à 50 ID avant dédoublonnage. Sans ID de canal, tous les canaux des équipes choisies sont inclus. Les UUID ignorent la casse ; les ID Bot et de canal sont exacts. Le texte recherche une sous-chaîne sans distinction de casse, réponses incluses, sans expression régulière. Enregistrer n’active pas l’exécution des événements Teams.";
+"Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. A signed route and linked Microsoft account are required for restricted events." = "Chaque liste accepte au plus 50 entrées avant déduplication. Sans identifiant de canal, tous les canaux des équipes sélectionnées sont inclus. Les UUID ignorent la casse ; les identifiants Bot et de canal sont exacts. Le texte est recherché sans tenir compte de la casse, réponses comprises, sans expression régulière. Les événements restreints exigent une route signée et un compte Microsoft lié.";
 "Teams needs one tenant UUID and 1 to 50 team IDs. Channel IDs are optional (up to 50). Use Graph team UUIDs or exact Bot team IDs; no name lookup. IDs must be 1 to 200 UTF-8 bytes, without whitespace, control characters, commas or wildcards. Empty comma items are invalid." = "Teams exige un UUID de locataire et 1 à 50 ID d’équipe. Les ID de canal sont facultatifs (50 maximum). Utilisez les UUID Graph ou les ID Bot exacts, sans recherche par nom. Chaque ID doit contenir 1 à 200 octets UTF-8, sans espace, caractère de contrôle, virgule ni joker. Les éléments vides entre virgules sont invalides.";
 "Enter a literal Teams message filter of 1 to 120 characters, without control characters. Empty filters and regular expressions cannot be edited here." = "Saisissez un filtre de texte littéral Teams de 1 à 120 caractères, sans caractères de contrôle. Les filtres vides et les expressions régulières ne sont pas modifiables ici.";
 "This editor preserves the Teams signed-in-user restriction and supports literal text only. Existing conditions with a different policy or regex remain read-only; name and instruction edits preserve them." = "Cet éditeur conserve la restriction Teams aux utilisateurs connectés et ne prend en charge que le texte littéral. Les conditions existantes utilisant une autre politique ou une expression régulière restent en lecture seule ; modifier le nom ou l’instruction les préserve.";
@@ -1648,10 +1684,10 @@
 
 /* Bounded Teams model proposals: definitions do not enable Teams execution. */
 "Routine create needs name, prompt and either schedule or a supported trigger, never both. Update needs your own id and at least one changed field. Only name, prompt, schedule, trigger and boolean enabled are supported." = "La création nécessite un nom, une instruction et soit un calendrier, soit un déclencheur pris en charge, jamais les deux. Une mise à jour nécessite l’ID de votre propre routine et au moins un champ modifié. Seuls le nom, l’instruction, le calendrier, le déclencheur et un état d’activation booléen sont acceptés.";
-"Use 1 to 8 flat supported conditions. Executable branches use OR; restricted Teams conditions cannot execute. Nested groups and unsupported platforms are rejected. No invalid condition is ignored." = "Utilisez de 1 à 8 conditions non imbriquées prises en charge. Les branches exécutables sont reliées par OU ; les conditions Teams restreintes ne peuvent pas s’exécuter. Les groupes imbriqués et les plateformes non prises en charge sont refusés. Aucune condition invalide n’est ignorée.";
+"Use 1 to 8 flat supported conditions. Branches use OR; restricted Teams conditions require a signed route and linked Microsoft account. Nested groups and unsupported platforms are rejected. No invalid condition is ignored." = "Utilisez 1 à 8 conditions plates prises en charge. Les branches utilisent OU ; les conditions Teams restreintes exigent une route signée et un compte Microsoft lié. Les groupes imbriqués et plateformes non prises en charge sont refusés. Aucune condition invalide n’est ignorée.";
 "Routine writes support valid time schedules, supported platform events and restricted Teams definitions. Groups allow up to eight flat conditions. Time zones must be valid, with a next run within 366 days; intervals must be between one minute and 366 days." = "Les écritures acceptent les calendriers valides, les événements de plateformes pris en charge et les définitions Teams restreintes. Un groupe peut contenir huit conditions non imbriquées. Le fuseau horaire doit être valide et la prochaine exécution dans les 366 jours ; l’intervalle doit être compris entre une minute et 366 jours.";
 "Teams proposals need a tenant UUID, 1 to 50 exact team IDs, up to 50 channel IDs and literal text of 1 to 120 characters. No regex, wildcards, control characters, guessed IDs or relaxed sign-in policy. Teams events cannot execute until trusted user identity is available." = "Une proposition Teams nécessite l’UUID du locataire, 1 à 50 ID d’équipes exacts, jusqu’à 50 ID de canaux et un filtre littéral de 1 à 120 caractères. Ni regex, jokers, caractères de contrôle, ID devinés, ni assouplissement de la connexion. Les événements Teams ne peuvent pas s’exécuter sans identité utilisateur fiable.";
-"Approval saves a Teams definition only. Teams events cannot run because trusted user identity is unavailable; the signed-in-user restriction stays on and regex stays off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. No connection, login or tool permissions are granted." = "L’approbation enregistre uniquement une définition Teams. Les événements Teams ne peuvent pas s’exécuter sans identité utilisateur fiable ; la restriction aux utilisateurs connectés reste activée et les regex désactivées. Utilisez des ID exacts et du texte littéral ; une liste de canaux vide autorise tous les canaux des équipes choisies. Les autres conditions OU et l’action explicite Exécuter maintenant peuvent encore s’exécuter et entraîner des frais de modèle. Aucun accès, connexion ou droit d’outil n’est accordé.";
+"Approval saves a Teams definition. Restricted events require an existing signed Teams route and a Microsoft account linked to the current Filicon account; regex remains off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. Approval grants no connection, login or tool permissions." = "L’approbation enregistre une définition Teams. Les événements restreints exigent une route Teams signée existante et un compte Microsoft lié au compte Filicon actuel ; les expressions régulières restent désactivées. Utilisez des identifiants exacts et du texte littéral ; sans identifiant de canal, tous les canaux des équipes sélectionnées sont inclus. Les autres conditions OU et Exécuter maintenant peuvent entraîner des frais. Aucune connexion, session ou autorisation d’outil n’est accordée.";
 "Replying to" = "En réponse à";
 "Original message unavailable" = "Message original indisponible";
 "View original message" = "Voir le message original";
@@ -1832,3 +1868,304 @@
 "Only the first image is sent to the channel. The remaining images are not sent." = "Seule la première image est envoyée au canal. Les autres images ne sont pas envoyées.";
 "Images not sent" = "Images non envoyées";
 "External channel message" = "Message du canal externe";
+
+"The saved message is waiting for storage to recover. Try again shortly." = "Le message enregistré attend le rétablissement du stockage. Réessayez dans quelques instants.";
+
+"Wait for attachments to finish importing before sending." = "Attendez la fin de l’importation des pièces jointes avant d’envoyer.";
+"Could not save the draft. Check storage and try editing again." = "Impossible d’enregistrer le brouillon. Vérifiez le stockage, puis modifiez-le à nouveau pour réessayer.";
+"Could not restore draft attachments. Check storage and try again." = "Impossible de restaurer les pièces jointes du brouillon. Vérifiez le stockage et réessayez.";
+"Some draft attachments could not be read. Remove them or repair the files before sending." = "Certaines pièces jointes du brouillon sont illisibles. Supprimez-les ou réparez les fichiers avant l’envoi.";
+"File unavailable. Remove or repair it." = "Fichier indisponible. Supprimez-le ou réparez-le.";
+"Choose a model and provider that accept attachments." = "Choisissez un modèle et un fournisseur qui acceptent les pièces jointes.";
+"“{0}” cannot be sent by this model or provider. Change the model or remove the file." = "Le modèle ou le fournisseur sélectionné ne peut pas envoyer « {0} ». Changez de modèle ou retirez le fichier.";
+"The selected model or provider does not accept audio." = "Le modèle ou le fournisseur sélectionné n’accepte pas les fichiers audio.";
+"Unsupported by this model or provider" = "Non pris en charge par ce modèle ou ce fournisseur";
+"“{0}” is missing or damaged. Attach a working copy to send it." = "« {0} » est introuvable ou endommagé. Joignez une copie lisible pour l’envoyer.";
+"“{0}” cannot be resent by this model or provider. Choose a compatible model." = "Le modèle ou le fournisseur sélectionné ne peut pas renvoyer « {0} ». Choisissez un modèle compatible.";
+"Remove attachment" = "Supprimer la pièce jointe";
+
+"An older draft is available. Choose this account to recover it." = "Un ancien brouillon est disponible. Choisissez ce compte pour le récupérer.";
+"Recover older draft" = "Récupérer l’ancien brouillon";
+"Saved draft copy" = "Copie du brouillon enregistrée";
+"Reply target saved" = "Message de réponse enregistré";
+"Remove saved copy" = "Supprimer la copie enregistrée";
+"Remove saved draft copy?" = "Supprimer la copie enregistrée du brouillon ?";
+"The older app may still keep its original draft." = "L’ancienne application peut conserver son brouillon d’origine.";
+"Earlier draft saved" = "Brouillon précédent enregistré";
+"More saved drafts are available." = "D’autres brouillons enregistrés sont disponibles.";
+"Restoring saves the current draft as another copy." = "La restauration enregistre le brouillon actuel dans une autre copie.";
+"Scroll to see all saved drafts." = "Faites défiler pour voir tous les brouillons enregistrés.";
+
+"Reasoning level: model default" = "Par défaut du modèle";
+"Reasoning level: minimal" = "Minimal";
+"Reasoning level: low" = "Faible";
+"Reasoning level: medium" = "Moyen";
+"Reasoning level: high" = "Élevé";
+"Reasoning level: extra high" = "Très élevé";
+"Reasoning level: maximum" = "Maximum";
+"These draft images are no longer available. Select them again." = "Ces images du brouillon ne sont plus disponibles. Sélectionnez-les à nouveau.";
+"Too many draft images are open. Remove some and try again." = "Trop d’images de brouillon sont ouvertes. Supprimez-en quelques-unes et réessayez.";
+"Workflow actions awaiting review" = "Actions du workflow à examiner";
+"Agent ID" = "ID de l’agent";
+"Conversation ID" = "ID de conversation";
+"Run ID" = "ID d’exécution";
+"Step" = "Étape";
+"Expires" = "Expiration";
+"Draft to save for review" = "Brouillon à enregistrer pour examen";
+"Approve draft" = "Approuver le brouillon";
+"This saves a separate draft. It does not send a message or replace your current draft." = "Un brouillon distinct est enregistré. Aucun message n’est envoyé et le brouillon actuel n’est pas remplacé.";
+"Without reviewed session consent, prompt steps are text-only. Draft actions require separate approval; other workflow actions remain unavailable." = "Sans consentement vérifié à une session, les étapes de consigne restent textuelles. Les brouillons exigent une approbation distincte ; les autres actions ne sont pas disponibles.";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; draft actions require separate approval." = "Une question publiée interrompt les étapes restantes. Répondez dans la conversation ; les étapes suivantes ne reprennent pas automatiquement. Cette approbation de session n’autorise pas les actions du workflow ; les brouillons exigent une approbation distincte.";
+"Draft saved for review." = "Brouillon enregistré pour examen.";
+"The workflow action review is no longer available." = "L’examen de cette action du workflow n’est plus disponible.";
+"The workflow action payload is invalid." = "Le contenu de l’action du workflow est invalide.";
+"Prepare draft for conversation" = "Préparer un brouillon pour la conversation";
+"No matching conversations loaded" = "Aucune conversation correspondante chargée";
+"Choosing a conversation replaces this step's action and payload. Enter the draft text in the JSON field named text." = "Choisir une conversation remplace l’action et le contenu de cette étape. Saisissez le brouillon dans le champ text du JSON.";
+"Enter a valid conversation ID and nonempty draft text before running this action." = "Saisissez un ID de conversation valide et un brouillon non vide avant d’exécuter cette action.";
+"Notification title" = "Titre de la notification";
+"Notification body" = "Corps de la notification";
+"Approve notification" = "Approuver la notification";
+"This submits a local notification; macOS notification settings control its presentation." = "Une notification locale est soumise ; son affichage dépend des réglages de macOS.";
+"Prepare local notification" = "Préparer une notification locale";
+"Enter a nonempty notification title and body before running this action." = "Saisissez un titre et un contenu non vides avant d’exécuter cette action.";
+"Without reviewed session consent, prompt steps are text-only. Draft and notification actions require separate approval; transcript notes remain unavailable." = "Sans consentement vérifié à une session, les étapes de consigne restent textuelles. Les brouillons et notifications exigent une approbation distincte ; les notes de conversation ne sont pas disponibles.";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; draft and notification actions require separate approval." = "Une question publiée interrompt les étapes restantes. Répondez dans la conversation ; les étapes suivantes ne reprennent pas automatiquement. Cette approbation n’autorise pas les actions du workflow ; les brouillons et notifications exigent une approbation distincte.";
+"Notification submitted." = "Notification soumise au système.";
+"Local notifications are unavailable for this account." = "Les notifications locales ne sont pas disponibles pour ce compte.";
+"Allow notifications in macOS settings before running this action." = "Autorisez les notifications dans les réglages macOS avant d’exécuter cette action.";
+"Preparing an action replaces this step's action and payload. Enter the draft text or notification title and body in the JSON fields." = "Préparer une action remplace l’action et le contenu de cette étape. Saisissez le brouillon ou le titre et le contenu de la notification dans les champs JSON.";
+"Workflow note" = "Note du workflow";
+"Note to append" = "Note à ajouter";
+"Approve note" = "Approuver la note";
+"This adds a local note to the conversation. It does not send a message or add model instructions." = "Une note locale est ajoutée à la conversation. Aucun message n’est envoyé et aucune instruction n’est ajoutée au modèle.";
+"Prepare note for conversation" = "Préparer une note pour la conversation";
+"Enter a valid conversation ID and nonempty note text before running this action." = "Saisissez un ID de conversation valide et une note non vide avant d’exécuter cette action.";
+"Preparing an action replaces this step's action and payload. Enter the draft or note text, or the notification title and body, in the JSON fields." = "Préparer une action remplace l’action et le contenu de cette étape. Saisissez le brouillon ou la note, ou le titre et le contenu de la notification, dans les champs JSON.";
+"Without reviewed session consent, prompt steps are text-only. Each workflow action requires separate approval." = "Sans consentement vérifié à une session, les étapes de consigne restent textuelles. Chaque action du workflow exige une approbation distincte.";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; each action requires separate approval." = "Une question publiée interrompt les étapes restantes. Répondez dans la conversation ; les étapes suivantes ne reprennent pas automatiquement. Cette approbation n’autorise pas les actions du workflow ; chaque action exige une approbation distincte.";
+"Note added to conversation." = "Note ajoutée à la conversation.";
+"Choose an action" = "Choisir une action";
+"Create draft" = "Créer un brouillon";
+"Add conversation note" = "Ajouter une note à la conversation";
+"Send local notification" = "Envoyer une notification locale";
+"Choosing an action replaces this step's current action and content." = "Choisir une action remplace l’action et le contenu actuels de cette étape.";
+"Edit advanced action" = "Modifier l’action avancée";
+"Edit action details" = "Modifier les détails de l’action";
+"This conversation is not available for the selected agent." = "Cette conversation n’est pas disponible pour l’agent sélectionné.";
+
+"Pending automation events" = "Événements d’automatisation en attente";
+"Unavailable connection" = "Connexion indisponible";
+"Waiting for delivery" = "En attente de transmission";
+"Source changed" = "Source modifiée";
+"pending events" = "événements en attente";
+"Skip pending events" = "Ignorer les événements en attente";
+"Skip these pending events?" = "Ignorer ces événements en attente ?";
+"Skip events" = "Ignorer les événements";
+"Skipping removes these events from the delivery queue. Work already accepted may still run. This cannot be undone." = "Ignorer ces événements les retire de la file de transmission. Les tâches déjà acceptées peuvent encore s’exécuter. Cette action est irréversible.";
+
+"Cloud cancellation could not be confirmed. The remote task may still be running." = "L’annulation dans le cloud n’a pas pu être confirmée. La tâche distante peut encore être en cours.";
+
+"Previous cloud runs need review" = "Les anciennes tâches cloud doivent être vérifiées";
+"Some saved runs cannot be verified against the current account, service, or credential. They will not resume automatically." = "Certaines tâches enregistrées ne peuvent pas être vérifiées avec le compte, le service ou les identifiants actuels. Elles ne reprendront pas automatiquement.";
+"Review previous run" = "Vérifier la tâche précédente";
+"Resume this previous cloud run?" = "Reprendre cette ancienne tâche cloud ?";
+"Resume previous run" = "Reprendre la tâche précédente";
+"Only continue if this run belongs to the displayed account and service. It will use the current credential." = "Continuez uniquement si cette tâche appartient au compte et au service affichés. Les identifiants actuels seront utilisés.";
+"Remote run ID" = "ID de la tâche distante";
+"The saved cloud run or service settings changed. Review it again." = "La tâche cloud enregistrée ou les réglages du service ont changé. Vérifiez-les à nouveau.";
+
+"Credential reference" = "Référence des identifiants";
+"Configure an available cloud credential to review saved runs." = "Configurez des identifiants cloud disponibles pour examiner les tâches enregistrées.";
+"Cloud recovery could not be saved. The remote task may still be running." = "Impossible d’enregistrer la récupération cloud. La tâche distante est peut-être toujours en cours.";
+"The current account is not available for cloud tasks." = "Le compte actuel ne permet pas d’exécuter des tâches cloud.";
+"The cloud start could not be confirmed. A remote task may have started, but its ID is unavailable." = "Le démarrage cloud n’a pas pu être confirmé. Une tâche distante a peut-être démarré, mais son identifiant est indisponible.";
+"Unconfirmed cloud starts" = "Démarrages cloud non confirmés";
+"A cloud start is in progress or its outcome is unknown. If the app stops before a run ID is received, it will not retry the request automatically." = "Un démarrage cloud est en cours ou son résultat est inconnu. Si l’application s’arrête avant la réception de l’identifiant, la demande ne sera pas relancée automatiquement.";
+"Review request" = "Examiner la demande";
+"Cloud request needs review" = "La demande cloud doit être examinée";
+"This request may belong to an earlier credential. Check the correct cloud service using this request ID. Marking it reviewed removes this record but does not stop any remote task." = "Cette demande peut dépendre d’identifiants antérieurs. Vérifiez le bon service cloud avec son identifiant. Marquer comme examiné supprime cet enregistrement sans arrêter la tâche distante.";
+"Request ID" = "Identifiant de demande";
+"Mark reviewed" = "Marquer comme examiné";
+"Review unavailable" = "Examen indisponible";
+"A cloud start for this agent is still in progress or needs review." = "Un démarrage cloud de cet agent est encore en cours ou doit être examiné.";
+"Task added to history; your input is kept." = "Tâche ajoutée à l’historique ; votre saisie est conservée.";
+
+"Connect Gmail (developer preview)" = "Connecter Gmail (aperçu développeur)";
+"Requires Google Workspace Developer Preview access, a Google Cloud project with Gmail MCP enabled, and a desktop OAuth client marked for an AI agent." = "Nécessite l’accès à l’aperçu développeur Google Workspace, un projet Google Cloud avec Gmail MCP activé et un client OAuth de bureau marqué pour un agent IA.";
+"Google Gmail MCP setup guide" = "Guide de configuration Gmail MCP de Google";
+"Google desktop OAuth client ID" = "ID du client OAuth de bureau Google";
+"Allow drafts (also grants Gmail send permission)" = "Autoriser les brouillons (accorde aussi l’envoi Gmail)";
+"Connecting Gmail…" = "Connexion à Gmail…";
+"Connect Gmail" = "Connecter Gmail";
+"Read-only access is requested by default. A successful browser sign-in and server connection are still required." = "L’accès en lecture seule est demandé par défaut. La connexion dans le navigateur et au serveur doit encore réussir.";
+
+"Some Gmail actions may require server confirmation that Filicon does not yet support." = "Certaines actions Gmail peuvent nécessiter une confirmation du serveur que Filicon ne prend pas encore en charge.";
+
+"MCP server request" = "Demande du serveur MCP";
+"This information will be sent to the server. Do not enter passwords, access tokens, or payment credentials." = "Ces informations seront envoyées au serveur. Ne saisissez pas de mots de passe, de jetons d’accès ou de données de paiement.";
+"The server sent this request while the tool was running. Its connection to this specific call cannot be verified." = "Le serveur a envoyé cette demande pendant l’exécution de l’outil. Son lien avec cet appel précis ne peut pas être vérifié.";
+"Check the requested fields and try again." = "Vérifiez les champs demandés et réessayez.";
+"Select an option" = "Sélectionner une option";
+"Yes" = "Oui";
+"No" = "Non";
+
+"Browse resources…" = "Parcourir les ressources…";
+"Server resources" = "Ressources du serveur";
+"Choose a resource to read. Its contents remain in this window and are not sent to a conversation." = "Choisissez une ressource à lire. Son contenu reste dans cette fenêtre et ne sera pas envoyé à une conversation.";
+"This resource session is no longer available. Close and reopen it." = "Cette session de ressources n’est plus disponible. Fermez-la et rouvrez-la.";
+"No resources available." = "Aucune ressource disponible.";
+"Select a resource to read." = "Sélectionnez une ressource à lire.";
+"Binary content (Base64)" = "Contenu binaire (Base64)";
+"Preview limited to the first 100,000 characters. Copy includes the full content." = "L’aperçu est limité aux 100 000 premiers caractères. La copie comprend tout le contenu.";
+"The server sent this request while the resource was being read. Its connection to this specific read cannot be verified." = "Le serveur a envoyé cette demande pendant la lecture de la ressource. Son lien avec cette lecture ne peut pas être vérifié.";
+"This resource returned no content." = "Cette ressource n’a renvoyé aucun contenu.";
+
+/* MCP prompt browser */
+"Browse prompts…" = "Parcourir les invites…";
+"Server prompts" = "Invites du serveur";
+"Content type" = "Type de contenu";
+"Resources" = "Ressources";
+"Prompts" = "Invites";
+"Choose a prompt and provide its arguments. Review the result before copying it into a conversation." = "Choisissez une invite et renseignez ses arguments. Vérifiez le résultat avant de le copier dans une conversation.";
+"No prompts available." = "Aucune invite disponible.";
+"Required argument" = "Argument obligatoire";
+"Value" = "Valeur";
+"Get prompt" = "Obtenir l’invite";
+"Select a prompt to fill in its arguments." = "Sélectionnez une invite pour renseigner ses arguments.";
+"Copy all as JSON" = "Tout copier en JSON";
+
+/* MCP argument completion */
+"Get suggestions" = "Obtenir des suggestions";
+"No suggestions available." = "Aucune suggestion disponible.";
+"More suggestions may be available." = "D’autres suggestions peuvent être disponibles.";
+"Requesting suggestions sends entered argument values to this server." = "Demander des suggestions envoie les valeurs des arguments saisis à ce serveur.";
+
+/* MCP resource templates */
+"Resource templates" = "Modèles de ressources";
+"No resource templates available." = "Aucun modèle de ressource disponible.";
+"Select a resource template to fill in its variables." = "Sélectionnez un modèle de ressource pour renseigner ses variables.";
+"Include variable" = "Inclure la variable";
+"Value type" = "Type de valeur";
+"List (JSON)" = "Liste (JSON)";
+"Object (JSON)" = "Objet (JSON)";
+"Use a JSON list or object containing only string values." = "Utilisez une liste ou un objet JSON contenant uniquement des chaînes.";
+"Resolved URI" = "URI résolue";
+"Read resource" = "Lire la ressource";
+"Requesting suggestions sends entered text values to this server." = "Demander des suggestions envoie les valeurs textuelles saisies à ce serveur.";
+"Text value" = "Valeur texte";
+
+/* MCP composer source */
+"Add MCP content" = "Ajouter du contenu MCP";
+"Browse MCP resources and prompts" = "Parcourir les ressources et invites MCP";
+"Review the result. Adding it as JSON changes the draft but does not send it." = "Vérifiez le résultat. Son ajout en JSON modifie le brouillon sans l’envoyer.";
+"Added to draft." = "Ajouté au brouillon.";
+"The draft or server session changed. Reopen the browser and try again." = "Le brouillon ou la session du serveur a changé. Rouvrez le navigateur et réessayez.";
+"Add prompt JSON to draft" = "Ajouter le JSON de l’invite au brouillon";
+"Roles and media remain JSON in one user message; they are not inserted as separate turns." = "Les rôles et médias restent en JSON dans un seul message utilisateur ; ils ne sont pas insérés comme des tours distincts.";
+"Add resource JSON to draft" = "Ajouter le JSON de la ressource au brouillon";
+"Binary data is added as Base64 text, not as a file attachment." = "Les données binaires sont ajoutées en texte Base64, pas en pièce jointe.";
+"Add binary as file attachment" = "Ajouter les données binaires en pièce jointe";
+"File added to draft." = "Fichier ajouté au brouillon.";
+"Could not add this file. Check the selected model, content type, and session." = "Impossible d’ajouter ce fichier. Vérifiez le modèle sélectionné, le type de contenu et la session.";
+"File support depends on the selected model and provider." = "La prise en charge des fichiers dépend du modèle et du fournisseur sélectionnés.";
+"Adding a file also adds its source and attachment details to the draft. File support depends on the selected model and provider." = "L’ajout d’un fichier ajoute aussi sa source et les détails de la pièce jointe au brouillon. La prise en charge dépend du modèle et du fournisseur sélectionnés.";
+
+/* MCP prompt turns */
+"MCP prompt message" = "Message d’invite MCP";
+"Insert prompt turns into conversation" = "Insérer les tours de l’invite dans la conversation";
+"Prompt turns inserted into the conversation." = "Les tours de l’invite ont été insérés dans la conversation.";
+"The conversation or server session changed. Reopen the browser and try again." = "La conversation ou la session du serveur a changé. Rouvrez le navigateur et réessayez.";
+"This prompt contains content the selected model or attachment store cannot accept." = "Cette invite contient un contenu refusé par le modèle ou le stockage des pièces jointes.";
+"Could not save the prompt turns. Your conversation was not changed." = "Impossible d’enregistrer les tours de l’invite. La conversation n’a pas été modifiée.";
+"Could not verify whether the prompt was saved. Check the conversation before retrying." = "Impossible de vérifier si l’invite a été enregistrée. Vérifiez la conversation avant de réessayer.";
+"Prompt turns were saved, but some attachments need storage recovery." = "Les tours de l’invite ont été enregistrés, mais certaines pièces jointes nécessitent une récupération du stockage.";
+"Inserts all roles as conversation turns without sending. Assistant turns come from the server, not the model." = "Insère tous les rôles comme tours de conversation sans envoyer de message. Les tours de l’assistant viennent du serveur, pas du modèle.";
+"Embedded resources become text or attachments; resource links remain JSON text." = "Les ressources intégrées deviennent du texte ou des pièces jointes ; les liens restent du texte JSON.";
+"Could not save the prompt turns." = "Impossible d’enregistrer les tours de l’invite.";
+"Prompt turns were saved, but storage recovery is needed." = "Les tours de l’invite ont été enregistrés, mais une récupération du stockage est nécessaire.";
+"Some providers do not support every role and media combination." = "Certains fournisseurs ne prennent pas en charge toutes les combinaisons de rôles et de médias.";
+"Preview limited to the first 100,000 characters. Copy and insertion include the full content." = "L’aperçu est limité aux 100 000 premiers caractères. La copie et l’insertion incluent tout le contenu.";
+"A newer message uses this address. Reload the conversation and try again." = "Un message plus récent utilise cet identifiant. Rechargez la conversation et réessayez.";
+"Review the result. Inserting turns saves them to this conversation but does not send them." = "Vérifiez le résultat. L’insertion enregistre les tours dans cette conversation sans les envoyer.";
+
+"This conversation's owner or visibility changed. Reload the conversation before sending." = "Le propriétaire ou la visibilité de cette conversation a changé. Rechargez la conversation avant de l’envoyer.";
+
+"The server list may have changed. Review it before using it." = "La liste du serveur a peut-être changé. Vérifiez-la avant de l’utiliser.";
+
+"This resource may have changed. Read it again to review the latest content." = "Cette ressource a peut-être changé. Relisez-la pour consulter son contenu à jour.";
+
+"Checking returned resources for changes. The server may request input again." = "Vérification des modifications des ressources reçues. Le serveur peut demander une nouvelle saisie.";
+
+"Some resource changes cannot be monitored. Read again before using the contents." = "Certaines modifications de ressources ne peuvent pas être surveillées. Relisez le contenu avant de l’utiliser.";
+
+"Live list updates are unavailable. Refresh to check for changes." = "Les mises à jour en direct de la liste sont indisponibles. Actualisez-la pour vérifier les changements.";
+
+"Review all arguments below. Values under sensitive keys are hidden." = "Vérifiez tous les arguments ci-dessous. Les valeurs des champs sensibles sont masquées.";
+
+"Malformed annotations" = "Annotations mal formées";
+
+"Unknown annotation fields" = "Champs d’annotation inconnus";
+
+"Read-only and destructive hints conflict" = "Les indications de lecture seule et de destruction sont contradictoires";
+
+"MCP tool arguments are too large or complex to review." = "Les arguments de l’outil MCP sont trop volumineux ou complexes pour être vérifiés.";
+"Teams signed-in user" = "Utilisateur Teams connecté";
+"Link your current Filicon account to your Microsoft work or school account. Only matching signed Teams messages can start restricted routines." = "Associez votre compte Filicon actuel à votre compte professionnel ou scolaire Microsoft. Seuls les messages Teams signés correspondant à ce compte peuvent lancer des routines restreintes.";
+"Restore Microsoft sign-in after restart" = "Rétablir la connexion Microsoft après le redémarrage";
+"This option saves the short-lived Microsoft access token in Keychain. Restore requires the same Filicon sign-in and an unexpired token." = "Cette option enregistre le jeton Microsoft de courte durée dans le trousseau. La restauration requiert la même session Filicon et un jeton encore valide.";
+"Sign in to Filicon again to enable Microsoft sign-in restoration." = "Reconnectez-vous à Filicon pour activer la restauration de la connexion Microsoft.";
+"Microsoft tenant ID" = "ID de locataire Microsoft";
+"Microsoft application client ID" = "ID client de l’application Microsoft";
+"Registered callback port" = "Port de rappel enregistré";
+"Register this public-client redirect URI in the Microsoft application manifest using the same port." = "Enregistrez cette URI de redirection de client public dans le manifeste de l’application Microsoft avec le même port.";
+"Microsoft user ID" = "ID utilisateur Microsoft";
+"Microsoft verification expires" = "Expiration de la vérification Microsoft";
+"The linked sign-in expired or is unavailable. Reconnect to resume restricted routines." = "La session liée a expiré ou est indisponible. Reconnectez-vous pour reprendre les routines restreintes.";
+"Connect Microsoft account" = "Connecter un compte Microsoft";
+"Sign in to Filicon and enter a tenant ID, client ID, and registered callback port." = "Connectez-vous à Filicon et saisissez un ID de locataire, un ID client et un port de rappel enregistré.";
+"Microsoft sign-in failed. Check the app registration and try again." = "Échec de la connexion Microsoft. Vérifiez l’enregistrement de l’application et réessayez.";
+"Website requested by this server" = "Site demandé par ce serveur";
+"Review the full address before opening it. The page opens in your browser; Filicon cannot verify whether the interaction succeeds." = "Vérifiez l’adresse complète avant de l’ouvrir. La page s’ouvre dans votre navigateur ; Filicon ne peut pas vérifier la réussite de l’opération.";
+"This address contains an internationalized domain. Check it carefully." = "Cette adresse contient un domaine internationalisé. Vérifiez-le attentivement.";
+"Continue after finishing" = "Continuer après avoir terminé";
+"Open in browser" = "Ouvrir dans le navigateur";
+"Could not open this MCP request. It may have expired or been cancelled." = "Impossible d’ouvrir cette demande MCP. Elle a peut-être expiré ou été annulée.";
+"After the required steps, continuing will retry the original request. Verify the external step before continuing." = "Après les étapes requises, continuer relancera la demande initiale. Vérifiez l’étape externe avant de continuer.";
+
+"The server reports this step is complete. Verify it before continuing." = "Le serveur indique que cette étape est terminée. Vérifiez-la avant de continuer.";
+"Filicon Limited Beta" = "Filicon bêta limitée";
+"Limited beta: chat and attachments are available. Choose a provider and enter its API key; Demo is offline. Integrations are disabled." = "La bêta limitée prend en charge le chat et les pièces jointes. Choisissez un fournisseur et saisissez sa clé API ; la démo fonctionne hors ligne. Les intégrations sont désactivées.";
+
+"The model catalog did not respond. Check Keychain access and your connection, then retry." = "Le catalogue des modèles ne répond pas. Vérifiez l’accès au trousseau et votre connexion, puis réessayez.";
+"A remote tool's outcome is unknown. It may still be running; check before retrying." = "Le résultat de l’outil distant est inconnu. Il peut encore être en cours ; vérifiez son résultat avant de réessayer.";
+"The final conversation state was not saved." = "L’état final de la conversation n’a pas été enregistré.";
+"Allow Slack channel lookup" = "Autoriser la recherche de canaux Slack";
+"Routine run history" = "Historique d’exécution des routines";
+"Deleted routine runs" = "Exécutions des routines supprimées";
+"Show more runs" = "Afficher plus d’exécutions";
+"Delete this routine?" = "Supprimer cette routine ?";
+"Deleting the routine removes its future triggers and keeps its recorded runs in history." = "La suppression retire les déclencheurs futurs de la routine et conserve ses exécutions enregistrées dans l’historique.";
+"Allow Keychain Access" = "Autoriser l’accès au trousseau";
+"Keychain access confirmed." = "Accès au trousseau confirmé.";
+"This API key needs Keychain permission. In Settings, select the provider and choose Allow Keychain Access." = "Cette clé API nécessite l’accès au trousseau. Dans les réglages, sélectionnez le fournisseur, puis autorisez l’accès au trousseau.";
+"Finish the open Keychain prompt, then try again." = "Terminez l’invite du trousseau ouverte, puis réessayez.";
+"Choose Always Allow in the macOS prompt to use this saved key for later requests." = "Pour utiliser la clé enregistrée lors de prochaines requêtes, choisissez Toujours autoriser dans l’invite macOS.";
+"Active update server" = "Serveur de mise à jour actif";
+"Use Default Update Source" = "Utiliser la source de mise à jour par défaut";
+"Add an API key for this provider in Settings." = "Ajoutez une clé API pour ce fournisseur dans Réglages.";
+"Open AI Provider Settings" = "Ouvrir les réglages du fournisseur d’IA";
+"The attached documents exceed this provider’s upload limit. Remove some files and try again." = "Les documents joints dépassent la limite de téléversement de ce fournisseur. Retirez des fichiers et réessayez.";
+
+// ChatGPT plan accounts
+"ChatGPT plan" = "Offre ChatGPT";
+"Continue with ChatGPT" = "Continuer avec ChatGPT";
+"Add ChatGPT account" = "Ajouter un compte ChatGPT";
+"Waiting for ChatGPT sign-in…" = "En attente de la connexion à ChatGPT…";
+"Manage ChatGPT usage" = "Gérer l’utilisation de ChatGPT";
+"Remove saved ChatGPT connection?" = "Supprimer la connexion ChatGPT enregistrée ?";
+"Filicon will remove this saved registration. Reconnecting will require a new sign-in." = "Filicon supprimera cette connexion enregistrée. Vous devrez vous reconnecter pour la rétablir.";
+"ChatGPT account" = "Compte ChatGPT";
+"Allow ChatGPT plan usage to send messages." = "Autorisez l’utilisation de votre offre ChatGPT pour envoyer des messages.";
+"Use this account" = "Utiliser ce compte";
+"Signed out on this Mac. ChatGPT did not confirm remote sign-out." = "Déconnexion effectuée sur ce Mac. ChatGPT n’a pas confirmé la déconnexion à distance.";

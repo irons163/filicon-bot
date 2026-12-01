@@ -3,7 +3,7 @@ import Foundation
 
 /// Only execution-relevant profile fields. Presence and unread-count updates
 /// must not invalidate a queued turn; instruction or model changes must.
-public struct DirectAgentExecutionIdentity: Equatable, Sendable {
+public struct DirectAgentExecutionIdentity: Codable, Equatable, Sendable {
     public let agentID: UUID
     public let providerID: ProviderID
     public let modelID: ModelID

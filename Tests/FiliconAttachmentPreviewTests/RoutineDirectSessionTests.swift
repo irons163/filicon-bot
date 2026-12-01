@@ -163,7 +163,7 @@ private struct RoutineDirectProvider: InteractiveToolProvider {
     // resumed fixture is bootstrapped again to check non-replay.
     private let acknowledgmentAt = Date(timeIntervalSince1970: 1_900_000_000)
     private func fixture(gate: RoutineDirectGate? = nil, question: Bool = false, silent: Bool = false, write: Bool = false, peer: Bool = false, activityProbe: Bool = false, reacts: Bool = false, ignoresReactionCancellation: Bool = false) async throws -> (URL, AppModel, Automation, UUID, RoutineDirectProbe) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-routine-direct-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-routine-direct-\(UUID())")
         let service = try AgentService(storeURL: root.appending(path: "agents.json"))
         let agent = try await service.create(name: "Reviewed agent", instructions: "DIRECT_PERSONA",
             providerID: "routine-direct-fixture", modelID: "fixture", at: base)
@@ -233,7 +233,7 @@ private struct RoutineDirectProvider: InteractiveToolProvider {
         return try #require(snapshot.runs.last { $0.automationID == automationID })
     }
     private func pausedActivityFixture(gate: RoutineDirectGate? = nil, fails: Bool = false, ignoresCancellation: Bool = false, write: Bool = false) async throws -> (URL, AppModel, Automation, UUID, RoutineDirectProbe) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-activity-ack-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-activity-ack-\(UUID())")
         let profiles = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await profiles.create(name: "Activity owner", instructions: "DIRECT_PERSONA",
             providerID: "routine-direct-fixture", modelID: "fixture", at: base)
@@ -924,7 +924,11 @@ private struct RoutineDirectProvider: InteractiveToolProvider {
         else { await model.runAutomationScheduleTick(at: nudgeAt) }
         let request = try #require(await probe.plain.first), text = request.messages.map(\.text).joined()
         expectNoDifference(text.contains("<system_reminder>"), !manual)
-        if !manual { #expect(text.contains("2027-01-17 22:00 HST")) }
+        // The OS locale data can spell Hawaii standard time as HST or HAST.
+        // Retain the exact local deadline and zone check across those versions.
+        if !manual {
+            #expect(["HST", "HAST"].contains { text.contains("2027-01-17 22:00 \($0)") })
+        }
         #expect(!text.contains("REVIEWED_HISTORY"))
         #expect(!text.contains("UNREAD_FIXTURE_"))
         #expect(!text.contains("PRIVATE_SAVED_FACT"))

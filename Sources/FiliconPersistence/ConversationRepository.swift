@@ -1,10 +1,18 @@
 import Foundation
+import Dispatch
 import FiliconDomain
 import CSQLite
 
 /// Synchronous host fence around the final database write, not an async check
 /// before a storage/quota hop. The supplied operation must be called once.
 public typealias ConversationCommitGuard = @Sendable (_ operation: () throws -> Void) throws -> Void
+
+/// The ownership observed when preparing a write. `absent` also covers a new
+/// conversation that has not yet been persisted.
+public enum ConversationOwnershipExpectation: Sendable, Equatable {
+    case absent
+    case present(binding: DirectConversationAgentBinding?, hiddenAt: Date?)
+}
 
 public enum BoundConversationLookupError: Error, Equatable, Sendable {
     case ambiguous
@@ -16,19 +24,31 @@ struct WeakConversationUnreadObservation {
 }
 
 public actor ConversationRepository {
-    public static let currentSchemaVersion = 18
+    public static let currentSchemaVersion = 21
+    // SQLite, recovery locks and synchronous commit fences may block. Run
+    // each repository's serialized work on Dispatch rather than occupying the
+    // cooperative Swift executor while another task needs to make progress.
+    private nonisolated let databaseExecutor = DispatchSerialQueue(label: "Filicon.ConversationRepository")
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { databaseExecutor.asUnownedSerialExecutor() }
     let database: SQLiteDatabase
+    let observationDatabaseIdentity: ConversationDatabaseIdentity
     private var bindingLeases: [ConversationBindingLease] = []
     var unreadObservations: [WeakConversationUnreadObservation] = []
     public nonisolated let initialRecoveryReport: PersistenceRecoveryReport?
 
     public init(databaseURL: URL) throws {
-        initialRecoveryReport = try ConversationRecovery.prepare(databaseURL: databaseURL)
-        database = try SQLiteDatabase(url: databaseURL)
-        try database.configure()
-        try Self.migrate(database)
-        try Self.reconcileGlobalSearchIndexes(database)
-        try ConversationRecovery.verifyIntegrity(database)
+        let prepared = try ConversationRecovery.withPreparedDatabase(databaseURL: databaseURL) { report in
+            let database = try SQLiteDatabase(url: databaseURL)
+            let identity = try ConversationDatabaseIdentity.capture(databaseURL)
+            try database.configure()
+            try Self.migrate(database)
+            try Self.reconcileGlobalSearchIndexes(database)
+            try ConversationRecovery.verifyIntegrity(database)
+            return (report, database, identity)
+        }
+        initialRecoveryReport = prepared.0
+        database = prepared.1
+        observationDatabaseIdentity = prepared.2
     }
 
     public func schemaVersion() throws -> Int {
@@ -77,10 +97,20 @@ public actor ConversationRepository {
     /// Lookup and registration have no suspension between them. The lease only
     /// protects mutations through this repository, not independent processes.
     public func leaseUniqueBinding(accountID: String, agentID: UUID, conversationID: UUID) throws -> ConversationBindingLease {
-        guard let value = try uniqueBoundConversation(accountID: accountID, agentID: agentID),
-              value.id == conversationID, let binding = value.agentBinding else { throw CancellationError() }
         bindingLeases.removeAll { !$0.isActive }
-        let lease = ConversationBindingLease(conversationID: conversationID, binding: binding, legacyHiddenAt: value.hiddenAt)
+        let lease = try database.transaction("lease conversation binding") {
+            guard let value = try uniqueBoundConversation(accountID: accountID, agentID: agentID),
+                  value.id == conversationID, let binding = value.agentBinding else { throw CancellationError() }
+            let row = try database.prepare("SELECT token FROM conversation_recreations WHERE id=?", operation: "lease conversation incarnation")
+            try row.bind(conversationID.uuidString, at: 1)
+            let token: UUID?
+            if try row.step() == SQLITE_ROW {
+                let raw = row.text(0)
+                guard let parsed = UUID(uuidString: raw), parsed.uuidString == raw else { throw PersistenceError.corrupt(operation: "invalid conversation incarnation") }
+                token = parsed
+            } else { token = nil }
+            return ConversationBindingLease(conversationID: conversationID, binding: binding, legacyHiddenAt: value.hiddenAt, recreationToken: token)
+        }
         bindingLeases.append(lease)
         return lease
     }
@@ -89,13 +119,27 @@ public actor ConversationRepository {
     /// or duplicate owners never cause a second history to be manufactured.
     public func resolveInboundOwner(_ candidate: Conversation, commit: ConversationCommitGuard) throws -> Conversation {
         guard let binding = candidate.agentBinding, candidate.messages.isEmpty,
-              candidate.hiddenAt == nil else { throw CancellationError() }
+              candidate.hiddenAt == nil, candidate.updatedAt.timeIntervalSince1970.isFinite else { throw CancellationError() }
         if let existing = try uniqueBoundConversation(accountID: binding.accountID, agentID: binding.agentID) { return existing }
-        var values = try load()
-        guard !values.contains(where: { $0.id == candidate.id }) else { throw CancellationError() }
-        values.append(candidate)
-        try commit { try save(values, activityAt: candidate.updatedAt) }
-        return candidate
+        var result: Conversation?
+        try commit {
+            guard result == nil else { throw CancellationError() }
+            revokeOwnershipAffectedByUpsert(candidate)
+            result = try withUnreadObservationTransaction("resolve incoming conversation owner") {
+                // Another process may create or bind the owner while the
+                // caller waits at its final host authorization fence.
+                if let existing = try uniqueBoundConversation(accountID: binding.accountID, agentID: binding.agentID) {
+                    return existing
+                }
+                var values = try load()
+                guard !values.contains(where: { $0.id == candidate.id }) else { throw CancellationError() }
+                values.append(candidate)
+                try persistInTransaction(values, activityAt: candidate.updatedAt, historicalImport: false, only: candidate.id)
+                return candidate
+            }
+        }
+        guard let result else { throw CancellationError() }
+        return result
     }
 
     public func receiveExternalChannel(_ message: ChatMessage, bindingLease: ConversationBindingLease,
@@ -107,17 +151,27 @@ public actor ConversationRepository {
               owner.id == source.conversationID, owner.hiddenAt == nil else { throw CancellationError() }
         var values = try load()
         guard let index = values.firstIndex(where: { $0.id == source.conversationID }) else { throw CancellationError() }
+        let before = values[index]
         if let existing = values[index].messages.first(where: { $0.externalChannelSource?.envelopeID == source.envelopeID }) {
             var copy = existing; copy.shortAddress = nil; copy.reactions = []
             guard copy == message else { throw CancellationError() }
-            try commit { try bindingLease.withValidBinding {} }
+            try commit {
+                try bindingLease.withValidBinding {
+                    try validateTargetedSnapshot(before, recreationToken: bindingLease.recreationToken, requireUniqueBinding: true)
+                }
+            }
             return values[index]
         }
         guard !values.contains(where: { $0.messages.contains(where: { $0.id == message.id }) }) else { throw CancellationError() }
         values[index].messages.append(message)
         values[index].updatedAt = max(values[index].updatedAt, activityAt)
         DirectMessageAddressing.assignMissing(in: &values[index])
-        try commit { try bindingLease.withValidBinding { try persist(values, activityAt: activityAt, historicalImport: false) } }
+        try commit {
+            try bindingLease.withValidBinding {
+                try persistTargetedChange(values[index], expected: before, activityAt: activityAt, requireUniqueBinding: true,
+                    recreationToken: bindingLease.recreationToken)
+            }
+        }
         return values[index]
     }
 
@@ -127,9 +181,9 @@ public actor ConversationRepository {
         let limit = Self.normalizedLimit(request.limit)
         let sql: String
         if request.after == nil {
-            sql = "SELECT id, title, provider_id, model_id, updated_at, hidden_at, reasoning_effort, message_addresses_json, agent_binding_json FROM conversations ORDER BY updated_at DESC, id DESC LIMIT ?"
+            sql = "SELECT id, title, provider_id, model_id, updated_at, hidden_at, reasoning_effort, message_addresses_json, agent_binding_json, (SELECT token FROM conversation_recreations WHERE conversation_recreations.id=conversations.id) FROM conversations ORDER BY updated_at DESC, id DESC LIMIT ?"
         } else {
-            sql = "SELECT id, title, provider_id, model_id, updated_at, hidden_at, reasoning_effort, message_addresses_json, agent_binding_json FROM conversations WHERE updated_at < ? OR (updated_at = ? AND id < ?) ORDER BY updated_at DESC, id DESC LIMIT ?"
+            sql = "SELECT id, title, provider_id, model_id, updated_at, hidden_at, reasoning_effort, message_addresses_json, agent_binding_json, (SELECT token FROM conversation_recreations WHERE conversation_recreations.id=conversations.id) FROM conversations WHERE updated_at < ? OR (updated_at = ? AND id < ?) ORDER BY updated_at DESC, id DESC LIMIT ?"
         }
         let statement = try database.prepare(sql, operation: "page conversations")
         if let cursor = request.after {
@@ -143,13 +197,37 @@ public actor ConversationRepository {
         }
 
         var values: [Conversation] = []
+        var tokens: [UUID: UUID] = [:]
         while try statement.step() == SQLITE_ROW {
-            values.append(try Self.decodeConversationMetadata(statement))
+            let value = try Self.decodeConversationMetadata(statement)
+            let raw = statement.text(9)
+            if !raw.isEmpty {
+                guard let token = UUID(uuidString: raw), token.uuidString == raw else { throw PersistenceError.corrupt(operation: "invalid conversation incarnation") }
+                tokens[value.id] = token
+            }
+            values.append(value)
         }
         let hasMore = values.count > limit
-        if hasMore { values.removeLast() }
+        if hasMore { tokens.removeValue(forKey: values.removeLast().id) }
         let nextCursor = hasMore ? values.last.map { ConversationCursor(updatedAt: $0.updatedAt, id: $0.id) } : nil
-        return ConversationPage(fence: request.fence, items: values, nextCursor: nextCursor, hasMore: hasMore)
+        return ConversationPage(fence: request.fence, items: values, nextCursor: nextCursor, hasMore: hasMore, recreationTokens: tokens)
+    }
+
+    /// Keep the message page and its incarnation from the same read snapshot.
+    public func messagePageWithIncarnation(conversationID: UUID, request: MessagePageRequest = MessagePageRequest()) throws -> (page: MessagePage, recreationToken: UUID?) {
+        try database.transaction("load message page incarnation") {
+            let row = try database.prepare("SELECT r.token FROM conversations c LEFT JOIN conversation_recreations r ON r.id=c.id WHERE c.id=?", operation: "load message page incarnation")
+            try row.bind(conversationID.uuidString, at: 1)
+            guard try row.step() == SQLITE_ROW else { throw PersistenceError.conversationDeleted(conversationID) }
+            let raw = row.text(0)
+            let token: UUID?
+            if raw.isEmpty { token = nil }
+            else {
+                guard let value = UUID(uuidString: raw), value.uuidString == raw else { throw PersistenceError.corrupt(operation: "invalid conversation incarnation") }
+                token = value
+            }
+            return (try messagePage(conversationID: conversationID, request: request), token)
+        }
     }
 
     /// Loads messages backwards from the newest row using `(ordinal, id)` as
@@ -187,16 +265,137 @@ public actor ConversationRepository {
         try load().first { $0.id == id }
     }
 
+    /// Capture the incarnation token and its matching conversation together.
+    public func conversationWithIncarnation(id: UUID) throws -> (conversation: Conversation, recreationToken: UUID?)? {
+        try database.transaction("load conversation incarnation") {
+            guard let value = try load().first(where: { $0.id == id }) else { return nil }
+            let row = try database.prepare("SELECT token FROM conversation_recreations WHERE id=?", operation: "load conversation incarnation")
+            try row.bind(id.uuidString, at: 1)
+            guard try row.step() == SQLITE_ROW else { return (value, nil) }
+            guard let token = UUID(uuidString: row.text(0)) else { throw PersistenceError.corrupt(operation: "invalid conversation incarnation") }
+            return (value, token)
+        }
+    }
+
     public func upsert(_ conversation: Conversation, expectedBinding: DirectConversationAgentBinding? = nil,
+                       expectedOwnership: ConversationOwnershipExpectation? = nil,
                        bindingLease: ConversationBindingLease? = nil,
                        activityAt: Date = Date(),
                        replacingLoadedMessageIDs: Set<UUID>? = nil,
+                       preserveUnloadedMessages: Bool = false,
+                       recreationToken: UUID? = nil,
                        commit: ConversationCommitGuard = { try $0() }) throws {
+        guard activityAt.timeIntervalSince1970.isFinite else {
+            throw PersistenceError.invalidData(table: "conversation_read_state", row: "save", field: "timestamp")
+        }
+        if let bindingLease {
+            // Keep the host and binding fences around the complete database
+            // transaction, including the authoritative reads used to validate it.
+            try commit {
+                try bindingLease.withValidBinding {
+                    try withUnreadObservationTransaction("upsert conversation") {
+                        try upsertInTransaction(conversation, expectedBinding: expectedBinding, expectedOwnership: expectedOwnership,
+                            bindingLease: bindingLease, activityAt: activityAt,
+                            replacingLoadedMessageIDs: replacingLoadedMessageIDs, preserveUnloadedMessages: preserveUnloadedMessages, recreationToken: recreationToken)
+                    }
+                }
+            }
+        } else {
+            try commit {
+                // Revoke local permits before taking observation locks. Only
+                // this conversation can change ownership in a targeted upsert.
+                revokeOwnershipAffectedByUpsert(conversation)
+                try withUnreadObservationTransaction("upsert conversation") {
+                    try upsertInTransaction(conversation, expectedBinding: expectedBinding, expectedOwnership: expectedOwnership,
+                        bindingLease: nil, activityAt: activityAt,
+                        replacingLoadedMessageIDs: replacingLoadedMessageIDs, preserveUnloadedMessages: preserveUnloadedMessages, recreationToken: recreationToken)
+                }
+            }
+        }
+    }
+
+    /// Append a reviewed prompt as one atomic transcript mutation. The full
+    /// canonical snapshot and incarnation are compared inside the transaction;
+    /// an intervening edit must not be overwritten by a stale browser.
+    public func appendReviewedPrompt(_ messages: [ChatMessage], to expected: Conversation,
+                                     recreationToken: UUID?, at date: Date = Date(),
+                                     commit: ConversationCommitGuard = { try $0() }) throws -> Conversation {
+        guard !messages.isEmpty, messages.count <= 1_000, date.timeIntervalSince1970.isFinite,
+              messages.allSatisfy({ ($0.role == .user || $0.role == .assistant) && $0.deliveryStatus == .succeeded }),
+              Set(messages.map(\.id)).count == messages.count,
+              Set(expected.messages.map(\.id)).isDisjoint(with: messages.map(\.id)) else { throw CancellationError() }
+        var updated = expected
+        updated.messages.append(contentsOf: messages)
+        updated.updatedAt = max(expected.updatedAt, date)
+        DirectMessageAddressing.assignMissing(in: &updated)
+        let replacement = updated
+        try commit {
+            try persistTargetedChange(replacement, expected: expected, activityAt: date,
+                                      requireUniqueBinding: expected.agentBinding != nil, recreationToken: recreationToken)
+        }
+        return replacement
+    }
+
+    private func revokeOwnershipAffectedByUpsert(_ conversation: Conversation) {
+        func affects(_ id: UUID, _ binding: DirectConversationAgentBinding, _ hiddenAt: Date?) -> Bool {
+            if id == conversation.id {
+                return conversation.agentBinding != binding || conversation.hiddenAt != hiddenAt
+            }
+            return conversation.agentBinding == binding
+        }
+        for lease in bindingLeases where affects(lease.conversationID, lease.binding, lease.legacyHiddenAt) { lease.close() }
+        bindingLeases.removeAll { !$0.isActive }
+        for observation in unreadObservations.compactMap(\.value)
+            where affects(observation.conversationID, observation.binding, observation.legacyHiddenAt) { observation.close() }
+    }
+
+    private func upsertInTransaction(_ input: Conversation, expectedBinding: DirectConversationAgentBinding?,
+                                     expectedOwnership: ConversationOwnershipExpectation?,
+                                     bindingLease: ConversationBindingLease?, activityAt: Date,
+                                     replacingLoadedMessageIDs: Set<UUID>?, preserveUnloadedMessages: Bool,
+                                     recreationToken: UUID?) throws {
+        guard !preserveUnloadedMessages || replacingLoadedMessageIDs != nil else {
+            throw PersistenceError.corrupt(operation: "missing loaded message identifiers")
+        }
         var values = try load()
-        var conversation = conversation
+        if let expectedOwnership {
+            let current = values.first(where: { $0.id == input.id })
+            switch expectedOwnership {
+            case .absent:
+                guard current == nil else { throw PersistenceError.conversationOwnershipChanged }
+            case .present(let binding, let hiddenAt):
+                guard let current, current.agentBinding == binding, current.hiddenAt == hiddenAt else {
+                    throw PersistenceError.conversationOwnershipChanged
+                }
+            }
+        }
+        var conversation = input
         if let canonical = values.first(where: { $0.id == conversation.id }) {
+            if preserveUnloadedMessages, let replacingLoadedMessageIDs {
+                let suppliedIDs = Set(conversation.messages.map(\.id))
+                let unseen = canonical.messages.filter { !replacingLoadedMessageIDs.contains($0.id) && !suppliedIDs.contains($0.id) }
+                var unseenAddresses = Set(unseen.flatMap { message in
+                    [message.shortAddress, canonical.messageAddressReservations[message.id.uuidString]].compactMap { $0 }
+                })
+                let knownIDs = Set(suppliedIDs.union(replacingLoadedMessageIDs).map(\.uuidString))
+                unseenAddresses.formUnion(canonical.messageAddressReservations.compactMap { key, address in
+                    knownIDs.contains(key) ? nil : address
+                })
+                if !unseenAddresses.isEmpty {
+                    let canonicalIDs = Set(canonical.messages.map(\.id))
+                    for message in conversation.messages where !canonicalIDs.contains(message.id) {
+                        let candidates = [message.shortAddress, conversation.messageAddressReservations[message.id.uuidString]].compactMap { $0 }
+                        guard candidates.allSatisfy({ !unseenAddresses.contains($0) }) else { throw PersistenceError.messageAddressConflict }
+                    }
+                }
+                conversation.messages = unseen + conversation.messages
+                conversation.messageAddressReservations.merge(canonical.messageAddressReservations) { _, saved in saved }
+            }
             for row in conversation.messages.indices {
                 guard let existing = canonical.messages.first(where: { $0.id == conversation.messages[row].id }) else { continue }
+                // A stale window must not erase or renumber a canonical
+                // address assigned by another writer after it was loaded.
+                if let address = existing.shortAddress { conversation.messages[row].shortAddress = address }
                 var remaining = existing.reactions.filter(Self.isNativeModelReaction)
                 conversation.messages[row].reactions = conversation.messages[row].reactions.compactMap { reaction in
                     guard Self.isNativeModelReaction(reaction) else { return reaction }
@@ -245,23 +444,80 @@ public actor ConversationRepository {
         else { values.append(conversation) }
         if let bindingLease {
             guard activityAt.timeIntervalSince1970.isFinite,
+                  recreationToken == bindingLease.recreationToken,
                   expectedBinding == bindingLease.binding, conversation.id == bindingLease.conversationID,
                   conversation.agentBinding == bindingLease.binding, conversation.hiddenAt == bindingLease.legacyHiddenAt,
                   let owner = try uniqueBoundConversation(accountID: bindingLease.binding.accountID, agentID: bindingLease.binding.agentID),
                   owner.id == conversation.id, owner.hiddenAt == bindingLease.legacyHiddenAt else { throw CancellationError() }
-            // No owner/visibility changes are allowed on this path. Storage-only
-            // persistence avoids re-entering general-save lease cleanup while
-            // the exact lease is held through the final SQL commit.
-            try commit { try bindingLease.withValidBinding { try persist(values, activityAt: activityAt, historicalImport: false) } }
-        } else { try commit { try save(values, activityAt: activityAt) } }
+        }
+        try persistInTransaction(values, activityAt: activityAt, historicalImport: false, only: conversation.id, recreationToken: recreationToken)
+    }
+
+    /// Explicitly create a new incarnation of a deleted identity. Subsequent
+    /// writes must carry its returned token; snapshots captured before deletion
+    /// have no valid token and remain unable to overwrite the new history.
+    public func recreateDeletedConversation(_ conversation: Conversation, activityAt: Date = Date()) throws -> UUID {
+        guard activityAt.timeIntervalSince1970.isFinite else {
+            throw PersistenceError.invalidData(table: "conversation_read_state", row: "recreate", field: "timestamp")
+        }
+        revokeOwnershipAffectedByUpsert(conversation)
+        return try withUnreadObservationTransaction("recreate deleted conversation") {
+            let check = try database.prepare("SELECT 1 FROM deleted_conversations WHERE id=? AND NOT EXISTS (SELECT 1 FROM conversation_recreations WHERE id=?) AND NOT EXISTS (SELECT 1 FROM conversations WHERE id=?)", operation: "check deleted conversation for recreation")
+            for index: Int32 in 1...3 { try check.bind(conversation.id.uuidString, at: index) }
+            guard try check.step() == SQLITE_ROW else { throw PersistenceError.conversationDeleted(conversation.id) }
+            let token = UUID()
+            let insert = try database.prepare("INSERT INTO conversation_recreations(id,token) VALUES(?,?)", operation: "create conversation incarnation")
+            try insert.bind(conversation.id.uuidString, at: 1); try insert.bind(token.uuidString, at: 2); _ = try insert.step()
+            var values = try load(); values.append(conversation)
+            try persistInTransaction(values, activityAt: activityAt, historicalImport: false, only: conversation.id, recreationToken: token)
+            return token
+        }
     }
 
     private static func isNativeModelReaction(_ reaction: ChatReaction) -> Bool {
         reaction.actorID.hasPrefix("agent:") && UUID(uuidString: String(reaction.actorID.dropFirst(6))) != nil
     }
 
-    public func delete(id: UUID) throws {
-        try save(load().filter { $0.id != id })
+    public func delete(id: UUID, recreationToken: UUID? = nil) throws {
+        // Revoke local permits before attempting the write, as with a general
+        // save. A failed deletion may cancel a permit, but must not leave one
+        // usable for an owner that a concurrent caller intended to remove.
+        for lease in bindingLeases where lease.conversationID == id { lease.close() }
+        bindingLeases.removeAll { !$0.isActive }
+        for observation in unreadObservations.compactMap(\.value) where observation.conversationID == id {
+            observation.close()
+        }
+        try withUnreadObservationTransaction("delete conversation") {
+            let incarnation = try database.prepare("SELECT token FROM conversation_recreations WHERE id=?", operation: "check conversation incarnation before deletion")
+            try incarnation.bind(id.uuidString, at: 1)
+            if try incarnation.step() == SQLITE_ROW {
+                guard let recreationToken, incarnation.text(0) == recreationToken.uuidString else {
+                    throw PersistenceError.conversationDeleted(id)
+                }
+            } else if recreationToken != nil {
+                throw PersistenceError.conversationDeleted(id)
+            }
+            // Record even a not-yet-persisted conversation: another instance
+            // may already have captured a write for that exact identifier.
+            let retire = try database.prepare("INSERT OR IGNORE INTO deleted_conversations(id) VALUES (?)", operation: "record deleted conversation")
+            try retire.bind(id.uuidString, at: 1)
+            _ = try retire.step()
+            let revoke = try database.prepare("DELETE FROM conversation_recreations WHERE id=?", operation: "revoke conversation incarnation")
+            try revoke.bind(id.uuidString, at: 1); _ = try revoke.step()
+            let delete = try database.prepare("DELETE FROM conversations WHERE id = ?", operation: "delete conversation")
+            try delete.bind(id.uuidString, at: 1)
+            _ = try delete.step()
+            // Search tables do not have foreign keys. Delete only this owner's
+            // rows in the same transaction as the cascading conversation delete.
+            for table in ["conversation_search", "message_search", "media_search", "media_search_fts"] {
+                let clear = try database.prepare("DELETE FROM \(table) WHERE conversation_id = ?", operation: "delete conversation search documents")
+                try clear.bind(id.uuidString, at: 1)
+                _ = try clear.step()
+            }
+            // Do not mark an already-unready index ready merely by deleting a
+            // conversation; preserve its readiness while advancing generation.
+            try database.execute("UPDATE global_search_state SET generation = generation + 1 WHERE singleton = 1", operation: "publish conversation deletion")
+        }
     }
 
     public func toggleModelReaction(expectedMessage: ChatMessage, emoji: String,
@@ -274,6 +530,7 @@ public actor ConversationRepository {
             guard result == nil else { throw CancellationError() }
             try bindingLease.withValidBinding {
                 result = try database.transaction("toggle native model reaction") {
+                    try requireCurrentIncarnation(conversationID: bindingLease.conversationID, token: bindingLease.recreationToken)
                     guard let owner = try uniqueBoundConversation(accountID: bindingLease.binding.accountID,
                         agentID: bindingLease.binding.agentID), owner.id == bindingLease.conversationID,
                           owner.hiddenAt == nil, let canonical = try conversation(id: owner.id),
@@ -305,7 +562,7 @@ public actor ConversationRepository {
     /// adds content, revives a lease, or redirects to another bound chat.
     public func retireActivityAcknowledgment(conversationID: UUID, runID: UUID,
                                              expectedBinding: DirectConversationAgentBinding,
-                                             reviewIDs: Set<String>) throws -> Conversation? {
+                                             reviewIDs: Set<String>, recreationToken: UUID? = nil) throws -> Conversation? {
         var values = try load()
         guard let ci = values.firstIndex(where: { $0.id == conversationID }),
               values[ci].agentBinding == expectedBinding else { return nil }
@@ -330,7 +587,9 @@ public actor ConversationRepository {
                 values[ci].messages[mi].transcriptCards[ti].lifecycle = .cancelled
             }
         }
-        if values[ci] != before { try persist(values, activityAt: Date(), historicalImport: false) }
+        if values[ci] != before {
+            try persistTargetedChange(values[ci], expected: before, activityAt: Date(), requireUniqueBinding: false, recreationToken: recreationToken)
+        } else { try validateTargetedSnapshot(before, recreationToken: recreationToken, requireUniqueBinding: false) }
         return values[ci]
     }
 
@@ -340,6 +599,8 @@ public actor ConversationRepository {
     /// schedule. Replays preserve message IDs, timestamps, reactions and unread.
     public func publishAutomationActivity(_ publication: AutomationActivityTranscriptPublication,
                                           expectedHiddenAt: Date?, activityAt: Date,
+                                          recreationToken: UUID? = nil,
+                                          expectedOwnerVersion: String? = nil,
                                           commit: ConversationCommitGuard = { try $0() }) throws -> Conversation {
         let card = publication.card
         guard !card.isAcknowledgment, card.entryID != publication.acknowledgmentID,
@@ -377,8 +638,16 @@ public actor ConversationRepository {
         // Only transcript fields change above; every durable owner/visibility
         // remains identical. Do not re-enter the caller's binding lease while
         // holding it through this synchronous SQL transaction.
-        if values[index] != before { try commit { try persist(values, activityAt: activityAt, historicalImport: false) } }
-        else { try commit {} }
+        if values[index] != before {
+            try commit { try withActivityRecoveryFence(expectedOwnerVersion) {
+                try persistTargetedChange(values[index], expected: before, activityAt: activityAt, requireUniqueBinding: true,
+                                          recreationToken: recreationToken, expectedOwnerVersion: expectedOwnerVersion)
+            } }
+        }
+        else { try commit { try withActivityRecoveryFence(expectedOwnerVersion) {
+            try validateTargetedSnapshot(before, recreationToken: recreationToken, requireUniqueBinding: true,
+                                         expectedOwnerVersion: expectedOwnerVersion)
+        } } }
         return values[index]
     }
 
@@ -386,6 +655,7 @@ public actor ConversationRepository {
     /// read or model wake can be caused by this data-only operation.
     public func publishExternalChannel(_ publication: ExternalChannelTranscriptPublication,
                                        expectedHiddenAt: Date?, activityAt: Date,
+                                       recreationToken: UUID? = nil,
                                        commit: ConversationCommitGuard = { try $0() }) throws -> Conversation {
         guard publication.isValid, publication.route == .directConversation,
               let owner = try uniqueBoundConversation(accountID: publication.owner.accountID, agentID: publication.owner.agentID),
@@ -412,8 +682,57 @@ public actor ConversationRepository {
         }
         values[index].updatedAt = max(before.updatedAt, publication.queuedAt)
         DirectMessageAddressing.assignMissing(in: &values[index])
-        if values[index] != before { try commit { try persist(values, activityAt: activityAt, historicalImport: false) } }
-        else { try commit {} }
+        if values[index] != before {
+            try commit { try persistTargetedChange(values[index], expected: before, activityAt: activityAt, requireUniqueBinding: true, recreationToken: recreationToken) }
+        }
+        else { try commit { try validateTargetedSnapshot(before, recreationToken: recreationToken, requireUniqueBinding: true) } }
+        return values[index]
+    }
+
+    /// Append an inert local note to the canonical transcript. The caller's
+    /// account/persona/recipe fence is held through the transaction; the
+    /// durable owner version and incarnation are checked again inside it.
+    public func publishWorkflowNote(_ publication: WorkflowTranscriptNotePublication,
+                                    recreationToken: UUID?, expectedOwnerVersion: String,
+                                    commit: ConversationCommitGuard) throws -> Conversation {
+        guard publication.isValid, !expectedOwnerVersion.isEmpty,
+              let owner = try uniqueBoundConversation(accountID: publication.binding.accountID, agentID: publication.binding.agentID),
+              owner.id == publication.conversationID, owner.hiddenAt == nil else { throw CancellationError() }
+        var values = try load()
+        guard let index = values.firstIndex(where: { $0.id == publication.conversationID }),
+              !values.contains(where: { $0.id != publication.conversationID && $0.messages.contains { $0.id == publication.id } }) else {
+            throw CancellationError()
+        }
+        let before = values[index], message = publication.message
+        if let existing = before.messages.first(where: { $0.id == publication.id }) {
+            var normalized = existing
+            normalized.reactions = []; normalized.shortAddress = nil
+            guard normalized.transcriptCards.count == 1,
+                  abs(normalized.createdAt.timeIntervalSince(message.createdAt)) < 0.001,
+                  abs(normalized.transcriptCards[0].createdAt.timeIntervalSince(message.transcriptCards[0].createdAt)) < 0.001,
+                  abs(normalized.transcriptCards[0].updatedAt.timeIntervalSince(message.transcriptCards[0].updatedAt)) < 0.001 else {
+                throw CancellationError()
+            }
+            // SQLite's Unix-epoch conversion can round Date by a fraction of a
+            // microsecond. Preserve strict content/identity comparison while
+            // allowing the same durable timestamp to round-trip.
+            normalized.createdAt = message.createdAt
+            normalized.transcriptCards[0].createdAt = message.transcriptCards[0].createdAt
+            normalized.transcriptCards[0].updatedAt = message.transcriptCards[0].updatedAt
+            guard normalized == message else { throw CancellationError() }
+            try commit { try withActivityRecoveryFence(expectedOwnerVersion) {
+                try validateTargetedSnapshot(before, recreationToken: recreationToken, requireUniqueBinding: true,
+                                             expectedOwnerVersion: expectedOwnerVersion)
+            } }
+        } else {
+            values[index].messages.append(message)
+            values[index].updatedAt = max(before.updatedAt, publication.createdAt)
+            try commit { try withActivityRecoveryFence(expectedOwnerVersion) {
+                try persistTargetedChange(values[index], expected: before, activityAt: publication.createdAt,
+                    requireUniqueBinding: true, recreationToken: recreationToken, expectedOwnerVersion: expectedOwnerVersion,
+                    noteReceipt: publication.id)
+            } }
+        }
         return values[index]
     }
 
@@ -444,13 +763,100 @@ public actor ConversationRepository {
             throw PersistenceError.invalidData(table: "conversation_read_state", row: "save", field: "timestamp")
         }
         try withUnreadObservationTransaction("save conversations") {
+            try persistInTransaction(values, activityAt: activityAt, historicalImport: historicalImport, only: nil)
+        }
+    }
+
+    /// Canonical background mutations may have been prepared before the host
+    /// commit fence. Compare the entire original target inside the transaction,
+    /// then write only that target against a freshly loaded authority view.
+    private func persistTargetedChange(_ updated: Conversation, expected: Conversation,
+                                       activityAt: Date, requireUniqueBinding: Bool, recreationToken: UUID? = nil,
+                                       expectedOwnerVersion: String? = nil, noteReceipt: UUID? = nil) throws {
+        guard updated.id == expected.id, activityAt.timeIntervalSince1970.isFinite else { throw CancellationError() }
+        try withUnreadObservationTransaction("save canonical conversation mutation") {
+            var values = try load()
+            try requireCurrentIncarnation(conversationID: expected.id, token: recreationToken)
+            try requireOwnerVersion(expectedOwnerVersion, binding: expected.agentBinding)
+            guard let index = values.firstIndex(where: { $0.id == expected.id }), values[index] == expected else {
+                throw CancellationError()
+            }
+            if requireUniqueBinding {
+                guard let binding = expected.agentBinding,
+                      values.filter({ $0.agentBinding == binding }).map(\.id) == [expected.id] else {
+                    throw CancellationError()
+                }
+            }
+            if let noteReceipt {
+                // Reuse the durable per-conversation receipt journal so a
+                // deleted note cannot be silently recreated by a retry.
+                let exists = try database.prepare("SELECT 1 FROM conversation_activity_receipts WHERE message_id=? LIMIT 1", operation: "check workflow note receipt")
+                try exists.bind(noteReceipt.uuidString, at: 1)
+                guard try exists.step() != SQLITE_ROW else { throw CancellationError() }
+                let receipt = try database.prepare("INSERT INTO conversation_activity_receipts(conversation_id,message_id,activity_at) VALUES(?,?,?)", operation: "record workflow note receipt")
+                try receipt.bind(expected.id.uuidString, at: 1); try receipt.bind(noteReceipt.uuidString, at: 2)
+                try receipt.bind(activityAt.timeIntervalSince1970, at: 3); _ = try receipt.step()
+            }
+            values[index] = updated
+            try persistInTransaction(values, activityAt: activityAt, historicalImport: false, only: updated.id, recreationToken: recreationToken)
+        }
+    }
+
+    func requireCurrentIncarnation(conversationID: UUID, token: UUID?) throws {
+        let row = try database.prepare("SELECT r.token FROM conversations c LEFT JOIN conversation_recreations r ON r.id=c.id WHERE c.id=?", operation: "verify conversation incarnation")
+        try row.bind(conversationID.uuidString, at: 1)
+        guard try row.step() == SQLITE_ROW else { throw CancellationError() }
+        let raw = row.text(0)
+        guard raw == (token?.uuidString ?? "") else { throw CancellationError() }
+    }
+
+    private func validateTargetedSnapshot(_ expected: Conversation, recreationToken: UUID?, requireUniqueBinding: Bool,
+                                          expectedOwnerVersion: String? = nil) throws {
+        try database.transaction("validate canonical conversation") {
+            try requireCurrentIncarnation(conversationID: expected.id, token: recreationToken)
+            try requireOwnerVersion(expectedOwnerVersion, binding: expected.agentBinding)
+            let values = try load()
+            guard values.first(where: { $0.id == expected.id }) == expected else { throw CancellationError() }
+            if requireUniqueBinding {
+                guard let binding = expected.agentBinding,
+                      values.filter({ $0.agentBinding == binding }).map(\.id) == [expected.id] else { throw CancellationError() }
+            }
+        }
+    }
+
+    private func withActivityRecoveryFence<T>(_ ownerVersion: String?, _ operation: () throws -> T) throws -> T {
+        guard ownerVersion != nil else { return try operation() }
+        let url = URL(fileURLWithPath: database.path)
+        return try ConversationRecovery.withSharedRecoveryLock(databaseURL: url) {
+            guard (try? ConversationDatabaseIdentity.capture(url)) == observationDatabaseIdentity else { throw CancellationError() }
+            return try operation()
+        }
+    }
+
+    /// `values` is the authoritative view used for cross-conversation
+    /// validation. A targeted upsert writes just its own conversation.
+    private func persistInTransaction(_ values: [Conversation], activityAt: Date, historicalImport: Bool,
+                                      only targetID: UUID?, recreationToken: UUID? = nil) throws {
+        let retired = try database.prepare("SELECT r.token FROM deleted_conversations d LEFT JOIN conversation_recreations r ON r.id=d.id WHERE d.id=?", operation: "check deleted conversation")
+        for value in values where targetID == nil || targetID == value.id {
+            try retired.bind(value.id.uuidString, at: 1)
+            if try retired.step() == SQLITE_ROW {
+                guard targetID == value.id, let recreationToken, retired.text(0) == recreationToken.uuidString else {
+                    throw PersistenceError.conversationDeleted(value.id)
+                }
+            } else if targetID == value.id, recreationToken != nil {
+                throw PersistenceError.conversationDeleted(value.id)
+            }
+            retired.reset()
+        }
+        if targetID == nil {
             let keep = Set(values.map { $0.id.uuidString })
             let existing = try database.prepare("SELECT id FROM conversations", operation: "list conversations for pruning")
             var remove: [String] = []
             while try existing.step() == SQLITE_ROW { let id = existing.text(0); if !keep.contains(id) { remove.append(id) } }
             let delete = try database.prepare("DELETE FROM conversations WHERE id = ?", operation: "delete conversation")
             for id in remove { try delete.bind(id, at: 1); _ = try delete.step(); delete.reset() }
-
+        }
             let upsert = try database.prepare("INSERT INTO conversations(id,title,provider_id,model_id,updated_at,hidden_at,reasoning_effort,message_addresses_json,agent_binding_json) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,provider_id=excluded.provider_id,model_id=excluded.model_id,updated_at=excluded.updated_at,hidden_at=excluded.hidden_at,reasoning_effort=excluded.reasoning_effort,message_addresses_json=excluded.message_addresses_json,agent_binding_json=excluded.agent_binding_json", operation: "upsert conversation")
             let loadNextOrdinal = try database.prepare("SELECT next_message_ordinal FROM conversations WHERE id = ?", operation: "load next message ordinal")
             let storeNextOrdinal = try database.prepare("UPDATE conversations SET next_message_ordinal = ? WHERE id = ?", operation: "store next message ordinal")
@@ -466,8 +872,10 @@ public actor ConversationRepository {
             let insertMediaSearch = try database.prepare("INSERT INTO media_search(conversation_id,message_id,attachment_id,name,mime_type,kind,timestamp,width,height) VALUES(?,?,?,?,?,?,?,?,?)", operation: "index attachment")
             let clearMediaFTS = try database.prepare("DELETE FROM media_search_fts WHERE conversation_id = ?", operation: "replace media full-text documents")
             let insertMediaFTS = try database.prepare("INSERT INTO media_search_fts(conversation_id,message_id,attachment_id,content) VALUES(?,?,?,?)", operation: "full-text index attachment")
-            try database.execute("UPDATE global_search_state SET ready = 0 WHERE singleton = 1", operation: "mark global search update in progress")
-            for conversation in values {
+            if targetID == nil {
+                try database.execute("UPDATE global_search_state SET ready = 0 WHERE singleton = 1", operation: "mark global search update in progress")
+            }
+            for conversation in values where targetID == nil || conversation.id == targetID {
                 try existingExternal.bind(conversation.id.uuidString, at: 1)
                 while try existingExternal.step() == SQLITE_ROW {
                     var old = try Self.decodeMessage(existingExternal)
@@ -540,8 +948,10 @@ public actor ConversationRepository {
             try database.execute("DELETE FROM message_search WHERE conversation_id NOT IN (SELECT id FROM conversations)", operation: "prune message search documents")
             try database.execute("DELETE FROM media_search WHERE conversation_id NOT IN (SELECT id FROM conversations)", operation: "prune media search documents")
             try database.execute("DELETE FROM media_search_fts WHERE conversation_id NOT IN (SELECT id FROM conversations)", operation: "prune media full-text documents")
-            try database.execute("UPDATE global_search_state SET ready = 1, generation = generation + 1 WHERE singleton = 1", operation: "publish global search update")
-        }
+            let publish = targetID == nil
+                ? "UPDATE global_search_state SET ready = 1, generation = generation + 1 WHERE singleton = 1"
+                : "UPDATE global_search_state SET generation = generation + 1 WHERE singleton = 1"
+            try database.execute(publish, operation: "publish global search update")
     }
 
     public func globalSearchReadiness() throws -> GlobalSearchIndexReadiness {
@@ -824,6 +1234,78 @@ public actor ConversationRepository {
                 try database.transaction("migration 18") {
                     try database.execute("ALTER TABLE messages ADD COLUMN external_channel_source_json TEXT NOT NULL DEFAULT 'null'", operation: "migration 18 remote human provenance")
                     try database.execute("UPDATE schema_version SET version=18 WHERE singleton=1", operation: "finish migration 18")
+                }
+            }
+            if version < 19 {
+                // SQLite cannot alter an existing CHECK constraint. Rebuild
+                // only the parent table with foreign-key actions disabled for
+                // this connection, then verify every reference before commit.
+                try database.execute("PRAGMA foreign_keys = OFF", operation: "prepare migration 19")
+                do {
+                    try database.transaction("migration 19") {
+                        let current = try schemaVersionSync(database)
+                        if current >= 19 { return } // Another process finished while waiting for the write lock.
+                        guard current == 18 else { throw PersistenceError.migration(version: current, message: "unexpected schema during migration 19") }
+                        try database.execute("CREATE TABLE conversations_v19(id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, provider_id TEXT NOT NULL, model_id TEXT NOT NULL, updated_at REAL NOT NULL, hidden_at REAL NOT NULL DEFAULT 0, next_message_ordinal INTEGER NOT NULL DEFAULT 0, reasoning_effort TEXT NOT NULL DEFAULT 'disabled' CHECK(reasoning_effort IN ('disabled','minimal','low','medium','high','xhigh','max')), message_addresses_json TEXT NOT NULL DEFAULT '{}', agent_binding_json TEXT NOT NULL DEFAULT 'null') STRICT", operation: "migration 19 conversations")
+                        try database.execute("INSERT INTO conversations_v19(id,title,provider_id,model_id,updated_at,hidden_at,next_message_ordinal,reasoning_effort,message_addresses_json,agent_binding_json) SELECT id,title,provider_id,model_id,updated_at,hidden_at,next_message_ordinal,reasoning_effort,message_addresses_json,agent_binding_json FROM conversations", operation: "migration 19 copy conversations")
+                        try database.execute("DROP TABLE conversations", operation: "migration 19 replace conversations")
+                        try database.execute("ALTER TABLE conversations_v19 RENAME TO conversations", operation: "migration 19 rename conversations")
+                        try database.execute("CREATE INDEX idx_conversations_updated_at ON conversations(updated_at DESC)", operation: "migration 19 conversation index")
+                        try database.execute("CREATE INDEX idx_conversations_hidden_at ON conversations(hidden_at, updated_at DESC)", operation: "migration 19 hidden index")
+                        try database.execute("CREATE INDEX idx_conversations_page ON conversations(updated_at DESC, id DESC)", operation: "migration 19 page index")
+                        let foreignKeys = try database.prepare("PRAGMA foreign_key_check", operation: "migration 19 verify references")
+                        guard try foreignKeys.step() == SQLITE_DONE else { throw PersistenceError.corrupt(operation: "migration 19 foreign key check") }
+                        try database.execute("UPDATE schema_version SET version=19 WHERE singleton=1", operation: "finish migration 19")
+                    }
+                } catch {
+                    try? database.execute("PRAGMA foreign_keys = ON", operation: "restore foreign keys after migration 19 failure")
+                    throw error
+                }
+                try database.execute("PRAGMA foreign_keys = ON", operation: "restore foreign keys after migration 19")
+            }
+            if version < 20 {
+                try database.transaction("migration 20") {
+                    let current = try schemaVersionSync(database)
+                    if current >= 20 && current <= Self.currentSchemaVersion { return }
+                    guard current == 19 else { throw PersistenceError.migration(version: current, message: "unexpected schema during migration 20") }
+                    try database.execute("CREATE TABLE IF NOT EXISTS deleted_conversations(id TEXT PRIMARY KEY NOT NULL) STRICT", operation: "migration 20 deletion authority")
+                    try database.execute("CREATE TABLE IF NOT EXISTS conversation_recreations(id TEXT PRIMARY KEY NOT NULL REFERENCES deleted_conversations(id) ON DELETE CASCADE, token TEXT NOT NULL) STRICT", operation: "migration 20 conversation incarnations")
+                    let columns = try database.prepare("PRAGMA table_info(deleted_conversations)", operation: "verify deletion authority")
+                    guard try columns.step() == SQLITE_ROW, columns.text(1) == "id", columns.text(2).uppercased() == "TEXT",
+                          columns.int(3) == 1, columns.int(5) == 1, try columns.step() == SQLITE_DONE else {
+                        throw PersistenceError.migration(version: current, message: "invalid deletion authority schema")
+                    }
+                    try database.execute("UPDATE schema_version SET version=20 WHERE singleton=1", operation: "finish migration 20")
+                }
+            }
+            if version < 21 {
+                try database.transaction("migration 21") {
+                    let current = try schemaVersionSync(database)
+                    if current == 21 { return }
+                    guard current == 20 else { throw PersistenceError.migration(version: current, message: "unexpected schema during migration 21") }
+                    try database.execute("CREATE TABLE IF NOT EXISTS conversation_owner_epochs(account_id TEXT NOT NULL, agent_id TEXT NOT NULL, epoch INTEGER NOT NULL CHECK(epoch > 0), PRIMARY KEY(account_id,agent_id)) STRICT", operation: "migration 21 owner epochs")
+                    let seed = """
+                    INSERT OR IGNORE INTO conversation_owner_epochs(account_id,agent_id,epoch)
+                    SELECT json_extract(agent_binding_json,'$.accountID'),upper(json_extract(agent_binding_json,'$.agentID')),1
+                    FROM conversations WHERE json_type(agent_binding_json)='object'
+                    """
+                    try database.execute(seed, operation: "migration 21 seed owner epochs")
+                    let bumpNew = """
+                    INSERT INTO conversation_owner_epochs(account_id,agent_id,epoch)
+                    SELECT json_extract(NEW.agent_binding_json,'$.accountID'),upper(json_extract(NEW.agent_binding_json,'$.agentID')),1
+                    WHERE json_type(NEW.agent_binding_json)='object'
+                    ON CONFLICT(account_id,agent_id) DO UPDATE SET epoch=epoch+1;
+                    """
+                    let bumpOld = """
+                    INSERT INTO conversation_owner_epochs(account_id,agent_id,epoch)
+                    SELECT json_extract(OLD.agent_binding_json,'$.accountID'),upper(json_extract(OLD.agent_binding_json,'$.agentID')),1
+                    WHERE json_type(OLD.agent_binding_json)='object'
+                    ON CONFLICT(account_id,agent_id) DO UPDATE SET epoch=epoch+1;
+                    """
+                    try database.execute("CREATE TRIGGER IF NOT EXISTS conversation_owner_epoch_insert AFTER INSERT ON conversations BEGIN \(bumpNew) END", operation: "migration 21 owner insert fence")
+                    try database.execute("CREATE TRIGGER IF NOT EXISTS conversation_owner_epoch_delete AFTER DELETE ON conversations BEGIN \(bumpOld) END", operation: "migration 21 owner delete fence")
+                    try database.execute("CREATE TRIGGER IF NOT EXISTS conversation_owner_epoch_update AFTER UPDATE OF agent_binding_json,hidden_at ON conversations WHEN json_extract(OLD.agent_binding_json,'$.accountID') IS NOT json_extract(NEW.agent_binding_json,'$.accountID') OR upper(json_extract(OLD.agent_binding_json,'$.agentID')) IS NOT upper(json_extract(NEW.agent_binding_json,'$.agentID')) OR OLD.hidden_at != NEW.hidden_at BEGIN \(bumpOld) \(bumpNew) END", operation: "migration 21 owner update fence")
+                    try database.execute("UPDATE schema_version SET version=21 WHERE singleton=1", operation: "finish migration 21")
                 }
             }
         } catch let error as PersistenceError { throw error }

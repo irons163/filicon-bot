@@ -30,13 +30,14 @@ class MermaidResourceTest < Minitest::Test
   def test_complete_distribution_preserves_engine_and_all_notice_bytes
     stdout, stderr, status = verify
     assert status.success?, stderr
-    assert_includes stdout, '72 pinned component notices'
-    assert_equal 75, Dir.glob(File.join(@root, '**', '*')).count { |path| File.file?(path) }
-    assert_equal '9a4d4a9751de0820b953ef699dcf0382c80612ce5c7c6146fea65761749c462b', Digest::SHA256.file(File.join(@root, 'manifest.json')).hexdigest
+    assert_includes stdout, '74 pinned component notices'
+    assert_equal 77, Dir.glob(File.join(@root, '**', '*')).count { |path| File.file?(path) }
+    assert_equal 'c35d804bf3ff93cac37a20800ec4b5e4072548b0aeff2a50453fb13e5d3b5a6f', Digest::SHA256.file(File.join(@root, 'manifest.json')).hexdigest
     lock = JSON.parse(File.read(LOCK))
-    assert_equal 72, lock.fetch('components').length
-    assert lock.fetch('components').all? { |component| component.fetch('notices').length == 1 }
-    assert_equal 32, lock.fetch('embeddedParserMatches')
+    assert_equal 73, lock.fetch('components').length
+    assert_equal 74, lock.fetch('components').sum { |component| component.fetch('notices').length }
+    assert_equal 32, lock.fetch('embeddedParserChunks')
+    assert_equal 0, lock.fetch('embeddedParserArchiveMatches')
   end
 
   def test_every_file_and_notice_is_required_and_pinned
@@ -52,7 +53,7 @@ class MermaidResourceTest < Minitest::Test
   end
 
   def test_files_and_each_notice_directory_level_reject_symlink_substitution
-    %w[manifest.json mermaid.min.js LICENSE notices/dompurify-3.4.0/LICENSE].each do |relative|
+    %w[manifest.json mermaid.min.js LICENSE notices/dompurify-3.4.17/LICENSE].each do |relative|
       path = File.join(@root, relative)
       external = File.join(@fixture, 'external')
       bytes = File.binread(path)
@@ -64,7 +65,7 @@ class MermaidResourceTest < Minitest::Test
       File.unlink(path)
       File.binwrite(path, bytes)
     end
-    %w[notices/dompurify-3.4.0 notices].each_with_index do |relative, index|
+    %w[notices/dompurify-3.4.17 notices].each_with_index do |relative, index|
       path = File.join(@root, relative)
       external = File.join(@fixture, "directory-#{index}")
       File.rename(path, external)

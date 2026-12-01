@@ -23,6 +23,23 @@ private final class DirectReactionQuotaFault: @unchecked Sendable {
     func injectedCount() -> Int { lock.withLock { count } }
 }
 
+private final class DirectPersonaQuotaGate: @unchecked Sendable {
+    private let lock = NSLock(), releaseGate = DispatchSemaphore(value: 0)
+    private var armed = false
+    let entered = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    func arm() { lock.withLock { armed = true } }
+    func release() { releaseGate.signal() }
+    func inject(_ point: StorageQuotaFaultPoint) throws {
+        let shouldWait = lock.withLock {
+            guard armed, point == .afterReservationPersist else { return false }
+            armed = false; return true
+        }
+        guard shouldWait else { return }
+        entered.continuation.yield(())
+        guard releaseGate.wait(timeout: .now() + 15) == .success else { throw CocoaError(.fileWriteUnknown) }
+    }
+}
+
 private struct DirectPublicationProvider: AIProvider {
     let publishes: Bool
     let toolSupport: Bool
@@ -31,8 +48,12 @@ private struct DirectPublicationProvider: AIProvider {
     var expectedAgentInstructions: String? = nil
     var reacts = false
     var armReaction: @Sendable () -> Void = {}
+    var publishesAfterReminder = false
+    var expectedAttachment: Data? = nil
+    var recordPass: (@Sendable (Bool) -> Void)? = nil
+    var providerID: ProviderID = "direct-publication-test"
     var descriptor: ProviderDescriptor {
-        .init(id: "direct-publication-test", displayName: "Direct publication test",
+        .init(id: providerID, displayName: "Direct publication test",
               requiresAPIKey: false, supportsToolCalling: toolSupport)
     }
     func models() async throws -> [AIModel] {
@@ -42,6 +63,25 @@ private struct DirectPublicationProvider: AIProvider {
         AsyncThrowingStream { continuation in
             do {
                 let tools = request.tools.map(\.name)
+                let hasReminder = request.messages.contains {
+                    $0.role == .system && $0.text.hasPrefix("The previous attempt did not deliver a reply.")
+                }
+                if request.toolExchanges.isEmpty, let recordPass {
+                    let hasInitialGuidance = request.messages.contains {
+                        $0.role == .system && $0.text.contains("Deliver your answer to the current user with SendMessage.")
+                    }
+                    #expect((hasReminder || hasInitialGuidance) == toolSupport)
+                    recordPass(hasReminder)
+                }
+                if providerID == "openai" {
+                    #expect(request.terminalTool == (hasReminder ? "SendMessage" : nil))
+                    if hasReminder { #expect(tools == ["SendMessage"]) }
+                }
+                if let expectedAttachment {
+                    let user = try #require(request.messages.last { $0.role == .user })
+                    let attachments = try #require(request.attachmentsByMessageID[user.id])
+                    #expect(attachments.map(\.data) == [expectedAttachment])
+                }
                 if let expectedAgentInstructions {
                     #expect(request.messages.contains { $0.role == .system && $0.text.contains(expectedAgentInstructions) })
                 }
@@ -64,9 +104,9 @@ private struct DirectPublicationProvider: AIProvider {
                     continuation.yield(.toolCallStarted(id: call.id, name: call.name))
                     continuation.yield(.toolCallCompleted(call))
                     continuation.yield(.completed(.toolUse))
-                } else if toolSupport && publishes && request.toolExchanges.count < 2 {
+                } else if toolSupport && (publishes || (publishesAfterReminder && hasReminder)) && request.toolExchanges.count < 2 {
                     let index = request.toolExchanges.count
-                    var arguments = ["type": "text", "content": index == 0 ? "Progress" : "Result"]
+                    var arguments = ["type": "text", "content": index == 0 && request.terminalTool == nil ? "Progress" : "Result"]
                     if let cloudID, index == 0 {
                         arguments = ["type": "cursor-agent", "bcId": cloudID]
                     }
@@ -134,11 +174,241 @@ private struct DelayedDirectPublicationProvider: AIProvider {
     }
 }
 
+private struct DelayedPlainPersonaProvider: AIProvider {
+    let entered: AsyncStream<Void>.Continuation
+    let release: AsyncStream<Void>
+    let descriptor = ProviderDescriptor(id: "delayed-plain-persona", displayName: "Delayed plain persona",
+        requiresAPIKey: false, supportsToolCalling: false)
+    func models() async throws -> [AIModel] { [.init(id: "test")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            Task {
+                continuation.yield(.textDelta("EARLY PRIVATE RESPONSE "))
+                entered.yield(())
+                for await _ in release { break }
+                continuation.yield(.textDelta("LATE PRIVATE RESPONSE"))
+                continuation.yield(.completed(.stop)); continuation.finish()
+            }
+        }
+    }
+}
+
+private struct DirectPersonaDelegationProvider: AIProvider {
+    let origin: UUID
+    let recipient: UUID
+    let descriptor = ProviderDescriptor(id: "direct-persona-delegation", displayName: "Offline delegation", requiresAPIKey: false)
+    func models() async throws -> [AIModel] { [.init(id: "test")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            do {
+                if request.conversationID == origin, request.toolExchanges.isEmpty {
+                    let call = try NormalizedToolCall(id: "persona-delegation", name: "SendToAgent",
+                        argumentsJSON: JSONEncoder().encode(["recipientID": recipient.uuidString, "message": "Exact peer task"]))
+                    continuation.yield(.toolCallStarted(id: call.id, name: call.name))
+                    continuation.yield(.toolCallCompleted(call)); continuation.yield(.completed(.toolUse))
+                } else { continuation.yield(.completed(.stop)) }
+                continuation.finish()
+            } catch { continuation.finish(throwing: error) }
+        }
+    }
+}
+
 @Suite("Direct conversation publications")
 struct DirectPublicationAppTests {
+    @Test(.timeLimit(.minutes(1)), arguments: ["sender", "recipient", "unrelated"])
+    @MainActor func directDelegationApprovalUsesOriginalDurablePersonas(mode: String) async throws {
+        let root = TestScratch.directory.appending(path: "filicon-direct-delegation-persona-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap()
+        let sender = try #require(await model.createAgent(name: "Sender", summary: "", instructions: "Original sender",
+            providerID: "direct-persona-delegation", modelID: "test"))
+        let recipient = try #require(await model.createAgent(name: "Recipient", summary: "", instructions: "Original recipient",
+            providerID: "direct-persona-delegation", modelID: "test"))
+        let id = try #require(model.selection), index = try #require(model.conversations.firstIndex { $0.id == id })
+        model.conversations[index].providerID = sender.providerID; model.conversations[index].modelID = sender.modelID
+        model.conversations[index].agentBinding = .init(accountID: "local", agentID: sender.id)
+        await model.registry.register(DirectPersonaDelegationProvider(origin: id, recipient: recipient.id))
+        await model.refreshModels()
+        model.draft = "Delegate this"; model.send()
+        for _ in 0..<1000 {
+            if !model.pendingAutoReviewApprovals.isEmpty || !model.running.contains(id) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let approval = try #require(model.pendingAutoReviewApprovals.first)
+        let other = try AgentService(storeURL: root.appending(path: "agents.json"))
+        if mode == "unrelated" { _ = try await other.create(name: "Other") }
+        else {
+            let original = mode == "sender" ? sender : recipient
+            var changed = original; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(original)
+        }
+        model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+        for _ in 0..<1000 {
+            if !model.running.contains(id) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!model.running.contains(id))
+        let messenger = try AgentMessenger(service: other, storeURL: root.appending(path: "agent-messages.json"))
+        let saved = await messenger.allMessages()
+        #expect(saved.filter { $0.text == "Exact peer task" }.count == (mode == "unrelated" ? 1 : 0))
+        #expect(model.pendingAutoReviewApprovals.isEmpty)
+    }
+    @Test(.timeLimit(.minutes(1)), arguments: ["private-aba", "public-aba", "unrelated"])
+    @MainActor func directPlainResponseRespectsExternalPersonaChanges(mode: String) async throws {
+        let root = TestScratch.directory.appending(path: "filicon-direct-persona-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entered = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream()
+        defer { entered.continuation.finish(); release.continuation.finish() }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap()
+        await model.registry.register(DelayedPlainPersonaProvider(entered: entered.continuation, release: release.stream))
+        let profile = try #require(await model.createAgent(name: "Designer", summary: "Original summary", instructions: "Original",
+            providerID: "delayed-plain-persona", modelID: "test"))
+        let id = try #require(model.selection)
+        let index = try #require(model.conversations.firstIndex { $0.id == id })
+        model.conversations[index].providerID = profile.providerID; model.conversations[index].modelID = profile.modelID
+        model.conversations[index].agentBinding = .init(accountID: "local", agentID: profile.id)
+        await model.refreshModels()
+        model.draft = "Human message"; model.send()
+        for await _ in entered.stream { break }
+        for _ in 0..<500 {
+            if model.conversations.first(where: { $0.id == id })?.messages.contains(where: { $0.text.contains("EARLY PRIVATE RESPONSE") }) == true { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.conversations.first { $0.id == id }?.messages.contains { $0.text.contains("EARLY PRIVATE RESPONSE") } == true)
+        let other = try AgentService(storeURL: root.appending(path: "agents.json"))
+        if mode == "unrelated" { _ = try await other.create(name: "Other") }
+        else {
+            var changed = profile
+            if mode == "private-aba" { changed.instructions = "Temporary" }
+            else { changed.name = "Temporary"; changed.summary = "Temporary" }
+            try await other.update(changed); try await other.update(profile)
+        }
+        release.continuation.yield(())
+        for _ in 0..<1000 {
+            if !model.running.contains(id) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!model.running.contains(id))
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let saved = try #require(try await store.conversation(id: id))
+        let text = saved.messages.filter { $0.role == .assistant }.map(\.text).joined()
+        let visible = model.conversations.first { $0.id == id }?.messages.filter { $0.role == .assistant }.map(\.text).joined() ?? ""
+        if mode == "private-aba" {
+            #expect(!text.contains("PRIVATE RESPONSE")); #expect(!visible.contains("PRIVATE RESPONSE"))
+        } else {
+            #expect(text.contains("EARLY PRIVATE RESPONSE LATE PRIVATE RESPONSE"))
+        }
+        #expect(saved.messages.contains { $0.role == .user && $0.text == "Human message" })
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func directToolPublicationRejectsExternalPrivatePersonaCycle() async throws {
+        let root = TestScratch.directory.appending(path: "filicon-direct-tool-persona-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entered = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream()
+        defer { entered.continuation.finish(); release.continuation.finish() }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap()
+        await model.registry.register(DelayedDirectPublicationProvider(entered: entered.continuation, release: release.stream))
+        let profile = try #require(await model.createAgent(name: "Designer", summary: "", instructions: "Original",
+            providerID: "delayed-direct-test", modelID: "test"))
+        let id = try #require(model.selection)
+        let index = try #require(model.conversations.firstIndex { $0.id == id })
+        model.conversations[index].providerID = profile.providerID; model.conversations[index].modelID = profile.modelID
+        model.conversations[index].agentBinding = .init(accountID: "local", agentID: profile.id)
+        await model.refreshModels()
+        model.draft = "Human message"; model.send()
+        for await _ in entered.stream { break }
+        let other = try AgentService(storeURL: root.appending(path: "agents.json"))
+        var changed = profile; changed.instructions = "Temporary"
+        try await other.update(changed); try await other.update(profile)
+        release.continuation.yield(())
+        for _ in 0..<1000 {
+            if !model.running.contains(id) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!model.running.contains(id))
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let saved = try #require(try await store.conversation(id: id))
+        #expect(!saved.messages.contains { $0.text.contains("LATE MESSAGE") })
+        #expect(model.conversations.first { $0.id == id }?.messages.contains { $0.text.contains("LATE MESSAGE") } == false)
+        #expect(saved.messages.contains { $0.role == .user && $0.text == "Human message" })
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func directPlainResponseRechecksPersonaAfterQuotaReservation() async throws {
+        let root = TestScratch.directory.appending(path: "filicon-direct-persona-commit-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entered = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream(), gate = DirectPersonaQuotaGate()
+        defer { entered.continuation.finish(); release.continuation.finish(); gate.release() }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, quotaFaultInjector: { try gate.inject($0) })
+        await model.bootstrap()
+        await model.registry.register(DelayedPlainPersonaProvider(entered: entered.continuation, release: release.stream))
+        let profile = try #require(await model.createAgent(name: "Designer", summary: "", instructions: "Original",
+            providerID: "delayed-plain-persona", modelID: "test"))
+        let id = try #require(model.selection), index = try #require(model.conversations.firstIndex { $0.id == id })
+        model.conversations[index].providerID = profile.providerID; model.conversations[index].modelID = profile.modelID
+        model.conversations[index].agentBinding = .init(accountID: "local", agentID: profile.id)
+        await model.refreshModels()
+        model.draft = "Human message"; model.send()
+        for await _ in entered.stream { break }
+        gate.arm(); release.continuation.yield(())
+        for await _ in gate.entered.stream { break }
+        let other = try AgentService(storeURL: root.appending(path: "agents.json"))
+        var changed = profile; changed.instructions = "Temporary"
+        try await other.update(changed); try await other.update(profile)
+        gate.release()
+        for _ in 0..<1000 {
+            if !model.running.contains(id) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!model.running.contains(id))
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let saved = try #require(try await store.conversation(id: id))
+        #expect(!saved.messages.contains { $0.text.contains("PRIVATE RESPONSE") })
+        #expect(model.conversations.first { $0.id == id }?.messages.contains { $0.text.contains("PRIVATE RESPONSE") } == false)
+        #expect(saved.messages.contains { $0.role == .user && $0.text == "Human message" })
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func directToolResponseRechecksPersonaAfterQuotaReservation() async throws {
+        let root = TestScratch.directory.appending(path: "filicon-direct-persona-tool-commit-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entered = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream(), gate = DirectPersonaQuotaGate()
+        defer { entered.continuation.finish(); release.continuation.finish(); gate.release() }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, quotaFaultInjector: { try gate.inject($0) })
+        await model.bootstrap()
+        await model.registry.register(DelayedDirectPublicationProvider(entered: entered.continuation, release: release.stream))
+        let profile = try #require(await model.createAgent(name: "Designer", summary: "", instructions: "Original",
+            providerID: "delayed-direct-test", modelID: "test"))
+        let id = try #require(model.selection), index = try #require(model.conversations.firstIndex { $0.id == id })
+        model.conversations[index].providerID = profile.providerID; model.conversations[index].modelID = profile.modelID
+        model.conversations[index].agentBinding = .init(accountID: "local", agentID: profile.id)
+        await model.refreshModels()
+        model.draft = "Human message"; model.send()
+        for await _ in entered.stream { break }
+        gate.arm(); release.continuation.yield(())
+        for await _ in gate.entered.stream { break }
+        let other = try AgentService(storeURL: root.appending(path: "agents.json"))
+        var changed = profile; changed.instructions = "Temporary"
+        try await other.update(changed); try await other.update(profile)
+        gate.release()
+        for _ in 0..<1000 {
+            if !model.running.contains(id) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!model.running.contains(id))
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let saved = try #require(try await store.conversation(id: id))
+        #expect(!saved.messages.contains { $0.text.contains("LATE MESSAGE") })
+        #expect(model.conversations.first { $0.id == id }?.messages.contains { $0.text.contains("LATE MESSAGE") } == false)
+        #expect(saved.messages.contains { $0.role == .user && $0.text == "Human message" })
+    }
     @Test(.timeLimit(.minutes(1)), arguments: ["stop", "account", "private-aba", "rebind-aba", "reasoning-aba", "navigate"])
     @MainActor func lateDirectReactionsCannotOutliveOriginalRun(action: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-reaction-fence-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-direct-reaction-fence-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let entered = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream()
         defer { entered.continuation.finish(); release.continuation.finish() }
@@ -199,7 +469,7 @@ struct DirectPublicationAppTests {
 
     @Test(arguments: [false, true]) @MainActor
     func boundDirectModelActuallySavesReactionInOriginalConversation(postCommitQuotaFailure: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-reaction-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-direct-reaction-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let fault = DirectReactionQuotaFault()
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
@@ -236,7 +506,7 @@ struct DirectPublicationAppTests {
 
     @Test(arguments: ["instructions", "archive", "unbind"])
     @MainActor func queuedBoundTurnRevalidatesBeforeProviderStarts(change: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-bound-queue-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-bound-queue-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -283,9 +553,57 @@ struct DirectPublicationAppTests {
         #expect(!model.conversations[ci].messages.contains { $0.text == "Plain answer" })
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: ["private-aba", "public-aba", "unrelated"])
+    @MainActor func queuedDirectTurnRejectsExternalPersonaCycle(change: String) async throws {
+        let root = TestScratch.directory.appending(path: "filicon-direct-queued-persona-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap()
+        await model.registry.register(DirectPublicationProvider(publishes: false, toolSupport: false))
+        let profile = try #require(await model.createAgent(name: "Designer", summary: "Original", instructions: "Original",
+            providerID: "direct-publication-test", modelID: "test"))
+        let id = try #require(model.selection), ci = try #require(model.conversations.firstIndex { $0.id == id })
+        model.conversations[ci].providerID = profile.providerID; model.conversations[ci].modelID = profile.modelID
+        model.conversations[ci].agentBinding = .init(accountID: "local", agentID: profile.id)
+        await model.refreshModels()
+        let entered = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream()
+        let blocker = Task {
+            try await model.agentExecutionScheduler.withExclusiveAccess(agentID: profile.id) {
+                entered.continuation.yield(())
+                for await _ in release.stream { break }
+            }
+        }
+        defer { entered.continuation.finish(); release.continuation.finish(); blocker.cancel() }
+        for await _ in entered.stream { break }
+        model.draft = "Human message"; model.send()
+        for _ in 0..<600 {
+            if await model.agentExecutionScheduler.snapshot(agentID: profile.id).queuedCount == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await model.agentExecutionScheduler.snapshot(agentID: profile.id).queuedCount == 1)
+        let other = try AgentService(storeURL: root.appending(path: "agents.json"))
+        if change == "unrelated" { _ = try await other.create(name: "Other") }
+        else {
+            var edited = profile
+            if change == "private-aba" { edited.instructions = "Temporary" }
+            else { edited.name = "Temporary"; edited.summary = "Temporary" }
+            try await other.update(edited); try await other.update(profile)
+        }
+        release.continuation.finish(); try await blocker.value
+        for _ in 0..<600 {
+            if !model.running.contains(id) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!model.running.contains(id))
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let saved = try #require(try await store.conversation(id: id))
+        #expect(saved.messages.contains { $0.text == "Plain answer" } == (change == "unrelated"))
+        #expect(saved.messages.contains { $0.role == .user && $0.text == "Human message" })
+    }
+
     @Test(arguments: [false, true]) @MainActor
     func boundAgentUsesLiveIdentityOrRejectsArchivedAgent(archived: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-bound-direct-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-bound-direct-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -314,7 +632,7 @@ struct DirectPublicationAppTests {
     }
 
     @Test @MainActor func cloudReferenceIsSavedAndCanBeRepliedTo() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-cloud-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "filicon-direct-cloud-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -349,7 +667,7 @@ struct DirectPublicationAppTests {
 
     @Test(arguments: ["current", "receipt", "foreign", "current-short", "receipt-short"], [false, true]) @MainActor
     func directRepliesUseOnlySavedSameConversationTargets(mode: String, fileOnly: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-reply-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "filicon-direct-reply-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -394,7 +712,7 @@ struct DirectPublicationAppTests {
     }
 
     @Test @MainActor func offlineDemoKeepsItsTextOnlyAnswer() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-demo-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "filicon-direct-demo-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -416,7 +734,7 @@ struct DirectPublicationAppTests {
 
     @Test(.timeLimit(.minutes(1)), arguments: ["stop", "account", "delete", "target-deleted"]) @MainActor
     func latePublicationsCannotOutliveTheirHostScope(action: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-fence-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "filicon-direct-fence-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let (entered, ready) = AsyncStream<Void>.makeStream()
         let (release, resume) = AsyncStream<Void>.makeStream()
@@ -451,18 +769,32 @@ struct DirectPublicationAppTests {
         #expect(!durable.flatMap(\.messages).contains { $0.text.contains("LATE MESSAGE") })
     }
 
-    @Test(arguments: [true, false], [true, false]) @MainActor
-    func publicationsAreSeparateDurableMessagesWithoutPrivateDrafts(toolSupport: Bool, publishes: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-publication-\(UUID().uuidString)")
+    @Test(arguments: [true, false], ["initial", "reminder", "openai-reminder", "never"]) @MainActor
+    func publicationsAreSeparateDurableMessagesWithoutPrivateDrafts(toolSupport: Bool, publication: String) async throws {
+        let root = TestScratch.directory.appending(path: "filicon-direct-publication-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
-        await model.registry.register(DirectPublicationProvider(publishes: publishes, toolSupport: toolSupport))
+        let passProbe = AsyncStream<Bool>.makeStream()
+        defer { passProbe.continuation.finish() }
+        let publishesAfterReminder = publication.hasSuffix("reminder")
+        let providerID: ProviderID = publication == "openai-reminder" ? "openai" : "direct-publication-test"
+        let attachment = publishesAfterReminder ? Data("Test attachment for the same reply".utf8) : nil
+        await model.registry.register(DirectPublicationProvider(publishes: publication == "initial", toolSupport: toolSupport,
+            publishesAfterReminder: publishesAfterReminder, expectedAttachment: attachment,
+            recordPass: { _ = passProbe.continuation.yield($0) }, providerID: providerID))
         let id = try #require(model.selection)
         let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
-        model.conversations[ci].providerID = "direct-publication-test"
+        model.conversations[ci].providerID = providerID
         model.conversations[ci].modelID = "test"
         await model.refreshModels()
+        if let attachment {
+            let url = root.appending(path: "reply-input.txt")
+            try attachment.write(to: url)
+            model.importAttachments([url])
+            for _ in 0..<500 where model.isImportingAttachments { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(model.pendingAttachments.count == 1)
+        }
         model.draft = "Please work"
         model.send()
         for _ in 0..<600 {
@@ -470,9 +802,21 @@ struct DirectPublicationAppTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(!model.running.contains(id))
-        let expected = toolSupport ? (publishes ? ["Progress", "Result"] : []) : ["Plain answer"]
+        passProbe.continuation.finish()
+        var passes: [Bool] = []
+        for await hasReminder in passProbe.stream { passes.append(hasReminder) }
+        #expect(passes == (toolSupport && publication != "initial" ? [false, true] : [false]))
+        let expected: [String]
+        if !toolSupport { expected = ["Plain answer"] }
+        else if publication == "never" { expected = [] }
+        else if publication == "openai-reminder" { expected = ["Result"] }
+        else { expected = ["Progress", "Result"] }
         let messages = model.conversations[ci].messages.filter { $0.role == .assistant }
-        if toolSupport && !publishes { expectNoDifference(messages.count, 0) }
+        if toolSupport && publication == "never" {
+            expectNoDifference(messages.count, 1)
+            #expect(messages.first?.deliveryStatus == .failed)
+            #expect(messages.first?.deliveryError?.isEmpty == false)
+        }
         expectNoDifference(messages.map(\.text).filter { !$0.isEmpty }, expected)
         #expect(messages.allSatisfy { $0.reasoningText.isEmpty })
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))

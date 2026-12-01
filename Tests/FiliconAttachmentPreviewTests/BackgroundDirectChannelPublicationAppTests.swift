@@ -110,7 +110,7 @@ private struct BackgroundChannelProvider: InteractiveToolProvider {
     }
     private func fixture(kind: String, scheduled: Bool = false, reviewed: Bool = true, arguments: Data? = nil,
                          supportsAttachments: Bool = true, fails: Bool = false, twoSteps: Bool = false) async throws -> Fixture {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-background-channel-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-background-channel-\(UUID())")
         let profiles = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await profiles.create(name: "Original background owner", instructions: "BACKGROUND_PERSONA",
             providerID: "background-channel-fixture", modelID: "fixture", at: base)

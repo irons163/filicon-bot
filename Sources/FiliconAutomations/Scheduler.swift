@@ -71,7 +71,8 @@ public actor AutomationScheduler {
             try await service.evaluateSpendGuards(at: now)
         }
         catch { return [] }
-        return await service.fireDue(at: now, executor: executor)
+        let pending = await service.retryPendingEvents(executor: executor, now: now)
+        return pending + (await service.fireDue(at: now, executor: executor))
     }
 
     private func loop() async {
@@ -97,22 +98,34 @@ public actor AutomationScheduler {
 public actor AutomationTriggerHub {
     private static let queueIdentifier = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
     private let batcher: AutomationEventBatcher
+    private let service: AutomationService
+    private let executor: any AutomationExecutor
+    private var accepting: Set<String> = []
 
     public init(
         service: AutomationService,
         executor: any AutomationExecutor,
         debounce: Duration = .milliseconds(750)
     ) {
+        self.service = service; self.executor = executor
         batcher = AutomationEventBatcher(debounce: debounce) { _, events in
             _ = await service.fire(events: events, executor: executor)
         }
     }
 
     @discardableResult
-    public func ingest(_ event: AutomationEvent) async -> Bool {
-        // A re-signed delivery already waiting in this connector's queue is admitted,
-        // not a capacity failure. Keep the batcher's public "newly queued" contract.
-        await batcher.enqueueResult(event, automationID: Self.queueIdentifier) != .full
+    public func ingest(_ event: AutomationEvent, scope: AutomationEventScope? = nil) async -> Bool {
+        let key = "\(event.connectorID):\(event.externalEventID)"
+        guard accepting.insert(key).inserted else { return false }
+        defer { accepting.remove(key) }
+        let queued = await batcher.queuedCount(automationID: Self.queueIdentifier)
+        let duplicate = await batcher.contains(event, automationID: Self.queueIdentifier)
+        guard duplicate || queued + accepting.count <= AutomationService.maximumQueuedEvents else { return false }
+        // The durable journal is the acceptance boundary. If the transient
+        // queue fills during this hop, scheduler reconciliation retries it.
+        guard await service.enqueueEvents([event], executor: executor, scope: scope) else { return false }
+        _ = await batcher.enqueueResult(event, automationID: Self.queueIdentifier)
+        return true
     }
 
     public func queuedCount() async -> Int {

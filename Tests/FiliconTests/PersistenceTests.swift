@@ -103,11 +103,33 @@ private func persistenceTemporaryDirectory() throws -> URL {
     return url
 }
 
-@Test func sqliteRoundTripAndSchemaMigrationAreIdempotent() async throws {
+private func makeVersion18ConversationTable(at url: URL) throws {
+    var raw: OpaquePointer?
+    try #require(sqlite3_open(url.path, &raw) == SQLITE_OK)
+    defer { sqlite3_close(raw) }
+    let sql = """
+    PRAGMA foreign_keys=OFF;
+    BEGIN IMMEDIATE;
+    DROP TABLE deleted_conversations;
+    CREATE TABLE conversations_v18(id TEXT PRIMARY KEY NOT NULL,title TEXT NOT NULL,provider_id TEXT NOT NULL,model_id TEXT NOT NULL,updated_at REAL NOT NULL,hidden_at REAL NOT NULL DEFAULT 0,next_message_ordinal INTEGER NOT NULL DEFAULT 0,reasoning_effort TEXT NOT NULL DEFAULT 'disabled' CHECK(reasoning_effort IN ('disabled','minimal','low','medium','high','xhigh')),message_addresses_json TEXT NOT NULL DEFAULT '{}',agent_binding_json TEXT NOT NULL DEFAULT 'null') STRICT;
+    INSERT INTO conversations_v18 SELECT id,title,provider_id,model_id,updated_at,hidden_at,next_message_ordinal,reasoning_effort,message_addresses_json,agent_binding_json FROM conversations;
+    DROP TABLE conversations;
+    ALTER TABLE conversations_v18 RENAME TO conversations;
+    CREATE INDEX idx_conversations_updated_at ON conversations(updated_at DESC);
+    CREATE INDEX idx_conversations_hidden_at ON conversations(hidden_at,updated_at DESC);
+    CREATE INDEX idx_conversations_page ON conversations(updated_at DESC,id DESC);
+    UPDATE schema_version SET version=18 WHERE singleton=1;
+    COMMIT;
+    """
+    try #require(sqlite3_exec(raw, sql, nil, nil, nil) == SQLITE_OK)
+}
+
+@Test(arguments: [ReasoningEffort.high, .max])
+func sqliteRoundTripAndSchemaMigrationAreIdempotent(effort: ReasoningEffort) async throws {
     let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
     let url = directory.appending(path: "chat.sqlite3")
     let attachment = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "design.pdf", mimeType: "application/pdf", byteCount: 42, kind: .document)
-    let conversation = Conversation(title: "Architecture", providerID: "openai", modelID: "gpt-test", reasoningEffort: .high, messages: [.init(role: .user, text: "hello", attachments: [attachment]), .init(role: .assistant, text: "world")])
+    let conversation = Conversation(title: "Architecture", providerID: "openai", modelID: "gpt-test", reasoningEffort: effort, messages: [.init(role: .user, text: "hello", attachments: [attachment]), .init(role: .assistant, text: "world")])
     let first = try ConversationRepository(databaseURL: url)
     try await first.save([conversation])
     #expect(try await first.schemaVersion() == ConversationRepository.currentSchemaVersion)
@@ -118,7 +140,75 @@ private func persistenceTemporaryDirectory() throws -> URL {
     #expect(loaded[0].id == conversation.id)
     #expect(loaded[0].messages.map(\.text) == ["hello", "world"])
     #expect(loaded[0].messages[0].attachments == [attachment])
-    #expect(loaded[0].reasoningEffort == .high)
+    #expect(loaded[0].reasoningEffort == effort)
+}
+
+@Test func migratingVersion18ToMaximumReasoningPreservesMessagesSearchAndUnreadState() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "migration-18.sqlite3")
+    let conversation = Conversation(title: "Migration fixture", messages: [.init(role: .user, text: "searchable migration message")])
+    let original = try ConversationRepository(databaseURL: url)
+    try await original.save([conversation])
+    let state = try await original.updateReadState(conversationID: conversation.id, action: .unread,
+        at: Date(timeIntervalSince1970: 1_700_000_000), expectedBinding: nil)
+    let before = try await original.load()
+    #expect(try await original.search("searchable").count == 1)
+    try makeVersion18ConversationTable(at: url)
+    let migrated = try ConversationRepository(databaseURL: url)
+    #expect(try await migrated.schemaVersion() == ConversationRepository.currentSchemaVersion)
+    #expect(try await migrated.load() == before)
+    #expect(try await migrated.unreadState(conversationID: conversation.id) == state)
+    #expect(try await migrated.search("searchable").count == 1)
+    var updated = try #require(try await migrated.load().first)
+    updated.reasoningEffort = .max
+    try await migrated.save([updated])
+    let reopened = try ConversationRepository(databaseURL: url)
+    #expect(try await reopened.load().first?.reasoningEffort == .max)
+    #expect(try await reopened.unreadState(conversationID: conversation.id) == state)
+    #expect(try await reopened.search("searchable").count == 1)
+}
+
+@Test func competingVersion18MigrationsRetainTheSameConversation() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "concurrent-migration.sqlite3")
+    let original = try ConversationRepository(databaseURL: url)
+    let chat = Conversation(title: "Concurrent migration", messages: [.init(role: .user, text: "Keep this message")])
+    try await original.save([chat])
+    let expected = try await original.load()
+    try makeVersion18ConversationTable(at: url)
+    async let a = Task.detached { try ConversationRepository(databaseURL: url) }.value
+    async let b = Task.detached { try ConversationRepository(databaseURL: url) }.value
+    let (first, second) = try await (a, b)
+    #expect(try await first.schemaVersion() == ConversationRepository.currentSchemaVersion)
+    #expect(try await second.schemaVersion() == ConversationRepository.currentSchemaVersion)
+    #expect(try await first.load() == expected)
+    #expect(try await second.load() == expected)
+}
+
+@Test func failedMaximumReasoningMigrationRollsBackWithoutDeletingData() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "failed-migration.sqlite3")
+    let original = try ConversationRepository(databaseURL: url)
+    let chat = Conversation(title: "Must survive", messages: [.init(role: .user, text: "Keep this message")])
+    try await original.save([chat])
+    let expected = try await original.load()
+    try makeVersion18ConversationTable(at: url)
+    var raw: OpaquePointer?
+    try #require(sqlite3_open(url.path, &raw) == SQLITE_OK)
+    defer { sqlite3_close(raw) }
+    let orphanID = UUID().uuidString, missingID = UUID().uuidString
+    let orphan = "INSERT INTO messages(id,conversation_id,ordinal,role,text,created_at) VALUES('\(orphanID)','\(missingID)',0,'user','orphan',1)"
+    try #require(sqlite3_exec(raw, orphan, nil, nil, nil) == SQLITE_OK)
+    #expect(throws: PersistenceError.self) { _ = try ConversationRepository(databaseURL: url) }
+    var statement: OpaquePointer?
+    try #require(sqlite3_prepare_v2(raw, "SELECT version FROM schema_version WHERE singleton=1", -1, &statement, nil) == SQLITE_OK)
+    try #require(sqlite3_step(statement) == SQLITE_ROW)
+    #expect(sqlite3_column_int(statement, 0) == 18)
+    sqlite3_finalize(statement)
+    try #require(sqlite3_exec(raw, "DELETE FROM messages WHERE id='\(orphanID)'", nil, nil, nil) == SQLITE_OK)
+    let repaired = try ConversationRepository(databaseURL: url)
+    #expect(try await repaired.schemaVersion() == ConversationRepository.currentSchemaVersion)
+    #expect(try await repaired.load() == expected)
 }
 
 @Test func hiddenChatsRoundTripAndVersionThreeMigratesWithoutHidingExistingChats() async throws {
@@ -248,6 +338,414 @@ private func persistenceTemporaryDirectory() throws -> URL {
     let loaded = try await repository.load()
     #expect(loaded.count == 1)
     #expect(loaded[0].messages.count == 1)
+}
+
+@Test func deletingOneConversationDoesNotRewriteOtherHistories() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "targeted-delete.sqlite3")
+    let repository = try ConversationRepository(databaseURL: url)
+    let removed = Conversation(title: "Removed quartz", messages: [.init(role: .user, text: "removed zircon")])
+    let retained = Conversation(title: "Retained sapphire", messages: [.init(role: .user, text: "retained emerald")])
+    try await repository.save([removed, retained])
+
+    // Reject writes to the unrelated conversation. A snapshot rewrite would
+    // delete and recreate its messages, even when its contents have not changed.
+    var raw: OpaquePointer?
+    try #require(sqlite3_open(url.path, &raw) == SQLITE_OK)
+    defer { sqlite3_close_v2(raw) }
+    let trigger = "CREATE TRIGGER protect_other_history BEFORE DELETE ON messages WHEN OLD.conversation_id = '\(retained.id.uuidString)' BEGIN SELECT RAISE(ABORT, 'unrelated history changed'); END"
+    try #require(sqlite3_exec(raw, trigger, nil, nil, nil) == SQLITE_OK)
+
+    try await repository.delete(id: removed.id)
+    #expect(try await repository.conversation(id: removed.id) == nil)
+    #expect(try await repository.conversation(id: retained.id)?.messages.map(\.text) == ["retained emerald"])
+    #expect(try await repository.search("quartz").isEmpty)
+    #expect(try await repository.search("sapphire").map(\.id) == [retained.id])
+    #expect(try await repository.searchMessages("zircon").isEmpty)
+    #expect(try await repository.searchMessages("emerald").map(\.conversationID) == [retained.id])
+}
+
+@Test(.timeLimit(.minutes(1))) func blockedDatabaseCommitFencesDoNotStarveSwiftTasks() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let count = 12
+    var repositories: [(ConversationRepository, Conversation)] = []
+    for index in 0..<count {
+        let repository = try ConversationRepository(databaseURL: directory.appending(path: "database-\(index).sqlite3"))
+        let conversation = Conversation(title: "Fixture \(index)")
+        try await repository.save([conversation])
+        repositories.append((repository, conversation))
+    }
+    let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+    let writes = repositories.map { repository, conversation in
+        Task.detached {
+            try await repository.upsert(conversation, commit: { operation in
+                entered.signal()
+                guard release.wait(timeout: .now() + 20) == .success else { throw CancellationError() }
+                try operation()
+            })
+        }
+    }
+    defer { for _ in writes { release.signal() }; for write in writes { write.cancel() } }
+    for _ in writes {
+        let reached = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: entered.wait(timeout: .now() + 15) == .success)
+            }
+        }
+        try #require(reached)
+    }
+    // This task must make progress while every synchronous fence is blocked.
+    let witness = Task.detached { 42 }
+    #expect(await witness.value == 42)
+    for _ in writes { release.signal() }
+    for write in writes { try await write.value }
+}
+
+@Test func upsertUsesFreshDatabaseStateAtCommit() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "concurrent-upsert.sqlite3")
+    let first = try ConversationRepository(databaseURL: url)
+    let second = try ConversationRepository(databaseURL: url)
+    var target = Conversation(title: "Target", messages: [.init(role: .user, text: "initial")])
+    var changed = Conversation(title: "Before", messages: [.init(role: .user, text: "old message")])
+    let removed = Conversation(title: "Deleted by peer")
+    let added = Conversation(title: "Created by peer")
+    try await first.save([target, changed, removed])
+    target.messages.append(.init(role: .assistant, text: "new reply"))
+    changed.title = "Updated by peer"
+    changed.messages.append(.init(role: .user, text: "peer update"))
+    let peerValue = changed
+    let reachedCommit = DispatchSemaphore(value: 0), peerFinished = DispatchSemaphore(value: 0)
+    let peer = Task.detached {
+        let reached = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: reachedCommit.wait(timeout: .now() + 10) == .success)
+            }
+        }
+        guard reached else { throw CancellationError() }
+        defer { peerFinished.signal() }
+        try await second.upsert(peerValue)
+        try await second.delete(id: removed.id)
+        try await second.upsert(added)
+    }
+    defer { reachedCommit.signal(); peerFinished.signal(); peer.cancel() }
+    try await first.upsert(target, commit: { operation in
+        reachedCommit.signal()
+        guard peerFinished.wait(timeout: .now() + 10) == .success else { throw CancellationError() }
+        try operation()
+    })
+    try await peer.value
+    #expect(try await first.conversation(id: target.id)?.messages.map(\.text) == ["initial", "new reply"])
+    #expect(try await first.conversation(id: changed.id)?.title == "Updated by peer")
+    #expect(try await first.conversation(id: changed.id)?.messages.map(\.text) == ["old message", "peer update"])
+    #expect(try await first.conversation(id: removed.id) == nil)
+    #expect(try await first.conversation(id: added.id)?.title == "Created by peer")
+}
+
+@Test func staleWritesCannotRecreateAnExplicitlyDeletedConversation() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "deleted-conversation-fence.sqlite3")
+    let first = try ConversationRepository(databaseURL: url)
+    let second = try ConversationRepository(databaseURL: url)
+    let deleted = Conversation(title: "Deleted", messages: [.init(role: .user, text: "private history")])
+    let other = Conversation(title: "Other")
+    try await first.save([deleted, other])
+    try await second.delete(id: deleted.id)
+    await #expect(throws: (any Error).self) { try await first.upsert(deleted) }
+    await #expect(throws: (any Error).self) { try await first.save([deleted, other]) }
+    let reopened = try ConversationRepository(databaseURL: url)
+    await #expect(throws: (any Error).self) { try await reopened.upsert(deleted) }
+    #expect(try await reopened.conversation(id: deleted.id) == nil)
+    #expect(try await reopened.conversation(id: other.id) != nil)
+    #expect(try await reopened.search("private").isEmpty)
+    let fresh = Conversation(title: "New chat")
+    try await reopened.upsert(fresh)
+    #expect(try await reopened.conversation(id: fresh.id) != nil)
+    // A conversation can be deleted before its first asynchronous save lands.
+    let notYetSaved = Conversation(title: "Deleted before first save")
+    try await second.delete(id: notYetSaved.id)
+    await #expect(throws: PersistenceError.conversationDeleted(notYetSaved.id)) { try await first.upsert(notYetSaved) }
+}
+
+@Test func incomingOwnerCreationIgnoresUnrelatedRecreatedConversation() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let repository = try ConversationRepository(databaseURL: directory.appending(path: "incoming-owner.sqlite3"))
+    let other = Conversation(title: "Other", messages: [.init(role: .user, text: "keep")])
+    try await repository.save([other])
+    try await repository.delete(id: other.id)
+    let token = try await repository.recreateDeletedConversation(other)
+    var candidate = Conversation(title: "New incoming owner")
+    candidate.agentBinding = .init(accountID: "owner", agentID: UUID())
+    let resolved = try await repository.resolveInboundOwner(candidate, commit: { try $0() })
+    #expect(resolved.id == candidate.id)
+    let saved = try #require(try await repository.conversationWithIncarnation(id: other.id))
+    #expect(saved.recreationToken == token)
+    #expect(saved.conversation.messages.map(\.text) == ["keep"])
+}
+
+@Test func incomingOwnerCreationRechecksUniquenessAtCommit() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "incoming-owner-race.sqlite3")
+    let repository = try ConversationRepository(databaseURL: url)
+    var existing = Conversation(title: "Existing")
+    existing.agentBinding = .init(accountID: "other", agentID: UUID())
+    try await repository.save([existing])
+    let binding = DirectConversationAgentBinding(accountID: "candidate", agentID: UUID())
+    var candidate = Conversation(title: "Candidate"); candidate.agentBinding = binding
+    let bindingJSON = String(decoding: try JSONEncoder().encode(binding), as: UTF8.self)
+    let path = url.path, existingID = existing.id
+    let result = try await repository.resolveInboundOwner(candidate, commit: { operation in
+        var raw: OpaquePointer?
+        guard sqlite3_open(path, &raw) == SQLITE_OK else { throw CancellationError() }
+        defer { sqlite3_close_v2(raw) }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(raw, "UPDATE conversations SET agent_binding_json=? WHERE id=?", -1, &statement, nil) == SQLITE_OK else { throw CancellationError() }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, bindingJSON, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK,
+              sqlite3_bind_text(statement, 2, existingID.uuidString, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK,
+              sqlite3_step(statement) == SQLITE_DONE else { throw CancellationError() }
+        try operation()
+    })
+    #expect(result.id == existing.id)
+    #expect(try await repository.conversation(id: candidate.id) == nil)
+    #expect(try await repository.uniqueBoundConversation(accountID: binding.accountID, agentID: binding.agentID)?.id == existing.id)
+}
+
+@Test func deletedConversationFenceSurvivesDatabaseSalvage() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "deleted-salvage.sqlite3")
+    let repository = try ConversationRepository(databaseURL: url)
+    let deleted = Conversation(title: "Deleted")
+    let retained = Conversation(title: "Retained", messages: [.init(role: .user, text: "recover me")])
+    try await repository.save([deleted, retained])
+    try await repository.delete(id: deleted.id)
+    var raw: OpaquePointer?
+    try #require(sqlite3_open(url.path, &raw) == SQLITE_OK)
+    defer { sqlite3_close_v2(raw) }
+    let damage = "PRAGMA ignore_check_constraints=ON; UPDATE conversation_read_state SET unread_count=-1 WHERE conversation_id='\(retained.id.uuidString)'; PRAGMA ignore_check_constraints=OFF"
+    try #require(sqlite3_exec(raw, damage, nil, nil, nil) == SQLITE_OK)
+    let recovered = try ConversationRepository(databaseURL: url)
+    #expect(recovered.initialRecoveryReport?.kind == .salvaged)
+    #expect(try await recovered.conversation(id: retained.id)?.messages.first?.text == "recover me")
+    await #expect(throws: PersistenceError.conversationDeleted(deleted.id)) { try await recovered.upsert(deleted) }
+    #expect(try await recovered.conversation(id: deleted.id) == nil)
+}
+
+@Test func explicitRecreationFencesOldSnapshotsAndOldIncarnations() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "explicit-recreation.sqlite3")
+    let first = try ConversationRepository(databaseURL: url)
+    let peer = try ConversationRepository(databaseURL: url)
+    let original = Conversation(title: "Original", messages: [.init(role: .user, text: "old")])
+    try await first.upsert(original)
+    try await peer.delete(id: original.id)
+    let fresh = Conversation(id: original.id, title: "Fresh", messages: [.init(role: .user, text: "fresh")])
+    let token = try await peer.recreateDeletedConversation(fresh)
+    await #expect(throws: PersistenceError.conversationDeleted(original.id)) { try await first.upsert(original) }
+    await #expect(throws: PersistenceError.conversationDeleted(original.id)) { try await first.delete(id: original.id) }
+    #expect(try await peer.conversation(id: original.id)?.title == "Fresh")
+    let reopened = try ConversationRepository(databaseURL: url)
+    let snapshot = try #require(try await reopened.conversationWithIncarnation(id: original.id))
+    #expect(snapshot.recreationToken == token)
+    var updated = snapshot.conversation; updated.title = "Updated"
+    try await reopened.upsert(updated, recreationToken: token)
+    try await peer.delete(id: original.id, recreationToken: token)
+    let next = try await peer.recreateDeletedConversation(fresh)
+    #expect(next != token)
+    await #expect(throws: PersistenceError.conversationDeleted(original.id)) { try await reopened.upsert(updated, recreationToken: token) }
+    await #expect(throws: PersistenceError.conversationDeleted(original.id)) { try await reopened.delete(id: original.id, recreationToken: token) }
+    #expect(try await peer.conversation(id: original.id)?.title == "Fresh")
+    try await peer.delete(id: original.id, recreationToken: next)
+    #expect(try await peer.conversation(id: original.id) == nil)
+}
+
+@Test func recoveredRecreationRetainsItsIncarnationToken() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "recreated-salvage.sqlite3")
+    let repository = try ConversationRepository(databaseURL: url)
+    let old = Conversation(title: "Old")
+    try await repository.upsert(old)
+    try await repository.delete(id: old.id)
+    let fresh = Conversation(id: old.id, title: "Fresh", messages: [.init(role: .user, text: "keep fresh")])
+    let token = try await repository.recreateDeletedConversation(fresh)
+    var raw: OpaquePointer?
+    try #require(sqlite3_open(url.path, &raw) == SQLITE_OK)
+    defer { sqlite3_close_v2(raw) }
+    let damage = "PRAGMA ignore_check_constraints=ON; UPDATE conversation_read_state SET unread_count=-1 WHERE conversation_id='\(fresh.id.uuidString)'; PRAGMA ignore_check_constraints=OFF"
+    try #require(sqlite3_exec(raw, damage, nil, nil, nil) == SQLITE_OK)
+    let recovered = try ConversationRepository(databaseURL: url)
+    #expect(recovered.initialRecoveryReport?.kind == .salvaged)
+    let snapshot = try #require(try await recovered.conversationWithIncarnation(id: fresh.id))
+    #expect(snapshot.recreationToken == token)
+    #expect(snapshot.conversation.messages.first?.text == "keep fresh")
+    await #expect(throws: PersistenceError.conversationDeleted(old.id)) { try await recovered.upsert(old) }
+    try await recovered.upsert(snapshot.conversation, recreationToken: token)
+}
+
+@Test func invalidDeletedConversationAuthorityDoesNotResetTheDatabase() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "invalid-deletion-authority.sqlite3")
+    let repository = try ConversationRepository(databaseURL: url)
+    let retained = Conversation(title: "Still here")
+    try await repository.save([retained])
+    var raw: OpaquePointer?
+    try #require(sqlite3_open(url.path, &raw) == SQLITE_OK)
+    defer { sqlite3_close_v2(raw) }
+    try #require(sqlite3_exec(raw, "INSERT INTO deleted_conversations(id) VALUES('invalid')", nil, nil, nil) == SQLITE_OK)
+    #expect(throws: PersistenceError.self) { _ = try ConversationRepository(databaseURL: url) }
+    try #require(sqlite3_exec(raw, "DELETE FROM deleted_conversations WHERE id='invalid'", nil, nil, nil) == SQLITE_OK)
+    let repaired = try ConversationRepository(databaseURL: url)
+    #expect(try await repaired.conversation(id: retained.id)?.title == "Still here")
+}
+
+@Test func competingVersion19DeletionFenceMigrationsPreserveHistory() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "concurrent-deletion-fence-migration.sqlite3")
+    let repository = try ConversationRepository(databaseURL: url)
+    let retained = Conversation(title: "Keep", messages: [.init(role: .user, text: "still here")])
+    try await repository.save([retained])
+    var raw: OpaquePointer?
+    try #require(sqlite3_open(url.path, &raw) == SQLITE_OK)
+    defer { sqlite3_close_v2(raw) }
+    try #require(sqlite3_exec(raw, "BEGIN IMMEDIATE; DROP TABLE deleted_conversations; UPDATE schema_version SET version=19 WHERE singleton=1; COMMIT", nil, nil, nil) == SQLITE_OK)
+    async let first = Task.detached { try ConversationRepository(databaseURL: url) }.value
+    async let second = Task.detached { try ConversationRepository(databaseURL: url) }.value
+    let (a, b) = try await (first, second)
+    #expect(try await a.schemaVersion() == ConversationRepository.currentSchemaVersion)
+    #expect(try await b.conversation(id: retained.id)?.messages.first?.text == "still here")
+    try await a.delete(id: retained.id)
+    await #expect(throws: PersistenceError.conversationDeleted(retained.id)) { try await b.upsert(retained) }
+}
+
+@Test func upsertDoesNotRewriteOtherHistories() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "targeted-upsert.sqlite3")
+    let repository = try ConversationRepository(databaseURL: url)
+    var changed = Conversation(title: "Changed", messages: [.init(role: .user, text: "before")])
+    let retained = Conversation(title: "Retained", messages: [.init(role: .user, text: "untouched")])
+    try await repository.save([changed, retained])
+    var raw: OpaquePointer?
+    try #require(sqlite3_open(url.path, &raw) == SQLITE_OK)
+    defer { sqlite3_close_v2(raw) }
+    let trigger = "CREATE TRIGGER protect_other_upsert BEFORE DELETE ON messages WHEN OLD.conversation_id = '\(retained.id.uuidString)' BEGIN SELECT RAISE(ABORT, 'unrelated history changed'); END"
+    try #require(sqlite3_exec(raw, trigger, nil, nil, nil) == SQLITE_OK)
+    changed.messages.append(.init(role: .assistant, text: "after"))
+    try await repository.upsert(changed)
+    #expect(try await repository.conversation(id: changed.id)?.messages.map(\.text) == ["before", "after"])
+    #expect(try await repository.conversation(id: retained.id)?.messages.map(\.text) == ["untouched"])
+}
+
+@Test func targetedUpsertDoesNotClaimAnUnreadyIndexIsReady() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "upsert-unready.sqlite3")
+    let repository = try ConversationRepository(databaseURL: url)
+    let value = Conversation(title: "Original")
+    try await repository.save([value])
+    var raw: OpaquePointer?
+    try #require(sqlite3_open(url.path, &raw) == SQLITE_OK)
+    defer { sqlite3_close_v2(raw) }
+    try #require(sqlite3_exec(raw, "UPDATE global_search_state SET ready = 0 WHERE singleton = 1", nil, nil, nil) == SQLITE_OK)
+    var changed = value; changed.title = "Changed"
+    try await repository.upsert(changed)
+    #expect(try await repository.conversation(id: value.id)?.title == "Changed")
+    #expect(try await repository.globalSearchReadiness() == .notReady)
+}
+
+@Test func leasedUpsertRechecksOwnerAfterCommitFence() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "leased-upsert-race.sqlite3")
+    let repository = try ConversationRepository(databaseURL: url)
+    let binding = DirectConversationAgentBinding(accountID: "account", agentID: UUID())
+    var original = Conversation(title: "Owner", messages: [.init(role: .user, text: "original")])
+    original.agentBinding = binding
+    try await repository.save([original])
+    let lease = try await repository.leaseUniqueBinding(accountID: binding.accountID, agentID: binding.agentID, conversationID: original.id)
+    defer { lease.close() }
+    var proposed = original; proposed.messages.append(.init(role: .assistant, text: "stale reply"))
+    let path = url.path, conversationID = original.id
+    await #expect(throws: CancellationError.self) {
+        try await repository.upsert(proposed, expectedBinding: binding, bindingLease: lease, commit: { operation in
+            var raw: OpaquePointer?
+            guard sqlite3_open(path, &raw) == SQLITE_OK else { throw CancellationError() }
+            defer { sqlite3_close_v2(raw) }
+            let update = "UPDATE conversations SET hidden_at = 100 WHERE id = '\(conversationID.uuidString)'"
+            guard sqlite3_exec(raw, update, nil, nil, nil) == SQLITE_OK else { throw CancellationError() }
+            try operation()
+        })
+    }
+    let saved = try #require(try await repository.conversation(id: original.id))
+    #expect(saved.hiddenAt == Date(timeIntervalSince1970: 100))
+    #expect(saved.messages.map(\.text) == ["original"])
+}
+
+@Test(arguments: [false, true]) func storeUpsertKeepsMessagesAddedBeforeCommit(historyComplete: Bool) async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let store = ConversationStore(fileURL: directory.appending(path: "conversations.json"))
+    let older = ChatMessage(role: .user, text: "older history")
+    let loaded = ChatMessage(role: .user, text: "loaded message")
+    let deleted = ChatMessage(role: .user, text: "explicitly deleted")
+    let peerMessage = ChatMessage(role: .assistant, text: "peer message")
+    let localMessage = ChatMessage(role: .assistant, text: "local message")
+    var initial = Conversation(title: "Paged", messages: [older, loaded, deleted])
+    try await store.upsert(initial, replacingLoadedMessageIDs: [], historyComplete: true)
+    let peerRepository = try ConversationRepository(databaseURL: directory.appending(path: "conversations.sqlite3"))
+    initial.messages = historyComplete ? [older, loaded, localMessage] : [loaded, localMessage]
+    let conversationID = initial.id
+    let reachedCommit = DispatchSemaphore(value: 0), peerFinished = DispatchSemaphore(value: 0)
+    let peer = Task.detached {
+        let reached = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: reachedCommit.wait(timeout: .now() + 10) == .success)
+            }
+        }
+        guard reached else { throw CancellationError() }
+        defer { peerFinished.signal() }
+        var current = try #require(try await peerRepository.conversation(id: conversationID))
+        current.messages.append(peerMessage)
+        try await peerRepository.upsert(current)
+    }
+    defer { reachedCommit.signal(); peerFinished.signal(); peer.cancel() }
+    let loadedIDs: Set<UUID> = historyComplete ? [older.id, loaded.id, deleted.id] : [loaded.id, deleted.id]
+    try await store.upsert(initial, replacingLoadedMessageIDs: loadedIDs, historyComplete: historyComplete, commit: { operation in
+        reachedCommit.signal()
+        guard peerFinished.wait(timeout: .now() + 10) == .success else { throw CancellationError() }
+        try operation()
+    })
+    try await peer.value
+    let saved = try #require(try await store.conversation(id: initial.id))
+    #expect(Set(saved.messages.map(\.id)) == Set([older.id, loaded.id, peerMessage.id, localMessage.id]))
+    #expect(saved.messages.map(\.id) == [older.id, loaded.id, peerMessage.id, localMessage.id])
+}
+
+@Test func conversationDeletionRollsBackWhenIndexCleanupFails() async throws {
+    let directory = try persistenceTemporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "delete-rollback.sqlite3")
+    let repository = try ConversationRepository(databaseURL: url)
+    let attachment = AttachmentMetadata(id: String(repeating: "b", count: 64), filename: "orchid.png",
+        mimeType: "image/png", byteCount: 42, kind: .image)
+    let value = Conversation(title: "Violet", messages: [.init(role: .user, text: "lavender", attachments: [attachment])])
+    try await repository.save([value])
+    var raw: OpaquePointer?
+    try #require(sqlite3_open(url.path, &raw) == SQLITE_OK)
+    defer { sqlite3_close_v2(raw) }
+    try #require(sqlite3_exec(raw, "CREATE TRIGGER block_media_delete BEFORE DELETE ON media_search BEGIN SELECT RAISE(ABORT, 'index unavailable'); END", nil, nil, nil) == SQLITE_OK)
+    await #expect(throws: PersistenceError.self) { try await repository.delete(id: value.id) }
+    #expect(try await repository.conversation(id: value.id)?.messages.first?.text == "lavender")
+    #expect(try await repository.search("violet").map(\.id) == [value.id])
+    #expect(try await repository.searchMessages("lavender").map(\.conversationID) == [value.id])
+    #expect(try await repository.searchMedia("orchid").map(\.conversationID) == [value.id])
+
+    try #require(sqlite3_exec(raw, "DROP TRIGGER block_media_delete", nil, nil, nil) == SQLITE_OK)
+    // Failed cleanup rolls back both deletion and the deletion fence.
+    try await repository.upsert(value)
+    try #require(sqlite3_exec(raw, "UPDATE global_search_state SET ready = 0 WHERE singleton = 1", nil, nil, nil) == SQLITE_OK)
+    try await repository.delete(id: value.id)
+    #expect(try await repository.conversation(id: value.id) == nil)
+    #expect(try await repository.globalSearchReadiness() == .notReady)
+    try #require(sqlite3_exec(raw, "UPDATE global_search_state SET ready = 1 WHERE singleton = 1", nil, nil, nil) == SQLITE_OK)
+    #expect(try await repository.search("violet").isEmpty)
+    #expect(try await repository.searchMessages("lavender").isEmpty)
+    #expect(try await repository.searchMedia("orchid").isEmpty)
 }
 
 @Test func notADatabaseIsQuarantinedWithoutLosingOriginalBytes() async throws {

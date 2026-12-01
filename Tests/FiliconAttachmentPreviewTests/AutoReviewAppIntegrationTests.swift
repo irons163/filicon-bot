@@ -70,7 +70,7 @@ struct AutoReviewAppIntegrationTests {
 
     @Test("Atomic settings survive an app-style restart and enforce bounds")
     func settingsSurviveRestart() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = TestScratch.directory
             .appending(path: "filicon-auto-review-app-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appending(path: "auto-review-instructions.json")

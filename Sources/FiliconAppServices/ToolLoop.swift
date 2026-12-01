@@ -2,6 +2,8 @@ import Foundation
 import FiliconDomain
 import FiliconProviderKit
 
+public typealias ProviderHandoffFence = @Sendable (_ operation: () throws -> Void) throws -> Void
+
 public enum ToolLoopError: LocalizedError, Equatable, Sendable {
     case duplicateTool(ToolName)
     case duplicateCallID(ToolCallID)
@@ -75,9 +77,13 @@ public struct NoopToolLoopTransactionHook: ToolLoopTransactionHook {
 /// The consumer must join host-tool cleanup before releasing an agent lane.
 public struct ToolLoopRun: Sendable {
     public let events: AsyncThrowingStream<InferenceEvent, Error>
-    fileprivate let task: Task<Void, Never>
-    public func finish() async { await task.value }
-    public func cancelAndWait() async { task.cancel(); await task.value }
+    fileprivate let task: Task<Result<Void, any Error>, Never>
+    public func finish() async { _ = await task.value }
+    @discardableResult public func cancelAndWait() async -> ToolRemoteOutcomeUnknown? {
+        task.cancel()
+        guard case .failure(let error) = await task.value else { return nil }
+        return error as? ToolRemoteOutcomeUnknown
+    }
 }
 
 public actor ToolLoop {
@@ -98,34 +104,62 @@ public actor ToolLoop {
 
     public func start(_ request: InferenceRequest, context: ToolContext,
                       onEvent: (@Sendable (InferenceEvent) async throws -> Void)? = nil) -> ToolLoopRun {
+        start(request, context: context, providerHandoff: { try $0() }, onEvent: onEvent)
+    }
+
+    public func start(_ request: InferenceRequest, context: ToolContext,
+                      providerHandoff: @escaping ProviderHandoffFence,
+                      onEvent: (@Sendable (InferenceEvent) async throws -> Void)? = nil) -> ToolLoopRun {
         let (events, continuation) = AsyncThrowingStream<InferenceEvent, Error>.makeStream()
         let sink = ToolLoopEventSink(continuation: continuation, onEvent: onEvent)
-        let task = Task { [self] in
-            do { try await execute(request, context: context, continuation: sink); continuation.finish() }
-            catch { continuation.finish(throwing: error) }
+        let task = Task<Result<Void, any Error>, Never> { [self] in
+            do {
+                try await execute(request, context: context, providerHandoff: providerHandoff, continuation: sink)
+                continuation.finish()
+                return .success(())
+            } catch {
+                continuation.finish(throwing: error)
+                return .failure(error)
+            }
         }
         continuation.onTermination = { @Sendable _ in task.cancel() }
         return .init(events: events, task: task)
     }
 
-    private func execute(_ initial: InferenceRequest, context: ToolContext, continuation: ToolLoopEventSink) async throws {
-        let snapshot = try await catalog.snapshot(for: context, additionalTools: additionalTools)
+    private func execute(_ initial: InferenceRequest, context: ToolContext, providerHandoff: @escaping ProviderHandoffFence,
+                         continuation: ToolLoopEventSink) async throws {
+        var snapshot = try await catalog.snapshot(for: context, additionalTools: additionalTools)
         if let interactive = provider as? any InteractiveToolProvider {
-            try await executeInteractive(interactive, initial: initial, snapshot: snapshot, context: context, continuation: continuation)
+            guard initial.terminalTool == nil else { throw ProviderError.invalidResponse }
+            try await executeInteractive(interactive, initial: initial, snapshot: snapshot, context: context,
+                                         providerHandoff: providerHandoff, continuation: continuation)
             return
+        }
+        if let name = initial.terminalTool {
+            guard let executor = snapshot.executor(named: name) else { throw ToolLoopError.unknownTool(name) }
+            snapshot = .init(executors: [name: executor])
         }
         var exchanges = initial.toolExchanges
         var seen = Set<ToolCallID>()
+        var usageBeforeStep = Usage()
 
         for step in 1...Self.maximumSteps {
             try Task.checkCancellation()
             let messages = try await snapshot.messages(addingRuntimeContextTo: initial.messages, context: context)
-            let request = InferenceRequest(conversationID: initial.conversationID, modelID: initial.modelID, messages: messages, tools: snapshot.descriptors, toolExchanges: exchanges, attachmentsByMessageID: initial.attachmentsByMessageID, reasoningEffort: initial.reasoningEffort)
+            let request = InferenceRequest(conversationID: initial.conversationID, modelID: initial.modelID,
+                messages: messages, tools: snapshot.descriptors, toolExchanges: exchanges,
+                attachmentsByMessageID: initial.attachmentsByMessageID, reasoningEffort: initial.reasoningEffort,
+                terminalTool: initial.terminalTool)
             var calls: [NormalizedToolCall] = []
             var assistantText = ""
+            var assistantReasoning = ""
             var pending = Set<ToolCallID>()
             var completion = InferenceResponseCompletion(allowsToolCalls: true)
-            for try await event in provider.stream(request) {
+            var stepUsage = Usage()
+            var stream: AsyncThrowingStream<InferenceEvent, any Error>?
+            try providerHandoff { stream = provider.stream(request) }
+            guard let stream else { throw CancellationError() }
+            for try await event in stream {
                 try Task.checkCancellation()
                 try completion.consume(event)
                 if case .toolCallStarted(let id, _) = event {
@@ -141,17 +175,29 @@ public actor ToolLoop {
                     calls.append(call)
                 }
                 if case .textDelta(let text) = event { assistantText += text }
+                if provider.descriptor.id == "ollama", case .reasoningDelta(let reasoning) = event {
+                    assistantReasoning += reasoning
+                }
                 if case .completed = event {
                     if let unfinished = pending.first { throw ToolLoopError.malformedArguments(unfinished) }
                     try completion.finish(hasToolCalls: !calls.isEmpty)
                 }
-                try await continuation.yield(event)
+                if case .usage(let usage) = event {
+                    stepUsage.mergeCumulative(usage)
+                    try await continuation.yield(.usage(usageBeforeStep.addingRequest(stepUsage)))
+                } else {
+                    try await continuation.yield(event)
+                }
             }
             try Task.checkCancellation()
             if let unfinished = pending.first { throw ToolLoopError.malformedArguments(unfinished) }
             // Never execute a collected call on EOF alone, token-limit/cancelled
             // completion, a contradictory stop, or a late transport error.
             try completion.finish(hasToolCalls: !calls.isEmpty)
+            usageBeforeStep = usageBeforeStep.addingRequest(stepUsage)
+            if let required = initial.terminalTool {
+                guard calls.count == 1, calls.first?.name == required else { throw ProviderError.invalidResponse }
+            }
             guard !calls.isEmpty else { return }
             guard step < Self.maximumSteps else { throw ToolLoopError.toolStepLimit(maximum: Self.maximumSteps) }
 
@@ -165,12 +211,15 @@ public actor ToolLoop {
             try Task.checkCancellation()
             try await transactionHook.persist(step: step, calls: calls, results: results, context: context)
             for result in results { try await continuation.yield(.toolResult(result)) }
-            exchanges.append(ToolExchange(assistantText: assistantText, calls: calls, results: results))
+            if initial.terminalTool != nil { return }
+            exchanges.append(ToolExchange(assistantText: assistantText, assistantReasoning: assistantReasoning,
+                                          calls: calls, results: results))
         }
     }
 
     private func executeInteractive(_ provider: any InteractiveToolProvider, initial: InferenceRequest,
                                     snapshot: ToolCatalogSnapshot, context: ToolContext,
+                                    providerHandoff: @escaping ProviderHandoffFence,
                                     continuation: ToolLoopEventSink) async throws {
         let messages = try await snapshot.messages(addingRuntimeContextTo: initial.messages, context: context)
         let request = InferenceRequest(conversationID: initial.conversationID, modelID: initial.modelID,
@@ -179,7 +228,7 @@ public actor ToolLoop {
         let calls = InteractiveCallLedger()
         var completion = InferenceResponseCompletion()
         do {
-            for try await event in provider.stream(request, executeTool: { [self] call in
+            let executeTool: @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult = { [self] call in
                 try Task.checkCancellation()
                 let step = try await calls.claim(call.id)
                 do {
@@ -187,11 +236,15 @@ public actor ToolLoop {
                     await calls.finishCall()
                     return result
                 } catch {
-                    await calls.finishCall(suspend: error is ToolTurnSuspension)
+                    await calls.finishCall(suspend: error is ToolTurnSuspension, outcomeUnknown: error as? ToolRemoteOutcomeUnknown)
                     if error is ToolTurnSuspension { continuation.finish(throwing: error) }
                     throw error
                 }
-            }) {
+            }
+            var stream: AsyncThrowingStream<InferenceEvent, any Error>?
+            try providerHandoff { stream = provider.stream(request, executeTool: executeTool) }
+            guard let stream else { throw CancellationError() }
+            for try await event in stream {
                 try Task.checkCancellation()
                 try completion.consume(event)
                 if case .completed = event {
@@ -202,10 +255,12 @@ public actor ToolLoop {
                 try await continuation.yield(event)
             }
             await calls.closeAndWait()
+            if let unknown = await calls.unknownOutcome { throw unknown }
             try Task.checkCancellation()
             try completion.finish()
         } catch {
             await calls.closeAndWait()
+            if let unknown = await calls.unknownOutcome { throw unknown }
             throw error
         }
     }
@@ -313,6 +368,7 @@ private actor InteractiveCallLedger {
     private var seen = Set<ToolCallID>()
     private var active = 0
     private var closed = false
+    private(set) var unknownOutcome: ToolRemoteOutcomeUnknown?
     private var waiters: [CheckedContinuation<Void, Never>] = []
     func claim(_ id: ToolCallID) throws -> Int {
         guard !closed else { throw CancellationError() }
@@ -321,8 +377,11 @@ private actor InteractiveCallLedger {
         active += 1
         return seen.count
     }
-    func finishCall(suspend: Bool = false) {
+    func finishCall(suspend: Bool = false, outcomeUnknown: ToolRemoteOutcomeUnknown? = nil) {
         if suspend { closed = true }
+        if let outcomeUnknown {
+            unknownOutcome = .init(finalStateUnsaved: (unknownOutcome?.finalStateUnsaved ?? false) || outcomeUnknown.finalStateUnsaved)
+        }
         active -= 1
         if active == 0 {
             let pending = waiters; waiters.removeAll()

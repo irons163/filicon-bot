@@ -12,8 +12,8 @@ struct LocalToolExecutionFenceTests {
     private let conversationID = UUID(uuidString: "C0F00000-0000-4000-8000-000000000001")!
     private let runID = UUID(uuidString: "C0F00000-0000-4000-8000-000000000002")!
 
-    private func fixture() async throws -> (URL, LocalToolRuntime, LocalFenceHelper, ToolApprovalBroker, NormalizedToolCall) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-local-fence-\(UUID())")
+    private func fixture(contentBase64: String? = nil) async throws -> (URL, LocalToolRuntime, LocalFenceHelper, ToolApprovalBroker, NormalizedToolCall) {
+        let root = TestScratch.directory.appending(path: "filicon-local-fence-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = WorkspaceAuthorizationStore(fileURL: root.appending(path: "bookmarks.json"))
         try await store.authorize(root)
@@ -21,8 +21,10 @@ struct LocalToolExecutionFenceTests {
         let runtime = LocalToolRuntime(workspaceStore: store,
             generation: UUID(uuidString: "C0F00000-0000-4000-8000-000000000003")!,
             sessionKey: Data(repeating: 42, count: 32), helper: helper)
+        var arguments = ["root": root.path, "path": "result.txt", "content": "reviewed bytes"]
+        arguments["content_base64"] = contentBase64
         let call = try NormalizedToolCall(id: "retired-write", name: "local__write_file",
-            argumentsJSON: JSONEncoder().encode(["root": root.path, "path": "result.txt", "content": "reviewed bytes"]))
+            argumentsJSON: JSONEncoder().encode(arguments))
         return (root, runtime, helper, ToolApprovalBroker(), call)
     }
 
@@ -49,8 +51,9 @@ struct LocalToolExecutionFenceTests {
         expectNoDifference(pending, [])
     }
 
-    @Test func aLiveCapturedRunStillRequiresAndHonorsItsOwnApproval() async throws {
-        let (root, runtime, helper, approvals, call) = try await fixture()
+    @Test(arguments: [String?.none, ""])
+    func aLiveCapturedRunStillRequiresAndHonorsItsOwnApproval(contentBase64: String?) async throws {
+        let (root, runtime, helper, approvals, call) = try await fixture(contentBase64: contentBase64)
         defer { try? FileManager.default.removeItem(at: root) }
         let lease = try AgentWorkflowExecutionScope().capture()
         let executor = LocalAppToolExecutor(kind: .writeFile, runtime: runtime,

@@ -94,7 +94,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
 @MainActor struct GroupReplyAppTests {
     @Test(arguments: [false, true], [false, true])
     func humanReplyKeepsMentionsReceiptsAndQuestionSuspension(imageInput: Bool, question: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-human-reply-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-human-reply-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let engineer = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "", providerID: "group-reply-fixture", modelID: "test"))
@@ -161,7 +161,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
     }
 
     @Test func selectedOlderMessageIsBoundedContextWithoutLoadingItsImages() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-old-reply-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-old-reply-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let agent = AgentProfile(name: "Engineer", providerID: "group-reply-fixture", modelID: "test")
@@ -230,7 +230,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
 
     @Test(arguments: ["stop", "account", "members"])
     func automaticThreadPublicationIsRevokedWithItsOrigin(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-auto-thread-stop-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-auto-thread-stop-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let agent = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "", providerID: "group-reply-fixture", modelID: "test"))
@@ -270,7 +270,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
 
     @Test(.serialized, arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
     func foldedExpandedAndPendingThreadsRenderInSevenLanguages(language: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-thread-render-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-thread-render-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let group = UUID(), agent = AgentProfile(name: "Designer", providerID: "fixture", modelID: "test")
@@ -330,7 +330,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
     }
 
     @Test func streamingToolLoopRefreshesReceiptDirectoryAndPersistsChainedReplies() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-receipt-loop-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-receipt-loop-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let agent = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "", providerID: "group-reply-fixture", modelID: "test"))
@@ -355,7 +355,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
 
     @Test(arguments: [false, true], [false, true])
     func interactiveReceiptSupportsSameTurnTextAndQuestionsWithOrWithoutInputImages(imageInput: Bool, question: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-receipt-interactive-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-receipt-interactive-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let agent = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "", providerID: "group-reply-fixture", modelID: "test"))
@@ -413,7 +413,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
     }
 
     @Test func inlineReferencePublishesAndReopensWithoutQuotingRoutingOrApproval() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-inline-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-inline-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let engineer = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "", providerID: "group-reply-fixture", modelID: "test"))
@@ -450,7 +450,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
 
     @Test(.serialized, arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
     func inlineReferencesRenderInSevenLanguagesAndBothAppearances(language: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-inline-render-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-inline-render-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let group = UUID()
@@ -486,7 +486,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
 
     @Test(arguments: [false, true])
     func quotedReplyPersistsWithoutChangingRecipientsOrQuestionState(shortAddress: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-reply-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-reply-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let engineer = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "", providerID: "group-reply-fixture", modelID: "test"))
@@ -536,7 +536,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
 
     @Test(.serialized, arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
     func quotedMessagesRenderInSevenLanguagesAndBothAppearances(language: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-reply-render-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-reply-render-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let groupID = UUID()
@@ -581,7 +581,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
 
     @Test(arguments: ["stop", "account", "members"], [false, true])
     func lateReplyCannotPublishAfterHostRevocation(mode: String, quotedQuestion: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-reply-cancel-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-reply-cancel-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let agent = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "", providerID: "group-reply-fixture", modelID: "test"))
@@ -619,7 +619,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
     }
 
     @Test func backgroundPeerReplyQuotesOnlyDestinationRoomWithDurableReceipt() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-background-group-reply-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-background-group-reply-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let sender = try await agents.create(name: "Engineer", providerID: "group-reply-fixture", modelID: "test")
@@ -677,7 +677,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
     }
 
     @Test func backgroundChoicePausesAndOnlyItsAskerResumesAfterHumanAnswer() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-background-choice-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-background-choice-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let sender = try await agents.create(name: "Engineer", providerID: "group-reply-fixture", modelID: "test")
@@ -746,7 +746,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
     }
 
     @Test(arguments: [false, true]) func backgroundReplyRevokedBeforePublication(widget: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-background-revoke-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-background-revoke-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let agent = try await agents.create(name: "Designer", providerID: "group-reply-fixture", modelID: "test")
@@ -793,7 +793,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
     }
 
     private func quotedQuestionFixture(withImage: Bool = false) async throws -> (URL, AppModel, AgentGroup, RoomMessage, RoomMessage, GroupReplyAppProbe) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-question-reply-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-question-reply-app-\(UUID())")
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let engineer = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "", providerID: "group-reply-fixture", modelID: "test"))
         let designer = try #require(await model.createAgent(name: "Designer", summary: "", instructions: "", providerID: "group-reply-fixture", modelID: "test"))
@@ -919,7 +919,7 @@ private struct GroupReplyAppProvider: InteractiveToolProvider {
 
     @Test(.serialized, arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
     func quotedChoiceCardsRenderInSevenLanguagesAndBothAppearances(language: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-question-reply-render-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-question-reply-render-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let groupID = UUID()

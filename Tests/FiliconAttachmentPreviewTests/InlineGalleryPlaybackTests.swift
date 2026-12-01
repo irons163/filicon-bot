@@ -43,10 +43,9 @@ private struct InlinePlaybackGate: Sendable {
                 if elapsed == 0.05 || paused { #expect(color.redComponent > 0.95 && color.blueComponent < 0.05) }
                 else { #expect(color.blueComponent > 0.95 && color.redComponent < 0.05) }
                 if language == "zh-Hant", width == 320 {
-                    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
                     let label = paused ? "paused" : elapsed == 0.05 ? "first" : "second"
-                    try #require(bitmap.representation(using: .png, properties: [:]))
-                        .write(to: root.appending(path: ".build/validation/gallery-animation-\(label).png"))
+                    let png = try #require(bitmap.representation(using: .png, properties: [:]))
+                    try saveGalleryReviewPNG(png, named: "gallery-animation-\(label).png")
                 }
             }
         }
@@ -192,7 +191,7 @@ private struct InlinePlaybackGate: Sendable {
 
     private func makeFixture(route: String) async throws -> (root: URL, model: AppModel,
         reference: RemoteAttachmentReference, location: AppModel.RemoteAttachmentLocation) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-inline-animation-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-inline-animation-\(UUID())")
         var prepared = false
         defer { if !prepared { try? FileManager.default.removeItem(at: root) } }
         let reference = try RemoteAttachmentReference(url: "https://example.com/image-not-executable.html", alt: "Reviewed design")

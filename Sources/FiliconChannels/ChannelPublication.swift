@@ -13,23 +13,25 @@ public struct ChannelPublication: Sendable, Equatable, Encodable, CustomReflecta
     let issuerID: UUID
     let connection: ChannelConnection
     let configurationRevision: UUID
+    let credentialRevision: UUID?
     let processRevision: UUID?
     let connectorRevision: UUID
     let connectorDescriptor: ChannelConnectorDescriptor
 
     init(agentID: UUID, connection: ChannelConnection, address: ChannelAddress,
-         outbound: ChannelOutbound, issuerID: UUID, configurationRevision: UUID, processRevision: UUID?,
+         outbound: ChannelOutbound, issuerID: UUID, configurationRevision: UUID, credentialRevision: UUID?, processRevision: UUID?,
          connectorRevision: UUID, connectorDescriptor: ChannelConnectorDescriptor) {
         self.agentID = agentID; self.connection = Self.configuration(connection)
         connectionID = connection.id; displayName = connection.displayName
         self.address = address; self.outbound = outbound; self.issuerID = issuerID
-        self.configurationRevision = configurationRevision; self.processRevision = processRevision
+        self.configurationRevision = configurationRevision; self.credentialRevision = credentialRevision; self.processRevision = processRevision
         self.connectorRevision = connectorRevision
         self.connectorDescriptor = connectorDescriptor
     }
     static func configuration(_ connection: ChannelConnection) -> ChannelConnection {
         var value = connection
         value.cursor = nil
+        value.channelCursors = nil
         value.lastActivityAt = nil
         return value
     }
@@ -59,9 +61,11 @@ public struct ChannelDeliveryAuthorization: Codable, Hashable, Sendable {
     public let ownerAccountID: String
     public let agentID: UUID
     public let configurationRevision: UUID
-    init(ownerAccountID: String, agentID: UUID, configurationRevision: UUID) {
+    public let credentialRevision: UUID?
+    init(ownerAccountID: String, agentID: UUID, configurationRevision: UUID, credentialRevision: UUID? = nil) {
         self.ownerAccountID = ownerAccountID; self.agentID = agentID
         self.configurationRevision = configurationRevision
+        self.credentialRevision = credentialRevision
     }
 }
 

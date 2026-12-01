@@ -8,6 +8,7 @@ import FiliconAutomations
 import FiliconAppServices
 import FiliconDomain
 import FiliconProviderKit
+import FiliconPersistence
 import CSQLite
 import Vision
 @testable import Filicon
@@ -34,6 +35,19 @@ private struct ConversationSpendGuardFixtureExecutor: AutomationExecutor {
     }
     func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
         .init(detail: "Isolated spend guard fixture; no inference or external tools")
+    }
+}
+
+private actor CapturingConversationNudgeExecutor: AutomationRunExecutor {
+    let context: @Sendable (Automation) async throws -> AutomationSpendGuardContext
+    private var nudge: AutomationSpendGuardNudge?
+    init(context: @escaping @Sendable (Automation) async throws -> AutomationSpendGuardContext) { self.context = context }
+    func spendGuardContext(for automation: Automation) async throws -> AutomationSpendGuardContext { try await context(automation) }
+    func prepareSpendGuardNudge(_ value: AutomationSpendGuardNudge) async throws -> Bool { nudge = value; return false }
+    func captured() -> AutomationSpendGuardNudge? { nudge }
+    func execute(_ request: AutomationRunRequest) async throws -> AutomationExecutionResult { .init(detail: "No inference") }
+    func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
+        .init(detail: "No inference")
     }
 }
 
@@ -77,7 +91,7 @@ private struct CanonicalSpendGuardStoreSeed: Encodable {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
     private func fixture() async throws -> (URL, AppModel, AgentProfile, AgentProfile) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-spend-guard-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-spend-guard-app-\(UUID())")
         let profiles = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await profiles.create(name: "Fixture engineer", instructions: "No provider calls",
             providerID: "fixture", modelID: "fixture", at: now)
@@ -103,7 +117,7 @@ private struct CanonicalSpendGuardStoreSeed: Encodable {
     }
 
     @Test func theNativeProtectionProbeCanReadAnIsolatedProfileAfterItsAtomicWrite() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-protected-profile-probe-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-protected-profile-probe-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appending(path: "agents.json")
         let service = try AgentService(storeURL: file)
@@ -236,6 +250,79 @@ private struct CanonicalSpendGuardStoreSeed: Encodable {
         let retained = try #require(try await store.conversation(id: chat.id))
         expectNoDifference(retained.messages, before)
         expectNoDifference(reopened.conversationSpendGuardPresentation(id: chat.id) == nil, true)
+    }
+
+    @Test(arguments: ["hide", "rebind"])
+    func activityAnswerRejectsCrossInstanceOwnershipCycle(mode: String) async throws {
+        let (root, model, owner, _, chat) = try await visibleChatFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await model.reloadAutomationDetails()
+        let presentation = try #require(model.conversationSpendGuardPresentation(id: chat.id))
+        let file = root.appending(path: "automations.json"), before = try Data(contentsOf: file)
+        let repo = try ConversationRepository(databaseURL: root.appending(path: "conversations.sqlite3"))
+        let canonical = try #require(try await repo.conversation(id: chat.id))
+        var changed = canonical
+        if mode == "hide" { changed.hiddenAt = now }
+        else { changed.agentBinding = .init(accountID: "other", agentID: owner.id) }
+        try await repo.upsert(changed); try await repo.upsert(canonical)
+        await model.answerConversationSpendGuard(.resume, presentation: presentation, at: now.addingTimeInterval(60))
+        #expect(try Data(contentsOf: file) == before)
+        let unchanged = try #require(try await repo.conversation(id: chat.id))
+        expectNoDifference(unchanged, canonical)
+        let reopened = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        reopened.conversations = try await store.conversationPage().items
+        await reopened.reloadWorkspaceData(); await reopened.reloadAutomationDetails()
+        #expect(reopened.conversationSpendGuardPresentation(id: chat.id) == nil)
+        #expect(try await repo.conversation(id: chat.id)?.messages.count == canonical.messages.count)
+    }
+
+    @Test func answeredActivityReceiptIsNotReplayedAfterOwnerCycle() async throws {
+        let (root, model, _, _, chat) = try await visibleChatFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await model.reloadAutomationDetails()
+        let presentation = try #require(model.conversationSpendGuardPresentation(id: chat.id))
+        try executeFixtureSQL("CREATE TRIGGER reject_activity_ack BEFORE INSERT ON messages WHEN NEW.role='system' BEGIN SELECT RAISE(ABORT,'isolated receipt failure'); END", at: root)
+        await model.answerConversationSpendGuard(.resume, presentation: presentation, at: now.addingTimeInterval(60))
+        let service = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let receipt = try #require(await service.spendGuardTranscriptEntries(accountID: "local").first { $0.id == presentation.transcriptEntryID })
+        #expect(receipt.answer == .resume)
+        #expect(receipt.ownerVersion != nil)
+        try executeFixtureSQL("DROP TRIGGER reject_activity_ack", at: root)
+        let repo = try ConversationRepository(databaseURL: root.appending(path: "conversations.sqlite3"))
+        let canonical = try #require(try await repo.conversation(id: chat.id))
+        var hidden = canonical; hidden.hiddenAt = now
+        try await repo.upsert(hidden); try await repo.upsert(canonical)
+        let reopened = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        reopened.conversations = try await store.conversationPage().items
+        await reopened.reloadWorkspaceData(); await reopened.reloadAutomationDetails()
+        let after = try #require(try await repo.conversation(id: chat.id))
+        #expect(!after.messages.contains { $0.id == receipt.acknowledgmentID })
+        expectNoDifference(after, canonical)
+        let retained = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let retainedEntry = await retained.spendGuardTranscriptEntries(accountID: "local").first { $0.id == receipt.id }
+        expectNoDifference(retainedEntry, receipt)
+    }
+
+    @Test func legacyUnversionedActivityIsNotProjectedButWorkspaceChoiceStillWorks() async throws {
+        let (root, model, owner, _, chat) = try await visibleChatFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let prompt = try #require(model.automationSpendGuardPrompts.first { $0.agentID == owner.id })
+        let service = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let legacy = try await service.issueSpendGuardTranscript(agentID: owner.id, cardID: prompt.id,
+            accountID: "local", conversationID: chat.id, isPaused: true, at: now)
+        #expect(legacy.ownerVersion == nil)
+        await model.reloadAutomationDetails()
+        #expect(model.conversationSpendGuardPresentation(id: chat.id) == nil)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        #expect(try await store.conversation(id: chat.id)?.messages.contains { $0.id == legacy.id } == false)
+        await model.answerAutomationSpendGuard(.resume, prompt: prompt, at: now.addingTimeInterval(60))
+        let reopened = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        #expect(await reopened.list().first { $0.agentID == owner.id }?.enabled == true)
+        let entry = await reopened.spendGuardTranscriptEntries(accountID: "local").first { $0.id == legacy.id }
+        #expect(entry?.answer == nil)
+        #expect(try await store.conversation(id: chat.id)?.messages.contains { $0.id == legacy.acknowledgmentID } == false)
     }
 
     private func executeFixtureSQL(_ statement: String, at root: URL) throws {
@@ -406,8 +493,9 @@ private struct CanonicalSpendGuardStoreSeed: Encodable {
         let pauseAt = now.addingTimeInterval(AutomationSpendGuard.pauseDelay + 1)
         let decision = try await seed.evaluateSpendGuard(agentID: owner.id, at: pauseAt)
         expectNoDifference(decision, .pause)
+        let original = try #require(await seed.spendGuardTranscriptEntries(accountID: "local").first { $0.id == nudge.transcriptEntryID })
         _ = try await seed.issueSpendGuardTranscript(agentID: owner.id, cardID: nudge.prompt.id,
-            accountID: "local", conversationID: chat.id, isPaused: true, at: pauseAt)
+            accountID: "local", conversationID: chat.id, isPaused: true, at: pauseAt, ownerVersion: original.ownerVersion)
         let retained = try #require(await seed.spendGuardTranscriptEntries(accountID: "local").first { $0.id == nudge.transcriptEntryID })
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
@@ -911,6 +999,141 @@ private struct CanonicalSpendGuardStoreSeed: Encodable {
         expectNoDifference(guarded.lastViewedAt, manual.lastViewedAt)
         expectNoDifference(guarded.cardID, initial.cardID)
         expectNoDifference(guarded.guardPausedAutomationIDs, initial.guardPausedAutomationIDs)
+    }
+
+    @Test func aGuardReadsOtherInstancesAndRejectsOwnerCycles() async throws {
+        let (root, model, owner, _, chat) = try await visibleChatFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let executor = ConversationSpendGuardFixtureExecutor { try await model.automationSpendGuardContext(for: $0) }
+        try await service.reconcileSpendGuardContexts(executor: executor)
+        #expect(await service.spendGuardState(agentID: owner.id).unreadCount == 1)
+        let peer = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let read = try await peer.updateReadState(conversationID: chat.id, action: .read,
+            at: now.addingTimeInterval(60), expectedBinding: chat.agentBinding)
+        let updated = await service.spendGuardState(agentID: owner.id)
+        #expect(updated.unreadCount == read.unreadCount)
+        #expect(updated.lastViewedAt == read.lastViewedAt)
+        let repository = try ConversationRepository(databaseURL: root.appending(path: "conversations.sqlite3"))
+        let original = try #require(try await repository.conversation(id: chat.id))
+        var rebound = original; rebound.agentBinding = .init(accountID: "other", agentID: owner.id)
+        try await repository.upsert(rebound)
+        try await repository.upsert(original)
+        await #expect(throws: CancellationError.self) {
+            _ = try await service.evaluateSpendGuard(agentID: owner.id, at: now.addingTimeInterval(120))
+        }
+        try await service.reconcileSpendGuardContexts(executor: executor)
+        _ = try await service.evaluateSpendGuard(agentID: owner.id, at: now.addingTimeInterval(120))
+    }
+
+    @Test func oldWebhookRemoveActionCannotDeleteARecreatedRouteAfterReload() async throws {
+        let (root, model, _, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let peer = try AutomationIngressController(stateURL: root.appending(path: "automation-ingress.json"),
+            auditURL: root.appending(path: "automation-ingress-audit.json"),
+            secrets: ClosureAutomationIngressSecretProvider { _ in Data("fixture".utf8) }) { _ in false }
+        let route = AutomationIngressRoute(name: "Isolated route", provider: .generic, secretReference: "fixture-secret")
+        try await peer.saveRoute(route)
+        await model.reloadAutomationDetails()
+        let old = try #require(model.automationIngressRouteSnapshots[route.id])
+        try await peer.removeRoute(id: route.id)
+        try await peer.saveRoute(route)
+        await model.reloadAutomationDetails()
+        let current = try #require(model.automationIngressRouteSnapshots[route.id])
+        #expect(old.version != current.version)
+        await model.removeAutomationIngressRoute(old)
+        #expect(model.errorMessage != nil)
+        #expect(try await peer.routeSnapshots().map(\.route) == [route])
+    }
+
+    @Test func webhookSettingsRemoveAndRetireTheirIsolatedKeychainCredential() async throws {
+        let root = TestScratch.directory.appending(path: "filicon-ingress-app-credential-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let credentials = KeychainCredentialStore(service: "com.filicon.test.app-ingress.\(UUID().uuidString)")
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, credentialStoreOverride: credentials)
+        await model.reloadWorkspaceData()
+        await model.saveAutomationIngressRoute(name: "Isolated route", provider: .generic, secret: "isolated-fixture-secret")
+        let route = try #require(model.automationIngressRoutes.first, "Creating the route must refresh the actual settings model.")
+        let reference = CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(route.secretReference)"))
+        do {
+            #expect(await credentials.contains(reference))
+            let snapshot = try #require(model.automationIngressRouteSnapshots[route.id])
+            await model.removeAutomationIngressRoute(snapshot)
+            #expect(model.automationIngressRoutes.isEmpty)
+            #expect(!(await credentials.contains(reference)))
+            let peer = try AutomationIngressController(stateURL: root.appending(path: "automation-ingress.json"),
+                auditURL: root.appending(path: "automation-ingress-audit.json"),
+                secrets: ClosureAutomationIngressSecretProvider { _ in Data("fixture".utf8) }) { _ in false }
+            await #expect(throws: AutomationIngressError.retiredSecret) { try await peer.saveRoute(route) }
+        } catch {
+            try? await credentials.remove(reference)
+            throw error
+        }
+        try await credentials.remove(reference)
+    }
+
+    @Test func pendingEventCannotFollowChangedAgentIdentityAfterReopening() async throws {
+        let (root, model, owner, _, _) = try await visibleChatFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), connector = UUID()
+        let service = try AutomationService(storeURL: file)
+        var definition = try #require(model.automations.first { $0.agentID == owner.id })
+        definition.trigger = .event(.init(connectorID: connector, kind: "fixture"))
+        definition.enabled = true; definition.guardPaused = false
+        let routine = try await service.save(definition, now: now)
+        try await service.setEnabled(id: routine.id, enabled: true, now: now)
+        let event = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "old-identity",
+            payloadJSON: Data("{}".utf8), occurredAt: now)
+        let original = ConversationSpendGuardFixtureExecutor { try await model.automationSpendGuardContext(for: $0) }
+        #expect(await service.enqueueEvents([event], executor: original))
+        let profiles = try AgentService(storeURL: root.appending(path: "agents.json"))
+        var changed = try #require(await profiles.profile(id: owner.id))
+        changed.modelID = "new-fixture-model"
+        try await profiles.update(changed)
+        let reopenedModel = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await reopenedModel.reloadWorkspaceData()
+        let reopened = try AutomationService(storeURL: file)
+        let replacement = ConversationSpendGuardFixtureExecutor { try await reopenedModel.automationSpendGuardContext(for: $0) }
+        #expect(await reopened.retryPendingEvents(executor: replacement, now: now.addingTimeInterval(1)).isEmpty)
+        #expect(await reopened.history(automationID: routine.id).isEmpty)
+        let next = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "new-identity",
+            payloadJSON: Data("{}".utf8), occurredAt: now.addingTimeInterval(2))
+        #expect(await reopened.fire(events: [next], executor: replacement, now: now.addingTimeInterval(2)).count == 1)
+    }
+
+    @Test func aNudgeCannotWriteItsOutboxAfterAnotherInstanceCyclesItsOwner() async throws {
+        let (root, model, owner, _, original) = try await visibleChatFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        model.setConversationWindowFocused(false)
+        let file = root.appending(path: "automations.json")
+        let service = try AutomationService(storeURL: file)
+        try await service.answerSpendGuard(.stayPaused, agentID: owner.id, at: now)
+        try await service.setEnabled(id: owner.id, enabled: true, now: now)
+        var chat = original
+        for index in 1...14 {
+            chat.messages.append(.init(role: .assistant, text: "Unread fixture \(index)", createdAt: now.addingTimeInterval(1)))
+        }
+        let peer = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await peer.upsert(chat, replacingLoadedMessageIDs: Set(original.messages.map(\.id)), historyComplete: true,
+            activityAt: now.addingTimeInterval(1))
+        let executor = CapturingConversationNudgeExecutor { try await model.automationSpendGuardContext(for: $0) }
+        _ = await service.fireDue(at: now.addingTimeInterval(AutomationSpendGuard.idleInterval + 1), executor: executor)
+        let nudge = try #require(await executor.captured())
+        try nudge.checkCurrent()
+        let repository = try ConversationRepository(databaseURL: root.appending(path: "conversations.sqlite3"))
+        let canonical = try #require(try await repository.conversation(id: chat.id))
+        var rebound = canonical; rebound.agentBinding = .init(accountID: "other", agentID: owner.id)
+        try await repository.upsert(rebound)
+        try await repository.upsert(canonical)
+        let before = try Data(contentsOf: file)
+        await #expect(throws: CancellationError.self) {
+            _ = try await service.issueSpendGuardTranscript(agentID: nudge.agentID, cardID: nudge.cardID,
+                accountID: nudge.destination.accountID, conversationID: nudge.destination.conversationID,
+                isPaused: false, at: nudge.nudgedAt, commit: { try nudge.withCurrent($0) })
+        }
+        expectNoDifference(try Data(contentsOf: file), before)
+        let entries = await service.spendGuardTranscriptEntries(accountID: nudge.destination.accountID)
+        expectNoDifference(entries, [])
     }
 
     @Test func theExplicitActivityReadActionAlsoReadsOnlyItsExactCanonicalChat() async throws {

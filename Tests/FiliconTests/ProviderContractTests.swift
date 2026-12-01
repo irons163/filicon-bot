@@ -92,8 +92,360 @@ private func collect(_ provider: any AIProvider, request: InferenceRequest) asyn
     return events
 }
 
+private struct OllamaEchoFixture: ToolExecutor {
+    let descriptor = ToolDescriptor(name: "echo_fixture", inputSchema: Data(#"{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"]}"#.utf8))
+
+    func execute(_ call: NormalizedToolCall, context: ToolContext) async throws -> NormalizedToolResult {
+        let arguments = try #require(JSONSerialization.jsonObject(with: call.argumentsJSON) as? [String: Int])
+        let value = try #require(arguments["value"])
+        return .init(callID: call.id, content: [.text("value=\(value)")])
+    }
+}
+
 @Suite(.serialized)
 struct ProviderContractTests {
+    @Test func ollamaStreamsAndReturnsMultipleToolResultsAcrossRounds() async throws {
+        let model = AIModel(id: "fixture", capabilities: .init(inputModalities: [.text, .tools],
+                                                               reasoningEfforts: [.disabled, .low]))
+        let executor = OllamaEchoFixture()
+        ContractURLProtocol.handler = { request in
+            if request.url?.path == "/api/tags" { return (503, Data()) }
+            #expect(request.url?.path == "/api/chat")
+            let body = try jsonBody(request)
+            let tools = try #require(body["tools"] as? [[String: Any]])
+            let tool = try #require(tools.first?["function"] as? [String: Any])
+            #expect(tool["name"] as? String == "echo_fixture")
+            #expect(tool["parameters"] is [String: Any])
+            #expect(body["think"] as? String == "low")
+            let messages = try #require(body["messages"] as? [[String: Any]])
+            let previousResults = messages.filter { $0["role"] as? String == "tool" }
+            if previousResults.isEmpty {
+                return (200, Data(("""
+                {"message":{"thinking":"Reviewing"},"done":false}
+                {"message":{"thinking":" fixture.","content":"Working."},"done":false}
+                {"message":{"tool_calls":[{"function":{"index":0,"name":"echo_fixture","arguments":{"value":1}}}]},"done":false}
+                {"message":{"tool_calls":[{"function":{"index":1,"name":"echo_fixture","arguments":{"value":2}}}]},"done":false}
+                {"done":true,"done_reason":"stop"}
+                """ + "\n").utf8))
+            }
+            let assistant = try #require(messages.first { $0["role"] as? String == "assistant" })
+            #expect(assistant["content"] as? String == "Working.")
+            #expect(assistant["thinking"] as? String == "Reviewing fixture.")
+            let calls = try #require(assistant["tool_calls"] as? [[String: Any]])
+            #expect(calls.count == 2)
+            #expect(calls.compactMap { $0["id"] as? String } == Array(previousResults.prefix(2)).compactMap { $0["tool_call_id"] as? String })
+            #expect(previousResults.allSatisfy { $0["tool_name"] as? String == "echo_fixture" })
+            if previousResults.count == 2 {
+                return (200, Data(#"{"message":{"tool_calls":[{"function":{"index":0,"name":"echo_fixture","arguments":{"value":3}}}]},"done":true,"done_reason":"stop"}"#.utf8))
+            }
+            #expect(previousResults.compactMap { $0["content"] as? String } == ["value=1", "value=2", "value=3"])
+            return (200, Data(#"{"message":{"content":"Finished."},"done":true,"done_reason":"stop"}"#.utf8))
+        }
+        let loop = ToolLoop(provider: OllamaProvider(models: [model], session: contractSession()), catalog: ToolCatalog([executor]))
+        let context = ToolContext(conversationID: UUID())
+        let request = InferenceRequest(conversationID: context.conversationID, modelID: model.id,
+                                       messages: [.init(role: .user, text: "Count the fixtures.")], reasoningEffort: .low)
+        var events: [InferenceEvent] = []
+        for try await event in await loop.run(request, context: context) { events.append(event) }
+        let calls = events.compactMap { if case .toolCallCompleted(let call) = $0 { call } else { nil } }
+        #expect(calls.count == 3)
+        #expect(Set(calls.map(\.id)).count == 3)
+        #expect(events.contains(.reasoningDelta("Reviewing")))
+        #expect(events.contains(.textDelta("Finished.")))
+        #expect(events.last == .completed(.stop))
+    }
+
+    @Test func ollamaTextModelOmitsHostToolsAndRejectsRequiredTool() async throws {
+        ContractURLProtocol.handler = { request in
+            if request.url?.path == "/api/tags" { return (503, Data()) }
+            let body = try jsonBody(request)
+            #expect(body["tools"] == nil)
+            return (200, Data(#"{"message":{"content":"Plain chat."},"done":true,"done_reason":"stop"}"#.utf8))
+        }
+        let provider = OllamaProvider(models: [.init(id: "fixture")], session: contractSession())
+        let executor = OllamaEchoFixture()
+        let id = UUID()
+        let request = InferenceRequest(conversationID: id, modelID: "fixture", messages: [], tools: [executor.descriptor])
+        #expect(try await collect(provider, request: request).contains(.textDelta("Plain chat.")))
+        let required = InferenceRequest(conversationID: id, modelID: "fixture", messages: [], tools: [executor.descriptor],
+                                        terminalTool: executor.descriptor.name)
+        await #expect(throws: ProviderError.unsupportedAttachment("tools")) {
+            _ = try await collect(provider, request: required)
+        }
+    }
+
+    @Test func ollamaRejectsUnofferedToolInTextResponse() async throws {
+        ContractURLProtocol.handler = { request in
+            if request.url?.path == "/api/tags" { return (503, Data()) }
+            return (200, Data(#"{"message":{"tool_calls":[{"function":{"name":"unoffered","arguments":{}}}]},"done":true,"done_reason":"stop"}"#.utf8))
+        }
+        let provider = OllamaProvider(session: contractSession())
+        await #expect(throws: ProviderError.malformedEvent("Invalid or unoffered Ollama tool call")) {
+            _ = try await collect(provider)
+        }
+    }
+
+    @Test func openAIResponsesUsesCompatiblePublishingSchemaWithoutImplicitStrictMode() async throws {
+        let publisher = AgentUserMessageTool(conversationID: UUID(), publish: { _ in })
+        let descriptor = publisher.descriptor
+        let originalSchemaData = descriptor.inputSchema
+        let input = InferenceRequest(conversationID: UUID(), modelID: "fixture",
+            messages: [.init(role: .user, text: "Test")], tools: [descriptor])
+        ContractURLProtocol.handler = { request in
+            let body = try jsonBody(request)
+            let tool = try #require((body["tools"] as? [[String: Any]])?.first)
+            #expect(tool["name"] as? String == "SendMessage")
+            #expect(tool["strict"] as? Bool == false)
+            let parameters = try #require(tool["parameters"] as? NSDictionary)
+            var expected = try #require(JSONSerialization.jsonObject(with: originalSchemaData) as? [String: Any])
+            #expect(expected["anyOf"] != nil)
+            expected.removeValue(forKey: "anyOf")
+            expected.removeValue(forKey: "allOf")
+            expected["required"] = ["type"]
+            #expect(parameters == (expected as NSDictionary))
+            return (200, Data("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\ndata: [DONE]\n\n".utf8))
+        }
+        let events = try await collect(OpenAIProvider(credential: { "fixture" }, session: contractSession()), request: input)
+        #expect(events.contains(.completed(.stop)))
+    }
+
+    @Test func openAIResponsesForcesOneStrictTextPublication() async throws {
+        let descriptor = AgentUserMessageTool(conversationID: UUID(), publish: { _ in }).descriptor
+        let input = InferenceRequest(conversationID: UUID(), modelID: "fixture",
+            messages: [.init(role: .user, text: "Read the attachment")], tools: [descriptor], terminalTool: "SendMessage")
+        ContractURLProtocol.handler = { request in
+            let body = try jsonBody(request)
+            #expect(body["tool_choice"] as? [String: String] == ["type": "function", "name": "SendMessage"])
+            #expect(body["parallel_tool_calls"] as? Bool == false)
+            let tool = try #require((body["tools"] as? [[String: Any]])?.first)
+            #expect(tool["strict"] as? Bool == true)
+            let parameters = try #require(tool["parameters"] as? [String: Any])
+            let properties = try #require(parameters["properties"] as? [String: [String: Any]])
+            #expect(Set(properties.keys) == ["type", "content"])
+            #expect(properties["type"]?["enum"] as? [String] == ["text"])
+            #expect(parameters["required"] as? [String] == ["type", "content"])
+            #expect(parameters["additionalProperties"] as? Bool == false)
+            return (200, Data("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\ndata: [DONE]\n\n".utf8))
+        }
+        _ = try await collect(OpenAIProvider(credential: { "fixture" }, session: contractSession()), request: input)
+    }
+
+    @Test func openAIResponsesOnlyRelaxesTheHostPublishingToolAtTheRoot() async throws {
+        let original: [String: Any] = ["type": "object", "properties": ["type": ["type": "string"], "value": ["anyOf": [["type": "string"], ["type": "integer"]]]],
+            "anyOf": [["required": ["value"]]], "allOf": [["type": "object"]], "required": ["value"], "additionalProperties": false]
+        let data = try JSONSerialization.data(withJSONObject: original)
+        let hostDescription = AgentUserMessageTool(conversationID: UUID(), publish: { _ in }).descriptor.description
+        let tools = [ToolDescriptor(name: "SendMessage", description: hostDescription, inputSchema: data),
+                     ToolDescriptor(name: "OtherTool", inputSchema: data),
+                     ToolDescriptor(name: "SendMessage", description: "Unrelated tool", inputSchema: data)]
+        let input = InferenceRequest(conversationID: UUID(), modelID: "fixture", messages: [], tools: tools)
+        ContractURLProtocol.handler = { request in
+            let body = try jsonBody(request)
+            let entries = try #require(body["tools"] as? [[String: Any]])
+            #expect(entries[0]["strict"] as? Bool == false)
+            #expect(entries[1]["strict"] == nil && entries[2]["strict"] == nil)
+            let sending = try #require(entries.first?["parameters"] as? [String: Any])
+            let other = try #require(entries[1]["parameters"] as? NSDictionary)
+            let unrelated = try #require(entries[2]["parameters"] as? NSDictionary)
+            #expect(sending["anyOf"] == nil && sending["allOf"] == nil)
+            #expect(sending["required"] as? [String] == ["value", "type"])
+            let properties = try #require(sending["properties"] as? [String: [String: Any]])
+            #expect(properties["value"]?["anyOf"] != nil)
+            let originalObject = try #require(JSONSerialization.jsonObject(with: data) as? NSDictionary)
+            #expect(other == originalObject)
+            #expect(unrelated == originalObject)
+            return (200, Data("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\ndata: [DONE]\n\n".utf8))
+        }
+        _ = try await collect(OpenAIProvider(credential: { "fixture" }, session: contractSession()), request: input)
+    }
+
+    @Test func openAIResponsesCanonicalizesOnlyUnambiguousHostTextCalls() async throws {
+        let host = AgentUserMessageTool(conversationID: UUID(), publish: { _ in }).descriptor
+        let unrelated = ToolDescriptor(name: "SendMessage", description: "Unrelated tool")
+        let examples: [(ToolDescriptor, String, String?)] = [
+            (host, #"{"content":"hello"}"#, "text"),
+            (host, #"{"content":"hello","channel":"slack:example"}"#, nil),
+            (host, #"{"content":"hello","images":[]}"#, nil),
+            (host, #"{"content":"hello","type":"other"}"#, "other"),
+            (host, #"{"content":null}"#, nil),
+            (unrelated, #"{"content":"hello"}"#, nil)
+        ]
+        for (descriptor, arguments, expectedType) in examples {
+            let event: [String: Any] = ["type": "response.output_item.done", "item": ["id": "item-1", "call_id": "call-1", "type": "function_call", "name": "SendMessage", "arguments": arguments]]
+            let eventData = try JSONSerialization.data(withJSONObject: event)
+            let stream = Data(("data: " + String(decoding: eventData, as: UTF8.self) + "\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n").utf8)
+            ContractURLProtocol.handler = { _ in (200, stream) }
+            let request = InferenceRequest(conversationID: UUID(), modelID: "fixture", messages: [], tools: [descriptor])
+            let events = try await collect(OpenAIProvider(credential: { "fixture" }, session: contractSession()), request: request)
+            let call = try #require(events.compactMap { event -> NormalizedToolCall? in
+                if case .toolCallCompleted(let call) = event { return call }; return nil
+            }.first)
+            let actual = try #require(JSONSerialization.jsonObject(with: call.argumentsJSON) as? NSDictionary)
+            let source = try #require(JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? NSDictionary)
+            #expect(actual["type"] as? String == expectedType)
+            if expectedType == "text" {
+                #expect(actual["content"] as? String == "hello")
+                #expect(actual.count == 2)
+            } else { #expect(actual == source) }
+        }
+    }
+
+    @Test func anthropicRejectsNonPDFDocumentsWithAnOfflineCatalog() async throws {
+        let bytes = Data("Synthetic document".utf8)
+        let attachment = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "example.txt",
+            mimeType: "text/plain", byteCount: Int64(bytes.count), kind: .document, createdAt: .distantPast)
+        let message = ChatMessage(role: .user, text: "Read the document", attachments: [attachment])
+        let request = InferenceRequest(conversationID: UUID(), modelID: "fixture", messages: [message],
+            attachmentsByMessageID: [message.id: [.init(metadata: attachment, data: bytes)]])
+        let provider = AnthropicProvider(credential: { "fixture-key" }, session: contractSession())
+        let acceptedInput = try #require(provider.descriptor.attachmentInput)
+        #expect(acceptedInput.kinds.contains(.document))
+        #expect(!acceptedInput.accepts(attachment))
+        ContractURLProtocol.handler = { request in
+            if request.httpMethod == "GET" { return (503, Data()) }
+            Issue.record("An unsupported attachment started an inference request")
+            throw ProviderError.invalidResponse
+        }
+        await #expect(throws: ProviderError.unsupportedAttachment(attachment.filename)) {
+            _ = try await collect(provider, request: request)
+        }
+    }
+
+    @Test func openAIResponsesSendsPDFOnlyWithImageCapableModelsAndChecksActualBytes() async throws {
+        let bytes = Data("%PDF-1.7 synthetic document".utf8)
+        let pdf = AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "example.pdf",
+            mimeType: "application/pdf", byteCount: Int64(bytes.count), kind: .document, createdAt: .distantPast)
+        let message = ChatMessage(role: .user, text: "Read the PDF", attachments: [pdf])
+        let visual = AIModel(id: "visual", capabilities: .init(inputModalities: [.text, .document, .image]))
+        let textual = AIModel(id: "textual", capabilities: .init(inputModalities: [.text, .document]))
+        let provider = OpenAIProvider(models: [visual, textual], credential: { "fixture" }, session: contractSession())
+        let transport = try #require(provider.descriptor.attachmentInput)
+        let limit = try #require(transport.maximumDocumentBytesPerRequest)
+        #expect(limit == 50_000_000)
+        #expect(transport.remainingDocumentBytes(limit, for: .document, byteCount: limit) == nil)
+        #expect(transport.remainingDocumentBytes(23, for: .document, byteCount: 23) == 0)
+        #expect(transport.remainingDocumentBytes(0, for: .image, byteCount: 12) == 0)
+        #expect(!transport.accepts(pdf, model: textual.capabilities))
+
+        ContractURLProtocol.handler = { request in
+            if request.httpMethod == "GET" { return (503, Data()) }
+            Issue.record("An unsupported or oversized file was submitted for inference")
+            throw ProviderError.invalidResponse
+        }
+        let unsupported = InferenceRequest(conversationID: UUID(), modelID: textual.id, messages: [message],
+            attachmentsByMessageID: [message.id: [.init(metadata: pdf, data: bytes)]])
+        await #expect(throws: ProviderError.unsupportedAttachment(pdf.filename)) {
+            _ = try await collect(provider, request: unsupported)
+        }
+        let large = Data(count: Int(limit / 2 + 1))
+        let overflow = InferenceRequest(conversationID: UUID(), modelID: visual.id, messages: [message],
+            attachmentsByMessageID: [message.id: Array(repeating: .init(metadata: pdf, data: large), count: 2)])
+        await #expect(throws: ProviderError.documentInputLimit) {
+            _ = try await collect(provider, request: overflow)
+        }
+
+        ContractURLProtocol.handler = { request in
+            if request.httpMethod == "GET" { return (503, Data()) }
+            let body = try jsonBody(request)
+            #expect(request.url?.path == "/v1/responses")
+            let rows = try #require(body["input"] as? [[String: Any]])
+            let parts = try #require(rows.first?["content"] as? [[String: String]])
+            #expect(parts == [
+                ["type": "input_text", "text": "Read the PDF"],
+                ["type": "input_file", "filename": "example.pdf",
+                 "file_data": "data:application/pdf;base64,\(bytes.base64EncodedString())"],
+            ])
+            return (200, Data("data: {\"type\":\"response.completed\",\"response\":{}}\n\n".utf8))
+        }
+        let accepted = InferenceRequest(conversationID: UUID(), modelID: visual.id, messages: [message],
+            attachmentsByMessageID: [message.id: [.init(metadata: pdf, data: bytes)]])
+        let events = try await collect(provider, request: accepted)
+        #expect(events.contains(.completed(.stop)))
+    }
+
+    @Test func promptAudioAndEmbeddedPDFReachGeminiWithoutChangingRoles() async throws {
+        let audio = Data([1, 2, 3]), pdf = Data([4, 5, 6])
+        let audioFile = try PreparedAgentPublicationFile(bytes: audio, filename: "prompt.wav")
+        let pdfFile = try PreparedAgentPublicationFile(bytes: pdf, filename: "prompt.pdf")
+        let audioMeta = AttachmentMetadata(id: audioFile.digest, filename: audioFile.filename, mimeType: "audio/wav",
+            byteCount: Int64(audio.count), kind: .audio, createdAt: .distantPast)
+        let pdfMeta = AttachmentMetadata(id: pdfFile.digest, filename: pdfFile.filename, mimeType: "application/pdf",
+            byteCount: Int64(pdf.count), kind: .document, createdAt: .distantPast)
+        let human = ChatMessage(role: .user, text: "", attachments: [audioMeta])
+        let example = ChatMessage(role: .assistant, text: "Resource: fixture://report", attachments: [pdfMeta])
+        let request = InferenceRequest(conversationID: UUID(), modelID: "fixture", messages: [human, example],
+            attachmentsByMessageID: [human.id: [.init(metadata: audioMeta, data: audio)],
+                                     example.id: [.init(metadata: pdfMeta, data: pdf)]])
+        ContractURLProtocol.handler = { request in
+            let body = try jsonBody(request), rows = try #require(body["contents"] as? [[String: Any]])
+            #expect(rows.compactMap { $0["role"] as? String } == ["user", "model"])
+            let humanParts = try #require(rows[0]["parts"] as? [[String: Any]])
+            let modelParts = try #require(rows[1]["parts"] as? [[String: Any]])
+            let audioPart = try #require(humanParts.first?["inlineData"] as? [String: Any])
+            let pdfPart = try #require(modelParts.last?["inlineData"] as? [String: Any])
+            #expect(audioPart["mimeType"] as? String == "audio/wav")
+            #expect(audioPart["data"] as? String == audio.base64EncodedString())
+            #expect(pdfPart["mimeType"] as? String == "application/pdf")
+            #expect(pdfPart["data"] as? String == pdf.base64EncodedString())
+            return (200, Data("data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n".utf8))
+        }
+        _ = try await collect(GeminiProvider(credential: { "fixture" }, session: contractSession()), request: request)
+    }
+
+    @Test(arguments: ["responses", "chat", "anthropic", "gemini", "ollama"])
+    func promptHistoryPreservesRolesAndAssistantImageOnProviderWire(format: String) async throws {
+        let bytes = try contractImageBytes(type: "public.png")
+        let file = try PreparedAgentPublicationFile(bytes: bytes, filename: "prompt.png")
+        let metadata = AttachmentMetadata(id: file.digest, filename: file.filename, mimeType: "image/png",
+            byteCount: Int64(bytes.count), kind: .image, createdAt: .distantPast)
+        let user = ChatMessage(role: .user, text: "Prompt input")
+        let example = ChatMessage(role: .assistant, text: "", attachments: [metadata])
+        let next = ChatMessage(role: .user, text: "Continue")
+        let request = InferenceRequest(conversationID: UUID(), modelID: "fixture", messages: [user, example, next],
+                                       attachmentsByMessageID: [example.id: [.init(metadata: metadata, data: bytes)]])
+        let encoded = bytes.base64EncodedString(), dataURL = "data:image/png;base64,\(encoded)"
+        ContractURLProtocol.handler = { request in
+            let body = try jsonBody(request)
+            let key = format == "responses" ? "input" : format == "gemini" ? "contents" : "messages"
+            let rows = try #require(body[key] as? [[String: Any]])
+            #expect(rows.compactMap { $0["role"] as? String } == ["user", format == "gemini" ? "model" : "assistant", "user"])
+            switch format {
+            case "responses":
+                let parts = try #require(rows[1]["content"] as? [[String: Any]])
+                #expect(parts.first?["type"] as? String == "input_image")
+                #expect(parts.first?["image_url"] as? String == dataURL)
+            case "chat":
+                let parts = try #require(rows[1]["content"] as? [[String: Any]])
+                #expect((parts.first?["image_url"] as? [String: Any])?["url"] as? String == dataURL)
+            case "anthropic":
+                let parts = try #require(rows[1]["content"] as? [[String: Any]])
+                #expect((parts.first?["source"] as? [String: Any])?["data"] as? String == encoded)
+            case "gemini":
+                let parts = try #require(rows[1]["parts"] as? [[String: Any]])
+                #expect((parts.first?["inlineData"] as? [String: Any])?["data"] as? String == encoded)
+            default: #expect((rows[1]["images"] as? [String]) == [encoded])
+            }
+            let completion: String
+            switch format {
+            case "responses": completion = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\ndata: [DONE]\n\n"
+            case "chat": completion = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+            case "anthropic": completion = "data: {\"type\":\"message_stop\"}\n\n"
+            case "gemini": completion = "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"
+            default: completion = "{\"done\":true,\"done_reason\":\"stop\"}\n"
+            }
+            return (200, Data(completion.utf8))
+        }
+        let provider: any AIProvider
+        switch format {
+        case "responses": provider = OpenAIProvider(credential: { "fixture" }, session: contractSession())
+        case "chat": provider = OpenRouterProvider(credential: { "fixture" }, session: contractSession())
+        case "anthropic": provider = AnthropicProvider(credential: { "fixture" }, session: contractSession())
+        case "gemini": provider = GeminiProvider(credential: { "fixture" }, session: contractSession())
+        default: provider = OllamaProvider(session: contractSession())
+        }
+        _ = try await collect(provider, request: request)
+    }
+
     @Test(arguments: ["responses", "chat", "anthropic", "gemini"])
     func privateTextOnlyExchangeDoesNotInventEmptyToolCallsOrResultMessages(format: String) async throws {
         ContractURLProtocol.handler = { request in

@@ -265,7 +265,7 @@ private struct GatedGalleryDownloader: RemoteAttachmentDownloading {
     }
 
     private func makeFixture() throws -> Fixture {
-        let root = FileManager.default.temporaryDirectory.appending(path: "gallery-concurrency-\(UUID())")
+        let root = TestScratch.directory.appending(path: "gallery-concurrency-\(UUID())")
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let context = try #require(CGContext(data: nil, width: 4, height: 2, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))

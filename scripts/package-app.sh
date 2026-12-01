@@ -4,6 +4,7 @@ set -euo pipefail
 script_dir=${0:A:h}
 project_dir=${script_dir:h:A}
 configuration=${CONFIGURATION:-release}
+limited_beta=${FILICON_LIMITED_BETA:-0}
 
 die() {
   print -u2 -- "package-app.sh: $*"
@@ -12,6 +13,8 @@ die() {
 
 [[ "$configuration" == release || "$configuration" == debug ]] \
   || die "CONFIGURATION must be release or debug (got ${(q)configuration})"
+[[ "$limited_beta" == 0 || "$limited_beta" == 1 ]] || die "FILICON_LIMITED_BETA must be 0 or 1"
+[[ "$limited_beta" == 0 || ${BUNDLE_PATH+x} == x ]] || die "limited beta requires an explicit BUNDLE_PATH"
 
 version=${VERSION:-0.1.0}
 build_number=${BUILD_NUMBER:-1}
@@ -60,7 +63,9 @@ if [[ -e "$bundle_dir" || -L "$bundle_dir" ]]; then
     existing_id=$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$existing_info" 2>/dev/null || true)
     existing_name=$(/usr/bin/plutil -extract CFBundleName raw -o - "$existing_info" 2>/dev/null || true)
     existing_exec=$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$existing_info" 2>/dev/null || true)
-    [[ "$existing_id" == com.filicon.app && "$existing_name" == Filicon && "$existing_exec" == Filicon ]] \
+    expected_id=com.filicon.app
+    if [[ "$limited_beta" == 1 ]]; then expected_id=com.filicon.limited-beta; fi
+    [[ "$existing_id" == "$expected_id" && "$existing_name" == Filicon && "$existing_exec" == Filicon ]] \
       || die "refusing to replace an existing non-Filicon app: $bundle_dir"
   else
     first_entry=$(find "$bundle_dir" -mindepth 1 -maxdepth 1 -print -quit)
@@ -89,10 +94,14 @@ python3 scripts/localization_audit.py
 # `--show-bin-path` reports a directory but does not guarantee that the named
 # product was built. Build every executable explicitly before resolving the
 # output directory so a clean checkout can never package a stale/missing app.
-swift build -c "$configuration" --product Filicon
-bin_dir=$(swift build -c "$configuration" --show-bin-path)
+swift_args=(-c "$configuration" --force-resolved-versions)
+if [[ "$limited_beta" == 1 ]]; then
+  swift_args+=(--scratch-path "$project_dir/.build/limited-beta" -Xswiftc -DFILICON_LIMITED_BETA)
+fi
+swift build "${swift_args[@]}" --product Filicon
+bin_dir=$(swift build "${swift_args[@]}" --show-bin-path)
 for product in FiliconLocalToolHelper FiliconLocalToolXPCService FiliconUpdateHelper; do
-  swift build -c "$configuration" --product "$product"
+  swift build "${swift_args[@]}" --product "$product"
 done
 
 for executable in Filicon FiliconLocalToolHelper FiliconLocalToolXPCService FiliconUpdateHelper; do
@@ -110,6 +119,11 @@ cp "$bin_dir/Filicon" "$contents_dir/MacOS/Filicon"
 cp "$bin_dir/FiliconLocalToolHelper" "$contents_dir/Helpers/FiliconLocalToolHelper"
 cp "$bin_dir/FiliconUpdateHelper" "$contents_dir/Helpers/FiliconUpdateHelper"
 cp "$project_dir/Support/Info.plist" "$contents_dir/Info.plist"
+if [[ "$limited_beta" == 1 ]]; then
+  /usr/bin/plutil -replace CFBundleIdentifier -string com.filicon.limited-beta "$contents_dir/Info.plist"
+  /usr/bin/plutil -insert FiliconLimitedBeta -bool YES "$contents_dir/Info.plist"
+  /usr/bin/plutil -remove CFBundleURLTypes "$contents_dir/Info.plist"
+fi
 for localization_dir in "$project_dir"/Sources/Filicon/Resources/*.lproj; do
   cp -R "$localization_dir" "$contents_dir/Resources/"
 done
@@ -121,6 +135,9 @@ cp -R "$math_resource_bundle" "$contents_dir/Resources/"
 # placeholder endpoints or keys.
 update_feed_url=${FILICON_UPDATE_FEED_URL:-}
 update_public_key=${FILICON_UPDATE_PUBLIC_KEY_BASE64:-}
+if [[ "$limited_beta" == 1 && ( -n "$update_feed_url" || -n "$update_public_key" ) ]]; then
+  die "limited beta cannot include an update source"
+fi
 if [[ -n "$update_feed_url" || -n "$update_public_key" ]]; then
   [[ -n "$update_feed_url" && -n "$update_public_key" ]] \
     || die "FILICON_UPDATE_FEED_URL and FILICON_UPDATE_PUBLIC_KEY_BASE64 must be provided together"
@@ -160,7 +177,9 @@ codesign "${sign_args[@]}" "$contents_dir/Helpers/FiliconUpdateHelper"
 codesign "${sign_args[@]}" --entitlements "$local_tool_entitlements" "$xpc_bundle/Contents/MacOS/FiliconLocalToolXPCService"
 codesign "${sign_args[@]}" --entitlements "$local_tool_entitlements" "$xpc_bundle"
 codesign "${sign_args[@]}" --entitlements "$entitlements" "$bundle_dir"
-"$script_dir/verify-package.sh" --app "$bundle_dir" --version "$version" --build "$build_number"
+verify_args=()
+if [[ "$limited_beta" == 1 ]]; then verify_args+=(--limited-beta); fi
+"$script_dir/verify-package.sh" --app "$bundle_dir" --version "$version" --build "$build_number" "${verify_args[@]}"
 print "Artifact: $bundle_dir"
-print "Verify: $script_dir/verify-package.sh --app $bundle_dir --version $version --build $build_number"
+print "Verify: $script_dir/verify-package.sh --app $bundle_dir --version $version --build $build_number ${(j: :)verify_args}"
 print "Launch smoke: $script_dir/smoke-launch.sh $bundle_dir"

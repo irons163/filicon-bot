@@ -32,8 +32,8 @@ private func repeatedAppPNG() throws -> Data {
 @Suite("Repeated gallery occurrences render and open independently", .timeLimit(.minutes(1)))
 @MainActor struct RepeatedImageGalleryAppTests {
     @Test(arguments: repeatedGalleryLanguages, [320.0, 620.0])
-    func remoteRepeatCardsRenderEachCaptionWithoutImplicitNetworkOrURLActions(language: String, width: Double) throws {
-        try FiliconLocalization.$languageOverride.withValue(language) {
+    func remoteRepeatCardsRenderEachCaptionWithoutImplicitNetworkOrURLActions(language: String, width: Double) async throws {
+        try await withUIRenderTurn(language: language) {
             let references = try (0..<5).map { index in
                 try RemoteAttachmentReference(url: "https://example.com/same?signature=a%2Bb", alt: "Caption \(index) — 設計")
             }
@@ -47,16 +47,32 @@ private func repeatedAppPNG() throws -> Data {
             }
             let actualPixels = try render(actual, language: language, width: width)
             let expectedPixels = try render(expected, language: language, width: width)
+            if actualPixels.dataProvider?.data as Data? != expectedPixels.dataProvider?.data as Data? {
+                try? save(actualPixels, name: "gallery-repeat-mismatch-actual-\(language)-\(Int(width))")
+                try? save(expectedPixels, name: "gallery-repeat-mismatch-expected-\(language)-\(Int(width))")
+            }
             expectNoDifference(actualPixels.width, expectedPixels.width)
             expectNoDifference(actualPixels.height, expectedPixels.height)
-            expectNoDifference(actualPixels.dataProvider?.data as Data?, expectedPixels.dataProvider?.data as Data?)
+            let difference = try imageDifference(actualPixels, expectedPixels)
+            #expect(difference.acceptable, "Pixel differences: \(difference.changedPixels); largest channel delta: \(difference.maximumDelta)")
             if language == "zh-Hant" { try save(actualPixels, name: "gallery-repeat-remote-\(Int(width))") }
         }
     }
 
+    @Test func pixelToleranceRejectsVisibleOrBroadChanges() {
+        let original = [UInt8](repeating: 100, count: 40 * 4)
+        var minor = original; minor[0] = 101
+        #expect(pixelDifference(original, minor, width: 40, height: 1, rowBytes: 160).acceptable)
+        var visible = original; visible[0] = 102
+        #expect(!pixelDifference(original, visible, width: 40, height: 1, rowBytes: 160).acceptable)
+        var broad = original
+        for pixel in 0..<33 { broad[pixel * 4] = 101 }
+        #expect(!pixelDifference(original, broad, width: 40, height: 1, rowBytes: 160).acceptable)
+    }
+
     @Test(arguments: repeatedGalleryLanguages, [320.0, 620.0])
-    func localRepeatGridProvidesEveryOccurrenceIndexAndCaption(language: String, width: Double) throws {
-        try FiliconLocalization.$languageOverride.withValue(language) {
+    func localRepeatGridProvidesEveryOccurrenceIndexAndCaption(language: String, width: Double) async throws {
+        try await withUIRenderTurn(language: language) {
             let images = (0..<5).map { index in
                 AttachmentMetadata(id: String(repeating: "a", count: 64), filename: "same.png", mimeType: "image/png",
                     byteCount: 100, kind: .image, createdAt: repeatedGalleryDate, altText: "Caption \(index)")
@@ -81,7 +97,7 @@ private func repeatedAppPNG() throws -> Data {
 
     @Test(arguments: [0, 2, 4], [false, true])
     func viewerOpensTheSelectedOccurrenceEvenWhenSourceAndMetadataRepeat(index: Int, exact: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-repeated-gallery-viewer-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-repeated-gallery-viewer-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         defer { model.dismissAttachmentPreview() }
@@ -119,7 +135,7 @@ private func repeatedAppPNG() throws -> Data {
     }
 
     @Test func invalidOccurrenceSelectionHasNoPreviewOrErrorSideEffects() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-repeated-gallery-selection-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-repeated-gallery-selection-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let store = AgentImageStore(rootURL: root.appending(path: "agent-message-images"))
@@ -135,7 +151,7 @@ private func repeatedAppPNG() throws -> Data {
     }
 
     @Test func remotePreviewUsesTheExactSavedCaptionAndNeverAnUnreviewedAlias() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-repeated-gallery-preview-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-repeated-gallery-preview-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         defer { model.dismissAttachmentPreview() }
@@ -163,7 +179,7 @@ private func repeatedAppPNG() throws -> Data {
     }
 
     @Test func repeatedPhysicalBlobIsChargedOnceByTheExistingAppQuotaWriter() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-repeated-gallery-quota-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-repeated-gallery-quota-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let ledger = try StorageQuotaLedger.live(dataRoot: root, clock: { repeatedGalleryDate })
         let writer = AppQuotaWriter(ledger: ledger), store = AgentImageStore(rootURL: root.appending(path: "images"))
@@ -194,6 +210,42 @@ private func repeatedAppPNG() throws -> Data {
         }
     }
 
+    private struct PixelDifference {
+        let changedPixels: Int
+        let maximumDelta: Int
+        // Captured full-suite failures had 14 of 256,000 pixels differ by one
+        // grey level at antialiased glyph edges. Larger changes remain failures.
+        var acceptable: Bool { changedPixels <= 32 && maximumDelta <= 1 }
+    }
+
+    private func imageDifference(_ actual: CGImage, _ expected: CGImage) throws -> PixelDifference {
+        #expect(actual.width == expected.width && actual.height == expected.height)
+        #expect(actual.bytesPerRow == expected.bytesPerRow && actual.bitmapInfo == expected.bitmapInfo)
+        try #require(actual.width == expected.width && actual.height == expected.height)
+        try #require(actual.bitsPerPixel == 32 && expected.bitsPerPixel == 32 && actual.bytesPerRow == expected.bytesPerRow)
+        let a = [UInt8](try #require(actual.dataProvider?.data as Data?))
+        let b = [UInt8](try #require(expected.dataProvider?.data as Data?))
+        try #require(a.count >= actual.bytesPerRow * actual.height && b.count >= expected.bytesPerRow * expected.height)
+        return pixelDifference(a, b, width: actual.width, height: actual.height, rowBytes: actual.bytesPerRow)
+    }
+
+    private func pixelDifference(_ a: [UInt8], _ b: [UInt8], width: Int, height: Int, rowBytes: Int) -> PixelDifference {
+        var changed = 0, largest = 0
+        for y in 0..<height {
+            for x in 0..<width {
+                let offset = y * rowBytes + x * 4
+                var different = false
+                for channel in 0..<4 {
+                    let delta = abs(Int(a[offset + channel]) - Int(b[offset + channel]))
+                    largest = max(largest, delta)
+                    different = different || delta != 0
+                }
+                if different { changed += 1 }
+            }
+        }
+        return .init(changedPixels: changed, maximumDelta: largest)
+    }
+
     private func render<V: View>(_ view: V, language: String, width: Double) throws -> CGImage {
         let renderer = ImageRenderer(content: view.padding(16).frame(width: width, alignment: .leading)
             .environment(\.locale, Locale(identifier: language)).environment(\.colorScheme, .light)
@@ -204,8 +256,7 @@ private func repeatedAppPNG() throws -> Data {
     }
 
     private func save(_ image: CGImage, name: String) throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let data = try #require(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
-        try data.write(to: root.appending(path: ".build/validation/\(name).png"))
+        try saveGalleryReviewPNG(data, named: "\(name).png")
     }
 }

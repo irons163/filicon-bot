@@ -7,7 +7,7 @@ import FiliconAppServices
 @Suite("Notification tray app integration")
 struct NotificationTrayAppIntegrationTests {
     @Test @MainActor func modelPublishesDedupesDismissesAndClearsActorTrays() async {
-        let root = FileManager.default.temporaryDirectory
+        let root = TestScratch.directory
             .appending(path: "filicon-notifications-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
@@ -32,7 +32,7 @@ struct NotificationTrayAppIntegrationTests {
     }
 
     @Test @MainActor func dashboardActionsUseOnlyExactLocalAllowlist() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = TestScratch.directory
             .appending(path: "filicon-notification-actions-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
@@ -54,7 +54,7 @@ struct NotificationTrayAppIntegrationTests {
     }
 
     @Test @MainActor func oversizedUnicodeNotificationIsTruncatedAtAValidUTF8Boundary() async {
-        let root = FileManager.default.temporaryDirectory
+        let root = TestScratch.directory
             .appending(path: "filicon-notification-unicode-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)

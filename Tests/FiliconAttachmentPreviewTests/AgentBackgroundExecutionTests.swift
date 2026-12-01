@@ -51,6 +51,30 @@ private actor BackgroundExecutionGate {
     }
 }
 
+private actor MailboxOutcomeGate {
+    private(set) var started = false
+    private(set) var cancelled = false
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var released = false
+    func begin() { started = true }
+    func waitAfterCancellation() async {
+        cancelled = true
+        if !released { await withCheckedContinuation { waiter = $0 } }
+    }
+    func release() { released = true; waiter?.resume(); waiter = nil }
+}
+
+private struct MailboxOutcomeTool: ToolExecutor {
+    let gate: MailboxOutcomeGate
+    let descriptor = ToolDescriptor(name: "mailbox_synthetic_remote", inputSchema: Data(#"{"type":"object"}"#.utf8))
+    func execute(_ call: NormalizedToolCall, context: ToolContext) async throws -> NormalizedToolResult {
+        await gate.begin()
+        do { try await Task.sleep(for: .seconds(60)) }
+        catch { await gate.waitAfterCancellation(); throw ToolRemoteOutcomeUnknown() }
+        throw CancellationError()
+    }
+}
+
 private struct PlainScheduledAgentProvider: AIProvider {
     let descriptor = ProviderDescriptor(id: "background-fixture", displayName: "Background fixture", requiresAPIKey: false, supportsToolCalling: false)
     let probe: BackgroundProbe
@@ -111,7 +135,7 @@ private struct ScriptedPlainBackgroundProvider: AIProvider {
 @Suite("Agent background execution", .timeLimit(.minutes(1)))
 @MainActor struct AgentBackgroundExecutionTests {
     private func fixture() async throws -> (URL, AppModel, AgentProfile, AgentProfile) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-background-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-background-\(UUID())")
         let generation = UUID(), key = LocalToolRuntime.randomSessionKey()
         let authenticator = LocalSessionAuthenticator(sessionKey: key)
         let host = LocalToolProcessHost(generation: generation, requiresPermissionReceipts: true, authenticate: { _ in true }, verifyReceipt: { authenticator.verify($0) })
@@ -379,8 +403,8 @@ private struct ScriptedPlainBackgroundProvider: AIProvider {
         while !(await gate.isWaiting), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(await gate.isWaiting)
         let replaySource = replayID
-        let now = Date(timeIntervalSince1970: 2_000)
-        model.workflowNextRuns["0 9 * * *"] = now.addingTimeInterval(-1)
+        // The persisted cursor, not the UI projection, decides when a schedule is due.
+        let now = route == "schedule" ? try #require(model.workflowNextRuns["0 9 * * *"]) : Date(timeIntervalSince1970: 2_000)
         let run = Task {
             switch route {
             case "event": await model.dispatchWorkflowAuthenticatedEvent(.init(connectorID: connectorID, kind: "push",
@@ -589,6 +613,70 @@ private struct ScriptedPlainBackgroundProvider: AIProvider {
         expectNoDifference(requests[0].conversationID, requests[1].conversationID)
         #expect(requests[1].messages.dropLast().contains { $0.text.contains("PERSISTED_REVIEW_RESULT") })
         #expect(requests[1].messages.last?.text.contains("Continue that review") == true)
+    }
+
+    @Test(arguments: ["stop", "account", "account-aba"])
+    func mailboxLateUnknownOutcomeRespectsAccountTransition(mode: String) async throws {
+        let (root, model, sender, recipient) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gate = MailboxOutcomeGate()
+        defer { Task { await gate.release() } }
+        await model.toolCatalog.register(MailboxOutcomeTool(gate: gate))
+        await model.registry.register(BackgroundAgentProvider { _, execute in
+            let result = try await execute(.init(id: "progress", name: "SendMessage",
+                argumentsJSON: JSONEncoder().encode(["text": "Saved progress"])))
+            #expect(!result.isError)
+            _ = try await execute(.init(id: "remote", name: "mailbox_synthetic_remote", argumentsJSON: Data("{}".utf8)))
+            return "unexpected"
+        })
+        #expect(await model.sendAgentMessage(senderID: sender.id, recipientID: recipient.id, text: "Review the layout"))
+        for _ in 0..<500 {
+            if await gate.started { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await gate.started)
+        let scope = try #require(model.runningAgentMessageScopes.first)
+        if mode != "stop" { await model.cancelAutoReviewApprovals(nextAccountID: "synthetic-next-account") }
+        else { await model.stopAgentMessages(scopeID: scope) }
+        if mode == "account-aba" { await model.cancelAutoReviewApprovals(nextAccountID: "local") }
+        for _ in 0..<500 {
+            if await gate.cancelled { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await gate.cancelled)
+        await gate.release()
+        try await waitUntil { model.runningAgentMessageScopes.isEmpty }
+        let delivery = try #require(model.agentMessages.first?.delivery)
+        expectNoDifference(delivery.publications?.map(\.text), ["Saved progress"])
+        #expect((delivery.remoteOutcomeUnknown == true) == (mode == "stop"))
+        let notice = FiliconLocalization.message(ToolRemoteOutcomeUnknown().localizedDescription)
+        #expect((model.errorMessage?.contains(notice) == true) == (mode == "stop"))
+        let restored = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await restored.reloadWorkspaceData()
+        #expect((restored.agentMessages.first?.delivery?.remoteOutcomeUnknown == true) == (mode == "stop"))
+    }
+
+    @Test func mailboxUnknownOutcomeWarnsAfterAnEarlierPublication() async throws {
+        let (root, model, sender, recipient) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await model.registry.register(BackgroundAgentProvider { _, execute in
+            let result = try await execute(.init(id: "progress", name: "SendMessage",
+                argumentsJSON: JSONEncoder().encode(["text": "Saved progress"])))
+            #expect(!result.isError)
+            throw ToolRemoteOutcomeUnknown(finalStateUnsaved: true)
+        })
+        #expect(await model.sendAgentMessage(senderID: sender.id, recipientID: recipient.id, text: "Review the layout"))
+        try await waitUntil { model.runningAgentMessageScopes.isEmpty }
+        let delivery = try #require(model.agentMessages.first?.delivery)
+        expectNoDifference(delivery.publications?.map(\.text), ["Saved progress"])
+        #expect(delivery.remoteOutcomeUnknown == true)
+        #expect(delivery.remoteOutcomeFinalStateUnsaved == true)
+        #expect(model.errorMessage?.contains(FiliconLocalization.message(ToolRemoteOutcomeUnknown().localizedDescription)) == true)
+        #expect(model.errorMessage?.contains(FiliconLocalization.string("The final conversation state was not saved.")) == true)
+        let restored = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await restored.reloadWorkspaceData()
+        #expect(restored.agentMessages.first?.delivery?.remoteOutcomeUnknown == true)
+        #expect(restored.agentMessages.first?.delivery?.remoteOutcomeFinalStateUnsaved == true)
     }
 
     @Test(arguments: [false, true]) func publishedMailboxProgressSurvivesFailureOrStop(stop: Bool) async throws {

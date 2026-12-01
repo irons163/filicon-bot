@@ -27,6 +27,9 @@ public final class GroupMemberExecutionAttempt: @unchecked Sendable {
     private var reacted = false
     private var started = false
 
+    /// The host-owned attempt's revocation and persona fence, without a tool grant.
+    public var executionLease: AgentWorkflowExecutionScope.Lease { lease }
+
     fileprivate init(number: Int, agentID: UUID, inherited: AgentWorkflowExecutionScope.Lease,
                      admissionLease: AgentWorkflowExecutionScope.Lease,
                      validateSource: @escaping @Sendable () async throws -> Void) throws {
@@ -361,6 +364,18 @@ public actor GroupService {
         try persist()
     }
 
+    /// A host-generated uncertainty notice may arrive after Stop. Commit only
+    /// to the exact original store, membership and inherited account lifetime.
+    public func recordDelegatedOutcomeNotice(_ message: RoomMessage, lease: GroupReadStateLease) throws {
+        try lease.lease.commit {
+            guard lease.storeID == readStoreID, message.groupID == lease.groupID,
+                  state.groups.first(where: { $0.id == lease.groupID })?.memberIDs == lease.memberIDs else {
+                throw CancellationError()
+            }
+            try recordDelegatedMessage(message)
+        }
+    }
+
     /// Save the inspector's fields together, after validating the entire draft.
     public func update(groupID: UUID, name: String, summary: String, memberIDs: [UUID]) async throws {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -415,7 +430,8 @@ public actor GroupService {
     }
 
     public func postUserMessage(_ text: String, groupID: UUID, images: [AttachmentMetadata] = [],
-                                expectedMemberIDs: [UUID]? = nil, replyToMessageID: UUID? = nil) async throws -> RoomMessage {
+                                expectedMemberIDs: [UUID]? = nil, replyToMessageID: UUID? = nil,
+                                executionLease: AgentWorkflowExecutionScope.Lease? = nil) async throws -> RoomMessage {
         // Truncating can remove a trailing @mention and turn a targeted image
         // request into a broadcast. Reject oversized input without posting it.
         guard text.count <= 8_000 else { throw AgentServiceError.messageTooLong }
@@ -437,11 +453,19 @@ public actor GroupService {
         }
         var message = RoomMessage(groupID: groupID, senderID: nil, text: text, images: images)
         message.replyToMessageID = replyToMessageID
-        retireQuestions(groupID: groupID, onlyMoveOn: true)
-        state.roomMessages.append(message)
-        try persist()
+        try Self.withExecutionLease(executionLease) {
+            retireQuestions(groupID: groupID, onlyMoveOn: true)
+            state.roomMessages.append(message)
+            try persist()
+        }
         stop(groupID: groupID)
         return state.roomMessages.last(where: { $0.id == message.id }) ?? message
+    }
+
+    private nonisolated static func withExecutionLease<Value>(_ lease: AgentWorkflowExecutionScope.Lease?,
+                                                               _ operation: () throws -> Value) throws -> Value {
+        if let lease { return try lease.commit(operation) }
+        return try operation()
     }
 
     public func answerQuestion(groupID: UUID, messageID: UUID, answer: AgentQuestionAnswer,
@@ -621,11 +645,23 @@ public actor GroupService {
                     } catch {
                         let published = explicitReplies[currentActivity.id] ?? []
                         let priorityInterruption = (error as? AgentExecutionSuperseded)?.groupMemberAttempt === ticket
+                        let unknown = error as? ToolRemoteOutcomeUnknown
                         ticket.close()
-                        try await finishPendingTools(messageID: currentActivity.id,
-                            cancelled: error is CancellationError || error is AgentExecutionSuperseded || epochs[groupID] != epoch || Task.isCancelled,
-                            onMessage: onMessage)
+                        do {
+                            try await finishPendingTools(messageID: currentActivity.id,
+                                cancelled: error is CancellationError || error is AgentExecutionSuperseded || epochs[groupID] != epoch || Task.isCancelled,
+                                onMessage: onMessage)
+                        } catch let cleanupError {
+                            await onAgentChange(nil)
+                            if epochs[groupID] == epoch { activeResponses[groupID] = nil }
+                            if unknown != nil { throw ToolRemoteOutcomeUnknown(finalStateUnsaved: true) }
+                            throw cleanupError
+                        }
                         await onAgentChange(nil)
+                        if let unknown {
+                            if epochs[groupID] == epoch { activeResponses[groupID] = nil }
+                            throw unknown
+                        }
                         guard epochs[groupID] == epoch, !Task.isCancelled, turnLease.isActive,
                               ticket.hasBegun || memberLease.isActive else { return produced + published }
                         activeResponses[groupID] = nil

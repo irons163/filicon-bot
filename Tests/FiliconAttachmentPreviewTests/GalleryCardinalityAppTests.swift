@@ -95,7 +95,7 @@ private struct GalleryPreviewTestFailure: Error {
 
     @Test(arguments: [5, 17, 100])
     func lastImageOpensWithEveryOriginalAndDismissalRemovesEveryPreview(count: Int) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-large-gallery-viewer-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-large-gallery-viewer-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         defer { model.dismissAttachmentPreview() }
@@ -199,8 +199,7 @@ private struct GalleryPreviewTestFailure: Error {
     }
 
     private func saveRendered(_ bitmap: NSBitmapImageRep, named name: String) throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let bytes = try #require(bitmap.representation(using: .png, properties: [:]))
-        try bytes.write(to: root.appending(path: ".build/validation/\(name).png"))
+        try saveGalleryReviewPNG(bytes, named: "\(name).png")
     }
 }

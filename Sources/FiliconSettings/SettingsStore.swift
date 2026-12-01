@@ -19,10 +19,14 @@ public actor SettingsStore {
     }
 
     public func load() throws -> FiliconSettings {
-        guard fileManager.fileExists(atPath: fileURL.path) else { return FiliconSettings() }
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return FiliconSettings()
+        }
         let loaded: FiliconSettings
         do {
-            let data = try Data(contentsOf: fileURL)
             let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             let version = raw?["version"] as? Int ?? 0
             switch version {
@@ -34,7 +38,7 @@ public actor SettingsStore {
                 throw SettingsValidationError.unsupportedVersion(version)
             }
         } catch {
-            quarantineMalformedFile()
+            try quarantineMalformedFile()
             return FiliconSettings()
         }
         let normalized = loaded.normalized()
@@ -71,8 +75,7 @@ public actor SettingsStore {
         return normalized
     }
 
-    private func quarantineMalformedFile() {
-        guard fileManager.fileExists(atPath: fileURL.path) else { return }
+    private func quarantineMalformedFile() throws {
         let milliseconds = Int64((clock().timeIntervalSince1970 * 1_000).rounded(.down))
         let base = fileURL.appendingPathExtension("corrupt-\(milliseconds)")
         var destination = base
@@ -81,7 +84,7 @@ public actor SettingsStore {
             destination = URL(fileURLWithPath: base.path + "-\(suffix)")
             suffix += 1
         }
-        try? fileManager.moveItem(at: fileURL, to: destination)
+        try fileManager.moveItem(at: fileURL, to: destination)
     }
 
     private func migrateLegacyV0(_ data: Data) throws -> FiliconSettings {

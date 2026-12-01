@@ -97,7 +97,7 @@ private struct RecordedGroupChannelProvider: AIProvider {
 @MainActor struct GroupChannelPublicationAppTests {
     @Test(arguments: [false, true])
     func terminalSavedGroupFailureKeepsItsReceiptWithoutWakingTheGroupOrResending(automaticReviewEnabled: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-group-failure-contract-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-group-failure-contract-\(UUID())")
         let probe = GroupChannelProbe(), connector = GroupChannelConnector(fails: true, probe: probe)
         let channels = try ChannelService(storeURL: root.appending(path: "channels.json"))
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
@@ -200,7 +200,7 @@ private struct RecordedGroupChannelProvider: AIProvider {
 
     @Test(arguments: ["approve", "deny", "stop", "account", "members", "connection", "connector"], [false, true])
     func completeOutgoingTextRequiresFreshHumanReview(mode: String, automaticReviewEnabled: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-channel-host-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-channel-host-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let probe = GroupChannelProbe(), connector = GroupChannelConnector(probe: probe)
         let channels = try ChannelService(storeURL: root.appending(path: "channels.json"))
@@ -271,7 +271,7 @@ private struct RecordedGroupChannelProvider: AIProvider {
 
     @Test(arguments: ["no-connection", "peer", "foreign-account", "ambiguous", "attachment"])
     func unavailableDestinationNeverQueuesOrFallsBack(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-channel-unavailable-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-channel-unavailable-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let probe = GroupChannelProbe()
         let channels = try ChannelService(storeURL: root.appending(path: "channels.json"))
@@ -310,7 +310,7 @@ private struct RecordedGroupChannelProvider: AIProvider {
         [(340.0, false), (340.0, true), (620.0, false), (620.0, true)])
     func approvalCardRetainsWholePayload(language: String, appearance: (Double, Bool)) async throws {
         let (width, dark) = appearance
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-channel-card-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-channel-card-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let content = "BEGIN OUTGOING\n" + String(repeating: "Reviewed outgoing payload. ", count: 110) + "\nEND OUTGOING"
         try await FiliconLocalization.$languageOverride.withValue(language) {

@@ -3,18 +3,20 @@ import Foundation
 public enum MCPProtocol {
     public static let current = "2026-07-28"
     public static let legacy = "2025-11-25"
+    public static let httpSSELegacy = "2024-11-05"
 }
 
 public enum MCPError: LocalizedError, Equatable, Sendable {
     case invalidConfiguration(String), duplicateIdentifier(String), insecureEndpoint
-    case unavailable(String), timeout, cancelled, processExited(Int32), outputLimitExceeded
+    case unavailable(String), timeout, cancelled, remoteTaskOutcomeUnknown, remoteToolTransportOutcomeUnknown, remoteTaskProtocolOutcomeUnknown, rateLimited, processExited(Int32), outputLimitExceeded
     case malformedMessage(String), mismatchedResponse, rpc(code: Int, message: String)
     case unsupportedProtocol(String), http(status: Int), unsafeRedirect, invalidContentType(String)
     case capabilityUnavailable(String), toolDisabled(String), unknownServer(String), unknownTool(String)
+    static let toolCatalogChanged = MCPError.unavailable("MCP tools changed. If a tool was already sent, check its remote outcome before retrying. Refresh the catalog and approve again.")
     public var errorDescription: String? {
         switch self {
         case .invalidConfiguration(let s): s; case .duplicateIdentifier(let s): "Duplicate MCP identifier: \(s)"; case .insecureEndpoint: "MCP HTTP endpoints require HTTPS or explicit loopback."
-        case .unavailable(let s): s; case .timeout: "MCP request timed out."; case .cancelled: "MCP request cancelled."; case .processExited(let c): "MCP process exited (\(c))."; case .outputLimitExceeded: "MCP output exceeded its safety limit."
+        case .unavailable(let s): s; case .timeout: "MCP request timed out."; case .cancelled: "MCP request cancelled."; case .remoteTaskOutcomeUnknown: "The MCP task was interrupted. Remote cancellation is cooperative; check its outcome before retrying."; case .remoteToolTransportOutcomeUnknown: "The MCP tool connection failed. Its remote outcome is unknown; check before retrying."; case .remoteTaskProtocolOutcomeUnknown: "The MCP task response was invalid. Its remote outcome is unknown; check before retrying."; case .rateLimited: "Too many MCP completion requests. Try again shortly."; case .processExited(let c): "MCP process exited (\(c))."; case .outputLimitExceeded: "MCP output exceeded its safety limit."
         case .malformedMessage(let s): "Malformed MCP message: \(s)"; case .mismatchedResponse: "MCP response id did not match the request."; case .rpc(let c, let s): "MCP RPC \(c): \(s)"
         case .unsupportedProtocol(let s): "Unsupported MCP protocol: \(s)"; case .http(let s): "MCP HTTP \(s)."; case .unsafeRedirect: "Unsafe MCP HTTP redirect blocked."; case .invalidContentType(let s): "Unsupported MCP content type: \(s)"
         case .capabilityUnavailable(let s): "MCP capability unavailable: \(s)"; case .toolDisabled(let s): "MCP tool disabled: \(s)"; case .unknownServer(let s): "Unknown MCP server: \(s)"; case .unknownTool(let s): "Unknown MCP tool: \(s)"
@@ -24,8 +26,11 @@ public enum MCPError: LocalizedError, Equatable, Sendable {
 
 public struct MCPRPCRequest: Codable, Sendable {
     public let jsonrpc = "2.0"; public let id: Int; public let method: String; public let params: MCPJSONValue?
+    // Transport-only metadata; never included in the JSON-RPC body.
+    var parameterHeaders: [String: String] = [:]
     enum CodingKeys: String, CodingKey { case jsonrpc, id, method, params }
     public init(id: Int, method: String, params: MCPJSONValue? = nil) { self.id = id; self.method = method; self.params = params }
+    func withParameterHeaders(_ values: [String: String]) -> MCPRPCRequest { var copy = self; copy.parameterHeaders = values; return copy }
 }
 public struct MCPRPCNotification: Codable, Sendable {
     public let jsonrpc: String; public let method: String; public let params: MCPJSONValue?
@@ -42,8 +47,28 @@ public struct MCPToolDescriptor: Codable, Hashable, Sendable, Identifiable {
     public var openWorldHint: Bool { (annotations ?? MCPToolAnnotations()).openWorldHint }
     public let serverIdentifier: String; public let name: String; public let description: String?; public let inputSchema: MCPJSONValue
     public let annotations: MCPToolAnnotations?
+    // Captures all parsed server fields for an in-memory discovery lease. It is
+    // deliberately excluded from the public Codable and equality contract.
+    let sourceDigest: Data?
     public init(serverIdentifier: String, name: String, description: String?, inputSchema: MCPJSONValue, annotations: MCPToolAnnotations? = nil) {
         self.serverIdentifier = serverIdentifier; self.name = name; self.description = description; self.inputSchema = inputSchema; self.annotations = annotations
+        sourceDigest = nil
+    }
+
+    init(serverIdentifier: String, name: String, description: String?, inputSchema: MCPJSONValue,
+         annotations: MCPToolAnnotations?, sourceDigest: Data) {
+        self.serverIdentifier = serverIdentifier; self.name = name; self.description = description
+        self.inputSchema = inputSchema; self.annotations = annotations; self.sourceDigest = sourceDigest
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.serverIdentifier == rhs.serverIdentifier && lhs.name == rhs.name && lhs.description == rhs.description
+            && lhs.inputSchema == rhs.inputSchema && lhs.annotations == rhs.annotations
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(serverIdentifier); hasher.combine(name); hasher.combine(description)
+        hasher.combine(inputSchema); hasher.combine(annotations)
     }
 
     private enum CodingKeys: String, CodingKey { case serverIdentifier, name, description, inputSchema, annotations }
@@ -53,6 +78,7 @@ public struct MCPToolDescriptor: Codable, Hashable, Sendable, Identifiable {
         name = try container.decode(String.self, forKey: .name)
         description = try container.decodeIfPresent(String.self, forKey: .description)
         inputSchema = try container.decodeIfPresent(MCPJSONValue.self, forKey: .inputSchema) ?? .object([:])
+        sourceDigest = nil
         if container.contains(.annotations) {
             let raw = try? container.decode(MCPJSONValue.self, forKey: .annotations)
             annotations = MCPToolAnnotations(rawValue: raw)
@@ -161,4 +187,74 @@ public struct MCPContent: Codable, Hashable, Sendable { public let type: String;
 public struct MCPToolResult: Codable, Hashable, Sendable { public let content: [MCPContent]; public let isError: Bool; public init(content: [MCPContent], isError: Bool = false) { self.content = content; self.isError = isError } }
 public struct MCPResourceResult: Codable, Hashable, Sendable { public let contents: [MCPContent]; public init(contents: [MCPContent]) { self.contents = contents } }
 public enum MCPServerStatus: Equatable, Sendable { case disabled, connecting, connected, needsAuth, error(String) }
-public struct MCPCatalogSnapshot: Sendable { public let revision: UInt64; public let tools: [MCPToolDescriptor]; public let statuses: [String: MCPServerStatus]; public init(revision: UInt64, tools: [MCPToolDescriptor], statuses: [String: MCPServerStatus]) { self.revision = revision; self.tools = tools; self.statuses = statuses } }
+public struct MCPCatalogSnapshot: Sendable {
+    public let revision: UInt64
+    public let tools: [MCPToolDescriptor]
+    public let statuses: [String: MCPServerStatus]
+    /// Per-service-instance versions change with settings or a fresh tool discovery.
+    public let configurationVersions: [String: UInt64]
+    public init(revision: UInt64, tools: [MCPToolDescriptor], statuses: [String: MCPServerStatus],
+                configurationVersions: [String: UInt64] = [:]) {
+        self.revision = revision; self.tools = tools; self.statuses = statuses; self.configurationVersions = configurationVersions
+    }
+}
+
+public struct MCPPromptArgument: Codable, Hashable, Sendable {
+    public let name: String
+    public let title: String?
+    public let description: String?
+    public let required: Bool
+    public init(name: String, title: String? = nil, description: String? = nil, required: Bool = false) {
+        self.name = name; self.title = title; self.description = description; self.required = required
+    }
+}
+
+public struct MCPPromptDescriptor: Codable, Hashable, Sendable {
+    public let name: String
+    public let title: String?
+    public let description: String?
+    public let arguments: [MCPPromptArgument]
+    public init(name: String, title: String? = nil, description: String? = nil, arguments: [MCPPromptArgument] = []) {
+        self.name = name; self.title = title; self.description = description; self.arguments = arguments
+    }
+}
+
+/// Content is retained as structured JSON, including annotations and resource data.
+public struct MCPPromptMessage: Codable, Hashable, Sendable {
+    public let role: String
+    public let content: MCPJSONValue
+    public init(role: String, content: MCPJSONValue) { self.role = role; self.content = content }
+}
+
+public struct MCPPromptResult: Codable, Hashable, Sendable {
+    public let description: String?
+    public let messages: [MCPPromptMessage]
+    public init(description: String? = nil, messages: [MCPPromptMessage]) {
+        self.description = description; self.messages = messages
+    }
+}
+
+public enum MCPCompletionReference: Hashable, Sendable {
+    case prompt(String)
+    case resource(String)
+}
+
+public struct MCPCompletionResult: Hashable, Sendable {
+    public let values: [String]
+    public let total: Int?
+    public let hasMore: Bool?
+    public init(values: [String], total: Int? = nil, hasMore: Bool? = nil) {
+        self.values = values; self.total = total; self.hasMore = hasMore
+    }
+}
+
+public struct MCPResourceTemplateDescriptor: Codable, Hashable, Sendable {
+    public let uriTemplate: String
+    public let name: String
+    public let title: String?
+    public let description: String?
+    public let mimeType: String?
+    public init(uriTemplate: String, name: String, title: String? = nil, description: String? = nil, mimeType: String? = nil) {
+        self.uriTemplate = uriTemplate; self.name = name; self.title = title; self.description = description; self.mimeType = mimeType
+    }
+}

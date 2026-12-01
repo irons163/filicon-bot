@@ -24,7 +24,7 @@ import FiliconRichContent
 
     @Test(arguments: ["direct", "group"])
     func completeMathAndAutoHeightAreReachableInBothActualTranscriptRoutes(route: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-math-route-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-math-route-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let date = Date(timeIntervalSince1970: 1_000)

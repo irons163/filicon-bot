@@ -1,8 +1,10 @@
 import CustomDump
 import Foundation
 import Testing
+import CSQLite
 import FiliconAutomations
 import FiliconDomain
+import FiliconPersistence
 
 private struct SpendGuardExecutor: AutomationExecutor {
     func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
@@ -90,6 +92,112 @@ private final class SpendGuardNudgeActivity: @unchecked Sendable {
     }
 }
 
+/// Mutate through a second SQLite connection immediately after the last
+/// pre-admission activity callback has released its database transaction.
+private final class AdmissionOwnerCycle: @unchecked Sendable {
+    let observation: ConversationUnreadObservation
+    let databaseURL: URL
+    let cycle: Bool
+    let makeUnread: Bool
+    let invalidate: Bool
+    private let lock = NSLock()
+    private var calls = 0
+    init(observation: ConversationUnreadObservation, databaseURL: URL, cycle: Bool, makeUnread: Bool = false, invalidate: Bool = false) {
+        self.observation = observation; self.databaseURL = databaseURL; self.cycle = cycle; self.makeUnread = makeUnread; self.invalidate = invalidate
+    }
+    func read(_ operation: (AutomationSpendGuardActivity) throws -> Void) throws {
+        try observation.withReadState { state in
+            try operation(.init(lastViewedAt: state.lastViewedAt, unreadCount: state.unreadCount))
+        }
+        let shouldChange = lock.withLock { calls += 1; return (cycle || makeUnread || invalidate) && calls == 2 }
+        guard shouldChange else { return }
+        if invalidate { observation.close(); return }
+        var database: OpaquePointer?
+        guard sqlite3_open(databaseURL.path, &database) == SQLITE_OK, let database else { throw CancellationError() }
+        defer { sqlite3_close_v2(database) }
+        sqlite3_busy_timeout(database, 3000)
+        let id = observation.conversationID.uuidString
+        let sql = cycle
+            ? "BEGIN IMMEDIATE; UPDATE conversations SET hidden_at=1 WHERE id='\(id)'; UPDATE conversations SET hidden_at=0 WHERE id='\(id)'; COMMIT;"
+            : "UPDATE conversation_read_state SET last_viewed_at=0, unread_count=15 WHERE conversation_id='\(id)';"
+        guard sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK else { throw CancellationError() }
+    }
+}
+
+private actor AdmissionOwnerCycleExecutor: AutomationExecutor {
+    let source: AdmissionOwnerCycle
+    private var executions = 0
+    init(source: AdmissionOwnerCycle) { self.source = source }
+    func spendGuardContext(for automation: Automation) async throws -> AutomationSpendGuardContext {
+        .init(activitySource: { [source] in try source.read($0) },
+              destination: .init(accountID: source.observation.binding.accountID, conversationID: source.observation.conversationID),
+              eventOwnerVersion: source.observation.ownerVersion)
+    }
+    func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
+        executions += 1; return .init(detail: "No inference or external effects")
+    }
+    func executionCount() -> Int { executions }
+}
+
+private actor PartialEventExecutor: AutomationExecutor {
+    let owner: UUID
+    let source: AdmissionOwnerCycle
+    private var executed: [UUID] = []
+    init(owner: UUID, source: AdmissionOwnerCycle) { self.owner = owner; self.source = source }
+    func spendGuardContext(for automation: Automation) async throws -> AutomationSpendGuardContext {
+        guard automation.agentID == owner else { return .init() }
+        return .init(activitySource: { [source] in try source.read($0) },
+                     destination: .init(accountID: source.observation.binding.accountID, conversationID: source.observation.conversationID),
+                     eventOwnerVersion: source.observation.ownerVersion)
+    }
+    func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
+        executed.append(automation.id); return .init(detail: "No inference or external effects")
+    }
+    func executions() -> [UUID] { executed }
+}
+
+private actor ScopedEventExecutor: AutomationExecutor {
+    let accountID: String
+    private var executed: [UUID] = []
+    init(_ accountID: String) { self.accountID = accountID }
+    func eventScope() async throws -> AutomationEventScope { .init(accountID: accountID) }
+    func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
+        executed.append(automation.id); return .init(detail: "No inference or external effects")
+    }
+    func executions() -> [UUID] { executed }
+}
+
+private actor RecordingEventExecutor: AutomationExecutor {
+    private var eventIDs: [String] = []
+    func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
+        eventIDs.append(contentsOf: events.map(\.externalEventID))
+        return .init(detail: "No inference or external effects")
+    }
+    func received() -> [String] { eventIDs }
+}
+
+private final class EventScopeProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+    func invalidate() { lock.withLock { active = false } }
+    func commit(_ operation: () throws -> Void) throws {
+        try lock.withLock { guard active else { throw CancellationError() }; try operation() }
+    }
+}
+
+private struct GatedEventScopeExecutor: AutomationExecutor {
+    let scope: EventScopeProbe
+    let gate: SpendGuardNudgePublicationGate
+    func eventScope() async throws -> AutomationEventScope { .init(accountID: "account-A", commit: { try scope.commit($0) }) }
+    func spendGuardContext(for automation: Automation) async throws -> AutomationSpendGuardContext {
+        await gate.wait(); return .init()
+    }
+    func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
+        Issue.record("A revoked account must not execute an event")
+        return .init(detail: "Unexpected execution")
+    }
+}
+
 private actor SpendGuardNudgePublicationGate {
     private var continuation: CheckedContinuation<Void, Never>?
     private var observers: [CheckedContinuation<Void, Never>] = []
@@ -158,6 +266,30 @@ struct AutomationSpendGuardParityTests {
     private var nudgeAt: Date { now.addingTimeInterval(AutomationSpendGuard.idleInterval + 1) }
     private var pauseAt: Date { nudgeAt.addingTimeInterval(AutomationSpendGuard.pauseDelay) }
 
+    private func visibleDefinition(_ value: Automation) -> Automation {
+        .init(id: value.id, agentID: value.agentID, name: value.name, prompt: value.prompt, trigger: value.trigger,
+              enabled: value.enabled, createdAt: value.createdAt, lastRunAt: value.lastRunAt, nextRunAt: value.nextRunAt,
+              revision: value.revision, guardPaused: value.guardPaused)
+    }
+
+    @Test func outboxOwnerVersionSurvivesReopenAndCannotBeReplaced() async throws {
+        let (root, service, enabled, _) = try await fixture(); defer { try? FileManager.default.removeItem(at: root) }
+        try await nudge(service, routine: enabled)
+        let guardID = try #require(await service.spendGuardState(agentID: owner).cardID)
+        let chat = UUID(), version = "fixture-device:fixture-inode:12"
+        let entry = try await service.issueSpendGuardTranscript(agentID: owner, cardID: guardID,
+            accountID: "local", conversationID: chat, isPaused: false, at: nudgeAt, ownerVersion: version)
+        let file = root.appending(path: "automations.json"), before = try Data(contentsOf: file)
+        let reopened = try AutomationService(storeURL: file)
+        #expect(await reopened.spendGuardTranscriptEntries(accountID: "local").first?.ownerVersion == version)
+        await #expect(throws: SpendGuardError.staleCard) {
+            _ = try await reopened.issueSpendGuardTranscript(agentID: owner, cardID: guardID,
+                accountID: "local", conversationID: chat, isPaused: false, at: nudgeAt, ownerVersion: "new-owner")
+        }
+        #expect(try Data(contentsOf: file) == before)
+        #expect(entry.ownerVersion == version)
+    }
+
     @Test(arguments: [SpendGuardAnswer.keep, .pause, .neverAsk, .resume, .stayPaused])
     func answerRemindersDescribeTheAppliedChoiceWithoutClaimingNewPermissions(answer: SpendGuardAnswer) {
         let text = answer.modelAcknowledgmentReminder
@@ -200,6 +332,514 @@ struct AutomationSpendGuardParityTests {
     private func write(_ fixture: SpendGuardStoreFixture, to file: URL) throws {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .millisecondsSince1970
         try encoder.encode(fixture).write(to: file)
+    }
+
+    @Test(arguments: ["schedule", "event"], [false, true])
+    func admissionRevalidatesOwnerAtTheDurableClaim(origin: String, changed: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-admission-owner-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let databaseURL = root.appending(path: "conversations.sqlite3")
+        let repository = try ConversationRepository(databaseURL: databaseURL)
+        var chat = Conversation(title: "Canonical owner", updatedAt: now)
+        chat.agentBinding = .init(accountID: "fixture", agentID: owner)
+        try await repository.save([chat], activityAt: now)
+        let observation = try #require(try await repository.observeUniqueUnreadState(accountID: "fixture", agentID: owner))
+        let executor = AdmissionOwnerCycleExecutor(source: .init(observation: observation, databaseURL: databaseURL, cycle: changed))
+        let service = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let connector = UUID()
+        let trigger: AutomationTrigger = origin == "schedule" ? .cron(expression: "@every 1h", timeZoneIdentifier: "UTC") : .event(.init(connectorID: connector, kind: "fixture"))
+        let routine = try await service.save(.init(agentID: owner, name: "Admission fixture", prompt: "No inference", trigger: trigger, createdAt: now), now: now)
+        let before = try Data(contentsOf: root.appending(path: "automations.json"))
+        let when = now.addingTimeInterval(3601)
+        let runs: [AutomationRun]
+        if origin == "schedule" { runs = await service.fireDue(at: when, executor: executor) }
+        else {
+            runs = await service.fire(events: [.init(connectorID: connector, kind: "fixture", externalEventID: "admission", payloadJSON: Data("{}".utf8), occurredAt: when)], executor: executor, now: when)
+        }
+        let history = await service.history(automationID: routine.id)
+        let executions = await executor.executionCount()
+        #expect(runs.count == (changed ? 0 : 1))
+        #expect(history.count == (changed ? 0 : 1))
+        #expect(executions == (changed ? 0 : 1))
+        if changed && origin == "schedule" { expectNoDifference(try Data(contentsOf: root.appending(path: "automations.json")), before) }
+        if changed { #expect(!observation.isActive || (try? observation.withReadState { _ in true }) == nil) }
+        if changed && origin == "schedule" {
+            let renewed = try #require(try await repository.observeUniqueUnreadState(accountID: "fixture", agentID: owner))
+            let retry = AdmissionOwnerCycleExecutor(source: .init(observation: renewed, databaseURL: databaseURL, cycle: false))
+            #expect(await service.fireDue(at: when, executor: retry).count == 1)
+            #expect(await retry.executionCount() == 1)
+        }
+    }
+
+    @Test func admissionReevaluatesNewUnreadActivityBeforeClaimAndCanRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-admission-activity-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appending(path: "conversations.sqlite3")
+        let repository = try ConversationRepository(databaseURL: url)
+        var chat = Conversation(title: "Canonical owner", updatedAt: now)
+        chat.agentBinding = .init(accountID: "fixture", agentID: owner)
+        try await repository.save([chat], activityAt: now)
+        let observation = try #require(try await repository.observeUniqueUnreadState(accountID: "fixture", agentID: owner))
+        let changed = AdmissionOwnerCycleExecutor(source: .init(observation: observation, databaseURL: url, cycle: false, makeUnread: true))
+        let service = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let routine = try await service.save(.init(agentID: owner, name: "Admission fixture", prompt: "No inference",
+            trigger: .cron(expression: "@every 1h", timeZoneIdentifier: "UTC"), createdAt: now), now: now)
+        let when = now.addingTimeInterval(3601)
+        let rejected = await service.fireDue(at: when, executor: changed)
+        let history = await service.history(automationID: routine.id)
+        #expect(rejected.isEmpty && history.isEmpty)
+        #expect(await changed.executionCount() == 0)
+        let fresh = AdmissionOwnerCycleExecutor(source: .init(observation: observation, databaseURL: url, cycle: false))
+        let retried = await service.fireDue(at: when, executor: fresh)
+        #expect(retried.count == 1)
+        #expect(await fresh.executionCount() == 1)
+        #expect(await service.spendGuardState(agentID: owner).nudgedAt == when)
+    }
+
+    @Test func partiallyAdmittedEventRetriesOnlyItsUnadmittedOwnerAfterReopening() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-retry-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let db = root.appending(path: "conversations.sqlite3"), file = root.appending(path: "automations.json")
+        let repo = try ConversationRepository(databaseURL: db)
+        var chat = Conversation(title: "Owner", updatedAt: now)
+        chat.agentBinding = .init(accountID: "fixture", agentID: owner)
+        try await repo.save([chat], activityAt: now)
+        let observation = try #require(try await repo.observeUniqueUnreadState(accountID: "fixture", agentID: owner))
+        let service = try AutomationService(storeURL: file), connector = UUID()
+        let trigger = AutomationTrigger.event(.init(connectorID: connector, kind: "fixture"))
+        let first = try await service.save(.init(agentID: peer, name: "First", prompt: "No inference", trigger: trigger, createdAt: now), now: now)
+        let second = try await service.save(.init(agentID: owner, name: "Second", prompt: "No inference", trigger: trigger, createdAt: now), now: now)
+        let when = now.addingTimeInterval(3601)
+        let event = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "delivery", payloadJSON: Data("{}".utf8), occurredAt: when)
+        let stale = PartialEventExecutor(owner: owner, source: .init(observation: observation, databaseURL: db, cycle: false, invalidate: true))
+        let admitted = await service.fire(events: [event], executor: stale, now: when)
+        expectNoDifference(admitted.map(\.automationID), [first.id])
+        let firstExecutions = await stale.executions()
+        expectNoDifference(firstExecutions, [first.id])
+        let reopened = try AutomationService(storeURL: file)
+        let renewed = try #require(try await repo.observeUniqueUnreadState(accountID: "fixture", agentID: owner))
+        let fresh = PartialEventExecutor(owner: owner, source: .init(observation: renewed, databaseURL: db, cycle: false))
+        let retried = await reopened.fire(events: [event], executor: fresh, now: when.addingTimeInterval(1))
+        expectNoDifference(retried.map(\.automationID), [second.id])
+        let secondExecutions = await fresh.executions()
+        expectNoDifference(secondExecutions, [second.id])
+        let duplicate = await reopened.fire(events: [event], executor: fresh, now: when.addingTimeInterval(2))
+        expectNoDifference(duplicate, [])
+    }
+
+    @Test func acceptedEventSurvivesDebounceCancellationAndSchedulerRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-handoff-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), service = try AutomationService(storeURL: file)
+        let connector = UUID()
+        let routine = try await service.save(.init(agentID: owner, name: "Listener", prompt: "No inference",
+            trigger: .event(.init(connectorID: connector, kind: "fixture")), createdAt: now), now: now)
+        let event = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "durable",
+            payloadJSON: Data("{}".utf8), occurredAt: now)
+        let executor = ScopedEventExecutor("account-A")
+        let hub = AutomationTriggerHub(service: service, executor: executor, debounce: .seconds(60))
+        #expect(await hub.ingest(event))
+        await hub.cancel()
+        #expect(await executor.executions().isEmpty)
+        let reopened = try AutomationService(storeURL: file)
+        let newExecutor = ScopedEventExecutor("account-A")
+        let scheduler = AutomationScheduler(service: reopened, executor: newExecutor)
+        let recovered = await scheduler.runOnce(at: now.addingTimeInterval(1))
+        expectNoDifference(recovered.map(\.automationID), [routine.id])
+        #expect(await newExecutor.executions() == [routine.id])
+        #expect(await reopened.fire(events: [event], executor: newExecutor, now: now.addingTimeInterval(2)).isEmpty)
+    }
+
+    @Test func independentServicesPreserveBothAcceptedEvents() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-peers-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), connector = UUID()
+        let seed = try AutomationService(storeURL: file)
+        _ = try await seed.save(.init(agentID: owner, name: "Listener", prompt: "No inference",
+            trigger: .event(.init(connectorID: connector, kind: "fixture")), createdAt: now), now: now)
+        let first = try AutomationService(storeURL: file), second = try AutomationService(storeURL: file)
+        let executor = RecordingEventExecutor()
+        func event(_ id: String) -> AutomationEvent {
+            .init(connectorID: connector, kind: "fixture", externalEventID: id, payloadJSON: Data("{}".utf8), occurredAt: now)
+        }
+        #expect(await first.enqueueEvents([event("first")], executor: executor))
+        #expect(await second.enqueueEvents([event("second")], executor: executor))
+        let reopened = try AutomationService(storeURL: file)
+        _ = await reopened.retryPendingEvents(executor: executor, now: now)
+        let received = await executor.received()
+        #expect(Set(received) == ["first", "second"])
+        #expect(received.count == 2)
+    }
+
+    @Test func staleServiceCannotOverwriteAnotherServicesDefinitionEdit() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-definition-peers-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), seed = try AutomationService(storeURL: file)
+        let original = try await seed.save(.init(agentID: owner, name: "Original", prompt: "No inference",
+            trigger: .cron(expression: "@every 1h", timeZoneIdentifier: "UTC"), createdAt: now), now: now)
+        let first = try AutomationService(storeURL: file), second = try AutomationService(storeURL: file)
+        var changed = original; changed.name = "Newer title"
+        let retained = try await first.save(changed, now: now.addingTimeInterval(1))
+        var stale = original; stale.prompt = "Stale edit"
+        await #expect(throws: (any Error).self) { _ = try await second.save(stale, now: now.addingTimeInterval(2)) }
+        let reopened = try AutomationService(storeURL: file)
+        #expect(await reopened.list().first == retained)
+    }
+
+    @Test func staleDefinitionCannotFollowAPauseResumeCycleInAnotherService() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-definition-pause-peer-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), seed = try AutomationService(storeURL: file)
+        let original = try await seed.save(.init(agentID: owner, name: "Original", prompt: "No inference",
+            trigger: .cron(expression: "@every 1h", timeZoneIdentifier: "UTC"), createdAt: now), now: now)
+        let first = try AutomationService(storeURL: file), second = try AutomationService(storeURL: file)
+        try await first.answerSpendGuard(.pause, agentID: owner, at: now.addingTimeInterval(1))
+        let card = try #require(await first.spendGuardState(agentID: owner).cardID)
+        try await first.answerSpendGuard(.resume, agentID: owner, cardID: card, at: now.addingTimeInterval(2))
+        let retained = try #require(await first.list().first)
+        var stale = original; stale.prompt = "Stale edit"
+        await #expect(throws: (any Error).self) { _ = try await second.save(stale, now: now.addingTimeInterval(3)) }
+        let reopened = try AutomationService(storeURL: file)
+        #expect(await reopened.list().first == retained)
+    }
+
+    @Test func definitionEditPreservesRunStateAdvancedByAnotherService() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-definition-run-peer-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), seed = try AutomationService(storeURL: file)
+        let original = try await seed.save(.init(agentID: owner, name: "Original", prompt: "No inference",
+            trigger: .cron(expression: "@every 1h", timeZoneIdentifier: "UTC"), createdAt: now), now: now)
+        let first = try AutomationService(storeURL: file), second = try AutomationService(storeURL: file)
+        let when = now.addingTimeInterval(120)
+        _ = try await first.runNow(id: original.id, executor: SpendGuardExecutor(), now: when)
+        let advanced = try #require(await first.list().first)
+        var edit = original; edit.prompt = "Updated definition"
+        let saved = try await second.save(edit, now: when.addingTimeInterval(1))
+        #expect(saved.lastRunAt == advanced.lastRunAt && saved.nextRunAt == advanced.nextRunAt)
+        #expect(saved.prompt == "Updated definition")
+        let reopened = try AutomationService(storeURL: file)
+        #expect(await reopened.history(automationID: original.id).count == 1)
+        #expect(await reopened.list().first == saved)
+    }
+
+    @Test func evenAnOtherwiseUnchangedStoreWriteAdvancesItsGeneration() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-generation-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), service = try AutomationService(storeURL: file)
+        _ = try await service.save(.init(agentID: owner, name: "Fixture", prompt: "No inference",
+            trigger: .cron(expression: "@every 1h", timeZoneIdentifier: "UTC"), createdAt: now), now: now)
+        let first = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        let firstID = try #require(first["storeGeneration"] as? String)
+        #expect(await service.enqueueEvents([], executor: ScopedEventExecutor("local")))
+        let second = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        let secondID = try #require(second["storeGeneration"] as? String)
+        #expect(firstID != secondID)
+    }
+
+    @Test func anAlreadyOpenServiceSeesAnEventAcceptedByItsPeer() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-peer-refresh-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), connector = UUID()
+        let seed = try AutomationService(storeURL: file)
+        let routine = try await seed.save(.init(agentID: owner, name: "Listener", prompt: "No inference",
+            trigger: .event(.init(connectorID: connector, kind: "fixture")), createdAt: now), now: now)
+        let writer = try AutomationService(storeURL: file), reader = try AutomationService(storeURL: file)
+        let recorder = RecordingEventExecutor()
+        let event = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "new-peer-event",
+            payloadJSON: Data("{}".utf8), occurredAt: now)
+        #expect(await writer.enqueueEvents([event], executor: recorder))
+        let runs = await reader.retryPendingEvents(executor: recorder, now: now)
+        expectNoDifference(runs.map(\.automationID), [routine.id])
+        #expect(await recorder.received() == ["new-peer-event"])
+        #expect(await writer.retryPendingEvents(executor: recorder, now: now).isEmpty)
+    }
+
+    @Test func anotherServiceCannotAdmitAnEventWhileItsFirstRunIsLive() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-peer-admit-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), connector = UUID()
+        let seed = try AutomationService(storeURL: file)
+        let routine = try await seed.save(.init(agentID: owner, name: "Listener", prompt: "No inference",
+            trigger: .event(.init(connectorID: connector, kind: "fixture")), createdAt: now), now: now)
+        let first = try AutomationService(storeURL: file), second = try AutomationService(storeURL: file)
+        let gate = SpendGuardGate(), recorder = RecordingEventExecutor()
+        let event = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "once",
+            payloadJSON: Data("{}".utf8), occurredAt: now)
+        #expect(await first.enqueueEvents([event], executor: gate))
+        let work = Task { await first.retryPendingEvents(executor: gate, now: now) }
+        await gate.waitForEntry()
+        let duplicate = await second.fire(events: [event], executor: recorder, now: now)
+        #expect(duplicate.isEmpty)
+        #expect(await recorder.received().isEmpty)
+        await gate.finish()
+        let completed = await work.value
+        expectNoDifference(completed.map(\.automationID), [routine.id])
+        #expect(await second.history(automationID: routine.id).first?.status == .ok)
+    }
+
+    @Test func independentProcessWriteIsPreservedWhenAnEventIsAccepted() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-child-writer-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), connector = UUID()
+        let service = try AutomationService(storeURL: file)
+        _ = try await service.save(.init(agentID: owner, name: "Listener", prompt: "No inference",
+            trigger: .event(.init(connectorID: connector, kind: "fixture")), createdAt: now), now: now)
+        let marker = "\(connector):external-process-marker"
+        let script = """
+        import fcntl,json,os,sys,uuid
+        with open(sys.argv[1], 'r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            print('ready', flush=True)
+            sys.stdin.readline()
+            with open(sys.argv[2], 'r') as source: state = json.load(source)
+            state['eventClaims'].append(sys.argv[3])
+            state['storeGeneration'] = str(uuid.uuid4()).upper()
+            temp = sys.argv[2] + '.child-' + str(os.getpid())
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'w') as target:
+                json.dump(state, target)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temp, sys.argv[2])
+        """
+        let process = Process(), input = Pipe(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = ["-c", script, root.appending(path: ".automations.json.coordination.lock").path, file.path, marker]
+        process.standardInput = input; process.standardOutput = output
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        let ready = try #require(try output.fileHandleForReading.read(upToCount: 6))
+        #expect(String(decoding: ready, as: UTF8.self) == "ready\n")
+        let executor = RecordingEventExecutor()
+        let own = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "own-event",
+            payloadJSON: Data("{}".utf8), occurredAt: now)
+        let task = Task { await service.enqueueEvents([own], executor: executor) }
+        await Task.yield()
+        try input.fileHandleForWriting.write(contentsOf: Data("\n".utf8))
+        try input.fileHandleForWriting.close()
+        // Foundation may deliver process termination on the main run loop. Do
+        // not block that run loop while waiting for the child to exit.
+        await Task.detached { process.waitUntilExit() }.value
+        #expect(process.terminationStatus == 0)
+        #expect(await task.value)
+        let json = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        #expect((json["eventClaims"] as? [String])?.contains(marker) == true)
+        let reopened = try AutomationService(storeURL: file)
+        _ = await reopened.retryPendingEvents(executor: executor, now: now)
+        #expect(await executor.received() == ["own-event"])
+    }
+
+    @Test func openingAnotherServiceDoesNotInterruptALiveRun() async throws {
+        let (root, service, routine, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executor = SpendGuardGate()
+        let work = Task { try await service.runNow(id: routine.id, executor: executor, now: now) }
+        await executor.waitForEntry()
+        let peer = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let observed = await peer.history(automationID: routine.id)
+        #expect(observed.first?.status == .running)
+        await executor.finish()
+        let result = try await work.value
+        #expect(result.status == .ok)
+        let reopened = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        #expect(await reopened.history(automationID: routine.id).first?.status == .ok)
+    }
+
+    @Test func completingALiveRunPreservesEventsAcceptedByAnotherService() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-finish-peer-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), connector = UUID()
+        let first = try AutomationService(storeURL: file)
+        let routine = try await first.save(.init(agentID: owner, name: "Listener", prompt: "No inference",
+            trigger: .event(.init(connectorID: connector, kind: "fixture")), createdAt: now), now: now)
+        let gate = SpendGuardGate(), work = Task { try await first.runNow(id: routine.id, executor: gate, now: now) }
+        await gate.waitForEntry()
+        let peer = try AutomationService(storeURL: file), recorder = RecordingEventExecutor()
+        let event = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "while-running",
+            payloadJSON: Data("{}".utf8), occurredAt: now)
+        #expect(await peer.enqueueEvents([event], executor: recorder))
+        await gate.finish()
+        let result = try await work.value
+        #expect(result.status == .ok)
+        let reopened = try AutomationService(storeURL: file)
+        let completed = await reopened.history(automationID: routine.id)
+        #expect(completed.first?.status == .ok)
+        _ = await reopened.retryPendingEvents(executor: recorder, now: now.addingTimeInterval(1))
+        #expect(await recorder.received() == ["while-running"])
+    }
+
+    @Test func failedEventJournalWriteIsNotAcknowledgedAndCanBeRetried() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-write-failure-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), backup = root.appending(path: "automations.backup")
+        let service = try AutomationService(storeURL: file), connector = UUID()
+        let routine = try await service.save(.init(agentID: owner, name: "Listener", prompt: "No inference",
+            trigger: .event(.init(connectorID: connector, kind: "fixture")), createdAt: now), now: now)
+        let event = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "write-failure",
+            payloadJSON: Data("{}".utf8), occurredAt: now)
+        let executor = ScopedEventExecutor("account-A")
+        let hub = AutomationTriggerHub(service: service, executor: executor, debounce: .seconds(60))
+        try FileManager.default.moveItem(at: file, to: backup)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        #expect(!(await hub.ingest(event)))
+        #expect(await hub.queuedCount() == 0)
+        try FileManager.default.removeItem(at: file); try FileManager.default.moveItem(at: backup, to: file)
+        #expect(await hub.ingest(event))
+        await hub.cancel()
+        let reopened = try AutomationService(storeURL: file)
+        let recovered = await reopened.retryPendingEvents(executor: executor, now: now)
+        expectNoDifference(recovered.map(\.automationID), [routine.id])
+    }
+
+    @Test func eventJournalRemainsPrivateAcrossAtomicReplacements() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-private-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), service = try AutomationService(storeURL: file), connector = UUID()
+        _ = try await service.save(.init(agentID: owner, name: "Listener", prompt: "No inference",
+            trigger: .event(.init(connectorID: connector, kind: "fixture")), createdAt: now), now: now)
+        let event = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "private",
+            payloadJSON: Data(#"{"private":"fixture"}"#.utf8), occurredAt: now)
+        #expect(await service.enqueueEvents([event], executor: ScopedEventExecutor("account-A")))
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        let mode = try #require(attributes[.posixPermissions] as? NSNumber).intValue
+        #expect(mode & 0o077 == 0)
+    }
+
+    @Test func pendingEventWaitsForItsOriginalAccount() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-account-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), service = try AutomationService(storeURL: file), connector = UUID()
+        let routine = try await service.save(.init(agentID: owner, name: "Listener", prompt: "No inference",
+            trigger: .event(.init(connectorID: connector, kind: "fixture")), createdAt: now), now: now)
+        let event = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "account",
+            payloadJSON: Data("{}".utf8), occurredAt: now)
+        #expect(await service.enqueueEvents([event], executor: ScopedEventExecutor("account-A")))
+        let reopened = try AutomationService(storeURL: file), other = ScopedEventExecutor("account-B")
+        #expect(await reopened.retryPendingEvents(executor: other, now: now).isEmpty)
+        #expect(await other.executions().isEmpty)
+        #expect(!(await reopened.enqueueEvents([event], executor: other)))
+        let original = ScopedEventExecutor("account-A")
+        let recovered = await reopened.retryPendingEvents(executor: original, now: now)
+        expectNoDifference(recovered.map(\.automationID), [routine.id])
+    }
+
+    @Test func accountTransitionBeforeJournalCommitRejectsTheHandoff() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-scope-fence-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), service = try AutomationService(storeURL: file), connector = UUID()
+        _ = try await service.save(.init(agentID: owner, name: "Listener", prompt: "No inference",
+            trigger: .event(.init(connectorID: connector, kind: "fixture")), createdAt: now), now: now)
+        let before = try Data(contentsOf: file)
+        let event = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "scope-transition",
+            payloadJSON: Data("{}".utf8), occurredAt: now)
+        let gate = SpendGuardNudgePublicationGate(), scope = EventScopeProbe()
+        let work = Task { await service.enqueueEvents([event], executor: GatedEventScopeExecutor(scope: scope, gate: gate)) }
+        await gate.waitForEntry()
+        scope.invalidate(); await gate.release()
+        #expect(await work.value == false)
+        expectNoDifference(try Data(contentsOf: file), before)
+        let reopened = try AutomationService(storeURL: file), replacement = ScopedEventExecutor("account-B")
+        #expect(await reopened.retryPendingEvents(executor: replacement, now: now).isEmpty)
+    }
+
+    @Test func pendingEventCannotFollowPauseAndResumeAcrossRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-pause-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "automations.json"), service = try AutomationService(storeURL: file), connector = UUID()
+        let routine = try await service.save(.init(agentID: owner, name: "Listener", prompt: "No inference",
+            trigger: .event(.init(connectorID: connector, kind: "fixture")), createdAt: now), now: now)
+        let old = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "before-pause",
+            payloadJSON: Data("{}".utf8), occurredAt: now)
+        let executor = ScopedEventExecutor("account-A")
+        #expect(await service.enqueueEvents([old], executor: executor))
+        try await service.answerSpendGuard(.pause, agentID: owner, at: now.addingTimeInterval(1))
+        let card = try #require(await service.spendGuardState(agentID: owner).cardID)
+        try await service.answerSpendGuard(.resume, agentID: owner, cardID: card, at: now.addingTimeInterval(2))
+        let reopened = try AutomationService(storeURL: file), fresh = ScopedEventExecutor("account-A")
+        #expect(await reopened.retryPendingEvents(executor: fresh, now: now.addingTimeInterval(3)).isEmpty)
+        let next = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "after-resume",
+            payloadJSON: Data("{}".utf8), occurredAt: now.addingTimeInterval(4))
+        let runs = await reopened.fire(events: [next], executor: fresh, now: now.addingTimeInterval(4))
+        expectNoDifference(runs.map(\.automationID), [routine.id])
+    }
+
+    @Test func pendingEventCannotFollowAnOwnerCycleAfterReopening() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-owner-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let db = root.appending(path: "conversations.sqlite3"), file = root.appending(path: "automations.json")
+        let repo = try ConversationRepository(databaseURL: db)
+        var chat = Conversation(title: "Owner", updatedAt: now); chat.agentBinding = .init(accountID: "fixture", agentID: owner)
+        try await repo.save([chat], activityAt: now)
+        let observation = try #require(try await repo.observeUniqueUnreadState(accountID: "fixture", agentID: owner))
+        let service = try AutomationService(storeURL: file), connector = UUID()
+        _ = try await service.save(.init(agentID: owner, name: "Listener", prompt: "No inference",
+            trigger: .event(.init(connectorID: connector, kind: "fixture")), createdAt: now), now: now)
+        let event = AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "owner-cycle",
+            payloadJSON: Data("{}".utf8), occurredAt: now)
+        let original = PartialEventExecutor(owner: owner, source: .init(observation: observation, databaseURL: db, cycle: false))
+        #expect(await service.enqueueEvents([event], executor: original))
+        let peer = try ConversationRepository(databaseURL: db)
+        var hidden = chat; hidden.hiddenAt = now.addingTimeInterval(1)
+        try await peer.upsert(hidden); try await peer.upsert(chat)
+        let renewed = try #require(try await peer.observeUniqueUnreadState(accountID: "fixture", agentID: owner))
+        let reopened = try AutomationService(storeURL: file)
+        let replacement = PartialEventExecutor(owner: owner, source: .init(observation: renewed, databaseURL: db, cycle: false))
+        #expect(await reopened.retryPendingEvents(executor: replacement, now: now.addingTimeInterval(2)).isEmpty)
+        #expect(await replacement.executions().isEmpty)
+        #expect(await reopened.fire(events: [event], executor: replacement, now: now.addingTimeInterval(3)).isEmpty)
+    }
+
+    @Test func partialBatchesDoNotRepeatAnAlreadyAdmittedTargetAfterReordering() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-event-batches-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let db = root.appending(path: "conversations.sqlite3"), file = root.appending(path: "automations.json")
+        let repo = try ConversationRepository(databaseURL: db)
+        var chat = Conversation(title: "Owner", updatedAt: now); chat.agentBinding = .init(accountID: "fixture", agentID: owner)
+        try await repo.save([chat], activityAt: now)
+        let observation = try #require(try await repo.observeUniqueUnreadState(accountID: "fixture", agentID: owner))
+        let service = try AutomationService(storeURL: file), connector = UUID()
+        let trigger = AutomationTrigger.event(.init(connectorID: connector, kind: "fixture"))
+        let first = try await service.save(.init(agentID: peer, name: "First", prompt: "No inference", trigger: trigger, createdAt: now), now: now)
+        let second = try await service.save(.init(agentID: owner, name: "Second", prompt: "No inference", trigger: trigger, createdAt: now), now: now)
+        let events = (0..<26).map { AutomationEvent(connectorID: connector, kind: "fixture", externalEventID: "event-\($0)",
+            payloadJSON: Data("{}".utf8), occurredAt: now) }
+        let stale = PartialEventExecutor(owner: owner, source: .init(observation: observation, databaseURL: db, cycle: false, invalidate: true))
+        let initial = await service.fire(events: events, executor: stale, now: now)
+        expectNoDifference(initial.map(\.automationID), [first.id, first.id])
+        #expect(initial.map(\.coalescedEventIDs).map(\.count) == [25, 1])
+        let reopened = try AutomationService(storeURL: file)
+        let renewed = try #require(try await repo.observeUniqueUnreadState(accountID: "fixture", agentID: owner))
+        let fresh = PartialEventExecutor(owner: owner, source: .init(observation: renewed, databaseURL: db, cycle: false))
+        let retry = await reopened.fire(events: events.reversed(), executor: fresh, now: now.addingTimeInterval(1))
+        expectNoDifference(retry.map(\.automationID), [second.id, second.id])
+        #expect(Set(retry.flatMap(\.coalescedEventIDs)) == Set(events.map(\.externalEventID)))
+        #expect(await fresh.executions() == [second.id, second.id])
+    }
+
+    @Test func nudgePublicationRequiresItsOriginalActivityAuthorityAtTheDurableWrite() async throws {
+        let (root, service, _, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let activity = SpendGuardNudgeActivity(.init(lastViewedAt: now, unreadCount: 15))
+        let executor = SpendGuardNudgeExecutor(activity: activity)
+        _ = await service.fireDue(at: nudgeAt, executor: executor)
+        let nudge = try #require(await executor.observations().prepared.first)
+        try nudge.checkCurrent()
+        let file = root.appending(path: "automations.json")
+        let before = try Data(contentsOf: file)
+        activity.close()
+        await #expect(throws: CancellationError.self) {
+            _ = try await service.issueSpendGuardTranscript(agentID: nudge.agentID, cardID: nudge.cardID,
+                accountID: nudge.destination.accountID, conversationID: nudge.destination.conversationID,
+                isPaused: false, at: nudge.nudgedAt, commit: { try nudge.withCurrent($0) })
+        }
+        expectNoDifference(try Data(contentsOf: file), before)
+        let entries = await service.spendGuardTranscriptEntries(accountID: nudge.destination.accountID)
+        expectNoDifference(entries, [])
     }
 
     @Test(arguments: [false, true])
@@ -463,7 +1103,7 @@ struct AutomationSpendGuardParityTests {
         try await service.answerSpendGuard(answer, agentID: owner, at: resumeAt)
         let definitions = await service.list(), guardState = await service.spendGuardState(agentID: owner)
         var expected = enabled; expected.nextRunAt = resumeAt.addingTimeInterval(3_600)
-        expectNoDifference(definitions, [expected, disabled])
+        expectNoDifference(definitions.map(visibleDefinition), [expected, disabled])
         expectNoDifference(guardState.guardPausedAutomationIDs, [])
         expectNoDifference(guardState.nudgedAt, nil)
         expectNoDifference(guardState.cardID, nil)
@@ -484,7 +1124,7 @@ struct AutomationSpendGuardParityTests {
         try await service.answerSpendGuard(.stayPaused, agentID: owner, at: now.addingTimeInterval(120))
         let definitions = await service.list(), guardState = await service.spendGuardState(agentID: owner)
         var expected = enabled; expected.enabled = false; expected.nextRunAt = nil
-        expectNoDifference(definitions, [expected, disabled])
+        expectNoDifference(definitions.map(visibleDefinition), [expected, disabled])
         expectNoDifference(guardState.guardPausedAutomationIDs, [])
         expectNoDifference(guardState.cardID, nil)
         let history = await service.history(automationID: enabled.id)
@@ -874,7 +1514,7 @@ struct AutomationSpendGuardParityTests {
         #expect(states[owner]?.cardID != nil && states[peer]?.cardID != nil && states[owner]?.cardID != states[peer]?.cardID)
         expectNoDifference(states[owner]?.snoozedUntil, legacy.snoozedUntil); expectNoDifference(states[owner]?.optedOut, true)
         let json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
-        expectNoDifference(json["schemaVersion"] as? Int, 3); #expect(json["spendGuard"] == nil)
+        expectNoDifference(json["schemaVersion"] as? Int, 7); #expect(json["spendGuard"] == nil)
         let restored = try AutomationService(storeURL: file), durableStates = await restored.spendGuardStates()
         expectNoDifference(durableStates, states)
         try await restored.answerSpendGuard(.resume, agentID: owner, cardID: states[owner]?.cardID, at: pauseAt)
@@ -1094,7 +1734,7 @@ struct AutomationSpendGuardParityTests {
         expectNoDifference(try Data(contentsOf: file), bytes)
     }
 
-    @Test(arguments: [2, 3, 99])
+    @Test(arguments: [2, 3, 4, 5, 99])
     func unsupportedOrIncompleteSchemasAreRejectedWithoutRewriting(version: Int) async throws {
         let (root, _, enabled, _) = try await fixture(); defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appending(path: "automations.json")

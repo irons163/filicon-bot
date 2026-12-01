@@ -5,7 +5,7 @@ import XCTest
 @MainActor
 final class SkillPublishingAppIntegrationTests: XCTestCase {
     func testUnconfiguredPublishingFailsClosedAndInvalidEndpointIsRejected() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "FiliconSkillPublishingApp-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "FiliconSkillPublishingApp-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         UserDefaults.standard.removeObject(forKey: "FiliconSkillPublishingEndpoint")
         defer { UserDefaults.standard.removeObject(forKey: "FiliconSkillPublishingEndpoint") }

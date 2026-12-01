@@ -6,6 +6,25 @@ import FiliconAgents
 
 @Suite("Workflow app service")
 struct WorkflowServiceTests {
+    @Test(arguments: ["manual", "event", "schedule", "replay", "learning"])
+    func corruptedCurrentLibraryCannotRunCachedWorkflow(route: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "workflow-corrupt-current-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "workflows.json")
+        let service = try WorkflowService.persistent(workflowsURL: file, runHistoryURL: root.appending(path: "runs.json"),
+            promptExecutor: WorkflowPromptStub(), actionHandler: WorkflowActionStub())
+        _ = try await service.create(.init(id: "manual", name: "Manual", steps: [.prompt("Never run")]))
+        if route == "learning" { _ = try await service.ensureLearningWorkflow(agentID: UUID()) }
+        var raw = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        raw["storeRevision"] = NSNull()
+        try JSONSerialization.data(withJSONObject: raw).write(to: file, options: .atomic)
+        await #expect(throws: AgentWorkflowError.malformed("invalid store revision")) {
+            if route == "learning" { _ = try await service.ensureLearningWorkflow(agentID: UUID()) }
+            else { _ = try await self.dispatch(route, service: service, replayID: UUID(), lease: nil) }
+        }
+        #expect(await service.runs().isEmpty)
+    }
+
     @Test(arguments: ["manual", "event", "schedule", "replay"])
     func revokedOrSuspendedDispatchDoesNotReachTheRuntimeOrChangeDefinitions(route: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "workflow-scope-service-\(UUID())")

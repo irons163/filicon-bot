@@ -13,7 +13,7 @@ final class SecurityKeyAppIntegrationTests: XCTestCase {
             if let previous { defaults.set(previous, forKey: "FiliconSecurityKeyEnabled") }
             else { defaults.removeObject(forKey: "FiliconSecurityKeyEnabled") }
         }
-        let root = FileManager.default.temporaryDirectory.appending(path: "FiliconSecurityKeyApp-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "FiliconSecurityKeyApp-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         XCTAssertFalse(model.securityKeyEnabled)

@@ -12,6 +12,14 @@ struct AutomationIngressSettingsView: View {
     @State private var port = "0"
     @State private var localNetworkOptIn = false
     @State private var endpoints: [UUID: URL] = [:]
+    @State private var teamsTenantID = ""
+    @State private var teamsClientID = ""
+    @State private var teamsCallbackPort = "39871"
+    @State private var teamsResumeAfterRestart = false
+
+    init(initialProvider: AutomationIngressProvider = .generic) {
+        _provider = State(initialValue: initialProvider)
+    }
 
     var body: some View {
         let _ = uiLocale.identifier
@@ -31,11 +39,17 @@ struct AutomationIngressSettingsView: View {
             if let error = model.automationIngressStatus.error, !error.isEmpty {
                 Text(FiliconLocalization.message(error)).foregroundStyle(.red).textSelection(.enabled)
             }
-            Picker(l10n("Bind"), selection: $bindMode) {
-                Text(l10n("This Mac only")).tag(AutomationIngressBindMode.loopback)
-                Text(l10n("Local network")).tag(AutomationIngressBindMode.localNetwork)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n("Bind"))
+                Picker("", selection: $bindMode) {
+                    Text(l10n("This Mac only")).tag(AutomationIngressBindMode.loopback)
+                    Text(l10n("Local network")).tag(AutomationIngressBindMode.localNetwork)
+                }.labelsHidden().accessibilityLabel(l10n("Bind"))
             }
-            TextField(l10n("Port (0 chooses an available port)"), text: $port)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n("Port (0 chooses an available port)"))
+                TextField("", text: $port).accessibilityLabel(l10n("Port (0 chooses an available port)"))
+            }.padding(.horizontal, 8)
             if bindMode == .localNetwork {
                 Toggle(l10n("I understand devices on my local network can reach these signed webhook endpoints"), isOn: $localNetworkOptIn)
                 Text(l10n("Each request still needs the route-specific HMAC secret. Filicon never exposes webhook secrets in this screen or its audit log."))
@@ -43,13 +57,20 @@ struct AutomationIngressSettingsView: View {
             }
 
             Divider()
-            Picker(l10n("Provider"), selection: $provider) {
-                ForEach(AutomationIngressProvider.allCases) { value in
-                    Text(providerLabel(value)).tag(value)
-                }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n("Provider"))
+                Picker("", selection: $provider) {
+                    ForEach(AutomationIngressProvider.allCases) { value in
+                        Text(providerLabel(value)).tag(value)
+                    }
+                }.labelsHidden().accessibilityLabel(l10n("Provider"))
             }
-            TextField(l10n("Route name"), text: $routeName)
-            SecureField(l10n("Signing secret"), text: $secret)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n("Route name"))
+                TextField("", text: $routeName).accessibilityLabel(l10n("Route name"))
+                Text(l10n("Signing secret"))
+                SecureField("", text: $secret).accessibilityLabel(l10n("Signing secret"))
+            }.padding(.horizontal, 8)
             Text(FiliconLocalization.string(provider.authenticationSemantics))
                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             Button(l10n("Add signed route")) {
@@ -63,7 +84,74 @@ struct AutomationIngressSettingsView: View {
             }
             .disabled(routeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || secret.isEmpty)
 
+            if provider == .microsoftTeams {
+                Divider()
+                Text(l10n("Teams signed-in user")).font(.headline)
+                Text(l10n("Link your current Filicon account to your Microsoft work or school account. Only matching signed Teams messages can start restricted routines."))
+                    .font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(l10n("Microsoft tenant ID"))
+                    TextField("", text: $teamsTenantID).accessibilityLabel(l10n("Microsoft tenant ID"))
+                    Text(l10n("Microsoft application client ID"))
+                    TextField("", text: $teamsClientID).accessibilityLabel(l10n("Microsoft application client ID"))
+                    Text(l10n("Registered callback port"))
+                    TextField("", text: $teamsCallbackPort).accessibilityLabel(l10n("Registered callback port"))
+                }.padding(.horizontal, 8)
+                Text(l10n("Register this public-client redirect URI in the Microsoft application manifest using the same port."))
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let port = UInt16(teamsCallbackPort.trimmingCharacters(in: .whitespacesAndNewlines)), port != 0 {
+                    let redirect = "http://127.0.0.1:\(port)/oauth/callback"
+                    HStack {
+                        Text(redirect).font(.caption.monospaced()).textSelection(.enabled)
+                        Button(l10n("Copy")) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(redirect, forType: .string)
+                        }
+                    }
+                }
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    if let identity = model.teamsIdentity, identity.expiresAt > context.date, model.hasCurrentTeamsIdentity {
+                        HStack {
+                            Text(l10n("Microsoft user ID"))
+                            Text(identity.userID.uuidString.lowercased()).textSelection(.enabled)
+                        }.font(.caption.monospaced())
+                        HStack {
+                            Text(l10n("Microsoft verification expires"))
+                            Text(identity.expiresAt, style: .time)
+                        }.font(.caption).foregroundStyle(.secondary)
+                    } else if model.teamsIdentity != nil || model.teamsHasRecoverySession {
+                        Text(l10n("The linked sign-in expired or is unavailable. Reconnect to resume restricted routines."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(l10n("Restore Microsoft sign-in after restart"),
+                       isOn: model.teamsHasRecoverySession ? .constant(true) : $teamsResumeAfterRestart)
+                    .disabled(model.teamsIdentityConnecting || model.teamsHasRecoverySession)
+                Text(l10n("This option saves the short-lived Microsoft access token in Keychain. Restore requires the same Filicon sign-in and an unexpired token."))
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button(l10n("Connect Microsoft account")) {
+                        let (tenant, client, port) = (teamsTenantID, teamsClientID, teamsCallbackPort)
+                        let resume = model.teamsHasRecoverySession || teamsResumeAfterRestart
+                        Task { await model.connectTeamsIdentity(tenantText: tenant, clientText: client, portText: port, resumeAfterRestart: resume) }
+                    }
+                    .disabled(!model.canConnectTeamsIdentity || model.teamsIdentityConnecting || teamsTenantID.isEmpty || teamsClientID.isEmpty)
+                    if model.teamsIdentityConnecting {
+                        ProgressView().controlSize(.small)
+                        Button(l10n("Cancel")) { Task { await model.disconnectTeamsIdentity() } }
+                    } else if model.teamsIdentity != nil || model.teamsHasRecoverySession {
+                        Button(l10n("Disconnect")) { Task { await model.disconnectTeamsIdentity() } }
+                    }
+                }
+                if !model.canConnectTeamsIdentity {
+                    Text(l10n("Sign in to Filicon and enter a tenant ID, client ID, and registered callback port."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             ForEach(model.automationIngressRoutes) { route in
+                let snapshot = model.automationIngressRouteSnapshots[route.id]
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         VStack(alignment: .leading) {
@@ -73,8 +161,9 @@ struct AutomationIngressSettingsView: View {
                         Spacer()
                         Button(l10n("Remove"), role: .destructive) {
                             Task {
-                                await model.removeAutomationIngressRoute(id: route.id)
-                                endpoints.removeValue(forKey: route.id)
+                                guard let snapshot else { return }
+                                await model.removeAutomationIngressRoute(snapshot)
+                                await refreshEndpoints()
                             }
                         }
                     }
@@ -103,7 +192,9 @@ struct AutomationIngressSettingsView: View {
                                 HStack {
                                     Text(entry.provider.map(providerLabel) ?? l10n("Unknown route"))
                                     Text(entry.receivedAt, style: .relative)
-                                    if let externalID = entry.externalEventID { Text(externalID).textSelection(.enabled) }
+                                    if let deliveryID = entry.deliveryID ?? entry.externalEventID {
+                                        Text(deliveryID).textSelection(.enabled)
+                                    }
                                 }
                                 .font(.caption).foregroundStyle(.secondary)
                             }

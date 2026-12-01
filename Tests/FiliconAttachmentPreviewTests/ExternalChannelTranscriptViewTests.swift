@@ -92,7 +92,7 @@ import FiliconDomain
 
     @Test(arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"], [280.0, 680.0])
     func incomingRemoteHumanRowShowsSourceInsteadOfLocalHumanIdentity(language: String, width: Double) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-incoming-source-ui-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-incoming-source-ui-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let id = UUID(uuidString: "46000000-0000-0000-0000-000000000001")!, date = Date(timeIntervalSince1970: 2_000)

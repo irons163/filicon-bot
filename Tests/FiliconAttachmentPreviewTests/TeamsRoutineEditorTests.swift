@@ -125,7 +125,7 @@ struct TeamsRoutineEditorTests {
     }
 
     @Test func serviceRejectsFormBypassAndKeepsTimeAnchorHistoryAndPolicy() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-teams-editor-store-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-teams-editor-store-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appending(path: "automations.json"), service = try AutomationService(storeURL: url)
         let time = AutomationTrigger.cron(expression: "@every 1h", timeZoneIdentifier: "UTC")
@@ -155,7 +155,7 @@ struct TeamsRoutineEditorTests {
 
     @Test(arguments: ["save", "cancel", "account", "stale", "archive", "storage"])
     func teamsChangesUseTheSameManualSessionFences(_ mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-teams-editor-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-teams-editor-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let agent = try #require(await model.createAgent(name: "Fixture", summary: "", instructions: "No provider calls", providerID: "fixture", modelID: "fixture"))
@@ -200,7 +200,7 @@ struct TeamsRoutineEditorTests {
     }
 
     @Test func editorLabelsAndErrorsHaveSevenLanguageCoverage() {
-        let keys = ["Teams event execution unavailable", "Tenant UUID", "Graph UUIDs or exact Bot team IDs, comma-separated",
+        let keys = ["Teams event requirements", "Tenant UUID", "Graph UUIDs or exact Bot team IDs, comma-separated",
             "Literal message filter (required, up to 120 characters)", AutomationListenerEditor.teamsFilterNotice,
             AutomationEditError.invalidTeamsScope.rawValue, AutomationEditError.invalidTeamsText.rawValue,
             AutomationEditError.unsupportedTeamsPolicy.rawValue]
@@ -213,7 +213,7 @@ struct TeamsRoutineEditorTests {
     @Test(.serialized, arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
     func teamsFieldsAndReadOnlySheetsRenderInSevenLanguages(language: String) async throws {
         let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-teams-editor-ui-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-teams-editor-ui-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         var invalid = listener(); invalid.tertiary += ","

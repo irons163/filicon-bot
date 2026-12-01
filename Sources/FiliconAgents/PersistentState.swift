@@ -1,10 +1,21 @@
 import Foundation
 
+struct AgentPersonaRevisions: Codable, Sendable {
+    var queued: UUID?
+    var turn: UUID?
+}
+
 struct AgentPersistentState: Codable, Sendable {
     var schemaVersion = 2
+    /// Changes on every AgentService commit, including edit-and-restore.
+    var storeRevision: UUID?
     var agents: [AgentProfile] = []
+    /// Retained across deletion and recreation to prevent identity ABA.
+    var personaRevisions: [UUID: AgentPersonaRevisions]?
     var sidebarVisibility: [AgentSidebarVisibility] = []
     var subagents: [SubagentRecord] = []
+    /// Host-owned process leases, absent in historical stores.
+    var subagentOwners: [UUID: UUID]?
     var wakes: [PendingAgentWake] = []
     var messages: [AgentMessage] = []
     /// Host-owned address metadata; never supplied by SendToAgent or model prose.
@@ -27,7 +38,7 @@ struct AgentPersistentState: Codable, Sendable {
     var memorySuggestionReceipts: [AgentMemorySuggestionReceipt] = []
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, agents, subagents, wakes, messages, groups, roomMessages, reactions, memories, projects
+        case schemaVersion, storeRevision, agents, personaRevisions, subagents, subagentOwners, wakes, messages, groups, roomMessages, reactions, memories, projects
         case memorySuggestionSettings, memorySuggestions, memorySuggestionReceipts
         case mailboxAddresses, mailboxHumanInputs
         case memoryTombstones
@@ -43,9 +54,12 @@ struct AgentPersistentState: Codable, Sendable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try values.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        storeRevision = values.contains(.storeRevision) ? try values.decode(UUID.self, forKey: .storeRevision) : nil
         agents = try values.decodeIfPresent([AgentProfile].self, forKey: .agents) ?? []
+        personaRevisions = values.contains(.personaRevisions) ? try values.decode([UUID: AgentPersonaRevisions].self, forKey: .personaRevisions) : nil
         sidebarVisibility = try values.decodeIfPresent([AgentSidebarVisibility].self, forKey: .sidebarVisibility) ?? []
         subagents = try values.decodeIfPresent([SubagentRecord].self, forKey: .subagents) ?? []
+        subagentOwners = values.contains(.subagentOwners) ? try values.decode([UUID: UUID].self, forKey: .subagentOwners) : nil
         wakes = try values.decodeIfPresent([PendingAgentWake].self, forKey: .wakes) ?? []
         messages = try values.decodeIfPresent([AgentMessage].self, forKey: .messages) ?? []
         mailboxAddresses = try values.decodeIfPresent([UUID: String].self, forKey: .mailboxAddresses) ?? [:]

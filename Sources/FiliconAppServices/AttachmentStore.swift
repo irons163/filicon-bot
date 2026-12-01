@@ -45,12 +45,20 @@ public struct AttachmentStoreInventory: Sendable, Equatable {
 /// transcript. Bytes are copied and hashed in one pass into a same-volume
 /// temporary file, then atomically renamed to their SHA-256 identity.
 public actor AttachmentStore {
-    private let rootURL: URL
+    nonisolated let rootURL: URL
     private let fileManager: FileManager
+    private let installCheckpoint: @Sendable () -> Void
 
     public init(rootURL: URL, fileManager: FileManager = .default) {
         self.rootURL = rootURL
         self.fileManager = fileManager
+        self.installCheckpoint = {}
+    }
+
+    init(rootURL: URL, fileManager: FileManager = .default, installCheckpoint: @escaping @Sendable () -> Void) {
+        self.rootURL = rootURL
+        self.fileManager = fileManager
+        self.installCheckpoint = installCheckpoint
     }
 
     public static func defaultURL() -> URL {
@@ -60,60 +68,81 @@ public actor AttachmentStore {
     }
 
     public func ingest(fileURL: URL, declaredMIMEType: String? = nil) throws -> AttachmentMetadata {
-        let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw AttachmentStoreError.notRegularFile
-        }
-
+        guard fileURL.isFileURL else { throw AttachmentStoreError.notRegularFile }
         let filename = fileURL.lastPathComponent
         guard Self.isSafeFilename(filename) else { throw AttachmentStoreError.invalidFilename }
         let cleanMIME = try Self.validatedMIMEType(declaredMIMEType)
         let limit = AttachmentLimits.byteLimit(filename: filename, mimeType: cleanMIME)
-        if let size = values.fileSize, Int64(size) > limit {
+        let scoped = fileURL.startAccessingSecurityScopedResource()
+        defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+        let inputFD = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard inputFD >= 0 else { throw AttachmentStoreError.notRegularFile }
+        let input = FileHandle(fileDescriptor: inputFD, closeOnDealloc: true)
+        defer { try? input.close() }
+        var before = stat()
+        guard fstat(inputFD, &before) == 0, (before.st_mode & S_IFMT) == S_IFREG, before.st_size >= 0 else {
+            throw AttachmentStoreError.notRegularFile
+        }
+        if before.st_size > limit {
             throw AttachmentStoreError.tooLarge(filename: filename, limitBytes: limit)
         }
 
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try validateRootDirectory()
-        let temporaryURL = rootURL.appending(path: ".ingest-\(UUID().uuidString)")
-        guard fileManager.createFile(atPath: temporaryURL.path, contents: nil) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        var shouldRemoveTemporary = true
-        defer { if shouldRemoveTemporary { try? fileManager.removeItem(at: temporaryURL) } }
-
-        let input = try FileHandle(forReadingFrom: fileURL)
-        let output = try FileHandle(forWritingTo: temporaryURL)
-        defer {
-            try? input.close()
-            try? output.close()
-        }
+        let root = open(rootURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard root >= 0 else { throw AttachmentStoreError.corrupt("unsafe-root-directory") }
+        defer { close(root) }
+        let name = ".ingest-\(UUID().uuidString)"
+        let outputFD = openat(root, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard outputFD >= 0 else { throw AttachmentStoreError.corrupt("cannot-create-temporary") }
+        let output = FileHandle(fileDescriptor: outputFD, closeOnDealloc: true)
+        defer { try? output.close(); unlinkat(root, name, 0) }
 
         var hasher = SHA256()
         var byteCount: Int64 = 0
         while true {
-            let chunk = try input.read(upToCount: 256 * 1_024) ?? Data()
-            if chunk.isEmpty { break }
-            byteCount += Int64(chunk.count)
-            guard byteCount <= limit else {
-                throw AttachmentStoreError.tooLarge(filename: filename, limitBytes: limit)
+            try Task.checkCancellation()
+            let read = try autoreleasepool { () throws -> Int in
+                let chunk = try input.read(upToCount: 256 * 1_024) ?? Data()
+                guard !chunk.isEmpty else { return 0 }
+                byteCount += Int64(chunk.count)
+                guard byteCount <= limit else {
+                    throw AttachmentStoreError.tooLarge(filename: filename, limitBytes: limit)
+                }
+                hasher.update(data: chunk)
+                try output.write(contentsOf: chunk)
+                return chunk.count
             }
-            hasher.update(data: chunk)
-            try output.write(contentsOf: chunk)
+            if read == 0 { break }
+        }
+        var after = stat()
+        guard fstat(inputFD, &after) == 0, after.st_dev == before.st_dev, after.st_ino == before.st_ino,
+              after.st_size == before.st_size, byteCount == before.st_size,
+              after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec,
+              after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec,
+              after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec,
+              after.st_ctimespec.tv_nsec == before.st_ctimespec.tv_nsec else {
+            throw AttachmentStoreError.corrupt("source-changed")
         }
         try output.synchronize()
 
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        let directory = rootURL.appending(path: String(digest.prefix(2)), directoryHint: .isDirectory)
-        let destination = directory.appending(path: digest)
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-        if fileManager.fileExists(atPath: destination.path) {
-            guard try isSafeRegularFile(destination) else { throw AttachmentStoreError.corrupt(digest) }
-            try fileManager.removeItem(at: temporaryURL)
-            shouldRemoveTemporary = false
+        let shard = String(digest.prefix(2))
+        guard mkdirat(root, shard, 0o700) == 0 || errno == EEXIST else { throw AttachmentStoreError.corrupt("cannot-create-shard") }
+        let directory = openat(root, shard, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw AttachmentStoreError.corrupt("unsafe-prefix-directory") }
+        defer { close(directory) }
+        var existing = stat()
+        if fstatat(directory, digest, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
+            try validateCASBlob(id: digest, expectedBytes: byteCount, quarantined: false)
         } else {
-            try fileManager.moveItem(at: temporaryURL, to: destination)
-            shouldRemoveTemporary = false
+            guard errno == ENOENT else { throw AttachmentStoreError.corrupt(digest) }
+            try Task.checkCancellation()
+            if renameatx_np(root, name, directory, digest, UInt32(RENAME_EXCL)) != 0 {
+                guard errno == EEXIST else { throw AttachmentStoreError.corrupt("cannot-install-blob") }
+                try validateCASBlob(id: digest, expectedBytes: byteCount, quarantined: false)
+            } else { installCheckpoint() }
+            guard fsync(directory) == 0, fsync(root) == 0 else { throw AttachmentStoreError.corrupt("cannot-sync-shard") }
         }
 
         let mimeType = cleanMIME
@@ -131,8 +160,21 @@ public actor AttachmentStore {
     /// Stores already-received bytes using the same content-addressed layout.
     /// This is used by authenticated channel downloads after the connector has
     /// applied its own origin, type, and 25 MB transport limits.
-    public func ingest(data: Data, filename: String, declaredMIMEType: String) throws -> AttachmentMetadata {
-        let cleanName = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+    public func ingest(data: Data, filename: String, declaredMIMEType: String,
+                       preservingFilename: Bool = false) throws -> AttachmentMetadata {
+        try ingest(data: data, filename: filename, declaredMIMEType: declaredMIMEType,
+            preservingFilename: preservingFilename, reuseQuarantined: false)
+    }
+
+    func ingestForLifecycle(data: Data, filename: String, declaredMIMEType: String,
+                            preservingFilename: Bool = false) throws -> AttachmentMetadata {
+        try ingest(data: data, filename: filename, declaredMIMEType: declaredMIMEType,
+            preservingFilename: preservingFilename, reuseQuarantined: true)
+    }
+
+    private func ingest(data: Data, filename: String, declaredMIMEType: String,
+                        preservingFilename: Bool, reuseQuarantined: Bool) throws -> AttachmentMetadata {
+        let cleanName = preservingFilename ? filename : filename.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isSafeFilename(cleanName) else {
             throw AttachmentStoreError.invalidFilename
         }
@@ -145,17 +187,43 @@ public actor AttachmentStore {
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try validateRootDirectory()
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let directory = rootURL.appending(path: String(digest.prefix(2)), directoryHint: .isDirectory)
-        let destination = directory.appending(path: digest)
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-        if fileManager.fileExists(atPath: destination.path) {
-            guard try isSafeRegularFile(destination) else { throw AttachmentStoreError.corrupt(digest) }
+        if reuseQuarantined { try restoreQuarantinedIfMatching(id: digest, expected: data) }
+        let root = open(rootURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard root >= 0 else { throw AttachmentStoreError.corrupt("unsafe-root-directory") }
+        defer { close(root) }
+        let shard = String(digest.prefix(2))
+        guard mkdirat(root, shard, 0o700) == 0 || errno == EEXIST else { throw AttachmentStoreError.corrupt("cannot-create-shard") }
+        let directory = openat(root, shard, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw AttachmentStoreError.corrupt("unsafe-prefix-directory") }
+        defer { close(directory) }
+        func verifyExisting() throws {
+            let descriptor = openat(directory, digest, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard descriptor >= 0 else { throw AttachmentStoreError.corrupt(digest) }
+            try verifyFileContents(descriptor: descriptor, id: digest, expected: data)
+        }
+        var info = stat()
+        if fstatat(directory, digest, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+            try verifyExisting()
         } else {
-            let temporary = rootURL.appending(path: ".ingest-data-\(UUID().uuidString)")
-            defer { try? fileManager.removeItem(at: temporary) }
+            guard errno == ENOENT else { throw AttachmentStoreError.corrupt(digest) }
+            let name = ".ingest-data-\(UUID().uuidString)"
+            let temporary = rootURL.appending(path: name)
+            defer { unlinkat(root, name, 0) }
             try data.write(to: temporary, options: [.atomic, .completeFileProtectionUnlessOpen])
-            do { try fileManager.moveItem(at: temporary, to: destination) }
-            catch where fileManager.fileExists(atPath: destination.path) { /* another ingest won the CAS race */ }
+            let descriptor = openat(root, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard descriptor >= 0 else { throw AttachmentStoreError.corrupt("unsafe-temporary-file") }
+            defer { close(descriptor) }
+            var temporaryInfo = stat()
+            guard fstat(descriptor, &temporaryInfo) == 0, (temporaryInfo.st_mode & S_IFMT) == S_IFREG,
+                  temporaryInfo.st_nlink == 1, temporaryInfo.st_size == data.count, fsync(descriptor) == 0 else {
+                throw AttachmentStoreError.corrupt("unsafe-temporary-file")
+            }
+            try Task.checkCancellation()
+            if renameatx_np(root, name, directory, digest, UInt32(RENAME_EXCL)) != 0 {
+                guard errno == EEXIST else { throw AttachmentStoreError.corrupt("cannot-install-blob") }
+                try verifyExisting()
+            } else { installCheckpoint() }
+            guard fsync(directory) == 0, fsync(root) == 0 else { throw AttachmentStoreError.corrupt("cannot-sync-shard") }
         }
         return AttachmentMetadata(
             id: digest,
@@ -188,9 +256,115 @@ public actor AttachmentStore {
     /// Pin the root/shard/blob descriptors so replacing a path with a symlink
     /// between validation and read cannot redirect this operation.
     public func channelPublicationData(for metadata: AttachmentMetadata) throws -> Data {
+        try descriptorPinnedData(for: metadata, maximumBytes: 25 * 1_024 * 1_024)
+    }
+
+    /// Validate recovered staged bytes using bounded memory and pinned file
+    /// descriptors. An altered or replaced blob must never become a draft.
+    public func validateDraftBlob(for metadata: AttachmentMetadata) throws {
+        try validateExistingBlob(for: metadata, quarantined: false)
+    }
+
+    /// Validate the copy which restore will promote before indexing a new owner.
+    /// The caller holds the lifecycle lock for the entire validation and commit.
+    func validateExistingBlob(for metadata: AttachmentMetadata, quarantined: Bool) throws {
         try validateIdentifier(metadata.id)
         guard Self.isSafeFilename(metadata.filename), metadata.byteCount >= 0,
-              metadata.byteCount <= min(25 * 1_024 * 1_024,
+              metadata.byteCount <= AttachmentLimits.byteLimit(filename: metadata.filename, mimeType: metadata.mimeType) else {
+            throw AttachmentStoreError.corrupt(metadata.id)
+        }
+        try validateCASBlob(id: metadata.id, expectedBytes: metadata.byteCount, quarantined: quarantined)
+    }
+
+    private func validateCASBlob(id: String, expectedBytes: Int64?, quarantined: Bool,
+                                 allowCancellation: Bool = true) throws {
+        try validateIdentifier(id)
+        let root = open(rootURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard root >= 0 else { throw AttachmentStoreError.missing(id) }
+        defer { close(root) }
+        let base: Int32
+        if quarantined {
+            base = openat(root, "quarantine", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard base >= 0 else { throw AttachmentStoreError.corrupt(id) }
+        } else { base = root }
+        defer { if quarantined { close(base) } }
+        let directory = openat(base, String(id.prefix(2)), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw AttachmentStoreError.corrupt(id) }
+        defer { close(directory) }
+        let descriptor = openat(directory, id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw AttachmentStoreError.missing(id) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var before = stat()
+        guard fstat(descriptor, &before) == 0, (before.st_mode & S_IFMT) == S_IFREG,
+              before.st_nlink == 1, before.st_size >= 0, before.st_size <= AttachmentLimits.videoBytes,
+              expectedBytes.map({ $0 == before.st_size }) ?? true else { throw AttachmentStoreError.corrupt(id) }
+        var hash = SHA256(), count: Int64 = 0
+        while true {
+            if allowCancellation { try Task.checkCancellation() }
+            let read = try autoreleasepool { () throws -> Int in
+                let chunk = try handle.read(upToCount: 256 * 1_024) ?? Data()
+                guard !chunk.isEmpty else { return 0 }
+                count += Int64(chunk.count)
+                guard count <= before.st_size else { throw AttachmentStoreError.corrupt(id) }
+                hash.update(data: chunk)
+                return chunk.count
+            }
+            if read == 0 { break }
+        }
+        var after = stat()
+        guard fstat(descriptor, &after) == 0, after.st_dev == before.st_dev, after.st_ino == before.st_ino,
+              after.st_size == before.st_size, after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec,
+              after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec,
+              after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec,
+              after.st_ctimespec.tv_nsec == before.st_ctimespec.tv_nsec,
+              count == before.st_size,
+              hash.finalize().map({ String(format: "%02x", $0) }).joined() == id else {
+            throw AttachmentStoreError.corrupt(id)
+        }
+    }
+
+    /// Takes ownership of the descriptor. Compare in fixed-size chunks so a
+    /// previously installed large attachment does not require a second full
+    /// in-memory copy of the reviewed bytes.
+    private func verifyFileContents(descriptor: Int32, id: String, expected: Data) throws {
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var before = stat()
+        guard fstat(descriptor, &before) == 0, (before.st_mode & S_IFMT) == S_IFREG,
+              before.st_nlink == 1, before.st_size == Int64(expected.count) else {
+            throw AttachmentStoreError.corrupt(id)
+        }
+        var offset = 0
+        while offset < expected.count {
+            try Task.checkCancellation()
+            let length = try autoreleasepool { () throws -> Int in
+                let chunk = try handle.read(upToCount: min(256 * 1_024, expected.count - offset)) ?? Data()
+                guard !chunk.isEmpty, chunk.count <= expected.count - offset else { throw AttachmentStoreError.corrupt(id) }
+                let matches = expected.withUnsafeBytes { expectedBytes in
+                    chunk.withUnsafeBytes { chunkBytes in
+                        memcmp(expectedBytes.baseAddress!.advanced(by: offset), chunkBytes.baseAddress!, chunkBytes.count) == 0
+                    }
+                }
+                guard matches else { throw AttachmentStoreError.corrupt(id) }
+                return chunk.count
+            }
+            offset += length
+        }
+        guard (try handle.read(upToCount: 1) ?? Data()).isEmpty else { throw AttachmentStoreError.corrupt(id) }
+        var after = stat()
+        guard fstat(descriptor, &after) == 0, after.st_dev == before.st_dev, after.st_ino == before.st_ino,
+              after.st_nlink == before.st_nlink, after.st_size == before.st_size,
+              after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec,
+              after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec,
+              after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec,
+              after.st_ctimespec.tv_nsec == before.st_ctimespec.tv_nsec else { throw AttachmentStoreError.corrupt(id) }
+    }
+
+    private func descriptorPinnedData(for metadata: AttachmentMetadata, maximumBytes: Int64) throws -> Data {
+        try validateIdentifier(metadata.id)
+        guard Self.isSafeFilename(metadata.filename), metadata.byteCount >= 0,
+              metadata.byteCount <= min(maximumBytes,
                 AttachmentLimits.byteLimit(filename: metadata.filename, mimeType: metadata.mimeType)) else {
             throw AttachmentStoreError.corrupt(metadata.id)
         }
@@ -220,10 +394,23 @@ public actor AttachmentStore {
     /// The caller must reserve quota before entering this synchronous operation.
     public func ingest(prepared: PreparedAgentPublicationFile, createdAt: Date,
         verifiedImageMIMEType: String? = nil) throws -> AttachmentMetadata {
+        try ingest(prepared: prepared, createdAt: createdAt,
+            verifiedImageMIMEType: verifiedImageMIMEType, reuseQuarantined: false)
+    }
+
+    func ingestForLifecycle(prepared: PreparedAgentPublicationFile, createdAt: Date,
+                            verifiedImageMIMEType: String? = nil) throws -> AttachmentMetadata {
+        try ingest(prepared: prepared, createdAt: createdAt,
+            verifiedImageMIMEType: verifiedImageMIMEType, reuseQuarantined: true)
+    }
+
+    private func ingest(prepared: PreparedAgentPublicationFile, createdAt: Date,
+                        verifiedImageMIMEType: String?, reuseQuarantined: Bool) throws -> AttachmentMetadata {
         let metadata = try Self.publicationMetadata(for: prepared, createdAt: createdAt,
             verifiedImageMIMEType: verifiedImageMIMEType)
         try Task.checkCancellation()
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        if reuseQuarantined { try restoreQuarantinedIfMatching(id: prepared.digest, expected: prepared.bytes) }
         let root = open(rootURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard root >= 0 else { throw AttachmentStoreError.corrupt("unsafe-root-directory") }
         defer { Darwin.close(root) }
@@ -238,13 +425,7 @@ public actor AttachmentStore {
         func verifyExisting() throws {
             let descriptor = openat(directory, prepared.digest, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard descriptor >= 0 else { throw AttachmentStoreError.corrupt(prepared.digest) }
-            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            defer { try? handle.close() }
-            var info = stat()
-            guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-                  info.st_size == prepared.bytes.count else { throw AttachmentStoreError.corrupt(prepared.digest) }
-            let bytes = try handle.read(upToCount: prepared.bytes.count + 1) ?? Data()
-            guard bytes == prepared.bytes else { throw AttachmentStoreError.corrupt(prepared.digest) }
+            try verifyFileContents(descriptor: descriptor, id: prepared.digest, expected: prepared.bytes)
         }
         var info = stat()
         if fstatat(directory, prepared.digest, &info, AT_SYMLINK_NOFOLLOW) == 0 {
@@ -259,11 +440,11 @@ public actor AttachmentStore {
             try handle.write(contentsOf: prepared.bytes)
             try handle.synchronize()
             try Task.checkCancellation()
-            // linkat is exclusive, unlike rename which could replace a winner.
-            if linkat(root, name, directory, prepared.digest, 0) != 0 {
+            // Exclusive rename installs one link atomically without replacing a winner.
+            if renameatx_np(root, name, directory, prepared.digest, UInt32(RENAME_EXCL)) != 0 {
                 guard errno == EEXIST else { throw AttachmentStoreError.corrupt("cannot-install-blob") }
                 try verifyExisting()
-            }
+            } else { installCheckpoint() }
             guard fsync(directory) == 0, fsync(root) == 0 else { throw AttachmentStoreError.corrupt("cannot-sync-shard") }
         }
         return metadata
@@ -292,6 +473,10 @@ public actor AttachmentStore {
         } else if ["text/html", "application/xhtml+xml"].contains(inferred) {
             mime = "application/octet-stream"
         } else { mime = inferred }
+        let limit = AttachmentLimits.byteLimit(filename: prepared.filename, mimeType: mime)
+        guard Int64(prepared.bytes.count) <= limit else {
+            throw AttachmentStoreError.tooLarge(filename: prepared.filename, limitBytes: limit)
+        }
         return .init(id: prepared.digest, filename: prepared.filename, mimeType: mime,
             byteCount: Int64(prepared.bytes.count), kind: Self.kind(for: mime), createdAt: createdAt)
     }
@@ -318,7 +503,7 @@ public actor AttachmentStore {
         let source = blobURL(id: id)
         let destination = quarantineURL(id: id)
         if try isSafeRegularFile(destination) {
-            if fileManager.fileExists(atPath: source.path) { try fileManager.removeItem(at: source) }
+            try removeVerifiedDuplicate(at: source, id: id)
             return
         }
         guard try isSafeRegularFile(source) else { throw AttachmentStoreError.missing(id) }
@@ -332,12 +517,28 @@ public actor AttachmentStore {
         let source = quarantineURL(id: id)
         let destination = blobURL(id: id)
         if try isSafeRegularFile(destination) {
-            if fileManager.fileExists(atPath: source.path) { try fileManager.removeItem(at: source) }
+            try removeVerifiedDuplicate(at: source, id: id)
             return
         }
         guard try isSafeRegularFile(source) else { throw AttachmentStoreError.missing(id) }
         try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fileManager.moveItem(at: source, to: destination)
+    }
+
+    /// When both namespaces contain an entry, never discard either until
+    /// both are direct regular files whose bytes match their CAS identity.
+    private func removeVerifiedDuplicate(at source: URL, id: String) throws {
+        var info = stat()
+        guard lstat(source.path, &info) == 0 else {
+            if errno == ENOENT { return }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else { throw AttachmentStoreError.corrupt(id) }
+        // Quarantine/restore are also used by cancellation cleanup. Once a
+        // transition starts, finish validating without abandoning that cleanup.
+        try validateCASBlob(id: id, expectedBytes: nil, quarantined: false, allowCancellation: false)
+        try validateCASBlob(id: id, expectedBytes: nil, quarantined: true, allowCancellation: false)
+        try fileManager.removeItem(at: source)
     }
 
     public func deleteQuarantined(id: String) throws {
@@ -387,6 +588,47 @@ public actor AttachmentStore {
         rootURL.appending(path: "quarantine", directoryHint: .isDirectory)
             .appending(path: String(id.prefix(2)), directoryHint: .isDirectory)
             .appending(path: id)
+    }
+
+    /// Called only while the attachment lifecycle lock is held. Reuse an
+    /// existing quarantined copy instead of creating an unaccounted second
+    /// physical file. Never promote a corrupt or unsafe quarantined file.
+    private func restoreQuarantinedIfMatching(id: String, expected: Data) throws {
+        try validateIdentifier(id)
+        let root = open(rootURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard root >= 0 else { throw AttachmentStoreError.corrupt("unsafe-root-directory") }
+        defer { close(root) }
+        let quarantine = openat(root, "quarantine", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if quarantine < 0 {
+            if errno == ENOENT { return }
+            throw AttachmentStoreError.corrupt("unsafe-quarantine-directory")
+        }
+        defer { close(quarantine) }
+        let shard = openat(quarantine, String(id.prefix(2)), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if shard < 0 {
+            if errno == ENOENT { return }
+            throw AttachmentStoreError.corrupt("unsafe-quarantine-directory")
+        }
+        defer { close(shard) }
+        let descriptor = openat(shard, id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if descriptor < 0 {
+            if errno == ENOENT { return }
+            throw AttachmentStoreError.corrupt(id)
+        }
+        try verifyFileContents(descriptor: descriptor, id: id, expected: expected)
+        let activeShard = openat(root, String(id.prefix(2)), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if activeShard < 0 {
+            guard errno == ENOENT else { throw AttachmentStoreError.corrupt("unsafe-prefix-directory") }
+        } else {
+            defer { close(activeShard) }
+            let active = openat(activeShard, id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            if active < 0 {
+                guard errno == ENOENT else { throw AttachmentStoreError.corrupt(id) }
+            } else {
+                try verifyFileContents(descriptor: active, id: id, expected: expected)
+            }
+        }
+        try restore(id: id)
     }
 
     private func isSafeRegularFile(_ url: URL) throws -> Bool {

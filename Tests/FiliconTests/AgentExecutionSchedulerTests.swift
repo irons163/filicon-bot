@@ -130,11 +130,12 @@ private struct CleanupProvider: InteractiveToolProvider {
         AsyncThrowingStream { $0.finish(throwing: ProviderError.invalidResponse) }
     }
     func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
-        AsyncThrowingStream { continuation in
+        let held = request.messages.last?.text == "first" || request.conversationID == heldConversationID
+        return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     if let late { await late.save(executeTool) }
-                    else if request.messages.last?.text == "first" || request.conversationID == heldConversationID {
+                    else if held {
                         _ = try await executeTool(.init(id: "slow", name: "slow-cleanup", argumentsJSON: Data("{}".utf8)))
                     } else { await log.append("next provider") }
                     continuation.yield(.completed(.stop)); continuation.finish()
@@ -142,7 +143,9 @@ private struct CleanupProvider: InteractiveToolProvider {
             }
             continuation.onTermination = { reason in
                 task.cancel()
-                if case .cancelled = reason { Task { await log.append("transport cancelled") } }
+                if case .cancelled = reason {
+                    Task { await log.append(held ? "transport cancelled" : "next transport cancelled") }
+                }
             }
         }
     }
@@ -157,6 +160,42 @@ struct AgentExecutionSchedulerTests {
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
         while !(await predicate()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(await predicate(), sourceLocation: sourceLocation)
+    }
+
+    @Test(arguments: [false, true])
+    func priorityInterruptionPreservesUnknownRemoteOutcome(unsaved: Bool) async throws {
+        let scheduler = AgentExecutionScheduler(), gate = ExecutionGate(), log = ExecutionLog()
+        let background = Task {
+            try await scheduler.withExclusiveAccess(agentID: agentID, lane: .background) {
+                await log.append("started")
+                do { try await Task.sleep(for: .seconds(60)) }
+                catch {
+                    await log.append("cancelled")
+                    await gate.wait()
+                    throw ToolRemoteOutcomeUnknown(finalStateUnsaved: unsaved)
+                }
+            }
+        }
+        defer { background.cancel(); Task { await gate.open() } }
+        try await log.waitFor("started")
+        let priority = Task {
+            try await scheduler.withExclusiveAccess(agentID: agentID, lane: .user, priority: true) {
+                await log.append("priority started")
+            }
+        }
+        defer { priority.cancel() }
+        try await log.waitFor("cancelled")
+        #expect(!(await log.values.contains("priority started")))
+        await gate.open()
+        do {
+            try await background.value
+            Issue.record("The interrupted remote outcome must not be reported as success")
+        } catch {
+            let unknown = try #require(error as? ToolRemoteOutcomeUnknown)
+            #expect(unknown.finalStateUnsaved == unsaved)
+        }
+        try await priority.value
+        #expect(await log.values.contains("priority started"))
     }
 
     @Test func entryObserversWaitWithoutReleasingTheHeldOperation() async throws {
@@ -433,7 +472,7 @@ struct AgentExecutionSchedulerTests {
         else { await #expect(throws: CancellationError.self) { try await first.value } }
         try await next.value
         let entries = await log.values
-        expectNoDifference(entries.filter { $0 != "transport cancelled" }, ["tool cleanup finished", "next provider"])
+        expectNoDifference(entries.filter { !$0.hasSuffix("transport cancelled") }, ["tool cleanup finished", "next provider"])
     }
 
     @Test(arguments: [false, true]) func humanPriorityPreemptsGroupMemberOnlyAfterHostToolCleanup(delegated: Bool) async throws {
@@ -475,7 +514,7 @@ struct AgentExecutionSchedulerTests {
             await #expect(throws: AgentExecutionSuperseded.self) { try await group.value }
             try await human?.value
             let completed = await log.values
-            expectNoDifference(completed, ["transport cancelled", "tool cleanup finished", "next provider"])
+            expectNoDifference(completed.filter { $0 != "next transport cancelled" }, ["transport cancelled", "tool cleanup finished", "next provider"])
             try await waitUntil { await scheduler.snapshot(agentID: agentID).isActive == false }
             let idle = await scheduler.snapshot(agentID: agentID)
             expectNoDifference(ExecutionLaneState(idle), .init(isActive: false, queuedCount: 0))

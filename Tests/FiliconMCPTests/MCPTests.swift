@@ -18,6 +18,7 @@ private actor ScriptedTransport: MCPTransport {
             }
             return .init(id: request.id, error: .init(code: -32601, message: "not found"))
         case "initialize":
+            if modern { return .init(id: request.id, error: .init(code: -32601, message: "not found")) }
             return .init(id: request.id, result: .object([
                 "protocolVersion": .string(MCPProtocol.legacy),
                 "capabilities": .object(["tools": .object([:])]),
@@ -109,6 +110,7 @@ private struct Loader: MCPHTTPDataLoading {
 private actor TokenReferences: MCPTokenReferenceStore {
     private var removed: [String] = []
     func remove(reference: String) { removed.append(reference) }
+    func isReferencedOutsideAccounts(reference: String) -> Bool { false }
     func values() -> [String] { removed }
 }
 

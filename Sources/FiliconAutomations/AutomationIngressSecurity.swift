@@ -55,23 +55,42 @@ public struct AutomationIngressAuthentication: Sendable {
 }
 
 public enum AutomationIngressSignatureVerifier {
+    static func suppliedSignature(provider: AutomationIngressProvider, request: AutomationHTTPRequest) throws -> String {
+        let header = switch provider {
+        case .slack: "x-slack-signature"
+        case .github: "x-hub-signature-256"
+        case .linear: "linear-signature"
+        case .sentry: "sentry-hook-signature"
+        case .pagerDuty: "x-pagerduty-signature"
+        case .microsoftTeams: "authorization"
+        case .generic: "x-filicon-signature"
+        }
+        let value = try required(header, request)
+        if provider == .microsoftTeams && !value.hasPrefix("HMAC ") {
+            throw AutomationIngressError.unauthorized
+        }
+        return value
+    }
+
     public static func verify(provider: AutomationIngressProvider, request: AutomationHTTPRequest,
                               secret: Data, now: Date = Date(), replayWindow: TimeInterval = 300) throws -> AutomationIngressAuthentication {
         switch provider {
         case .slack:
             let rawTimestamp = try required("x-slack-request-timestamp", request)
             let timestamp = try checkedTimestamp(rawTimestamp, now: now, window: replayWindow)
-            let supplied = try required("x-slack-signature", request)
+            let supplied = try suppliedSignature(provider: provider, request: request)
             let expected = "v0=" + hmacHex(secret: secret, data: Data("v0:\(rawTimestamp):".utf8) + request.body)
             guard constantTimeEqual(supplied, expected) else { throw AutomationIngressError.unauthorized }
-            return .init(nonce: boundedNonce(request.headers["x-slack-request-id"] ?? "\(rawTimestamp):\(bodyDigest(request.body))"), timestamp: timestamp)
+            return .init(nonce: "slack-body:" + bodyDigest(request.body), timestamp: timestamp)
         case .github:
-            let supplied = try required("x-hub-signature-256", request)
+            let supplied = try suppliedSignature(provider: provider, request: request)
             guard constantTimeEqual(supplied, "sha256=" + hmacHex(secret: secret, data: request.body)) else { throw AutomationIngressError.unauthorized }
-            return .init(nonce: boundedNonce(try required("x-github-delivery", request)),
+            _ = try required("x-github-delivery", request)
+            // GitHub signs the body. The delivery header is for tracing only.
+            return .init(nonce: "github-body:" + bodyDigest(request.body),
                          timestamp: try optionalCheckedTimestamp(request, now: now, window: replayWindow))
         case .linear:
-            let supplied = try required("linear-signature", request)
+            let supplied = try suppliedSignature(provider: provider, request: request)
             guard constantTimeEqual(supplied, hmacHex(secret: secret, data: request.body)) else { throw AutomationIngressError.unauthorized }
             let timestamp = try linearTimestamp(request.body, now: now, window: replayWindow)
             // The signature covers the body, not delivery/timestamp headers.
@@ -79,14 +98,14 @@ public enum AutomationIngressSignatureVerifier {
             return .init(nonce: bodyDigest(request.body),
                          timestamp: timestamp)
         case .sentry:
-            let supplied = try required("sentry-hook-signature", request)
+            let supplied = try suppliedSignature(provider: provider, request: request)
             guard constantTimeEqual(supplied.removingPrefix("sha256="), hmacHex(secret: secret, data: request.body)) else { throw AutomationIngressError.unauthorized }
             // Only the body is signed. Unsigned request IDs/timestamps cannot
             // provide freshness or a replay-cache key that callers may change.
             return .init(nonce: bodyDigest(request.body),
                          timestamp: try optionalCheckedTimestamp(request, now: now, window: replayWindow))
         case .pagerDuty:
-            let supplied = try required("x-pagerduty-signature", request)
+            let supplied = try suppliedSignature(provider: provider, request: request)
             let candidates = supplied.split(separator: ",").compactMap { part -> String? in
                 let candidate = part.trimmingCharacters(in: .whitespaces)
                 return candidate.hasPrefix("v1=") ? String(candidate.dropFirst(3)) : nil
@@ -99,8 +118,7 @@ public enum AutomationIngressSignatureVerifier {
             return .init(nonce: bodyDigest(request.body),
                          timestamp: try optionalCheckedTimestamp(request, now: now, window: replayWindow))
         case .microsoftTeams:
-            let supplied = try required("authorization", request)
-            guard supplied.hasPrefix("HMAC ") else { throw AutomationIngressError.unauthorized }
+            let supplied = try suppliedSignature(provider: provider, request: request)
             let encodedSecret = String(decoding: secret, as: UTF8.self)
             let key = Data(base64Encoded: encodedSecret) ?? secret
             let expected = Data(HMAC<SHA256>.authenticationCode(for: request.body, using: SymmetricKey(data: key))).base64EncodedString()
@@ -112,7 +130,7 @@ public enum AutomationIngressSignatureVerifier {
             let rawTimestamp = try required("x-filicon-timestamp", request)
             let nonce = try required("x-filicon-nonce", request)
             let timestamp = try checkedTimestamp(rawTimestamp, now: now, window: replayWindow)
-            let supplied = try required("x-filicon-signature", request).removingPrefix("v1=")
+            let supplied = try suppliedSignature(provider: provider, request: request).removingPrefix("v1=")
             let signed = Data("\(rawTimestamp).\(nonce).".utf8) + request.body
             guard constantTimeEqual(supplied, hmacHex(secret: secret, data: signed)) else { throw AutomationIngressError.unauthorized }
             return .init(nonce: boundedNonce(nonce), timestamp: timestamp)

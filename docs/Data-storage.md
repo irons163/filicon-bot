@@ -10,10 +10,13 @@ unusable canonical directory stops startup with an error screen instead of
 opening a different workspace. Symlinks in the chosen path or at its ownership
 marker are rejected.
 
-`FILICON_DATA_ROOT` remains an explicit opt-in override for isolated development
-and testing. Tests must pass an isolated root when creating `AppModel`; they must
-not initialize a production workspace implicitly. An invalid environment override
-is ignored with a warning, and the same canonical root is validated before use.
+In full builds, `FILICON_DATA_ROOT` remains an explicit opt-in override for
+isolated development and testing. Tests must pass an isolated root when creating
+`AppModel`; they must not initialize a production workspace implicitly. An invalid
+or empty environment override stops startup before any workspace stores open,
+rather than selecting another directory. The override must be an absolute path
+without traversal components or symbolic links; paths such as `/private/tmp` retain
+their validated spelling.
 
 The lower-level legacy-settlement API requires callers to supply both paths. It
 is not used by application startup and has no default path into another app.

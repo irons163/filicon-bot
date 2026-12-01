@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import FiliconDomain
 
 private final class ChannelOAuthNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(
@@ -10,6 +11,38 @@ private final class ChannelOAuthNoRedirectDelegate: NSObject, URLSessionTaskDele
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(nil)
+    }
+}
+
+/// Orders task cancellation and the actual network handoff. The supplied
+/// account fence is held while the URLSession task is resumed.
+private final class ChannelOAuthTokenRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var task: URLSessionDataTask?
+
+    func cancel() {
+        lock.lock(); cancelled = true; let pending = task; lock.unlock()
+        pending?.cancel()
+    }
+
+    func start(session: URLSession, request: URLRequest, fence: (any SynchronousExecutionFence)?,
+               continuation: CheckedContinuation<(Data, URLResponse), Error>) throws {
+        func handoff() throws {
+            lock.lock(); defer { lock.unlock() }
+            try Task.checkCancellation()
+            guard !cancelled else { throw CancellationError() }
+            let started = session.dataTask(with: request) { data, response, error in
+                if let error { continuation.resume(throwing: error) }
+                else if let data, let response { continuation.resume(returning: (data, response)) }
+                else { continuation.resume(throwing: ChannelOAuthError.invalidResponse("Missing HTTP response")) }
+            }
+            started.delegate = ChannelOAuthNoRedirectDelegate()
+            task = started
+            started.resume()
+        }
+        if let fence { try fence.commit { try handoff() } }
+        else { try handoff() }
     }
 }
 
@@ -41,11 +74,14 @@ public struct ChannelOAuthConfiguration: Hashable, Sendable {
         self.authorizationEndpoint = authorizationEndpoint; self.tokenEndpoint = tokenEndpoint; self.scopes = scopes
     }
 
-    public static func slack(clientID: String) throws -> Self {
-        try .init(providerID: "slack", clientID: clientID,
+    public static func slack(clientID: String, channelLookup: Bool = false) throws -> Self {
+        var scopes = ["channels:history", "groups:history", "chat:write", "files:read",
+                      "files:write", "reactions:read", "reactions:write", "users:read"]
+        if channelLookup { scopes += ["channels:read", "groups:read"] }
+        return try .init(providerID: "slack", clientID: clientID,
                   authorizationEndpoint: URL(string: "https://slack.com/oauth/v2/authorize")!,
                   tokenEndpoint: URL(string: "https://slack.com/api/oauth.v2.access")!,
-                  scopes: ["channels:history", "groups:history", "chat:write", "files:read", "files:write", "reactions:read", "reactions:write", "users:read"])
+                  scopes: scopes)
     }
 
     public static func discord(clientID: String) throws -> Self {
@@ -103,7 +139,9 @@ public actor ChannelOAuthCoordinator {
         return .init(authorizationURL: components.url!, state: state, expiresAt: expiry)
     }
 
-    public func complete(callbackURL: URL) async throws -> ChannelOAuthToken {
+    public func complete(callbackURL: URL, executionFence: (any SynchronousExecutionFence)? = nil) async throws -> ChannelOAuthToken {
+        try Task.checkCancellation()
+        try executionFence?.check()
         guard Self.isLoopback(callbackURL), callbackURL.fragment == nil,
               let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else { throw ChannelOAuthError.invalidCallback }
         let states = components.queryItems?.filter { $0.name == "state" }.compactMap(\.value) ?? []
@@ -125,7 +163,15 @@ public actor ChannelOAuthCoordinator {
             "grant_type": "authorization_code", "client_id": value.configuration.clientID, "code": code,
             "redirect_uri": value.redirectURI.absoluteString, "code_verifier": value.verifier,
         ])
-        let (data, response) = try await session.data(for: request, delegate: ChannelOAuthNoRedirectDelegate())
+        let operation = ChannelOAuthTokenRequest()
+        let (data, response) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                do { try operation.start(session: session, request: request, fence: executionFence, continuation: continuation) }
+                catch { continuation.resume(throwing: error) }
+            }
+        } onCancel: { operation.cancel() }
+        try Task.checkCancellation()
+        try executionFence?.check()
         guard let http = response as? HTTPURLResponse, http.url == value.configuration.tokenEndpoint else { throw ChannelOAuthError.insecureRedirect }
         guard (200..<300).contains(http.statusCode), let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ChannelOAuthError.invalidResponse(String(data: data, encoding: .utf8) ?? "HTTP error")

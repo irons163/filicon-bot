@@ -22,7 +22,7 @@ private struct PreviewFileResponder: GroupAgentResponder {
 @MainActor struct GroupFilePreviewTests {
     @Test(arguments: ["valid", "foreign-message", "foreign-group", "metadata", "missing", "switch-group"])
     func opensOnlyCanonicalStoredFiles(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-file-preview-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-file-preview-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let sender = try await agents.create(name: "Sender", providerID: "fixture", modelID: "test")

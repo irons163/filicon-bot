@@ -35,16 +35,36 @@ struct AgentGroupMessagingTests {
         let origin = UUID()
         let probe = GroupPostProbe()
         func session(authorize: AgentMessagingSession.GroupAuthorizer? = nil,
-                     post: AgentMessagingSession.GroupPoster? = nil) -> AgentMessagingSession {
+                     post: AgentMessagingSession.GroupPoster? = nil,
+                     run: AgentMessagingSession.GroupRunner? = nil) -> AgentMessagingSession {
             let registry = ProviderRegistry()
             return AgentMessagingSession(originConversationID: origin, agents: agents, messenger: messenger,
                 registry: registry, coordinator: TurnCoordinator(registry: registry), groups: groups,
                 authorizeGroup: authorize ?? { _, audience, _, _, _ in await probe.approve(audience) },
                 postGroup: post ?? { dispatch, lifetime in
                     try await groups.postAgentMessage(dispatch.message, audience: dispatch.audience, lifetime: lifetime)
-                }, runGroup: { dispatch, _ in await probe.run(dispatch) },
-                finishGroup: { id, _ in await probe.finish(id) }, authorize: { _, _, _, _, _ in })
+                }, runGroup: run ?? { dispatch, _ in await probe.run(dispatch) },
+                finishGroup: { id, _, _ in await probe.finish(id) }, authorize: { _, _, _, _, _ in })
         }
+    }
+
+    @Test(arguments: [false, true])
+    func delegatedGroupUnknownOutcomeReachesCaller(unsaved: Bool) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let session = f.session(run: { _, _ in throw ToolRemoteOutcomeUnknown(finalStateUnsaved: unsaved) })
+        let sent = try await session.tool(for: f.sender.id).execute(call(f.group.id), context: .init(conversationID: f.origin))
+        #expect(!sent.isError)
+        do {
+            try await session.drain()
+            Issue.record("Unknown remote outcome was swallowed")
+        } catch let outcome as ToolRemoteOutcomeUnknown {
+            #expect(outcome.finalStateUnsaved == unsaved)
+        } catch {
+            Issue.record("Wrong error type: \(error)")
+        }
+        let finished = await f.probe.finished
+        expectNoDifference(finished, [f.group.id])
+        try await session.close()
     }
     private func fixture() async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-group-post-\(UUID())")

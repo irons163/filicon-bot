@@ -33,6 +33,26 @@ struct DirectReactionPersistenceTests {
         return value
     }
 
+    @Test func recreatedConversationRejectsOldReactionLease() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "reaction-incarnation-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "conversations.sqlite3")
+        let stale = try ConversationRepository(databaseURL: url), current = try ConversationRepository(databaseURL: url)
+        let original = chat()
+        try await stale.save([original])
+        let oldLease = try await stale.leaseUniqueBinding(accountID: binding.accountID, agentID: binding.agentID, conversationID: original.id)
+        try await current.delete(id: original.id)
+        let token = try await current.recreateDeletedConversation(original)
+        let freshLease = try await current.leaseUniqueBinding(accountID: binding.accountID, agentID: binding.agentID, conversationID: original.id)
+        #expect(freshLease.recreationToken == token)
+        let target = try #require(try await current.conversation(id: original.id)?.messages.first)
+        await #expect(throws: CancellationError.self) {
+            _ = try await stale.toggleModelReaction(expectedMessage: target, emoji: "👍", bindingLease: oldLease, commit: { try $0() })
+        }
+        let result = try await current.toggleModelReaction(expectedMessage: target, emoji: "👍", bindingLease: freshLease, commit: { try $0() })
+        #expect(result.applied)
+    }
+
     @Test func actualToolReceiptReplayDoesNotToggleDurableReactionTwice() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "direct-reaction-tool-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

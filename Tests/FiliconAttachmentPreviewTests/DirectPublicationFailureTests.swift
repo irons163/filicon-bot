@@ -59,8 +59,54 @@ private struct RetryingPublicationProvider: AIProvider {
     }
 }
 
+private struct SilentPublicationProvider: AIProvider {
+    let privateText: Bool
+    let descriptor = ProviderDescriptor(id: "silent-publication", displayName: "Silent fixture", requiresAPIKey: false)
+    func models() async throws -> [AIModel] { [.init(id: "test")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { continuation in
+            if privateText { continuation.yield(.textDelta("PRIVATE_MODEL_DRAFT")) }
+            continuation.yield(.completed(.stop))
+            continuation.finish()
+        }
+    }
+}
+
 @Suite("Direct publication save failures")
 struct DirectPublicationFailureTests {
+    @Test(arguments: [false, true])
+    @MainActor func silentHumanTurnIsVisibleAndRetryable(privateText: Bool) async throws {
+        let root = TestScratch.directory.appending(path: "filicon-direct-silent-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap()
+        await model.registry.register(SilentPublicationProvider(privateText: privateText))
+        let id = try #require(model.selection)
+        let ci = try #require(model.conversations.firstIndex(where: { $0.id == id }))
+        model.conversations[ci].providerID = "silent-publication"
+        model.conversations[ci].modelID = "test"
+        await model.refreshModels()
+        model.draft = "Please answer"
+        model.send()
+        for _ in 0..<600 {
+            if !model.running.contains(id) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let failed = try #require(model.conversations[ci].messages.last(where: { $0.role == .assistant }))
+        #expect(failed.deliveryStatus == .failed)
+        #expect(failed.text.isEmpty)
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let saved = try #require(try await store.conversation(id: id))
+        #expect(saved.messages.last(where: { $0.id == failed.id })?.deliveryStatus == .failed)
+        #expect(!saved.messages.contains(where: { $0.text.contains("PRIVATE_MODEL_DRAFT") }))
+        model.resend(messageID: failed.id)
+        for _ in 0..<600 {
+            if !model.running.contains(id), model.conversations[ci].messages.first(where: { $0.id == failed.id })?.deliveryStatus == .failed { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.conversations[ci].messages.first(where: { $0.id == failed.id })?.deliveryStatus == .failed)
+    }
+
     @Test(arguments: [StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename, .afterReservationPersist, .afterCommitPersist], [true, false])
     @MainActor func failedSaveHasNoSuccessReceiptAndCanRetry(point: StorageQuotaFaultPoint, failSecond: Bool) async throws {
         try await checkRetry(point: point, failSecond: failSecond, cloud: false)
@@ -72,7 +118,7 @@ struct DirectPublicationFailureTests {
     }
 
     @MainActor private func checkRetry(point: StorageQuotaFaultPoint, failSecond: Bool, cloud: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-save-failure-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "filicon-direct-save-failure-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let fault = PublicationSaveFault(point)
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,

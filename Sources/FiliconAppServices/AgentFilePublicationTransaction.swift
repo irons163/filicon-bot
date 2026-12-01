@@ -56,13 +56,13 @@ public struct PreparedAgentPublicationFile: Sendable, Equatable {
     public let filename: String
     public let digest: String
 
-    public init(bytes: Data, filename: String) throws {
+    public init(bytes: Data, filename: String, declaredMIMEType: String? = nil) throws {
         guard !filename.isEmpty, filename != ".", filename != "..", filename.utf8.count <= 255,
               !filename.contains("/"), !filename.contains("\\"),
               !filename.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             throw AttachmentStoreError.invalidFilename
         }
-        let limit = AttachmentLimits.byteLimit(filename: filename)
+        let limit = AttachmentLimits.byteLimit(filename: filename, mimeType: declaredMIMEType)
         guard bytes.count <= limit else { throw AttachmentStoreError.tooLarge(filename: filename, limitBytes: limit) }
         self.bytes = bytes
         self.filename = filename

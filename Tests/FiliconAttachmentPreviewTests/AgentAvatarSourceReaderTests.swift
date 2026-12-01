@@ -43,7 +43,7 @@ struct AgentAvatarSourceReaderTests {
 
     @Test(arguments: ["ready", "ask", "renew", "prefix-collision", "different-folder", "decline", "never", "deny-read", "revoked", "scope", "policy", "symlink", "directory", "fifo", "oversize"])
     func localReadUsesExactGrantAndOperation(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-avatar-source-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-avatar-source-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = root.appending(path: "project")
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
@@ -112,7 +112,7 @@ struct AgentAvatarSourceReaderTests {
 
     @Test(arguments: ["success", "bad-digest", "oversize", "denied", "scope-after-download"])
     func remoteDownloadKeepsHostOwnerAndBoundedIntegrity(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-avatar-remote-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-avatar-remote-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let bytes = try png(), probe = AvatarSourceProbe()
         let backend = AvatarRemoteBackend(bytes: mode == "oversize" ? Data(count: AgentAvatarChange.maximumImageSourceBytes + 1) : bytes,

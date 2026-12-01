@@ -20,7 +20,7 @@ public enum AgentWorkflowError: Error, Equatable, LocalizedError, Sendable {
     case boundsExceeded(String), duplicateIdentifier, notFound, disabled
     case triggerMismatch, referenceNotFound(String), referenceCycle, insecureURL
     case deadlineExceeded, cancelled, staleGeneration, replayRejected
-    case persistenceUnsafe, actionDenied(String), unsupportedAction(String)
+    case persistenceUnsafe, concurrentUpdate, actionDenied(String), unsupportedAction(String)
 
     public var errorDescription: String? {
         switch self {
@@ -41,6 +41,7 @@ public enum AgentWorkflowError: Error, Equatable, LocalizedError, Sendable {
         case .staleGeneration: "A stale workflow generation attempted to commit state."
         case .replayRejected: "The workflow run cannot be replayed."
         case .persistenceUnsafe: "Workflow persistence refused a symbolic link or unsafe path."
+        case .concurrentUpdate: "The workflow library changed in another process. Review the current library and try again."
         case .actionDenied(let name): "Workflow action '\(name)' was not authorized."
         case .unsupportedAction(let name): "Workflow action '\(name)' is not in the allowlist."
         }
@@ -180,10 +181,20 @@ public struct AgentWorkflow: Identifiable, Codable, Hashable, Sendable {
 }
 
 public struct AgentWorkflowDocument: Codable, Hashable, Sendable {
-    public static let currentSchemaVersion = 2
+    public static let currentSchemaVersion = 3
     public var schemaVersion: Int
     public var workflows: [AgentWorkflow]
-    public init(schemaVersion: Int = currentSchemaVersion, workflows: [AgentWorkflow] = []) { self.schemaVersion = schemaVersion; self.workflows = workflows }
+    // New on-disk saves carry a fresh generation, including when contents are
+    // restored to an earlier value. Legacy documents omit this field.
+    var storeRevision: UUID?
+    var scheduleRevisions: [String: UUID]?
+    public init(schemaVersion: Int = currentSchemaVersion, workflows: [AgentWorkflow] = []) {
+        self.schemaVersion = schemaVersion; self.workflows = workflows; self.storeRevision = nil; self.scheduleRevisions = nil
+    }
+    init(workflows: [AgentWorkflow], storeRevision: UUID?, scheduleRevisions: [String: UUID]? = nil) {
+        self.schemaVersion = Self.currentSchemaVersion; self.workflows = workflows; self.storeRevision = storeRevision
+        self.scheduleRevisions = scheduleRevisions
+    }
 }
 
 public enum AgentWorkflowCodec {
@@ -191,16 +202,33 @@ public enum AgentWorkflowCodec {
         guard document.schemaVersion == AgentWorkflowDocument.currentSchemaVersion else { throw AgentWorkflowError.unsupportedSchema(document.schemaVersion) }
         let workflows = try canonicalized(document.workflows)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]; encoder.dateEncodingStrategy = .millisecondsSince1970
-        var data = try encoder.encode(AgentWorkflowDocument(workflows: workflows)); data.append(0x0A); return data
+        var data = try encoder.encode(AgentWorkflowDocument(workflows: workflows, storeRevision: document.storeRevision,
+                                                          scheduleRevisions: document.scheduleRevisions))
+        data.append(0x0A)
+        guard data.count <= AgentWorkflowLimits.maximumWorkflows * (AgentWorkflowLimits.maximumBodyBytes + AgentWorkflowLimits.maximumActionPayloadBytes) else {
+            throw AgentWorkflowError.boundsExceeded("document")
+        }
+        return data
     }
 
     public static func parse(_ data: Data) throws -> AgentWorkflowDocument {
         guard data.count <= AgentWorkflowLimits.maximumWorkflows * (AgentWorkflowLimits.maximumBodyBytes + AgentWorkflowLimits.maximumActionPayloadBytes) else { throw AgentWorkflowError.boundsExceeded("document") }
         let object = try JSONSerialization.jsonObject(with: data)
         guard let root = object as? [String: Any] else { throw AgentWorkflowError.malformed("root must be an object") }
+        if let revision = root["storeRevision"] {
+            guard let text = revision as? String, UUID(uuidString: text) != nil else {
+                throw AgentWorkflowError.malformed("invalid store revision")
+            }
+        }
         try validateAuthorityShape(root)
         let version = root["schemaVersion"] as? Int ?? 1
         guard version <= AgentWorkflowDocument.currentSchemaVersion else { throw AgentWorkflowError.unsupportedSchema(version) }
+        if let raw = root["scheduleRevisions"] {
+            guard version >= 3, let values = raw as? [String: String],
+                  values.allSatisfy({ AgentWorkflow.isSafeIdentifier($0.key) && UUID(uuidString: $0.value) != nil }) else {
+                throw AgentWorkflowError.malformed("schedule revisions")
+            }
+        }
         let normalized: Data
         if version == 1 {
             var migrated = root; migrated["schemaVersion"] = AgentWorkflowDocument.currentSchemaVersion
@@ -216,7 +244,11 @@ public enum AgentWorkflowCodec {
         } else { normalized = data }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
         let document = try decoder.decode(AgentWorkflowDocument.self, from: normalized)
-        return .init(workflows: try canonicalized(document.workflows))
+        let workflows = try canonicalized(document.workflows)
+        guard Set((document.scheduleRevisions ?? [:]).keys).isSubset(of: Set(workflows.map(\.id))) else {
+            throw AgentWorkflowError.malformed("schedule revisions")
+        }
+        return .init(workflows: workflows, storeRevision: document.storeRevision, scheduleRevisions: document.scheduleRevisions)
     }
 
     private static func canonicalized(_ workflows: [AgentWorkflow]) throws -> [AgentWorkflow] {

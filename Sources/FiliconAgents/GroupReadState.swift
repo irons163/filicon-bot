@@ -83,6 +83,9 @@ public final class GroupReadStateLease: Sendable {
     public let messageIDs: [UUID]
     public var state: ConversationUnreadState { originalRecord.state }
     public var isActive: Bool { (try? lease.check()) != nil }
+    /// Snapshot-only check for presenting cleanup notices after task cancellation.
+    /// This does not authorize a read, write, or publication.
+    public var isMembershipCurrent: Bool { lease.isActive }
     let storeID: UUID
     let originalRecord: GroupReadRecord
     let lease: AgentWorkflowExecutionScope.Lease

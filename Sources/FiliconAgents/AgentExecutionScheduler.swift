@@ -1,4 +1,5 @@
 import Foundation
+import FiliconDomain
 
 public enum AgentExecutionLane: Sendable {
     /// Default to protecting work unless the host explicitly classifies it.
@@ -71,7 +72,11 @@ public actor AgentExecutionScheduler {
                         continuation.resume(returning: result)
                     } catch {
                         let superseded = await self.supersession(agentID: agentID, token: token)
-                        if let superseded { continuation.resume(throwing: superseded) }
+                        // An already-started remote action may have completed even
+                        // when its local turn was preempted. Never turn that
+                        // uncertainty into permission to replay the member.
+                        if error is ToolRemoteOutcomeUnknown { continuation.resume(throwing: error) }
+                        else if let superseded { continuation.resume(throwing: superseded) }
                         else { continuation.resume(throwing: error) }
                     }
                 }, reject: { continuation.resume(throwing: CancellationError()) })

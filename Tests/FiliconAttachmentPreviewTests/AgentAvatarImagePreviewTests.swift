@@ -84,7 +84,7 @@ struct AgentAvatarImagePreviewTests {
     }
 
     @Test func missingInMemoryPreviewCannotBeApproved() throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-avatar-approval-gate-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-avatar-approval-gate-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let prepared = try image()

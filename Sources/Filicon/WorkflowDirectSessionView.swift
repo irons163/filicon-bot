@@ -48,7 +48,7 @@ struct WorkflowDirectSessionView: View {
                     .font(.caption).textSelection(.enabled)
                 Text(l10n("Manual, scheduled, event and replay runs may use this exact conversation and its shared tool runner. Its text history will be sent to the reviewed provider; old attachments are not automatically forwarded. Each step uses current tool and peer-message approvals. Busy chats and pending questions are not interrupted or retried. Changing the recipe, any reference, account, binding, persona or model requires another review."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text(l10n("A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. Workflow action steps remain denied; this approval does not grant them authority."))
+                Text(l10n("A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; each action requires separate approval."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Text(l10n("Runs may incur model costs; no price or whole-group budget guarantee is provided."))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

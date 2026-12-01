@@ -70,7 +70,8 @@ struct AgentProjectChangeTests {
         expectNoDifference(ownFacts, [memory]); expectNoDifference(peerFacts, [])
         let profiles = await migrated.list(); expectNoDifference(profiles, [f.owner, f.peer])
         let files = try FileManager.default.contentsOfDirectory(atPath: f.root.path)
-        expectNoDifference(files, ["agents.json"])
+        expectNoDifference(Set(files), Set(["agents.json", ".agents.json.lock"]))
+        expectNoDifference(try Data(contentsOf: f.root.appending(path: ".agents.json.lock")), Data())
         let session = AgentManagementSession(originID: f.context.conversationID, agents: migrated)
         defer { session.close() }
         await #expect(throws: AgentMessagingError.approvalRequired) {

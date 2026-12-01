@@ -82,6 +82,9 @@ public struct MCPServerConfig: Codable, Hashable, Sendable, Identifiable {
         case .streamableHTTP(let url, let refs), .legacySSE(let url, let refs):
             guard Self.isSecureEndpoint(url) else { throw MCPError.insecureEndpoint }
             try Self.validateReferences(refs)
+            guard Set(refs.keys.map { $0.lowercased() }).count == refs.count else {
+                throw MCPError.invalidConfiguration("Duplicate MCP HTTP header names.")
+            }
         }
     }
 
@@ -98,7 +101,7 @@ public struct MCPServerConfig: Codable, Hashable, Sendable, Identifiable {
     }
 
     private static func validateReferences(_ refs: [String: String]) throws {
-        let forbidden = Set(["host", "content-length", "origin", "mcp-protocol-version", "mcp-method", "mcp-name", "mcp-session-id"])
+        let forbidden = Set(["host", "content-length", "origin", "mcp-protocol-version", "mcp-method", "mcp-name", "mcp-session-id", "last-event-id"])
         for (name, reference) in refs {
             guard name.range(of: "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$", options: .regularExpression) != nil,
                   !forbidden.contains(name.lowercased()),

@@ -108,7 +108,7 @@ private struct AttachmentFixtureProvider: AIProvider {
 @MainActor struct GroupChannelAttachmentAppTests {
     @Test(arguments: ["open", "members-ABA", "account-ABA", "navigation-ABA", "receipt-ABA", "owner-archive-ABA", "delivery-progress", "name-change"])
     func capturedGroupChannelPreviewRetainsExactMembershipAndDoesNotDownloadOrResend(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-group-captured-preview-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-group-captured-preview-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let bytes = Data("Exact captured group attachment".utf8), url = "https://source.example/group-report.txt?signature=original"
         let probe = ChannelAttachmentProbe(), channels = try ChannelService(storeURL: root.appending(path: "channels.json"))
@@ -227,7 +227,7 @@ private struct AttachmentFixtureProvider: AIProvider {
     }
 
     @Test func reconciliationCountsBothRetainedAndActiveChannelBytes() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-channel-quarantine-quota-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-channel-quarantine-quota-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let probe = ChannelAttachmentProbe(), channels = try ChannelService(storeURL: root.appending(path: "channels.json"))
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
@@ -251,7 +251,7 @@ private struct AttachmentFixtureProvider: AIProvider {
     }
 
     private func checkLocalAttachment(mode: String, automaticReviewEnabled: Bool, type: String = "txt") async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-channel-file-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-channel-file-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = root.appending(path: "workspace")
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
@@ -378,7 +378,7 @@ private struct AttachmentFixtureProvider: AIProvider {
 
     @Test(arguments: ["approve", "deny-source", "deny-send", "stop-source", "stop-send", "account-source", "account-send", "members-source", "members-send", "redirect", "redirect-denied", "first-image", "corrupt-image"], [false, true])
     func HTTPSDownloadConsentDoesNotAuthorizeChannelSend(mode: String, automaticReviewEnabled: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-channel-https-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-channel-https-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let probe = ChannelAttachmentProbe(), channels = try ChannelService(storeURL: root.appending(path: "channels.json"))
         let image = ["first-image", "corrupt-image"].contains(mode)
@@ -530,7 +530,7 @@ private struct AttachmentFixtureProvider: AIProvider {
         [(340.0, false), (340.0, true), (620.0, false), (620.0, true)])
     func realSourceAndSendCardsKeepWholeIntent(language: String, appearance: (Double, Bool)) async throws {
         let (width, dark) = appearance
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-channel-attachment-card-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-channel-attachment-card-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         try await FiliconLocalization.$languageOverride.withValue(language) {
             let probe = ChannelAttachmentProbe(), channels = try ChannelService(storeURL: root.appending(path: "channels.json"))

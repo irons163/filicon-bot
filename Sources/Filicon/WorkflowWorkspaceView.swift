@@ -3,9 +3,11 @@ import AppKit
 import UniformTypeIdentifiers
 import FiliconAgents
 import FiliconAppServices
+import FiliconDomain
 
 struct AutomationWorkspaceView: View {
     @Environment(\.locale) private var uiLocale
+    @EnvironmentObject private var model: AppModel
     @State private var selection = 0
 
     var body: some View {
@@ -16,9 +18,11 @@ struct AutomationWorkspaceView: View {
                 .tag(0)
             WorkflowWorkspaceView()
                 .tabItem { Label(l10n("Workflows"), systemImage: "point.3.connected.trianglepath.dotted") }
+                .badge(model.workflowActionReviews.count)
                 .tag(1)
         }
         .navigationTitle(selection == 0 ? l10n("Automations") : l10n("Workflows"))
+        .task { if !model.workflowActionReviews.isEmpty { selection = 1 } }
     }
 }
 
@@ -42,6 +46,16 @@ private struct WorkflowWorkspaceView: View {
                     Text(FiliconLocalization.message(error)).foregroundStyle(.red).textSelection(.enabled)
                         .accessibilityIdentifier("workflow-error")
                     Button(l10n("Dismiss")) { model.workflowError = nil }
+                }
+            }
+            if !model.workflowActionReviews.isEmpty {
+                Section(l10n("Workflow actions awaiting review")) {
+                    ForEach(model.workflowActionReviews) { review in
+                        WorkflowActionReviewCard(review: review,
+                            isResolving: model.resolvingWorkflowActionReviewIDs.contains(review.id)) { approve in
+                                Task { await model.resolveWorkflowActionReview(review, approve: approve) }
+                            }
+                    }
                 }
             }
             Section(l10n("Import")) {
@@ -83,11 +97,15 @@ private struct WorkflowWorkspaceView: View {
                             Text(workflow.steps.compactMap { if case .prompt(let text) = $0 { text } else { nil } }.joined(separator: "\n"))
                                 .lineLimit(5).textSelection(.enabled)
                             HStack {
-                                Button(l10n("Edit")) { editor = .init(workflow: workflow) }
+                                Button(l10n("Edit")) { editor = .init(workflow: workflow, expectedRevision: model.workflowLibraryRevision) }
                                 Button(l10n("Run Now")) { Task { await model.runWorkflowNow(id: workflow.id) } }
                                     .disabled(workflow.agentID == nil)
                                 Button(l10n("Cancel")) { Task { await model.cancelWorkflow(id: workflow.id) } }
-                                Button(l10n("Delete"), role: .destructive) { Task { await model.deleteWorkflow(id: workflow.id) } }
+                                Button(l10n("Delete"), role: .destructive) {
+                                    if let revision = model.workflowLibraryRevision {
+                                        Task { await model.deleteWorkflow(id: workflow.id, expectedRevision: revision) }
+                                    }
+                                }.disabled(model.workflowLibraryRevision == nil)
                             }
                             if let binding = model.workflowDirectBindings.first(where: { $0.workflowID == workflow.id }) {
                                 let sameAccount = binding.accountID == (model.settings.accountScope ?? "local")
@@ -116,8 +134,13 @@ private struct WorkflowWorkspaceView: View {
                             Spacer()
                             Toggle(l10n("Enabled"), isOn: Binding(
                                 get: { workflow.isEnabled },
-                                set: { enabled in Task { await model.setWorkflowEnabled(id: workflow.id, enabled: enabled) } }
+                                set: { enabled in
+                                    if let revision = model.workflowLibraryRevision {
+                                        Task { await model.setWorkflowEnabled(id: workflow.id, enabled: enabled, expectedRevision: revision) }
+                                    }
+                                }
                             )).labelsHidden().accessibilityLabel(l10n("Enable \(workflow.name)"))
+                                .disabled(model.workflowLibraryRevision == nil)
                         }
                     }
                     .accessibilityIdentifier("workflow-row-\(workflow.id)")
@@ -164,6 +187,85 @@ private struct WorkflowWorkspaceView: View {
         case .schedule(let schedule): l10n("Schedule · \(schedule)")
         }
     }
+
+
+}
+
+/// Displays the entire immutable payload and its destination before granting one action.
+struct WorkflowActionReviewCard: View {
+    @Environment(\.locale) private var uiLocale
+    let review: WorkflowActionPendingReview
+    let isResolving: Bool
+    let resolve: (Bool) -> Void
+
+    var body: some View {
+        let _ = uiLocale.identifier
+        VStack(alignment: .leading, spacing: 8) {
+            Text(review.plan.request.workflow?.name ?? review.plan.request.workflowID).font(.headline)
+            LabeledContent(l10n("Workflow ID")) { Text(review.plan.request.workflowID).textSelection(.enabled) }
+            LabeledContent(l10n("Run ID")) { Text(review.plan.request.runID.uuidString).textSelection(.enabled) }
+            LabeledContent(l10n("Step"), value: String(review.plan.request.stepIndex + 1))
+            LabeledContent(l10n("Trigger"), value: reviewOrigin(review.plan.request.origin))
+            LabeledContent(l10n("Account")) { Text(review.plan.accountID).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+            LabeledContent(l10n("Agent ID")) { Text(review.plan.request.agentID?.uuidString ?? "").textSelection(.enabled) }
+            if let conversationID = destinationID {
+                LabeledContent(l10n("Conversation ID")) { Text(conversationID.uuidString).textSelection(.enabled) }
+            }
+            LabeledContent(l10n("Expires")) { Text(review.expiresAt, style: .time) }
+            switch review.plan.payload {
+            case .draft(_, let text):
+                Text(l10n("Draft to save for review")).font(.subheadline.weight(.semibold))
+                Text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("workflow-action-draft-content")
+                Text(l10n("This saves a separate draft. It does not send a message or replace your current draft."))
+                    .font(.caption).foregroundStyle(.secondary)
+            case .notification(let title, let body):
+                Text(l10n("Notification title")).font(.subheadline.weight(.semibold))
+                Text(title).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(l10n("Notification body")).font(.subheadline.weight(.semibold))
+                Text(body).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("workflow-action-notification-content")
+                Text(l10n("This submits a local notification; macOS notification settings control its presentation."))
+                    .font(.caption).foregroundStyle(.secondary)
+            case .transcriptNote(_, let text):
+                Text(l10n("Note to append")).font(.subheadline.weight(.semibold))
+                Text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("workflow-action-note-content")
+                Text(l10n("This adds a local note to the conversation. It does not send a message or add model instructions."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button(l10n("Deny")) { resolve(false) }
+                Button(approvalTitle) { resolve(true) }
+                    .buttonStyle(.borderedProminent)
+            }.disabled(isResolving)
+        }
+        .padding(.vertical, 6)
+        .accessibilityIdentifier("workflow-action-review-\(review.id)")
+    }
+
+    private var destinationID: UUID? {
+        switch review.plan.payload {
+        case .draft(let id, _), .transcriptNote(let id, _): id
+        case .notification: nil
+        }
+    }
+
+    private var approvalTitle: String {
+        switch review.plan.payload {
+        case .draft: l10n("Approve draft")
+        case .notification: l10n("Approve notification")
+        case .transcriptNote: l10n("Approve note")
+        }
+    }
+
+    private func reviewOrigin(_ origin: AgentWorkflowRunOrigin) -> String {
+        switch origin {
+        case .manual: l10n("Manual")
+        case .trigger(let value): value
+        case .replay(let id): l10n("Replay") + " · " + id.uuidString
+        }
+    }
 }
 
 enum WorkflowTriggerDraft: String, CaseIterable, Identifiable {
@@ -177,21 +279,72 @@ enum WorkflowEditorStepKind: String, Equatable {
     case prompt, action
 }
 
+/// A typed editor for the three host-supported actions. Unrecognised or
+/// malformed saved payloads remain in the raw editor without being rewritten.
+struct WorkflowActionFormDraft: Equatable {
+    var action: AgentWorkflowAllowedAction
+    var conversationID: UUID?
+    var text = ""
+    var title = ""
+    var body = ""
+
+    init(action: AgentWorkflowAllowedAction) { self.action = action }
+
+    init?(name: String, payload: String) {
+        guard let action = AgentWorkflowAllowedAction(rawValue: name),
+              let parsed = try? AgentWorkflowActionPayload.parse(action: action, json: payload) else { return nil }
+        self.init(action: action)
+        switch parsed {
+        case .draft(let id, let text), .transcriptNote(let id, let text):
+            conversationID = id; self.text = text
+        case .notification(let title, let body):
+            self.title = title; self.body = body
+        }
+    }
+
+    var encodedPayload: String {
+        let fields: [String: String] = action == .notify
+            ? ["title": title, "body": body]
+            : ["conversation_id": conversationID?.uuidString ?? "", "text": text]
+        guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return "" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    var isValid: Bool { (try? AgentWorkflowActionPayload.parse(action: action, json: encodedPayload)) != nil }
+}
+
 struct WorkflowEditorStepDraft: Identifiable, Equatable {
     let id: String
     let kind: WorkflowEditorStepKind
     var prompt: String
     var actionName: String
     var actionPayload: String
+    var actionForm: WorkflowActionFormDraft?
+    var showsRawActionEditor: Bool
 
     init(id: String, step: AgentWorkflowStep) {
         self.id = id
         switch step {
         case .prompt(let text):
-            kind = .prompt; prompt = text; actionName = ""; actionPayload = ""
+            kind = .prompt; prompt = text; actionName = ""; actionPayload = ""; actionForm = nil; showsRawActionEditor = false
         case .action(let name, let payload):
             kind = .action; prompt = ""; actionName = name; actionPayload = payload
+            actionForm = WorkflowActionFormDraft(name: name, payload: payload)
+            showsRawActionEditor = actionForm == nil && (!name.isEmpty || !payload.isEmpty)
         }
+    }
+
+    mutating func setActionForm(_ form: WorkflowActionFormDraft) {
+        actionForm = form
+        showsRawActionEditor = false
+        actionName = form.action.rawValue
+        actionPayload = form.encodedPayload
+    }
+
+    mutating func useRawActionEditor() { actionForm = nil; showsRawActionEditor = true }
+    mutating func useActionFormIfValid() {
+        guard let form = WorkflowActionFormDraft(name: actionName, payload: actionPayload) else { return }
+        actionForm = form; showsRawActionEditor = false
     }
 
     var step: AgentWorkflowStep {
@@ -207,6 +360,7 @@ struct WorkflowEditorStepDraft: Identifiable, Equatable {
 struct WorkflowEditorDraft: Identifiable {
     let id = UUID()
     private var original: AgentWorkflow?
+    let expectedRevision: UUID?
     var replacingID: String?
     var workflowID: String
     var agentID: UUID?
@@ -222,8 +376,9 @@ struct WorkflowEditorDraft: Identifiable {
         .init(defaultAgentID: defaultAgentID)
     }
 
-    init(workflow: AgentWorkflow) {
+    init(workflow: AgentWorkflow, expectedRevision: UUID? = nil) {
         original = workflow
+        self.expectedRevision = expectedRevision
         replacingID = workflow.id; workflowID = workflow.id; agentID = workflow.agentID
         name = workflow.name; description = workflow.description; isEnabled = workflow.isEnabled
         switch workflow.trigger {
@@ -236,6 +391,7 @@ struct WorkflowEditorDraft: Identifiable {
     }
 
     private init(defaultAgentID: UUID?) {
+        expectedRevision = nil
         replacingID = nil; workflowID = ""; agentID = defaultAgentID
         name = ""; description = ""; isEnabled = true; trigger = .manual; triggerValue = ""
         steps = [.init(id: "step-0", step: .prompt(""))]; sourceReference = ""
@@ -256,7 +412,8 @@ struct WorkflowEditorDraft: Identifiable {
         return try result.validated()
     }
 
-    var isValid: Bool { agentID != nil && (try? workflow(at: .distantPast)) != nil }
+    var isValid: Bool { agentID != nil && steps.allSatisfy { $0.actionForm?.isValid ?? true }
+        && (try? workflow(at: .distantPast)) != nil }
 
     mutating func addStep(_ kind: WorkflowEditorStepKind, id: String = UUID().uuidString.lowercased()) {
         guard steps.count < AgentWorkflowLimits.maximumSteps, !steps.contains(where: { $0.id == id }) else { return }
@@ -311,9 +468,42 @@ struct WorkflowEditorView: View {
                     TextEditor(text: $step.prompt).frame(minHeight: 110)
                         .accessibilityLabel(l10n("Workflow prompt"))
                 } else {
-                    TextField(l10n("Action name"), text: $step.actionName)
-                    TextEditor(text: $step.actionPayload).frame(minHeight: 110)
-                        .accessibilityLabel(l10n("Action payload"))
+                    Menu(l10n("Choose an action")) {
+                        Button(l10n("Create draft")) { step.setActionForm(.init(action: .createDraft)) }
+                        Button(l10n("Add conversation note")) { step.setActionForm(.init(action: .appendTranscriptNote)) }
+                        Button(l10n("Send local notification")) { step.setActionForm(.init(action: .notify)) }
+                    }
+                    Text(l10n("Choosing an action replaces this step's current action and content."))
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let form = step.actionForm {
+                        let formBinding = Binding<WorkflowActionFormDraft>(get: { step.actionForm ?? form },
+                            set: { step.setActionForm($0) })
+                        WorkflowActionFormView(form: formBinding, conversations: model.visibleConversations.filter {
+                            $0.agentBinding?.accountID == (model.settings.accountScope ?? "local") && $0.agentBinding?.agentID == draft.agentID
+                        })
+                        Button(l10n("Edit advanced action")) { step.useRawActionEditor() }
+                    } else if step.showsRawActionEditor {
+                        TextField(l10n("Action name"), text: $step.actionName)
+                        TextEditor(text: $step.actionPayload).frame(minHeight: 110)
+                            .accessibilityLabel(l10n("Action payload"))
+                        if WorkflowActionFormDraft(name: step.actionName, payload: step.actionPayload) != nil {
+                            Button(l10n("Edit action details")) { step.useActionFormIfValid() }
+                        }
+                    } else {
+                        Button(l10n("Edit advanced action")) { step.useRawActionEditor() }
+                    }
+                    if step.actionName == "create_draft", (try? AgentWorkflowActionPayload.parse(action: .createDraft, json: step.actionPayload)) == nil {
+                        Text(l10n("Enter a valid conversation ID and nonempty draft text before running this action."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if step.actionName == "notify", (try? AgentWorkflowActionPayload.parse(action: .notify, json: step.actionPayload)) == nil {
+                        Text(l10n("Enter a nonempty notification title and body before running this action."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if step.actionName == "append_transcript_note", (try? AgentWorkflowActionPayload.parse(action: .appendTranscriptNote, json: step.actionPayload)) == nil {
+                        Text(l10n("Enter a valid conversation ID and nonempty note text before running this action."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 HStack {
                     Button { draft.moveStep(id: step.id, offset: -1) } label: { Image(systemName: "arrow.up") }
@@ -334,7 +524,7 @@ struct WorkflowEditorView: View {
             TextField(l10n("Source reference"), text: $draft.sourceReference, axis: .vertical)
             Text(l10n("Editing preserves the ordered steps, source and enabled state. Changing the recipe requires reviewing its session consent again."))
                 .font(.caption).foregroundStyle(.secondary)
-            Text(l10n("Without reviewed session consent, prompt steps are text-only. A reviewed session enables the existing conversation runner with its current tool approvals; workflow action steps remain denied."))
+            Text(l10n("Without reviewed session consent, prompt steps are text-only. Each workflow action requires separate approval."))
                 .font(.caption).foregroundStyle(.secondary)
           }
           if let saveError {
@@ -355,9 +545,46 @@ struct WorkflowEditorView: View {
         defer { isSaving = false }
         do {
             let workflow = try draft.workflow(at: .now)
-            if await model.saveWorkflow(workflow, replacingID: draft.replacingID) { dismiss() }
+            if draft.replacingID != nil && draft.expectedRevision == nil { throw AgentWorkflowError.concurrentUpdate }
+            if await model.saveWorkflow(workflow, replacingID: draft.replacingID, expectedRevision: draft.expectedRevision) { dismiss() }
             else { saveError = model.workflowError ?? AgentWorkflowError.notFound.localizedDescription }
         } catch { saveError = error.localizedDescription }
+    }
+}
+
+/// Edits only the exact fields represented by the supported action schema.
+struct WorkflowActionFormView: View {
+    @Binding var form: WorkflowActionFormDraft
+    let conversations: [Conversation]
+
+    var body: some View {
+        switch form.action {
+        case .createDraft, .appendTranscriptNote:
+            Text(form.action == .createDraft ? l10n("Create draft") : l10n("Add conversation note"))
+                .font(.headline)
+            Picker(l10n("Conversation"), selection: $form.conversationID) {
+                Text(l10n("Choose…")).tag(nil as UUID?)
+                if let selected = form.conversationID, !conversations.contains(where: { $0.id == selected }) {
+                    Text("\(l10n("Conversation unavailable")) · \(selected.uuidString)").tag(Optional(selected))
+                }
+                ForEach(conversations) { conversation in
+                    Text("\(conversation.title) · \(conversation.id.uuidString)").tag(Optional(conversation.id))
+                }
+            }
+            if let selected = form.conversationID, !conversations.contains(where: { $0.id == selected }) {
+                Text(l10n("This conversation is not available for the selected agent."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Text(form.action == .createDraft ? l10n("Draft to save for review") : l10n("Note to append"))
+            TextEditor(text: $form.text).frame(minHeight: 110)
+                .accessibilityLabel(form.action == .createDraft ? l10n("Draft to save for review") : l10n("Note to append"))
+        case .notify:
+            Text(l10n("Send local notification")).font(.headline)
+            TextField(l10n("Notification title"), text: $form.title)
+            Text(l10n("Notification body"))
+            TextEditor(text: $form.body).frame(minHeight: 110)
+                .accessibilityLabel(l10n("Notification body"))
+        }
     }
 }
 

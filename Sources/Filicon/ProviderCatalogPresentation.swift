@@ -2,7 +2,29 @@ import Foundation
 import FiliconDomain
 import FiliconProviderKit
 
+enum ProviderModelListCheck: Equatable, Sendable {
+    case loaded(Int)
+    case credentialIssue(ProviderCredentialIssue)
+    case timedOut
+    case unavailable
+    case credentialsChanged
+
+    var message: String {
+        switch self {
+        case .loaded(let count): l10n("Model list loaded (\(count))")
+        case .credentialIssue(let issue): FiliconLocalization.message(issue.message)
+        case .timedOut: ProviderCatalogPresentation.timeoutMessage
+        case .unavailable: l10n("Could not load the model list. Check the saved key and connection, then retry.")
+        case .credentialsChanged: l10n("The saved key changed. Check the model list again.")
+        }
+    }
+}
+
 enum ProviderCatalogPresentation {
+    static var timeoutMessage: String {
+        l10n("The model catalog did not respond. Check Keychain access and your connection, then retry.")
+    }
+
     static func statusLabel(
         source: ProviderCatalogSource?,
         isStale: Bool,
@@ -35,6 +57,18 @@ enum ProviderCatalogPresentation {
     static func reasoningEfforts(for model: AIModel?) -> [ReasoningEffort] {
         let supported = model?.capabilities.reasoningEfforts ?? [.disabled]
         return ReasoningEffort.allCases.filter(supported.contains)
+    }
+
+    static func reasoningLabel(_ effort: ReasoningEffort) -> String {
+        switch effort {
+        case .disabled: l10n("Reasoning level: model default")
+        case .minimal: l10n("Reasoning level: minimal")
+        case .low: l10n("Reasoning level: low")
+        case .medium: l10n("Reasoning level: medium")
+        case .high: l10n("Reasoning level: high")
+        case .xhigh: l10n("Reasoning level: extra high")
+        case .max: l10n("Reasoning level: maximum")
+        }
     }
 
     static func validationError(

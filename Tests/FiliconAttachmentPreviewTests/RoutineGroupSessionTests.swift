@@ -83,7 +83,7 @@ private struct RoutineGroupProvider: InteractiveToolProvider {
 @MainActor struct RoutineGroupSessionTests {
     private let base = Date(timeIntervalSince1970: 1_000)
     private func fixture(gate: RoutineGroupGate? = nil, write: Bool = false, question: Bool = false) async throws -> (URL, AppModel, Automation, AgentGroup, RoutineGroupProbe) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-routine-group-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-routine-group-\(UUID())")
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let engineer = try await agents.create(name: "Engineer", instructions: "ENGINEER_PERSONA", providerID: "routine-group-fixture", modelID: "fixture", at: base)
         let designer = try await agents.create(name: "Designer", instructions: "DESIGNER_PERSONA", providerID: "routine-group-fixture", modelID: "fixture", at: base.addingTimeInterval(1))
@@ -468,7 +468,7 @@ private struct RoutineGroupProvider: InteractiveToolProvider {
         case "stop": await model.stopGroup(id: group.id)
         case "revoke": await model.revokeRoutineGroupSession(try #require(model.automationGroupBindings.first))
         case "definition": await model.setAutomationEnabled(id: automation.id, enabled: false)
-        case "delete": await model.deleteAutomation(id: automation.id)
+        case "delete": await model.deleteAutomation(automation)
         default: await model.cancelAutoReviewApprovals(nextAccountID: "other-account")
         }
         model.resolveLocalToolApproval(id: pending.id, allowed: true)

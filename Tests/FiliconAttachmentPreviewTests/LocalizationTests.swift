@@ -81,7 +81,7 @@ struct LocalizationTests {
         }
     }
 
-    @Test func teamsTransportAndUnavailablePoliciesAreDisclosedInSevenLanguages() {
+    @Test func teamsTransportAndIdentityRequirementsAreDisclosedInSevenLanguages() {
         let authentication = AutomationIngressProvider.microsoftTeams.authenticationSemantics
         let notice = TeamsRoutineAvailabilityNotice.message
         for language in ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"] {
@@ -91,7 +91,7 @@ struct LocalizationTests {
             expectNoDifference(availability == notice, language == "en")
             expectNoDifference(FiliconLocalization.string("Message contains (required)", language: language) == "Message contains (required)", language == "en")
             for token in ["Authorization", "HMAC", "base64", "rawBody", "Filicon"] { #expect(auth.contains(token)) }
-            for token in ["Graph", "aadGroupId", "Bot", "blockUnauthenticatedUsers"] { #expect(availability.contains(token)) }
+            for token in ["Graph", "aadGroupId", "Bot", "Microsoft", "Filicon"] { #expect(availability.contains(token)) }
         }
     }
 

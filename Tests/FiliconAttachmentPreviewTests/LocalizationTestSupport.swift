@@ -2,6 +2,14 @@ import Foundation
 import Testing
 @testable import Filicon
 
+func saveGalleryReviewPNG(_ data: Data, named filename: String) throws {
+    let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent()
+    let directory = packageRoot.appending(path: ".build/validation", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    try data.write(to: directory.appending(path: filename))
+}
+
 /// Presentation snapshots assert English copy without modifying the user's
 /// persisted language or racing other tests that exercise another locale.
 struct EnglishUITrait: SuiteTrait, TestTrait, TestScoping {

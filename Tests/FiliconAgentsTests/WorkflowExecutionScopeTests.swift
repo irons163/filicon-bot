@@ -55,6 +55,15 @@ private struct WorkflowScopePrompt: AgentWorkflowPromptExecuting {
     func executePrompt(_ request: AgentWorkflowPromptRequest) async throws -> String { request.prompt }
 }
 
+private final class WorkflowExternalFixture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = true
+    func revoke() { lock.withLock { current = false } }
+    func commit(_ operation: () throws -> Void) throws {
+        try lock.withLock { guard current else { throw CancellationError() }; try operation() }
+    }
+}
+
 private func workflowScopeWaitForSignal(_ signal: DispatchSemaphore, timeout: DispatchTime = .now() + .seconds(8)) async -> Bool {
     await withCheckedContinuation { continuation in
         DispatchQueue.global().async { continuation.resume(returning: signal.wait(timeout: timeout) == .success) }
@@ -63,6 +72,43 @@ private func workflowScopeWaitForSignal(_ signal: DispatchSemaphore, timeout: Di
 
 @Suite("Workflow execution scope", .timeLimit(.minutes(1)))
 struct WorkflowExecutionScopeTests {
+    @Test func inheritedExternalFenceRevokesAllChildrenAndRejectsConflictingFences() throws {
+        let source = WorkflowExternalFixture(), other = WorkflowExternalFixture()
+        let fence = AgentWorkflowExternalFence { operation in try source.commit(operation) }
+        let otherFence = AgentWorkflowExternalFence { operation in try other.commit(operation) }
+        let parent = try AgentWorkflowExecutionScope().capture().inheriting(fence)
+        let child = try AgentWorkflowExecutionScope().capture(inheriting: parent)
+        let combined = try child.inheriting(parent)
+        var writes = 0
+        try combined.commit { writes += 1 }
+        #expect(writes == 1)
+        #expect(throws: CancellationError.self) { try child.inheriting(otherFence) }
+        source.revoke()
+        #expect(!parent.isActive && !child.isActive && !combined.isActive)
+        #expect(throws: CancellationError.self) { try combined.commit { writes += 1 } }
+        #expect(writes == 1)
+    }
+    @Test(arguments: ["workflow", "run", "parent"])
+    func cancellingOneRunRevokesItsEscapedStepLease(route: String) async throws {
+        let gate = WorkflowScopeGate(), executor = WorkflowScopeExecutor(gate: gate)
+        let runtime = AgentWorkflowRuntime(executor: executor)
+        let workflow = AgentWorkflow(id: "cancel-one", name: "Cancel one", steps: [.prompt("BLOCK")])
+        let run = Task { await runtime.runManual(workflow) }
+        await gate.waitUntilEntered()
+        let request = try #require(await executor.requests.first)
+        let escaped = try #require(request.executionLease)
+        try escaped.check()
+        switch route {
+        case "workflow": await runtime.cancel(workflowID: workflow.id)
+        case "run": await runtime.cancel(runID: request.runID)
+        default: run.cancel()
+        }
+        #expect(throws: CancellationError.self) { try escaped.check() }
+        await gate.release()
+        #expect(await run.value.status == .cancelled)
+        #expect(await runtime.runManual(workflow).status == .succeeded)
+    }
+
     @Test func invalidationAndSuspensionNeverRevalidateOldLeases() throws {
         let scope = AgentWorkflowExecutionScope()
         let original = try scope.capture()

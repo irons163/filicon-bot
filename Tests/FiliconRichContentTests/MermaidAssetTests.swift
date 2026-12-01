@@ -9,14 +9,14 @@ struct MermaidAssetTests {
         let root = try #require(Bundle.module.url(forResource: "Mermaid", withExtension: nil))
         let assets = try #require(OfflineMermaidResources.load(root: root))
         expectNoDifference(assets.script, try String(contentsOf: root.appendingPathComponent("mermaid.min.js"), encoding: .utf8))
-        expectNoDifference(OfflineMermaidResources.engineVersion, "11.16.0")
+        expectNoDifference(OfflineMermaidResources.engineVersion, "12.3.0")
         #expect(OfflineMermaidResources.verified != nil)
         let manifest = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("manifest.json"))) as? [String: Any])
         let components = try #require(manifest["components"] as? [[String: Any]])
-        #expect(components.count == 72)
-        #expect(components.contains { $0["name"] as? String == "langium" && $0["version"] as? String == "4.2.0" })
-        #expect(components.contains { $0["name"] as? String == "dompurify" && $0["version"] as? String == "3.4.0" })
-        #expect((manifest["provenance"] as? String)?.contains("no opaque shipped-byte equivalence") == true)
+        #expect(components.count == 73)
+        #expect(components.contains { $0["name"] as? String == "langium" && $0["version"] as? String == "4.4.0" })
+        #expect(components.contains { $0["name"] as? String == "dompurify" && $0["version"] as? String == "3.4.17" })
+        #expect((manifest["provenance"] as? String)?.contains("not recovered reference bytes") == true)
     }
 
     @Test func everyRequiredFileAndNoticeIsPinnedAndAbsenceFailsClosed() throws {
@@ -24,7 +24,7 @@ struct MermaidAssetTests {
         defer { fixture.remove() }
         let manifest = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.root.appendingPathComponent("manifest.json"))) as? [String: Any])
         let files = try #require(manifest["files"] as? [String: [String: Any]])
-        #expect(files.count == 74)
+        #expect(files.count == 76)
         for path in (Array(files.keys) + ["manifest.json"]).sorted() {
             let resource = fixture.root.appendingPathComponent(path)
             let bytes = try Data(contentsOf: resource)
@@ -37,7 +37,7 @@ struct MermaidAssetTests {
         #expect(OfflineMermaidResources.load(root: fixture.root) != nil)
     }
 
-    @Test(arguments: ["manifest.json", "mermaid.min.js", "LICENSE", "notices/dompurify-3.4.0/LICENSE", "notices/langium-4.2.0/LICENSE"])
+    @Test(arguments: ["manifest.json", "mermaid.min.js", "LICENSE", "notices/dompurify-3.4.17/LICENSE", "notices/langium-4.4.0/LICENSE"])
     func symlinkedFilesCannotSubstituteEvenIdenticalVerifiedBytes(path: String) throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -51,7 +51,7 @@ struct MermaidAssetTests {
         expectNoDifference(try Data(contentsOf: external), bytes)
     }
 
-    @Test(arguments: ["root", "notices", "notices/dompurify-3.4.0"])
+    @Test(arguments: ["root", "notices", "notices/dompurify-3.4.17"])
     func symlinkedRootAndEveryNoticeDirectoryLevelAreRejected(path: String) throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

@@ -8,6 +8,7 @@ import FiliconVoice
 import FiliconSettings
 import FiliconComputer
 import FiliconPlugins
+import FiliconProviderKit
 import FiliconUpdater
 import UniformTypeIdentifiers
 import FiliconAccount
@@ -230,6 +231,7 @@ struct ContentView: View {
             if phase == .active { model.systemNotifications.markAllViewed() }
             conversationVisibilityChanged()
             Task {
+                if phase == .active { await model.retryWorkspaceNavigationIfNeeded() }
                 await model.setAutomationRuntimeActive(phase == .active)
                 model.setWorkflowRuntimeActive(phase == .active)
             }
@@ -336,6 +338,11 @@ private struct UpdateStatusPill: View {
         if !model.isUpdateRequired, let presentation = UpdatePillPresentation.make(state: model.updateState) {
             HStack {
                 Spacer()
+                if let percent = model.updateState.downloadProgressPercent {
+                    ProgressView(value: Double(percent), total: 100)
+                        .frame(width: 104)
+                        .accessibilityLabel(Text(presentation.label))
+                }
                 Button {
                     perform(presentation.action)
                 } label: {
@@ -382,7 +389,10 @@ private struct RequiredUpdateOverlay: View {
                 Text(l10n("This version of Filicon is below the required minimum version\(minimumSuffix)."))
                     .multilineTextAlignment(.center).foregroundStyle(.secondary)
                 Text(presentation.status).multilineTextAlignment(.center)
-                if presentation.action == nil {
+                if let percent = model.updateState.downloadProgressPercent, percent < 100 {
+                    ProgressView(value: Double(percent), total: 100)
+                        .accessibilityLabel(Text(presentation.status))
+                } else if presentation.action == nil {
                     ProgressView().controlSize(.small)
                 } else if let label = presentation.actionLabel {
                     Button(label) { perform(presentation.action) }
@@ -931,11 +941,11 @@ struct ChatConfigurationPopover: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .buttonStyle(.plain)
-                .disabled(model.isLoadingModels)
+                .disabled(model.isLoadingModelSelection)
                 .help(l10n("Refresh model catalog"))
             }
             Picker(l10n("Provider"), selection: Binding(
-                get: { conversation.providerID },
+                get: { model.pendingModelProviderID ?? conversation.providerID },
                 set: { model.updateRoute(providerID: $0) }
             )) {
                 ForEach(model.descriptors) { descriptor in
@@ -953,7 +963,7 @@ struct ChatConfigurationPopover: View {
                 }
             }
             .pickerStyle(.menu)
-            .disabled(conversation.agentBinding != nil)
+            .disabled(conversation.agentBinding != nil || model.pendingModelProviderID != nil)
             if let binding = conversation.agentBinding {
                 Text(model.agents.first(where: { $0.id == binding.agentID })?.name
                     ?? l10n("The selected agent is unavailable."))
@@ -981,13 +991,14 @@ struct ChatConfigurationPopover: View {
                 set: { model.setReasoningEffort($0) }
             )) {
                 ForEach(model.supportedReasoningEfforts, id: \.self) { effort in
-                    Text(FiliconLocalization.string(effort.rawValue.capitalized)).tag(effort)
+                    Text(ProviderCatalogPresentation.reasoningLabel(effort)).tag(effort)
                 }
             }
             .pickerStyle(.menu)
-            .disabled(model.selectedModel == nil || model.synchronizingAgentConversations.contains(conversation.id))
+            .disabled(model.selectedModel == nil || model.pendingModelProviderID != nil
+                || model.synchronizingAgentConversations.contains(conversation.id))
             HStack(spacing: 5) {
-                if model.isLoadingModels { ProgressView().controlSize(.small) }
+                if model.isLoadingModelSelection { ProgressView().controlSize(.small) }
                 Text(model.modelCatalogStatusLabel)
                 if let updated = model.modelCatalogLastUpdated {
                     Text(updated, style: .relative)
@@ -997,7 +1008,7 @@ struct ChatConfigurationPopover: View {
             .foregroundStyle(model.modelCatalogError == nil && !model.isModelCatalogStale ? FiliconTheme.textTertiary : FiliconTheme.warning)
             .accessibilityElement(children: .combine)
             .accessibilityLabel(l10n("Model catalog status: \(model.modelCatalogStatusLabel)"))
-            if let configurationError = model.selectedConversationConfigurationError, !model.isLoadingModels {
+            if let configurationError = model.selectedConversationConfigurationError, !model.isLoadingModelSelection {
                 Text(FiliconLocalization.message(configurationError))
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -1022,13 +1033,31 @@ struct ChatConfigurationPopover: View {
 }
 
 struct ChatDetailView: View {
+    private struct LegacyDraftRemoval {
+        let value: StagedLegacyComposerDraft
+        let conversationID: UUID
+        let accountID: String
+        let scopeEpoch: UInt64
+    }
+    private struct PreservedDraftRemoval {
+        let value: PreservedComposerDraft
+        let conversationID: UUID
+        let accountID: String
+        let scopeEpoch: UInt64
+    }
     @Environment(\.locale) private var uiLocale
+    @Environment(\.openSettings) private var openSettings
     @EnvironmentObject private var model: AppModel
     let conversation: Conversation
     @State private var showingImporter = false
+    @State private var mcpBrowser: MCPResourceBrowserSession?
     @State private var showingFind = false
     @State private var showingOutline = false
     @State private var showingConfiguration = false
+    @State private var confirmingLegacyRemoval = false
+    @State private var legacyRemoval: LegacyDraftRemoval?
+    @State private var confirmingPreservedRemoval = false
+    @State private var preservedRemoval: PreservedDraftRemoval?
     @State private var transcript: TranscriptPresentationState
     @State private var replyJumpTargetID: UUID?
     @FocusState private var findFieldFocused: Bool
@@ -1049,7 +1078,7 @@ struct ChatDetailView: View {
                 providerName: model.descriptors.first(where: { $0.id == conversation.providerID })?.displayName ?? conversation.providerID.rawValue,
                 modelName: model.availableModels.first(where: { $0.id == conversation.modelID })?.displayName ?? conversation.modelID.rawValue,
                 isWorking: model.isConversationWorking(conversation.id),
-                isLoadingCatalog: model.isLoadingModels,
+                isLoadingCatalog: model.isLoadingModelSelection,
                 onConfiguration: { showingConfiguration.toggle() },
                 onFind: openFind,
                 onOutline: { showingOutline = true }
@@ -1138,17 +1167,54 @@ struct ChatDetailView: View {
             WorkspaceFolderAccessPanel(conversationID: conversation.id)
                 .padding(.horizontal, 24)
             MCPApprovalPanel()
+            if recoveryPanelCount > 1 {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(l10n("Scroll to see all saved drafts."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal).padding(.top, 8)
+                    ScrollView { composerRecoveryPanels }
+                        .frame(maxHeight: 170).scrollIndicators(.visible)
+                }.background(FiliconTheme.canvas)
+            } else {
+                composerRecoveryPanels
+            }
+            if let issue = model.selectedProviderCredentialIssue {
+                ViewThatFits(in: .horizontal) {
+                    HStack { credentialRecoveryText(issue); openProviderSettingsButton }
+                    VStack(alignment: .leading) { credentialRecoveryText(issue); openProviderSettingsButton }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+            }
             if !model.pendingAttachments.isEmpty {
+                let incompatibleIDs = Set(model.incompatibleDraftAttachments.map(\.id))
                 ScrollView(.horizontal) {
                     HStack {
                         ForEach(model.pendingAttachments) { attachment in
-                            HStack { AttachmentCard(attachment: attachment); Button { model.removePendingAttachment(id: attachment.id) } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain) }
+                            HStack {
+                                AttachmentCard(attachment: attachment,
+                                    isInvalid: model.invalidDraftAttachmentIDs.contains(attachment.id),
+                                    isIncompatible: incompatibleIDs.contains(attachment.id))
+                                Button { model.removePendingAttachment(id: attachment.id) } label: { Image(systemName: "xmark.circle.fill") }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(l10n("Remove attachment") + ": " + attachment.filename)
+                                    .help(l10n("Remove attachment"))
+                            }
                         }
                     }.padding(.horizontal).padding(.top, 8)
                 }.scrollIndicators(.hidden)
+                if let message = model.pendingAttachmentSupportError {
+                    Label(message, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(FiliconTheme.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal)
+                }
             }
             if let replyID = model.replyingToMessageID,
-               let reply = conversation.messages.first(where: { $0.id == replyID }) {
+               let reply = conversation.messages.first(where: { $0.id == replyID })
+                    ?? model.restoredReplyPreview.flatMap({ $0.id == replyID ? $0 : nil }) {
                 let preview = ReplyPreviewPresentation.make(for: reply)
                 HStack(spacing: 8) {
                     Image(systemName: preview.symbolName)
@@ -1203,11 +1269,29 @@ struct ChatDetailView: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 FiliconIconButton(label: l10n("Attach"), systemName: "paperclip", size: 32) { showingImporter = true }
-                    .disabled(model.isImportingAttachments || !model.selectedModelSupportsAttachments)
+                    .disabled(model.isImportingAttachments(in: conversation.id) || !model.selectedModelSupportsAttachments)
                     .help(model.selectedModelAttachmentError ?? l10n("Attach a file"))
                 FiliconIconButton(label: l10n("Paste files"), systemName: "doc.on.clipboard", size: 32) { model.pasteAttachments() }
                     .disabled(!model.selectedModelSupportsAttachments)
                     .help(model.selectedModelAttachmentError ?? l10n("Paste a file or image"))
+                Menu {
+                    ForEach(model.mcpAccountDefinitions) { definition in
+                        ForEach(definition.accounts) { slot in
+                            Button("\(definition.displayName) · \(slot.displayName)") {
+                                mcpBrowser = model.makeMCPResourceBrowser(definition: definition, slot: slot,
+                                                                           conversationID: conversation.id)
+                            }.disabled(!model.canBrowseMCPResources(definition: definition, slot: slot))
+                        }
+                    }
+                } label: {
+                    Image(systemName: "server.rack").frame(width: 32, height: 32)
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+                .accessibilityLabel(l10n("Add MCP content"))
+                .help(l10n("Browse MCP resources and prompts"))
+                .disabled(!model.isCurrentComposerDraftReady || !model.mcpAccountDefinitions.contains { definition in
+                    definition.accounts.contains { model.canBrowseMCPResources(definition: definition, slot: $0) }
+                })
                 TextField(l10n("Message"), text: $model.draft, axis: .vertical)
                     .lineLimit(1...4)
                     .textFieldStyle(.plain)
@@ -1238,12 +1322,17 @@ struct ChatDetailView: View {
                     ) { Task { await model.sendButtonTapped() } }
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(
-                        model.selectedConversationConfigurationError != nil
-                            || (model.selectedModelAttachmentError != nil && !model.pendingAttachments.isEmpty)
+                        model.isImportingAttachments(in: conversation.id)
+                            || model.selectedProviderCredentialIssue != nil
+                            || model.selectedConversationConfigurationError != nil
+                            || model.pendingAttachmentSupportError != nil
                     )
                     .help(
-                        model.selectedConversationConfigurationError
-                            ?? (model.pendingAttachments.isEmpty ? l10n("Send message") : model.selectedModelAttachmentError ?? l10n("Send message"))
+                        (model.isImportingAttachments(in: conversation.id) ? l10n("Wait for attachments to finish importing before sending.") : nil)
+                            ?? model.selectedProviderCredentialIssue.map { FiliconLocalization.message($0.message) }
+                            ?? model.selectedConversationConfigurationError
+                            ?? model.pendingAttachmentSupportError
+                            ?? l10n("Send message")
                     )
                 }
             }
@@ -1256,8 +1345,22 @@ struct ChatDetailView: View {
             .padding(.top, 10)
             .padding(.bottom, 17)
             .background(FiliconTheme.canvas)
-            .disabled(!model.isBootstrapped)
+            .disabled(!model.isComposerAvailable)
         }.navigationTitle(conversation.title).task(id: conversation.id) { await chatPresented() }
+            .confirmationDialog(l10n("Remove saved draft copy?"), isPresented: $confirmingLegacyRemoval,
+                titleVisibility: .visible, presenting: legacyRemoval) { request in
+                Button(l10n("Remove saved copy"), role: .destructive) {
+                    Task { await model.discardStagedComposerDraft(request.value, conversationID: request.conversationID,
+                        accountID: request.accountID, scopeEpoch: request.scopeEpoch) }
+                }
+            }
+            .confirmationDialog(l10n("Remove saved draft copy?"), isPresented: $confirmingPreservedRemoval,
+                titleVisibility: .visible, presenting: preservedRemoval) { request in
+                Button(l10n("Remove saved copy"), role: .destructive) {
+                    Task { await model.discardPreservedComposerDraft(request.value, conversationID: request.conversationID,
+                        accountID: request.accountID, scopeEpoch: request.scopeEpoch) }
+                }
+            }
             .task(id: "\(conversation.id)-\(conversation.messages.contains { $0.role == .assistant && $0.text.contains("sand-msg:") })") {
                 await model.prepareDirectMessageReferences(for: conversation.id)
             }
@@ -1280,6 +1383,9 @@ struct ChatDetailView: View {
             .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 switch result { case .success(let urls): model.importAttachments(urls); case .failure(let error): model.errorMessage = error.localizedDescription }
             }
+            .sheet(item: $mcpBrowser) { session in
+                MCPResourceBrowserView(session: session).environmentObject(model)
+            }
             .sheet(isPresented: $showingOutline) {
                 ConversationOutlineView(
                     title: conversation.title,
@@ -1293,6 +1399,94 @@ struct ChatDetailView: View {
                     }
                 }
             }
+    }
+
+    private var recoveryPanelCount: Int {
+        guard model.selection == conversation.id else { return 0 }
+        return (model.hasUnassignedComposerDraft ? 1 : 0) + (model.stagedLegacyComposerDraft == nil ? 0 : 1)
+            + (model.preservedComposerDrafts.isEmpty ? 0 : 1)
+    }
+
+    private func credentialRecoveryText(_ issue: ProviderCredentialIssue) -> some View {
+        Label(FiliconLocalization.message(issue.message), systemImage: "key")
+            .font(.callout)
+            .foregroundStyle(FiliconTheme.warning)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var openProviderSettingsButton: some View {
+        Button(l10n("Open AI Provider Settings")) {
+            model.requestedAIProviderSettings = conversation.providerID
+            openSettings()
+        }
+        .controlSize(.small)
+    }
+
+    @ViewBuilder private var composerRecoveryPanels: some View {
+        if model.selection == conversation.id, model.hasUnassignedComposerDraft {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n("An older draft is available. Choose this account to recover it."))
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
+                Button(l10n("Recover older draft")) { Task { await model.stageUnassignedComposerDraft() } }
+                    .disabled(model.stagedLegacyComposerDraft != nil)
+                    .accessibilityIdentifier("recover-older-draft")
+            }.frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal).padding(.top, 8).background(FiliconTheme.canvas)
+        }
+        if model.selection == conversation.id, let staged = model.stagedLegacyComposerDraft {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n("Saved draft copy")).font(.caption.bold())
+                Text(l10n("The older app may still keep its original draft."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if !model.draft.isEmpty || model.replyingToMessageID != nil {
+                    Text(l10n("Restoring saves the current draft as another copy."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                ScrollView {
+                    Text(staged.draft.text.isEmpty ? l10n("Reply target saved") : staged.draft.text)
+                        .font(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 64)
+                HStack {
+                    Button(l10n("Restore")) { Task { await model.restoreStagedComposerDraft() } }
+                        .disabled(!model.isCurrentComposerDraftReady)
+                        .accessibilityIdentifier("restore-older-draft")
+                    Button(l10n("Remove saved copy")) {
+                        legacyRemoval = LegacyDraftRemoval(value: staged, conversationID: conversation.id,
+                            accountID: model.settings.accountScope ?? "local", scopeEpoch: model.composerScopeEpoch)
+                        confirmingLegacyRemoval = true
+                    }.accessibilityIdentifier("remove-older-draft")
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.top, 8)
+                .background(FiliconTheme.canvas)
+        }
+        if model.selection == conversation.id, let preserved = model.preservedComposerDrafts.first {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n("Earlier draft saved")).font(.caption.bold())
+                if model.preservedComposerDrafts.count > 1 {
+                    Text(l10n("More saved drafts are available.")).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !model.draft.isEmpty || model.replyingToMessageID != nil {
+                    Text(l10n("Restoring saves the current draft as another copy."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                ScrollView {
+                    Text(preserved.draft.text.isEmpty ? l10n("Reply target saved") : preserved.draft.text)
+                        .font(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 64)
+                HStack {
+                    Button(l10n("Restore")) { Task { await model.restorePreservedComposerDraft(preserved) } }
+                        .disabled(!model.isCurrentComposerDraftReady)
+                        .accessibilityIdentifier("restore-preserved-draft")
+                    Button(l10n("Remove saved copy")) {
+                        preservedRemoval = PreservedDraftRemoval(value: preserved, conversationID: conversation.id,
+                            accountID: model.settings.accountScope ?? "local", scopeEpoch: model.composerScopeEpoch)
+                        confirmingPreservedRemoval = true
+                    }.accessibilityIdentifier("remove-preserved-draft")
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.top, 8)
+                .background(FiliconTheme.canvas)
+        }
     }
 
     private func chatPresented() async {
@@ -1491,6 +1685,17 @@ struct TranscriptMessageView: View {
         HStack(alignment: .bottom, spacing: 8) {
             if isUser { Spacer(minLength: 50) }
             VStack(alignment: isUser ? .trailing : .leading, spacing: 5) {
+                if let source = message.mcpPromptSource {
+                    HStack(spacing: 6) {
+                        Image(systemName: "server.rack")
+                        Text(FiliconLocalization.string("MCP prompt message", language: uiLocale.identifier))
+                        Text(FiliconLocalization.string(message.role == .assistant ? "Assistant" : "User", language: uiLocale.identifier))
+                        Text(verbatim: "\(source.server) · \(source.account) · \(String(source.prompt.prefix(160)))")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.caption).foregroundStyle(FiliconTheme.textSecondary)
+                    .accessibilityElement(children: .combine)
+                }
                 if let source = message.externalChannelSource {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -1591,7 +1796,7 @@ struct TranscriptMessageView: View {
                         .foregroundStyle(FiliconTheme.textPrimary)
                 }
             } else if message.reasoningText.isEmpty && message.toolActivities.isEmpty && message.transcriptCards.isEmpty
-                        && message.attachments.isEmpty && message.remoteAttachment == nil {
+                        && message.attachments.isEmpty && message.remoteAttachment == nil && message.deliveryError?.isEmpty != false {
                 Text(message.deliveryStatus == .failed ? l10n("No response was delivered.") : "…")
                     .foregroundStyle(FiliconTheme.textSecondary)
             }
@@ -1599,7 +1804,9 @@ struct TranscriptMessageView: View {
                 ToolActivityRow(activity: activity)
             }
             ForEach(message.transcriptCards) { card in
-                if let activity = model.conversationSpendGuardPresentation(id: conversation.id, messageID: message.id, card: card) {
+                if case .notice(let notice) = card.payload, notice.mcpPromptSource != nil {
+                    EmptyView() // The source is shown above the bubble, including the originating account.
+                } else if let activity = model.conversationSpendGuardPresentation(id: conversation.id, messageID: message.id, card: card) {
                     ConversationAutomationSpendGuardCard(presentation: activity)
                 } else if let secret = model.directSecretCard(conversationID: conversation.id, messageID: message.id, cardID: card.id) {
                     AgentSecretRequestCard(model: secret)
@@ -1663,7 +1870,13 @@ struct TranscriptMessageView: View {
                 ? message.attachments : message.attachments.filter { $0.kind != .image }
             if !visibleAttachments.isEmpty {
                 ScrollView(.horizontal) {
-                    HStack { ForEach(visibleAttachments) { attachment in AttachmentCard(attachment: attachment) } }
+                    HStack {
+                        ForEach(visibleAttachments) { attachment in
+                            AttachmentCard(attachment: attachment,
+                                isIncompatible: isLocalUser && !model.selectedModelAcceptsAttachment(attachment),
+                                isOnUserBubble: isLocalUser)
+                        }
+                    }
                 }
                 .scrollIndicators(.hidden)
             }
@@ -1715,6 +1928,11 @@ struct TranscriptMessageView: View {
             .menuStyle(.borderlessButton)
             if message.role == .assistant && message.agentMessageSource == nil && [.failed, .cancelled].contains(message.deliveryStatus) {
                 FiliconIconButton(label: l10n("Resend"), systemName: "arrow.clockwise", size: 25) { model.resend(messageID: message.id) }
+                    .disabled(model.isConversationWorking(conversation.id)
+                        || model.isDirectMessageRecoveryPending(conversationID: conversation.id)
+                        || model.selectedProviderCredentialIssue != nil)
+                    .help(model.isDirectMessageRecoveryPending(conversationID: conversation.id)
+                        ? l10n("The saved message is waiting for storage to recover. Try again shortly.") : l10n("Resend"))
             }
             Spacer(minLength: 3)
             FiliconIconButton(label: l10n("Delete"), systemName: "trash", size: 25, isDestructive: true) { model.deleteMessage(id: message.id) }
@@ -1910,20 +2128,34 @@ private struct AttachmentCard: View {
     @Environment(\.locale) private var uiLocale
     @EnvironmentObject private var model: AppModel
     let attachment: AttachmentMetadata
+    var isInvalid = false
+    var isIncompatible = false
+    var isOnUserBubble = false
     var body: some View {
         let _ = uiLocale.identifier
+        let detailColor = isOnUserBubble ? FiliconTheme.userBubbleText.opacity(0.8) : FiliconTheme.textSecondary
+        let cardBackground = isOnUserBubble ? AnyShapeStyle(FiliconTheme.userBubbleText.opacity(0.14)) : AnyShapeStyle(.quaternary)
         Button { model.openAttachment(attachment) } label: {
             HStack(spacing: 8) {
                 Image(systemName: icon)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(attachment.filename).lineLimit(1)
                     if let alt = attachment.altText {
-                        Text(verbatim: alt).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        Text(verbatim: alt).font(.caption).foregroundStyle(detailColor).lineLimit(2)
                     }
-                    Text(ByteCountFormatter.string(fromByteCount: attachment.byteCount, countStyle: .file)).font(.caption).foregroundStyle(.secondary)
+                    if isInvalid {
+                        Text(l10n("File unavailable. Remove or repair it.")).font(.caption).foregroundStyle(.red)
+                    } else if isIncompatible {
+                        Text(l10n("Unsupported by this model or provider")).font(.caption).foregroundStyle(FiliconTheme.warning)
+                    }
+                    Text(ByteCountFormatter.string(fromByteCount: attachment.byteCount, countStyle: .file)).font(.caption).foregroundStyle(detailColor)
                 }
-            }.padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-        }.buttonStyle(.plain).help(attachment.altText ?? l10n("Preview attachment"))
+            }
+            .foregroundStyle(isOnUserBubble ? FiliconTheme.userBubbleText : FiliconTheme.textPrimary)
+            .padding(8)
+            .background(cardBackground, in: RoundedRectangle(cornerRadius: 8))
+        }.buttonStyle(.plain).disabled(isInvalid)
+            .help(isInvalid ? l10n("File unavailable. Remove or repair it.") : (attachment.altText ?? l10n("Preview attachment")))
     }
     private var icon: String { switch attachment.kind { case .image: "photo"; case .video: "film"; case .audio: "waveform"; case .document: "doc"; case .other: "paperclip" } }
 }
@@ -2076,6 +2308,9 @@ struct RoutineAutomationWorkspaceView: View {
     @State private var editSession: RoutineEditSession?
     @State private var groupSessionEdit: RoutineGroupSessionEdit?
     @State private var directSessionEdit: RoutineDirectSessionEdit?
+    @State private var pendingDeletion: Automation?
+    @State private var confirmingDeletion = false
+    @State private var archivedRunLimit = 50
     var body: some View {
         let _ = uiLocale.identifier
         Form {
@@ -2083,9 +2318,8 @@ struct RoutineAutomationWorkspaceView: View {
                 Picker(l10n("Agent"), selection: $agentID) { Text(l10n("Choose…")).tag(nil as UUID?); ForEach(model.agents.filter { $0.archivedAt == nil }) { Text($0.name).tag(Optional($0.id)) } }
                 TextField(l10n("Name"), text: $name); TextField(l10n("Instruction"), text: $prompt, axis: .vertical).lineLimit(2...5)
                 ForEach($listeners) { $listener in
-                    AutomationListenerEditor(listener: $listener, canRemove: listeners.count > 1) {
-                        listeners.removeAll { $0.id == listener.id }
-                    }
+                    AutomationListenerEditor(listener: $listener, canRemove: listeners.count > 1,
+                        remove: { listeners.removeAll { $0.id == listener.id } }, slackAgentID: agentID)
                 }
                 HStack {
                     Button(l10n("Add listener")) { listeners.append(AutomationListenerDraft()) }
@@ -2171,13 +2405,7 @@ struct RoutineAutomationWorkspaceView: View {
                             if let runs = model.automationHistory[automation.id], !runs.isEmpty {
                                 Text(l10n("Recent runs")).font(.caption.bold())
                                 ForEach(runs) { run in
-                                    HStack(alignment: .top) {
-                                        Label(FiliconLocalization.string(run.status.rawValue.capitalized), systemImage: run.status == .ok ? "checkmark.circle" : "exclamationmark.circle")
-                                        Text(FiliconLocalization.string(run.trigger.rawValue.capitalized)).foregroundStyle(.secondary)
-                                        Text(run.startedAt, style: .relative).foregroundStyle(.secondary)
-                                        Spacer()
-                                        Text(FiliconLocalization.string(run.detail ?? "")).lineLimit(2).foregroundStyle(.secondary)
-                                    }.font(.caption)
+                                    RoutineRunRow(run: run)
                                 }
                             } else {
                                 Text(l10n("No runs yet")).font(.caption).foregroundStyle(.secondary)
@@ -2194,13 +2422,45 @@ struct RoutineAutomationWorkspaceView: View {
                             Toggle(l10n("Enabled"), isOn: Binding(get: { automation.enabled }, set: { value in Task { await model.setAutomationEnabled(id: automation.id, enabled: value) } })).labelsHidden()
                             Button(l10n("Edit")) { editSession = model.beginAutomationEdit(automation) }
                             Button(l10n("Run Now")) { Task { await model.runAutomationNow(id: automation.id) } }
-                            Button(l10n("Delete"), role: .destructive) { Task { await model.deleteAutomation(id: automation.id) } }
+                            Button(l10n("Delete"), role: .destructive) {
+                                pendingDeletion = automation
+                                confirmingDeletion = true
+                            }
+                        }
+                    }
+                }
+            }
+            if !model.archivedAutomationRuns.isEmpty {
+                Section(l10n("Routine run history")) {
+                    DisclosureGroup(l10n("Deleted routine runs")) {
+                        ForEach(model.archivedAutomationRuns.prefix(archivedRunLimit)) { entry in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(entry.routineName.isEmpty ? l10n("Routine") : entry.routineName).font(.callout.weight(.medium))
+                                if let agent = model.agents.first(where: { $0.id == entry.agentID }) {
+                                    Text(agent.name).font(.caption).foregroundStyle(.secondary)
+                                }
+                                RoutineRunRow(run: entry.run)
+                            }
+                        }
+                        if model.archivedAutomationRuns.count > archivedRunLimit {
+                            Button(l10n("Show more runs")) { archivedRunLimit += 50 }
                         }
                     }
                 }
             }
         }.formStyle(.grouped).navigationTitle(l10n("Automations"))
             .task { await model.reloadAutomationDetails() }
+            .alert(l10n("Delete this routine?"), isPresented: $confirmingDeletion, presenting: pendingDeletion) { automation in
+                Button(l10n("Delete"), role: .destructive) { Task { await model.deleteAutomation(automation) } }
+                Button(l10n("Cancel"), role: .cancel) {}
+            } message: { _ in
+                Text(l10n("Deleting the routine removes its future triggers and keeps its recorded runs in history."))
+            }
+            .onChange(of: model.settings.accountScope) { _, _ in
+                pendingDeletion = nil
+                confirmingDeletion = false
+                archivedRunLimit = 50
+            }
             .sheet(item: $editSession) { session in
                 RoutineAutomationEditView(session: session)
                     .environmentObject(model)
@@ -2236,6 +2496,37 @@ struct RoutineAutomationWorkspaceView: View {
         case .platform(let value): value.platform
         case .anyOf(let values): l10n("\(values.count) listeners")
         case .unknown(let kind, _): l10n("Unavailable: \(kind)")
+        }
+    }
+}
+
+private struct RoutineRunRow: View {
+    @Environment(\.locale) private var uiLocale
+    let run: AutomationRun
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Label(FiliconLocalization.string(run.status.rawValue.capitalized, language: uiLocale.identifier), systemImage: statusIcon)
+                Text(FiliconLocalization.string(run.trigger.rawValue.capitalized, language: uiLocale.identifier))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(run.startedAt, format: .dateTime.year().month().day().hour().minute())
+                    .foregroundStyle(.secondary)
+            }
+            if let detail = run.detail, !detail.isEmpty {
+                Text(FiliconLocalization.string(detail, language: uiLocale.identifier))
+                    .foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+        }.font(.caption)
+    }
+
+    private var statusIcon: String {
+        switch run.status {
+        case .ok: "checkmark.circle"
+        case .running: "clock"
+        case .cancelled: "xmark.circle"
+        case .interrupted, .error: "exclamationmark.circle"
         }
     }
 }
@@ -2335,6 +2626,9 @@ struct RoutineEditDraft: Equatable {
     var canEditConditions: Bool { initialListeners != nil }
     var hasChanges: Bool { name != original.name || prompt != original.prompt || listeners != (initialListeners ?? []) }
     var validationMessage: String? {
+        if listeners.contains(where: \.needsSlackConversationLookup) {
+            return "Find a Slack channel to use its conversation ID."
+        }
         do { _ = try change; return nil } catch { return error.localizedDescription }
     }
     var change: AutomationStateChange {
@@ -2420,7 +2714,8 @@ struct RoutineAutomationEditFields: View {
                 if draft.canEditConditions {
                     ForEach($draft.listeners) { $listener in
                         AutomationListenerEditor(listener: $listener, canRemove: draft.listeners.count > 1,
-                            remove: { draft.listeners.removeAll { $0.id == listener.id } }, allowedKinds: RoutineEditDraft.editableKinds)
+                            remove: { draft.listeners.removeAll { $0.id == listener.id } },
+                            allowedKinds: RoutineEditDraft.editableKinds, slackAgentID: draft.original.agentID)
                     }
                     Button(FiliconLocalization.string("Add listener", language: uiLocale.identifier)) { draft.listeners.append(AutomationListenerDraft()) }
                         .disabled(draft.listeners.count >= AutomationService.maximumListeners)
@@ -2497,7 +2792,7 @@ struct RoutineAutomationEditView: View {
 
 struct TeamsRoutineAvailabilityNotice: View {
     @Environment(\.locale) private var uiLocale
-    nonisolated static let message = "Teams native ingress supports only outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Signed-in-user matching and root-post classification are unavailable. This editor keeps blockUnauthenticatedUsers enabled, so Teams event conditions do not run. No account, Graph subscription or webhook is installed."
+    nonisolated static let message = "Teams ingress supports outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Restricted events require a signed Teams route and a Microsoft account linked to the current Filicon account. Only messages from that user can run; root-post classification is unavailable. Saving installs no webhook or login."
 
     var body: some View {
         Text(FiliconLocalization.string(Self.message, language: uiLocale.identifier))
@@ -2597,6 +2892,10 @@ struct AutomationListenerDraft: Identifiable, Equatable {
     var statusIDs = ""
     var cycleIDs = ""
     var slackEmoji = ""
+
+    var needsSlackConversationLookup: Bool {
+        kind == .slack && primary.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#")
+    }
 
     // Binding's dynamic-member lookup reaches this value subscript. Keep raw
     // unknown tokens so a checkbox cannot silently repair a malformed draft.
@@ -2776,6 +3075,7 @@ struct AutomationListenerEditor: View {
     let canRemove: Bool
     let remove: () -> Void
     var allowedKinds: [AutomationListenerKind] = AutomationListenerKind.allCases
+    var slackAgentID: UUID?
     static let connectorNotice = "Uses the exact connector UUID and event kind; no connection is created. All top-level JSON filters must match. Nested objects and arrays match exactly; value types are not converted. An empty object matches any valid object payload from this connector and kind."
 
     var body: some View {
@@ -2789,7 +3089,7 @@ struct AutomationListenerEditor: View {
                     if canRemove { Button(FiliconLocalization.string("Remove", language: uiLocale.identifier), role: .destructive, action: remove) }
                 }
                 fields
-                if let message = listener.validationMessage {
+                if let message = listener.validationMessage, !isLookingUpSlackName {
                     Text(FiliconLocalization.string(message, language: uiLocale.identifier))
                         .font(.caption).foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2797,6 +3097,10 @@ struct AutomationListenerEditor: View {
             }.padding(4)
         }
         .onChange(of: listener.kind) { _, kind in changeKind(kind) }
+    }
+
+    private var isLookingUpSlackName: Bool {
+        slackAgentID != nil && listener.needsSlackConversationLookup
     }
 
     @ViewBuilder private var fields: some View {
@@ -2818,7 +3122,14 @@ struct AutomationListenerEditor: View {
             }
             notice(Self.connectorNotice)
         case .slack:
-            idField("Slack conversation ID or *", text: $listener.primary)
+            if let slackAgentID {
+                idField("Slack conversation ID, #channel, or *", text: $listener.primary)
+                if isLookingUpSlackName {
+                    SlackRoutineChannelLookup(conversation: $listener.primary, agentID: slackAgentID).id(slackAgentID)
+                }
+            } else {
+                idField("Slack conversation ID or *", text: $listener.primary)
+            }
             Picker(FiliconLocalization.string("Match", language: uiLocale.identifier), selection: $listener.secondary) {
                 ForEach(["message", "mention", "keyword", "reaction"], id: \.self) { match in
                     Text(FiliconLocalization.string(match.capitalized, language: uiLocale.identifier)).tag(match)
@@ -2826,7 +3137,7 @@ struct AutomationListenerEditor: View {
             }
             if listener.secondary == "keyword" || !listener.tertiary.isEmpty { idField("Keyword", text: $listener.tertiary) }
             if listener.secondary == "reaction" || !listener.slackEmoji.isEmpty { idField("Emoji names, comma-separated", text: $listener.slackEmoji) }
-            notice(Self.slackNotice)
+            notice(slackAgentID == nil ? Self.slackNotice : Self.slackLookupNotice)
             notice(Self.ingressNotice)
         case .github:
             idField("owner/repository", text: $listener.primary)
@@ -2843,7 +3154,7 @@ struct AutomationListenerEditor: View {
             notice(Self.githubNotice)
             notice(Self.ingressNotice)
         case .teams:
-            Label(FiliconLocalization.string("Teams event execution unavailable", language: uiLocale.identifier), systemImage: "exclamationmark.shield")
+            Label(FiliconLocalization.string("Teams event requirements", language: uiLocale.identifier), systemImage: "exclamationmark.shield")
                 .font(.callout.bold()).fixedSize(horizontal: false, vertical: true)
             teamsField("Tenant UUID", text: $listener.primary)
             teamsField("Graph UUIDs or exact Bot team IDs, comma-separated", text: $listener.secondary)
@@ -2881,8 +3192,9 @@ struct AutomationListenerEditor: View {
     static let ingressNotice = "Requires an existing verified event connection. Creating a routine does not connect an account or start a webhook. Future matching events may incur model costs."
     static let linearNotice = "Status filters apply only to status changes. Cycle completion uses team/cycle IDs, not projects, and requires an explicit completion event, not just an elapsed date. Clear incompatible filters when switching events."
     static let slackNotice = "Use a conversation ID (C/G/D...), not a channel or user name. * covers connected conversations only. Mention means the connected app or bot. Keyword: up to 120 characters. Reactions: up to 8 emoji names; empty means any. Self-only matching is unavailable. Clear incompatible filters when switching matches."
+    static let slackLookupNotice = "Look up #channel through an active Slack connection. The routine saves its conversation ID. * covers connected conversations. Mention targets the connected bot. Keywords allow up to 120 characters. Reactions accept up to 8 emoji names or any emoji if left blank."
     static let githubNotice = "Select at least one event. CI requires one exact branch and ignores allowed users; each completed push workflow is separate, not an all-checks summary. Optional users: up to 50 logins, comma-separated. They filter PR owners, review actors and PR owners together, or the actor assigning an issue (not the assignee). Empty means any."
-    static let teamsFilterNotice = "Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. Saving does not enable Teams event execution."
+    static let teamsFilterNotice = "Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. A signed route and linked Microsoft account are required for restricted events."
 
     private func idField(_ key: String, text: Binding<String>) -> some View {
         let label = FiliconLocalization.string(key, language: uiLocale.identifier)
@@ -2913,6 +3225,89 @@ struct AutomationListenerEditor: View {
     }
 }
 
+private struct SlackRoutineChannelLookup: View {
+    @Environment(\.locale) private var uiLocale
+    @EnvironmentObject private var model: AppModel
+    @Binding var conversation: String
+    let agentID: UUID
+    @State private var connectionID: UUID?
+    @State private var request: Request?
+    @State private var failure: String?
+
+    private struct Request: Equatable {
+        let id = UUID()
+        let connectionID: UUID
+        let name: String
+    }
+
+    var body: some View {
+        let connections = model.slackConnectionsForRoutine(agentID: agentID)
+        let pending = request
+        VStack(alignment: .leading, spacing: 4) {
+            if connections.isEmpty {
+                Text(localized(SlackConversationLookupError.unavailable.localizedDescription))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack {
+                    Picker(localized("Slack connection"), selection: $connectionID) {
+                        Text(localized("Choose…")).tag(nil as UUID?)
+                        ForEach(connections) { connection in
+                            let workspace = connection.profile?.workspaceID ?? connection.accountID
+                            Text(workspace.map { "\(connection.displayName) (\($0))" } ?? connection.displayName)
+                                .tag(Optional(connection.id))
+                        }
+                    }
+                    Button(localized("Find Slack channel")) {
+                        guard let connectionID else { return }
+                        failure = nil
+                        request = Request(connectionID: connectionID, name: conversation)
+                    }
+                    .disabled(request != nil || !connections.contains(where: { $0.id == connectionID }))
+                    if request != nil { ProgressView().controlSize(.small) }
+                }
+            }
+            if let failure {
+                Text(localized(failure)).font(.caption).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onChange(of: conversation) { _, _ in resetLookup() }
+        .onChange(of: connectionID) { _, _ in resetLookup() }
+        .onChange(of: connections.map(\.id)) { _, ids in
+            if let connectionID, !ids.contains(connectionID) { self.connectionID = nil }
+        }
+        .task(id: pending?.id) {
+            guard let lookup = pending, isCurrent(lookup) else { return }
+            defer { if request == lookup { request = nil } }
+            do {
+                let id = try await model.resolveSlackConversationForRoutine(named: lookup.name,
+                    connectionID: lookup.connectionID, agentID: agentID)
+                if isCurrent(lookup) { conversation = id }
+            } catch is CancellationError {
+                return
+            } catch {
+                if isCurrent(lookup) {
+                    failure = (error as? SlackConversationLookupError)?.localizedDescription
+                        ?? "Slack lookup failed. Try again or enter the conversation ID."
+                }
+            }
+        }
+    }
+
+    private func isCurrent(_ lookup: Request) -> Bool {
+        !Task.isCancelled && request == lookup && conversation == lookup.name && connectionID == lookup.connectionID
+    }
+
+    private func resetLookup() {
+        request = nil
+        failure = nil
+    }
+
+    private func localized(_ key: String) -> String {
+        FiliconLocalization.string(key, language: uiLocale.identifier)
+    }
+}
+
 private struct ChannelWorkspaceView: View {
     @Environment(\.locale) private var uiLocale
     @EnvironmentObject private var model: AppModel
@@ -2921,8 +3316,11 @@ private struct ChannelWorkspaceView: View {
     @State private var channelIDs = ""
     @State private var token = ""
     @State private var clientID = ""
+    @State private var slackChannelLookup = false
     @State private var authentication = ChannelAuthenticationChoice.botToken
     @State private var agentID: UUID?
+    @State private var handoffToSkip: ChannelHandoffDiscardRequest?
+    @State private var confirmingHandoffSkip = false
     var body: some View {
         let _ = uiLocale.identifier
         Form {
@@ -2940,6 +3338,9 @@ private struct ChannelWorkspaceView: View {
                     SecureField(l10n("Bot token"), text: $token)
                 } else {
                     TextField(l10n("OAuth client ID"), text: $clientID)
+                    if connectorID == "slack" {
+                        Toggle(l10n("Allow Slack channel lookup"), isOn: $slackChannelLookup)
+                    }
                     Text(l10n("Filicon starts a single-use callback on 127.0.0.1, uses PKCE, and stores the resulting token only in macOS Keychain."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -2951,12 +3352,14 @@ private struct ChannelWorkspaceView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Button(model.channelOAuthInProgress ? l10n("Waiting for OAuth…") : l10n("Connect")) {
                     let values = (connectorID, displayName, channelIDs, token, clientID, agentID, authentication)
+                    let allowLookup = slackChannelLookup
                     displayName = ""; channelIDs = ""; token = ""; clientID = ""
+                    slackChannelLookup = false
                     Task {
                         if values.6 == .oauth {
                             await model.connectChannelOAuth(
                                 connectorID: values.0, clientID: values.4, displayName: values.1,
-                                channelIDs: values.2, agentID: values.5
+                                channelIDs: values.2, agentID: values.5, slackChannelLookup: allowLookup
                             )
                         } else {
                             await model.createChannelConnection(
@@ -2986,6 +3389,28 @@ private struct ChannelWorkspaceView: View {
                 ForEach(model.channelConnections) { connection in ChannelConnectionRow(connection: connection) }
                 if model.channelConnections.isEmpty { Text(l10n("No connected channels.")).foregroundStyle(.secondary) }
             }
+            if !model.channelPendingAutomationGroups.isEmpty {
+                Section(l10n("Pending automation events")) {
+                    ForEach(model.channelPendingAutomationGroups) { group in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(group.connectionName.isEmpty ? l10n("Unavailable connection") : group.connectionName)
+                                Text(group.availability == .waiting ? l10n("Waiting for delivery") : l10n("Source changed"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(group.count.formatted())
+                            Text(l10n("pending events")).foregroundStyle(.secondary)
+                            Button(l10n("Skip pending events"), role: .destructive) {
+                                if let request = model.channelHandoffDiscardRequest(for: group) {
+                                    handoffToSkip = request
+                                    confirmingHandoffSkip = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Section(l10n("Recent inbound")) {
                 ForEach(model.channelInboundEvents.suffix(100).reversed()) { event in
                     ChannelInboundRow(event: event)
@@ -3002,6 +3427,16 @@ private struct ChannelWorkspaceView: View {
                 }
             }
         }.formStyle(.grouped).navigationTitle(l10n("Channels"))
+            .task { await model.refreshChannelHandoffGroups() }
+            .confirmationDialog(l10n("Skip these pending events?"), isPresented: $confirmingHandoffSkip,
+                titleVisibility: .visible, presenting: handoffToSkip) { request in
+                Button(l10n("Skip events"), role: .destructive) {
+                    Task { await model.discardChannelHandoffGroup(request) }
+                }
+            } message: { request in
+                Text("\(request.group.connectionName.isEmpty ? l10n("Unavailable connection") : request.group.connectionName) · \(request.group.count.formatted()) \(l10n("pending events"))\n")
+                + Text(l10n("Skipping removes these events from the delivery queue. Work already accepted may still run. This cannot be undone."))
+            }
     }
 }
 
@@ -3258,20 +3693,39 @@ private struct MCPServerEditor: View {
 }
 
 struct SettingsView: View {
+    private static let aiProviderSettingsAnchor = "ai-provider-settings"
     @Environment(\.locale) private var uiLocale
     @EnvironmentObject private var model: AppModel
     @AppStorage(FiliconLocalization.preferenceKey) private var preferredLanguage = AppLanguage.system.rawValue
     @State private var provider: ProviderID = "openai"
     @State private var apiKey = ""
     @State private var status = ""
+    @State private var keychainActionInProgress = false
+    @State private var showRemoveProviderKeyConfirmation = false
     @State private var updateFeed = ""
     @State private var updateKey = ""
     @State private var cloudEndpoint = ""
     @State private var cloudCredentialReference = "default"
     @State private var cloudBearer = ""
+    @State private var chatGPTAccountToRemove: ChatGPTPlanAccountStatus.Account?
     var body: some View {
         let _ = uiLocale.identifier
+        ScrollViewReader { scroll in
+            settingsForm
+                .onChange(of: model.requestedAIProviderSettings, initial: true) { _, _ in
+                    focusRequestedProviderSettings(scroll)
+                }
+                .onChange(of: keychainActionInProgress) { _, _ in focusRequestedProviderSettings(scroll) }
+                .onChange(of: showRemoveProviderKeyConfirmation) { _, _ in focusRequestedProviderSettings(scroll) }
+        }
+    }
+
+    private var settingsForm: some View {
         Form {
+            if FiliconReleaseProfile.limitedBeta {
+                Text(localized("Limited beta: chat and attachments are available. Choose a provider and enter its API key; Demo is offline. Integrations are disabled."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             PersistenceRecoverySettingsSection()
             Section(localized("Appearance and locale")) {
                 Picker(localized("Language"), selection: $preferredLanguage) {
@@ -3322,23 +3776,9 @@ struct SettingsView: View {
                     Text(localized("Do not replace")).tag(UnavailableModelFallbackPolicy.none)
                 }
             }
-            Section(localized("AI providers")) {
-                Picker(localized("Provider"), selection: $provider) {
-                    ForEach(model.descriptors.filter(\.requiresAPIKey)) { Text($0.displayName).tag($0.id) }
-                }
-                SecureField(localized("API key"), text: $apiKey)
-                Text(localized("Keys are stored only in the macOS Keychain. Filicon never reads another app's credentials.")).font(.caption).foregroundStyle(.secondary)
-                HStack { Button(localized("Save to Keychain")) { Task { do { try await model.saveAPIKey(apiKey, providerID: provider); apiKey = ""; status = localized("Saved") } catch { status = error.localizedDescription } } }; Text(status).foregroundStyle(.secondary) }
-                HStack {
-                    Button(localized("Refresh Current Model Catalog")) {
-                        Task { await model.refreshModels(forceRefresh: true) }
-                    }
-                    .disabled(model.isLoadingModels || model.selectedConversation == nil)
-                    .accessibilityLabel(localized("Refresh current model catalog"))
-                    if model.isLoadingModels { ProgressView().controlSize(.small) }
-                    Text(localized(model.modelCatalogStatusLabel)).foregroundStyle(.secondary)
-                }
-            }
+            aiProviderSettings
+            if !FiliconReleaseProfile.limitedBeta { chatGPTPlanSettings }
+            if !FiliconReleaseProfile.limitedBeta {
             Section(localized("Cloud agents")) {
                 TextField(localized("HTTPS endpoint"), text: $cloudEndpoint)
                 TextField(localized("Keychain reference"), text: $cloudCredentialReference)
@@ -3430,6 +3870,7 @@ struct SettingsView: View {
                 Button(localized("Authorize Folder…"), action: model.authorizeWorkspaceFolder)
             }
             Section(localized("Updates")) {
+                let update = model.updateSettingsPresentation
                 Picker(localized("Release track"), selection: Binding(
                     get: { model.settings.updatePolicy.effectiveTrack },
                     set: { value in Task { await model.setUpdateTrack(value) } }
@@ -3444,21 +3885,45 @@ struct SettingsView: View {
                 ))
                 Text(localized("Updates are accepted only from HTTPS feeds and verified with the release signing key before installation."))
                     .font(.caption).foregroundStyle(.secondary)
+                if let sourceHost = update.sourceHost {
+                    LabeledContent(localized("Active update server"), value: sourceHost)
+                }
                 TextField(localized("HTTPS feed URL"), text: $updateFeed)
                 SecureField(localized("Ed25519 public key (Base64)"), text: $updateKey)
                 HStack {
                     Button(localized("Save Update Source")) { let values = (updateFeed, updateKey); Task { await model.configureUpdates(feedURL: values.0, publicKeyBase64: values.1) } }
-                    Button(localized("Check Now")) { Task { await model.checkForUpdates() } }
-                        .disabled(model.updateFeedURLString.isEmpty)
-                    if case .available = model.updateState {
-                        Button(localized("Download")) { Task { await model.downloadAvailableUpdate() } }
+                    if model.hasCustomUpdateSource {
+                        Button(localized("Use Default Update Source")) {
+                            updateFeed = ""; updateKey = ""
+                            Task { await model.configureUpdates(feedURL: "", publicKeyBase64: "") }
+                        }
                     }
-                    if case .staged = model.updateState {
-                        Button(localized("Install and Relaunch")) { Task { await model.installStagedUpdate() } }
+                    Button(localized("Check Now")) { Task { await model.checkForUpdates() } }
+                        .disabled(!update.canCheck)
+                    if model.updateState.downloadableRelease != nil {
+                        let downloadLabel = if case .connectionUnavailable(let phase) = model.updateState {
+                            phase.retryLabel
+                        } else {
+                            localized("Download")
+                        }
+                        Button(downloadLabel) { Task { await model.downloadAvailableUpdate() } }
+                    }
+                    if model.updateState.stagedInstallation != nil {
+                        let installLabel = if case .installBlocked = model.updateState {
+                            localized("Retry Installation")
+                        } else {
+                            localized("Install and Relaunch")
+                        }
+                        Button(installLabel) { Task { await model.installStagedUpdate() } }
                     }
                 }
                 Label(updateStatusLabel, systemImage: updateStatusIcon)
                     .font(.caption).foregroundStyle(.secondary)
+                if let percent = model.updateState.downloadProgressPercent {
+                    ProgressView(value: Double(percent), total: 100)
+                        .accessibilityLabel(Text(updateStatusLabel))
+                }
+            }
             }
             Section(localized("Usage")) {
                 let total = model.settings.usageByAccount.values.reduce(into: UsageCounters()) { partial, account in
@@ -3508,13 +3973,176 @@ struct SettingsView: View {
             .formStyle(.grouped)
             .background(WindowTitleAccessor(title: l10n("Filicon \(localized("Settings"))")).frame(width: 0, height: 0))
             .task {
-                await model.systemNotifications.refreshAuthorization()
-                await model.reloadLocalToolSettings()
                 updateFeed = model.updateFeedURLString
                 updateKey = model.updatePublicKeyBase64
                 cloudEndpoint = model.cloudAgentEndpoint
                 cloudCredentialReference = model.cloudAgentCredentialReference
+                await model.systemNotifications.refreshAuthorization()
+                await model.reloadLocalToolSettings()
             }
+    }
+
+    private var chatGPTPlanSettings: some View {
+        Section(localized("ChatGPT plan")) {
+            if let status = model.chatGPTPlanStatus {
+                ForEach(status.accounts) { account in
+                    chatGPTPlanAccountRow(account, active: account.id == status.activeClientID)
+                }
+            }
+            if model.chatGPTPlanWaitingForBrowser {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(localized("Waiting for ChatGPT sign-in…"))
+                    Spacer()
+                    Button(localized("Cancel")) { model.cancelChatGPTPlanBrowserSignIn() }
+                }
+            } else {
+                HStack {
+                    Button(localized(model.chatGPTPlanStatus?.accounts.isEmpty != false ? "Continue with ChatGPT" : "Add ChatGPT account")) {
+                        Task { await model.connectChatGPTPlan() }
+                    }
+                    .disabled(model.chatGPTPlanBusy)
+                    if model.chatGPTPlanBusy { ProgressView().controlSize(.small) }
+                    Spacer()
+                    Link(localized("Manage ChatGPT usage"), destination: URL(string: "https://chatgpt.com/settings/usage")!)
+                }
+            }
+            if let message = model.chatGPTPlanMessage {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .alert(localized("Remove saved ChatGPT connection?"), isPresented: Binding(
+            get: { chatGPTAccountToRemove != nil }, set: { if !$0 { chatGPTAccountToRemove = nil } }
+        ), presenting: chatGPTAccountToRemove) { account in
+            Button(localized("Remove"), role: .destructive) {
+                Task { await model.signOutChatGPTPlanAccount(account.id, forget: true) }
+            }
+            Button(localized("Cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(localized("Filicon will remove this saved registration. Reconnecting will require a new sign-in."))
+        }
+    }
+
+    private func chatGPTPlanAccountRow(_ account: ChatGPTPlanAccountStatus.Account, active: Bool) -> some View {
+        HStack {
+            VStack(alignment: .leading) {
+                Text(account.registration.email ?? localized("ChatGPT account"))
+                Text(String(account.id.suffix(6))).font(.caption).foregroundStyle(.secondary)
+                if account.isSignedIn && !account.canUsePlan {
+                    Text(localized("Allow ChatGPT plan usage to send messages.")).font(.caption).foregroundStyle(.secondary)
+                } else if active {
+                    Text(localized("Active")).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if !account.isSignedIn || !account.canUsePlan {
+                Button(localized("Continue with ChatGPT")) { Task { await model.connectChatGPTPlan(clientID: account.id) } }
+            } else if !active {
+                Button(localized("Use this account")) { Task { await model.selectChatGPTPlanAccount(account.id) } }
+            }
+            if account.isSignedIn {
+                Button(localized("Sign Out")) { Task { await model.signOutChatGPTPlanAccount(account.id) } }
+            } else {
+                Button(localized("Remove"), role: .destructive) { chatGPTAccountToRemove = account }
+            }
+        }
+        .disabled(model.chatGPTPlanBusy)
+    }
+
+    private var aiProviderSettings: some View {
+        let providers = model.descriptors.filter(\.requiresAPIKey)
+        let selectedProvider = providers.first { $0.id == provider }
+        let controlsDisabled = keychainActionInProgress || selectedProvider == nil
+        return Section(localized("AI providers")) {
+            Picker(localized("Provider"), selection: $provider) {
+                ForEach(providers) { Text($0.displayName).tag($0.id) }
+            }
+            .disabled(keychainActionInProgress)
+            .onChange(of: provider) { _, _ in apiKey = ""; status = "" }
+            SecureField(localized("API key"), text: $apiKey)
+                .disabled(controlsDisabled)
+            Text(localized("Keys are stored only in the macOS Keychain. Filicon never reads another app's credentials."))
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button(localized("Save to Keychain")) {
+                    let selected = provider, key = apiKey
+                    performKeychainAction {
+                        try await model.saveAPIKey(key, providerID: selected)
+                        apiKey = ""
+                        return "Saved"
+                    }
+                }
+                .disabled(apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button(localized("Allow Keychain Access")) {
+                    let selected = provider
+                    performKeychainAction {
+                        try await model.authorizeProviderAPIKey(selected)
+                        return "Keychain access confirmed."
+                    }
+                }
+                Button(localized("Remove Saved API Key"), role: .destructive) {
+                    showRemoveProviderKeyConfirmation = true
+                }
+            }
+            .disabled(controlsDisabled)
+            .confirmationDialog(localized("Remove Saved API Key?"), isPresented: $showRemoveProviderKeyConfirmation,
+                                titleVisibility: .visible, presenting: selectedProvider) { selected in
+                Button(localized("Remove Saved API Key"), role: .destructive) {
+                    performKeychainAction {
+                        try await model.removeProviderAPIKey(selected.id)
+                        return "Saved API key removed."
+                    }
+                }
+                Button(localized("Cancel"), role: .cancel) {}
+            } message: { selected in
+                Text(l10n("Enter the key again to use \(selected.displayName) in Filicon."))
+            }
+            HStack {
+                Button(localized("Check Model List")) {
+                    let selected = provider
+                    performKeychainAction {
+                        try await model.checkProviderModelList(selected).message
+                    }
+                }
+                .disabled(controlsDisabled)
+                if keychainActionInProgress { ProgressView().controlSize(.small) }
+            }
+            Text(localized(status.isEmpty ? "Checks the model list with the saved key without sending a chat message." : status))
+                .font(.caption).foregroundStyle(.secondary)
+            if model.selectedConversation != nil {
+                HStack {
+                    Button(localized("Refresh Current Model Catalog")) {
+                        Task { await model.refreshModels(forceRefresh: true) }
+                    }
+                    .disabled(model.isLoadingModelSelection)
+                    .accessibilityLabel(localized("Refresh current model catalog"))
+                    if model.isLoadingModelSelection { ProgressView().controlSize(.small) }
+                    Text(localized(model.modelCatalogStatusLabel)).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .id(Self.aiProviderSettingsAnchor)
+    }
+
+    private func focusRequestedProviderSettings(_ scroll: ScrollViewProxy) {
+        guard !keychainActionInProgress, !showRemoveProviderKeyConfirmation,
+              let requested = model.requestedAIProviderSettings else { return }
+        guard model.descriptors.contains(where: { $0.id == requested && $0.requiresAPIKey }) else { return }
+        provider = requested
+        model.requestedAIProviderSettings = nil
+        DispatchQueue.main.async { scroll.scrollTo(Self.aiProviderSettingsAnchor, anchor: .top) }
+    }
+
+    private func performKeychainAction(_ action: @escaping @MainActor () async throws -> String) {
+        guard !keychainActionInProgress else { return }
+        keychainActionInProgress = true
+        status = ""
+        Task { @MainActor in
+            defer { keychainActionInProgress = false }
+            do { status = try await action() }
+            catch is CancellationError { status = "Cancelled" }
+            catch { status = error.localizedDescription }
+        }
     }
 
     private func localized(_ key: String) -> String {
@@ -3551,10 +4179,15 @@ struct SettingsView: View {
         case .idle: localized("Update checks are idle")
         case .checking: localized("Checking for updates…")
         case .upToDate(let date): "\(localized("Up to date")) · \(localized("checked")) \(date.formatted(date: .omitted, time: .shortened))"
+        case .requiredUpdateUnavailable: localized("A compatible version that meets the requirement is unavailable.")
+        case .incompatibleSystem(_, let minimumVersion): UpdateState.incompatibleSystemLabel(minimumVersion: minimumVersion)
         case .available(let release): "\(localized("Version")) \(release.version) (\(release.build)) \(localized("is available"))"
-        case .downloading(let release): "\(localized("Downloading")) \(release.version)…"
+        case .downloading(_, 100): model.updateState.downloadStatusLabel
+        case .downloading(let release, _): "\(localized("Downloading")) \(release.version)…"
         case .staged(let update, _): "\(localized("Version")) \(update.release.version) \(localized("is verified and ready"))"
+        case .installBlocked(_, _, let reason): reason.message
         case .installing(let update): "\(localized("Installing version")) \(update.release.version)…"
+        case .connectionUnavailable(let phase): phase.message
         case .failed(let message): "\(localized("Update failed")): \(message)"
         }
     }
@@ -3562,7 +4195,8 @@ struct SettingsView: View {
     private var updateStatusIcon: String {
         switch model.updateState {
         case .available, .staged: "arrow.down.circle.fill"
-        case .failed: "exclamationmark.triangle.fill"
+        case .connectionUnavailable: "wifi.slash"
+        case .failed, .requiredUpdateUnavailable, .incompatibleSystem, .installBlocked: "exclamationmark.triangle.fill"
         case .checking, .downloading, .installing: "arrow.triangle.2.circlepath"
         case .idle, .upToDate: "checkmark.shield"
         }

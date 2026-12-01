@@ -66,7 +66,7 @@ private struct AppReactionProvider: InteractiveToolProvider {
     }
 
     private func fixture(target: String = "user", remove: Bool = false, held: Bool = false) async throws -> Fixture {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-reaction-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-reaction-app-\(UUID())")
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let member = try await agents.create(name: "Engineer", providerID: "group-reaction-fixture", modelID: "test", at: Date(timeIntervalSince1970: 1_000))
         let peer = try await agents.create(name: "Designer", providerID: "group-reaction-fixture", modelID: "test", at: Date(timeIntervalSince1970: 1_000))
@@ -284,7 +284,7 @@ private struct AppReactionProvider: InteractiveToolProvider {
 
     @Test(arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
     func directReactionAuthorsRenderInActualTranscriptWithoutHover(language: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-reaction-render-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-direct-reaction-render-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let memberID = try #require(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
@@ -333,7 +333,7 @@ private struct AppReactionProvider: InteractiveToolProvider {
 
     @Test(arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
     func visibleReactionPillsRenderWithoutHoverInNarrowAndWideLightAndDarkBubbles(language: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-reaction-render-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-reaction-render-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let member = AgentProfile(name: "Engineer", providerID: "fixture", modelID: "test")

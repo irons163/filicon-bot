@@ -25,7 +25,7 @@ struct AgentPublicationFileSourceTests {
 
     @Test(arguments: ["snapshot", "empty", "deny", "never", "revoked", "symlink", "directory", "oversize"])
     func capturesOnlyAuthorizedBytes(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "publication-source-\(UUID())")
+        let root = TestScratch.directory.appending(path: "publication-source-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = root.appending(path: "workspace")
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)

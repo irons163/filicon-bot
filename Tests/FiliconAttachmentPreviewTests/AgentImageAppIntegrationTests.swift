@@ -54,7 +54,7 @@ private actor AppImageProbe {
     }
 
     @Test func agentImageViewerUsesVerifiedStoreAndCleansUp() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-image-viewer-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-image-viewer-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -94,7 +94,7 @@ private actor AppImageProbe {
 
     @Test(arguments: ["approve", "deny", "stop", "account", "members", "corrupt", "failure", "stop-after-publication"])
     func groupImagePublicationIsApprovedDurableAndDoesNotWakePeers(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-group-publication-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-group-publication-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let sender = try #require(await model.createAgent(name: "Designer", summary: "", instructions: "", providerID: "app-image", modelID: "vision"))
@@ -179,7 +179,7 @@ private actor AppImageProbe {
 
     @Test(arguments: ["approve", "deny", "stop"])
     func standaloneGroupImageShowsPreviewBeforePublication(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-standalone-image-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-standalone-image-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let sender = try #require(await model.createAgent(name: "Designer", summary: "", instructions: "", providerID: "app-image", modelID: "vision"))
@@ -256,7 +256,7 @@ private actor AppImageProbe {
     @Test(arguments: ["approve", "outside-group", "deny", "stop", "account", "corrupt", "members"])
     func groupImageForwardingRequiresFreshApprovalAndCurrentScope(mode: String) async throws {
         let shouldSend = mode == "approve" || mode == "outside-group"
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-group-forward-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-group-forward-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let sender = try #require(await model.createAgent(name: "Sender", summary: "", instructions: "", providerID: "app-image", modelID: "vision"))
@@ -330,7 +330,7 @@ private actor AppImageProbe {
 
     @Test(arguments: ["approve", "deny", "stop", "account", "corrupt", "stop-after-publication"])
     func imagePublicationRequiresPreviewAndSurvivesStopAndRestart(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-app-publication-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-app-publication-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let sender = try #require(await model.createAgent(name: "Sender", summary: "", instructions: "", providerID: "app-image", modelID: "vision"))
@@ -428,7 +428,7 @@ private actor AppImageProbe {
 
     @Test(arguments: ["approve", "deny", "stop", "account", "corrupt"])
     func importedImagesUseFreshPreviewApprovalAndRespectLifecycle(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-app-images-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-app-images-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let sender = try #require(await model.createAgent(name: "Sender", summary: "", instructions: "", providerID: "app-image", modelID: "vision"))

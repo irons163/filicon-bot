@@ -85,7 +85,7 @@ struct GlobalSearchAppIntegrationTests {
     }
 
     private func makeRoot(_ label: String) throws -> URL {
-        let root = FileManager.default.temporaryDirectory
+        let root = TestScratch.directory
             .appending(path: "filicon-\(label)-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return root

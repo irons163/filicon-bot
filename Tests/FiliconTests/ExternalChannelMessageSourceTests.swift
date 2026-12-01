@@ -22,6 +22,25 @@ struct ExternalChannelMessageSourceTests {
         defer { sqlite3_close_v2(db) }
         try #require(sqlite3_exec(db, query, nil, nil, nil) == SQLITE_OK)
     }
+    @Test func incomingUsesTheLeaseIncarnationAndRejectsAnOldLease() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-remote-incarnation-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "chat.sqlite")
+        let stale = try ConversationRepository(databaseURL: url)
+        let current = try ConversationRepository(databaseURL: url)
+        var chat = Conversation(id: remoteHumanID(3), title: "Owner", updatedAt: date); chat.agentBinding = owner
+        try await stale.save([chat])
+        let oldLease = try await stale.leaseUniqueBinding(accountID: owner.accountID, agentID: owner.agentID, conversationID: chat.id)
+        try await current.delete(id: chat.id)
+        let token = try await current.recreateDeletedConversation(chat)
+        await #expect(throws: (any Error).self) {
+            _ = try await stale.receiveExternalChannel(message(), bindingLease: oldLease, activityAt: date, commit: { try $0() })
+        }
+        let freshLease = try await current.leaseUniqueBinding(accountID: owner.accountID, agentID: owner.agentID, conversationID: chat.id)
+        #expect(freshLease.recreationToken == token)
+        let saved = try await current.receiveExternalChannel(message(), bindingLease: freshLease, activityAt: date, commit: { try $0() })
+        #expect(saved.messages.map(\.text) == ["Untrusted remote text"])
+    }
     @Test(arguments: ["role", "source", "time", "cards", "account", "platform"])
     func corruptSourceNeverBecomesLocalHumanText(fault: String) throws {
         let original = message(), data = try JSONEncoder().encode(original)
@@ -120,7 +139,7 @@ struct ExternalChannelMessageSourceTests {
         try await repository.save([chat], activityAt: date)
         try sql("ALTER TABLE messages DROP COLUMN external_channel_source_json; UPDATE schema_version SET version=17", at: url)
         let upgraded = try ConversationRepository(databaseURL: url), loaded = try await upgraded.load()
-        expectNoDifference(loaded, [chat]); let version = try await upgraded.schemaVersion(); expectNoDifference(version, 18)
+        expectNoDifference(loaded, [chat]); let version = try await upgraded.schemaVersion(); expectNoDifference(version, ConversationRepository.currentSchemaVersion)
     }
 
     @Test(arguments: ["healthy", "search", "damaged-local", "wrong-owner"])

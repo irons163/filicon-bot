@@ -1,24 +1,96 @@
 import Foundation
+import CryptoKit
+
+/// Durable comparison data, not permission to execute a workflow. Callers
+/// must recover it from a trusted event receipt and revalidate all other fences.
+public struct WorkflowDefinitionRecoveryIdentity: Codable, Equatable, Sendable {
+    fileprivate let version: UInt8
+    fileprivate let digest: String
+    fileprivate init(digest: String) { self.version = 1; self.digest = digest }
+}
+
+/// Captures the exact durable library bytes read at dispatch. Every store write
+/// assigns a fresh revision, so changing a recipe and restoring its previous
+/// contents still invalidates an old lease. The final effect must be short and
+/// synchronous and must not reenter the workflow store while this lock is held.
+public struct AgentWorkflowDefinitionLease: Hashable, Sendable {
+    fileprivate let url: URL
+    fileprivate let bytes: Data?
+
+    public func commit<Value>(_ operation: () throws -> Value) throws -> Value {
+        try AgentWorkflowSafePersistence.withStoreLock(url, fileManager: .default) {
+            try Task.checkCancellation()
+            let current = try AgentWorkflowSafePersistence.read(url, maximumBytes: AgentWorkflowStore.maximumBytes,
+                                                                 fileManager: .default)
+            guard current == bytes else { throw AgentWorkflowError.concurrentUpdate }
+            return try operation()
+        }
+    }
+
+    public func check() throws { try commit {} }
+
+    /// Hash the same bytes protected by this lease, including whether the
+    /// library exists; the receipt never needs to contain workflow prompts.
+    public func recoveryIdentity() throws -> WorkflowDefinitionRecoveryIdentity {
+        try commit {
+            var hash = SHA256()
+            hash.update(data: Data([bytes == nil ? 0 : 1]))
+            if let bytes { hash.update(data: bytes) }
+            return WorkflowDefinitionRecoveryIdentity(digest: hash.finalize().map { String(format: "%02x", $0) }.joined())
+        }
+    }
+}
 
 public actor AgentWorkflowStore {
     public let persistenceURL: URL
     private var document: AgentWorkflowDocument
+    private var persistedBytes: Data?
     private var revision = UUID()
     private let fileManager: FileManager
+    fileprivate static let maximumBytes = AgentWorkflowLimits.maximumWorkflows * (AgentWorkflowLimits.maximumBodyBytes + AgentWorkflowLimits.maximumActionPayloadBytes)
 
     public init(persistenceURL: URL, fileManager: FileManager = .default) throws {
         self.persistenceURL = persistenceURL; self.fileManager = fileManager
-        let maximumBytes = AgentWorkflowLimits.maximumWorkflows * (AgentWorkflowLimits.maximumBodyBytes + AgentWorkflowLimits.maximumActionPayloadBytes)
-        if let data = try AgentWorkflowSafePersistence.read(persistenceURL, maximumBytes: maximumBytes, fileManager: fileManager) {
+        let data = try AgentWorkflowSafePersistence.withStoreLock(persistenceURL, fileManager: fileManager) {
+            try AgentWorkflowSafePersistence.read(persistenceURL, maximumBytes: Self.maximumBytes, fileManager: fileManager)
+        }
+        persistedBytes = data
+        if let data {
             document = try AgentWorkflowCodec.parse(data)
         } else { document = .init() }
     }
 
-    public func list() -> [AgentWorkflow] { document.workflows.sorted { $0.id < $1.id } }
-    public func get(_ id: String) -> AgentWorkflow? { document.workflows.first { $0.id == id } }
+    public func list() -> [AgentWorkflow] {
+        try? refreshFromStore()
+        return document.workflows.sorted { $0.id < $1.id }
+    }
+    public func get(_ id: String) -> AgentWorkflow? {
+        try? refreshFromStore()
+        return document.workflows.first { $0.id == id }
+    }
 
     public func writeSnapshot() -> AgentWorkflowLibrarySnapshot {
-        .init(revision: revision, workflows: list())
+        let workflows = list()
+        return .init(revision: revision, workflows: workflows, scheduleRevisions: document.scheduleRevisions ?? [:])
+    }
+
+    /// Authority-bearing reads fail closed if the current file cannot be read
+    /// or validated. Presentation may still show the last cached snapshot.
+    public func verifiedSnapshot() throws -> AgentWorkflowLibrarySnapshot {
+        try refreshFromStore()
+        return .init(revision: revision, workflows: document.workflows.sorted { $0.id < $1.id },
+                     definitionLease: .init(url: persistenceURL, bytes: persistedBytes),
+                     scheduleRevisions: document.scheduleRevisions ?? [:])
+    }
+
+    /// Revalidate a captured library after restart. The resulting lease must
+    /// still be committed alongside the event's account, source and persona.
+    public func restoreDefinitionRecoveryIdentity(_ identity: WorkflowDefinitionRecoveryIdentity) throws -> AgentWorkflowLibrarySnapshot {
+        let snapshot = try verifiedSnapshot()
+        guard let lease = snapshot.definitionLease, try lease.recoveryIdentity() == identity else {
+            throw AgentWorkflowError.concurrentUpdate
+        }
+        return snapshot
     }
 
     public func applyAgentWrite(_ change: AgentWorkflowWrite, lifetime: AgentWorkflowWriteLifetime,
@@ -45,7 +117,8 @@ public actor AgentWorkflowStore {
                 saved.createdAt = date; saved.updatedAt = date
                 next.workflows.append(saved)
             }
-            try commit(next)
+            do { try commit(next) }
+            catch AgentWorkflowError.concurrentUpdate { throw AgentWorkflowWriteError.stale }
             return saved
         }
     }
@@ -66,7 +139,8 @@ public actor AgentWorkflowStore {
                   document.workflows[index] == change.workflow else { throw AgentWorkflowDeletionError.unavailable }
             var next = document
             next.workflows.remove(at: index)
-            try commit(next)
+            do { try commit(next) }
+            catch AgentWorkflowError.concurrentUpdate { throw AgentWorkflowWriteError.stale }
         }
     }
 
@@ -75,18 +149,20 @@ public actor AgentWorkflowStore {
         try create(.init(id: AgentWorkflow.slug(name), name: name, description: description, trigger: trigger, steps: steps, sourceReference: sourceReference))
     }
 
-    @discardableResult public func update(_ id: String, with proposed: AgentWorkflow) throws -> AgentWorkflow {
+    @discardableResult public func update(_ id: String, with proposed: AgentWorkflow, expectedRevision: UUID? = nil) throws -> AgentWorkflow {
+        if let expectedRevision, expectedRevision != revision { throw AgentWorkflowError.concurrentUpdate }
         guard let index = document.workflows.firstIndex(where: { $0.id == id }) else { throw AgentWorkflowError.notFound }
         var workflow = proposed; workflow.id = id; workflow.createdAt = document.workflows[index].createdAt; workflow.updatedAt = .now
         workflow = try workflow.validated(); var next = document; next.workflows[index] = workflow; try commit(next); return workflow
     }
 
-    @discardableResult public func setEnabled(_ enabled: Bool, id: String) throws -> AgentWorkflow {
+    @discardableResult public func setEnabled(_ enabled: Bool, id: String, expectedRevision: UUID? = nil) throws -> AgentWorkflow {
         guard let current = get(id) else { throw AgentWorkflowError.notFound }
-        var next = current; next.isEnabled = enabled; return try update(id, with: next)
+        var next = current; next.isEnabled = enabled; return try update(id, with: next, expectedRevision: expectedRevision)
     }
 
-    public func delete(_ id: String) throws {
+    public func delete(_ id: String, expectedRevision: UUID? = nil) throws {
+        if let expectedRevision, expectedRevision != revision { throw AgentWorkflowError.concurrentUpdate }
         guard document.workflows.contains(where: { $0.id == id }) else { throw AgentWorkflowError.notFound }
         var next = document; next.workflows.removeAll { $0.id == id }; try commit(next)
     }
@@ -130,10 +206,44 @@ public actor AgentWorkflowStore {
         throw AgentWorkflowError.duplicateIdentifier
     }
 
+    private func refreshFromStore() throws {
+        let bytes = try AgentWorkflowSafePersistence.withStoreLock(persistenceURL, fileManager: fileManager) {
+            try AgentWorkflowSafePersistence.read(persistenceURL, maximumBytes: Self.maximumBytes, fileManager: fileManager)
+        }
+        guard bytes != persistedBytes else { return }
+        let latest = try bytes.map(AgentWorkflowCodec.parse) ?? .init()
+        document = latest; persistedBytes = bytes; revision = UUID()
+    }
+
     private func commit(_ next: AgentWorkflowDocument) throws {
-        let data = try AgentWorkflowCodec.serialize(next)
-        try AgentWorkflowSafePersistence.write(data, to: persistenceURL, fileManager: fileManager)
-        document = next
+        let previous = Dictionary(uniqueKeysWithValues: document.workflows.map { ($0.id, $0) })
+        var scheduleRevisions: [String: UUID] = [:]
+        for workflow in next.workflows {
+            guard case .schedule = workflow.trigger else { continue }
+            if let old = previous[workflow.id], old.trigger == workflow.trigger, old.agentID == workflow.agentID,
+               old.createdAt == workflow.createdAt, old.isEnabled == workflow.isEnabled,
+               let existing = document.scheduleRevisions?[workflow.id] {
+                scheduleRevisions[workflow.id] = existing
+            } else { scheduleRevisions[workflow.id] = UUID() }
+        }
+        let updated = AgentWorkflowDocument(workflows: next.workflows, storeRevision: UUID(),
+                                            scheduleRevisions: scheduleRevisions.isEmpty ? nil : scheduleRevisions)
+        let data = try AgentWorkflowCodec.serialize(updated)
+        var latest: (AgentWorkflowDocument, Data?)?
+        do {
+            try AgentWorkflowSafePersistence.withStoreLock(persistenceURL, fileManager: fileManager) {
+                let current = try AgentWorkflowSafePersistence.read(persistenceURL, maximumBytes: Self.maximumBytes, fileManager: fileManager)
+                guard current == persistedBytes else {
+                    latest = (try current.map(AgentWorkflowCodec.parse) ?? .init(), current)
+                    throw AgentWorkflowError.concurrentUpdate
+                }
+                try AgentWorkflowSafePersistence.write(data, to: persistenceURL, fileManager: fileManager)
+            }
+        } catch {
+            if let latest { document = latest.0; persistedBytes = latest.1; revision = UUID() }
+            throw error
+        }
+        document = updated; persistedBytes = data
         revision = UUID()
     }
 }

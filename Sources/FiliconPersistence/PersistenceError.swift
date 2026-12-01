@@ -9,6 +9,9 @@ public enum PersistenceError: LocalizedError, Sendable, Equatable {
     case invalidData(table: String, row: String, field: String)
     case recoveryRequired(String)
     case unsafePath(String)
+    case conversationDeleted(UUID)
+    case messageAddressConflict
+    case conversationOwnershipChanged
 
     public var errorDescription: String? {
         switch self {
@@ -20,6 +23,9 @@ public enum PersistenceError: LocalizedError, Sendable, Equatable {
         case .invalidData(let table, let row, let field): "Invalid persisted data in \(table) row \(row), field \(field)."
         case .recoveryRequired(let message): "Conversation recovery requires attention: \(message)"
         case .unsafePath(let path): "Unsafe persistence path: \(path)"
+        case .conversationDeleted(let id): "Conversation \(id.uuidString) was deleted and cannot be restored by an outdated save."
+        case .messageAddressConflict: "A newer message uses this address. Reload the conversation and try again."
+        case .conversationOwnershipChanged: "This conversation's owner or visibility changed. Reload the conversation before sending."
         }
     }
 }

@@ -8,7 +8,7 @@ import FiliconAppServices
 @Suite("Direct reference navigation")
 struct DirectReferenceNavigationTests {
     @Test @MainActor func accountTransitionRevokesOldSnapshotEvenWhenConversationIDsRemain() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "direct-reference-scope-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "direct-reference-scope-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -30,7 +30,7 @@ struct DirectReferenceNavigationTests {
     }
 
     @Test @MainActor func oldReferenceLoadsFullHistoryAndOpensOnlyInItsConversation() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "direct-reference-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "direct-reference-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         var conversation = Conversation(title: "References")
         conversation.messages = (0..<160).map { index in

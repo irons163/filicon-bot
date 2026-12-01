@@ -375,6 +375,17 @@ public struct Usage: Codable, Hashable, Sendable {
         cacheWriteTokens = max(cacheWriteTokens, other.cacheWriteTokens)
         costMicros = max(costMicros, other.costMicros)
     }
+
+    /// Distinct requests each report their own cumulative counters.
+    public func addingRequest(_ other: Usage) -> Usage {
+        func sum<Value: FixedWidthInteger>(_ lhs: Value, _ rhs: Value) -> Value {
+            let result = lhs.addingReportingOverflow(rhs)
+            return result.overflow ? .max : result.partialValue
+        }
+        return .init(inputTokens: sum(inputTokens, other.inputTokens), outputTokens: sum(outputTokens, other.outputTokens),
+                     cacheReadTokens: sum(cacheReadTokens, other.cacheReadTokens), cacheWriteTokens: sum(cacheWriteTokens, other.cacheWriteTokens),
+                     costMicros: sum(costMicros, other.costMicros))
+    }
 }
 
 public struct ToolDefinition: Codable, Hashable, Sendable {
@@ -399,8 +410,11 @@ public struct InferenceRequest: Sendable {
     public let toolExchanges: [ToolExchange]
     public let attachmentsByMessageID: [UUID: [InferenceAttachment]]
     public let reasoningEffort: ReasoningEffort
-    public init(conversationID: UUID, modelID: ModelID, messages: [ChatMessage], tools: [ToolDescriptor] = [], toolExchanges: [ToolExchange] = [], attachmentsByMessageID: [UUID: [InferenceAttachment]] = [:], reasoningEffort: ReasoningEffort = .disabled) {
+    /// A host-selected call that completes the turn as soon as its result is delivered.
+    public let terminalTool: ToolName?
+    public init(conversationID: UUID, modelID: ModelID, messages: [ChatMessage], tools: [ToolDescriptor] = [], toolExchanges: [ToolExchange] = [], attachmentsByMessageID: [UUID: [InferenceAttachment]] = [:], reasoningEffort: ReasoningEffort = .disabled, terminalTool: ToolName? = nil) {
         self.conversationID = conversationID; self.modelID = modelID; self.messages = messages; self.tools = tools; self.toolExchanges = toolExchanges; self.attachmentsByMessageID = attachmentsByMessageID; self.reasoningEffort = reasoningEffort
+        self.terminalTool = terminalTool
     }
 }
 
@@ -480,16 +494,19 @@ public struct ProviderDescriptor: Identifiable, Hashable, Sendable {
     /// Providers that own their own tool runtime (or accept text only) should set
     /// this to false so the app does not inject incompatible tool schemas.
     public var supportsToolCalling: Bool
+    public var attachmentInput: ProviderAttachmentInput?
     public init(
         id: ProviderID,
         displayName: String,
         requiresAPIKey: Bool,
-        supportsToolCalling: Bool = true
+        supportsToolCalling: Bool = true,
+        attachmentInput: ProviderAttachmentInput? = nil
     ) {
         self.id = id
         self.displayName = displayName
         self.requiresAPIKey = requiresAPIKey
         self.supportsToolCalling = supportsToolCalling
+        self.attachmentInput = attachmentInput
     }
 }
 
@@ -508,7 +525,7 @@ public struct AIModel: Identifiable, Hashable, Sendable {
 }
 
 public enum ReasoningEffort: String, Codable, CaseIterable, Hashable, Sendable {
-    case disabled, minimal, low, medium, high, xhigh
+    case disabled, minimal, low, medium, high, xhigh, max
 }
 
 public enum AIModelModality: String, Codable, CaseIterable, Hashable, Sendable {

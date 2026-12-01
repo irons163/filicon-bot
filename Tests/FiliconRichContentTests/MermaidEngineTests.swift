@@ -206,6 +206,29 @@ import CustomDump
 
 @Suite("Actual public Mermaid engine in isolated WebKit", .serialized, .timeLimit(.minutes(1)))
 @MainActor struct MermaidWebEngineTests {
+    @Test func knownHostileDiagramsDoNotPolluteOrExhaustTheRenderer() async throws {
+        _ = NSApplication.shared
+        let driver = MermaidWebRenderDriver()
+        let renderer = OfflineMermaidRenderer(driver: driver, deadline: .seconds(10))
+        defer { renderer.shutdown() }
+        let inputs = [
+            "xychart\n  x-axis 1 --> 1\n  line [1, 2]",
+            "radar-beta\n  axis a, b\n  curve c {1, 1}\n  ticks 1000000",
+            "architecture-beta\n  group filiconPollutionMarker(cloud)[Marker]\n  service a(server)[A] in __proto__\n  service b(server)[B] in filiconPollutionMarker\n  a:R -- L:b"
+        ]
+        for source in inputs {
+            let result = try await renderer.render(source: source, theme: .light)
+            #expect(result != .fallback(.timedOut))
+            #expect(result != .fallback(.webProcessTerminated))
+        }
+        let web = try #require(driver.webView)
+        let clean: Bool = try await evaluate(web, script: "Object.prototype.filiconPollutionMarker === undefined", world: .defaultClient)
+        #expect(clean)
+        guard case .rendered = try await renderer.render(source: sources[0], theme: .light) else {
+            Issue.record("Hostile input prevented a subsequent safe diagram from rendering")
+            return
+        }
+    }
     @Test(arguments: [MermaidTheme.light, .dark])
     func publicEngineRendersTwelveDiagramFamiliesWithoutPageScriptExecution(theme: MermaidTheme) async throws {
         _ = NSApplication.shared

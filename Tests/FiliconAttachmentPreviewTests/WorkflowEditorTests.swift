@@ -5,6 +5,7 @@ import Vision
 import Testing
 import CustomDump
 import FiliconAgents
+import FiliconDomain
 @testable import Filicon
 
 @Suite("Lossless workflow editor", .timeLimit(.minutes(1)))
@@ -58,6 +59,66 @@ import FiliconAgents
         expectNoDifference(proposed.steps, [.action(name: "notify", payload: "{\"message\":\"Edited fixture\"}")])
         expectNoDifference(proposed.isEnabled, false)
         expectNoDifference(proposed.agentID, agentID)
+    }
+
+    @Test(arguments: [AgentWorkflowAllowedAction.createDraft, .appendTranscriptNote, .notify])
+    func actionFormProducesExactlyTheReviewedFields(action: AgentWorkflowAllowedAction) throws {
+        let target = UUID(), value = "第一行\n\"quoted\" \\path"
+        var draft = WorkflowEditorDraft.new(defaultAgentID: agentID)
+        draft.name = "Action flow"; draft.steps[0].prompt = "Start"
+        draft.addStep(.action)
+        #expect(!draft.steps[1].showsRawActionEditor)
+        var form = WorkflowActionFormDraft(action: action)
+        draft.steps[1].setActionForm(form)
+        #expect(!draft.steps[1].showsRawActionEditor)
+        #expect(!draft.isValid)
+        if action == .notify { form.title = "標題"; form.body = value }
+        else { form.conversationID = target; form.text = value }
+        draft.steps[1].setActionForm(form)
+        #expect(draft.isValid)
+        let step = try draft.workflow(at: saveDate).steps[1]
+        guard case .action(let name, let json) = step else { Issue.record("Expected action"); return }
+        expectNoDifference(name, action.rawValue)
+        let expected: AgentWorkflowActionPayload = switch action {
+        case .createDraft: .draft(conversationID: target, text: value)
+        case .appendTranscriptNote: .transcriptNote(conversationID: target, text: value)
+        case .notify: .notification(title: "標題", body: value)
+        }
+        expectNoDifference(try AgentWorkflowActionPayload.parse(action: action, json: json), expected)
+        #expect(WorkflowActionFormDraft(name: name, payload: json) == form)
+        if action == .notify { form.title = String(repeating: "x", count: 257) }
+        else { form.text = String(repeating: "x", count: 16_385) }
+        draft.steps[1].setActionForm(form)
+        #expect(!draft.isValid)
+    }
+
+    @Test func typedAndAdvancedEditingPreserveOriginalPayloadUntilChanged() throws {
+        let payload = " { \"body\" : \"Body\", \"title\" : \"Title\" } "
+        var step = WorkflowEditorStepDraft(id: "step", step: .action(name: "notify", payload: payload))
+        #expect(step.actionForm != nil)
+        expectNoDifference(step.step, .action(name: "notify", payload: payload))
+        step.useRawActionEditor()
+        #expect(step.showsRawActionEditor)
+        expectNoDifference(step.step, .action(name: "notify", payload: payload))
+        step.actionPayload = #"{"title":"a","title":"b","body":"c"}"#
+        step.useActionFormIfValid()
+        #expect(step.actionForm == nil)
+        #expect(step.showsRawActionEditor)
+        expectNoDifference(step.actionPayload, #"{"title":"a","title":"b","body":"c"}"#)
+        step.actionPayload = payload
+        step.useActionFormIfValid()
+        #expect(step.actionForm != nil)
+        #expect(!step.showsRawActionEditor)
+        expectNoDifference(step.step, .action(name: "notify", payload: payload))
+        var changed = try #require(step.actionForm)
+        changed.body = "Updated"
+        step.setActionForm(changed)
+        expectNoDifference(try AgentWorkflowActionPayload.parse(action: .notify, json: step.actionPayload),
+                           .notification(title: "Title", body: "Updated"))
+        let unknown = WorkflowEditorStepDraft(id: "other", step: .action(name: "future_action", payload: "{unknown data}"))
+        #expect(unknown.actionForm == nil)
+        #expect(unknown.showsRawActionEditor)
+        expectNoDifference(unknown.step, .action(name: "future_action", payload: "{unknown data}"))
     }
 
     @Test func reorderingAndRemovingHaveExactVisibleEffects() throws {
@@ -149,6 +210,39 @@ private func recipe(trigger: AgentWorkflowTrigger, enabled: Bool, source: String
 
 @Suite("Workflow editor presentation", .timeLimit(.minutes(1)))
 @MainActor struct WorkflowEditorRenderTests {
+    @Test(arguments: [AgentWorkflowAllowedAction.createDraft, .appendTranscriptNote, .notify])
+    func actionFormsRenderInSevenLanguages(action: AgentWorkflowAllowedAction) async throws {
+        let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
+        let conversation = Conversation(title: "Fixture conversation")
+        var form = WorkflowActionFormDraft(action: action)
+        form.conversationID = conversation.id; form.text = "Reviewed content"
+        form.title = "Reviewed title"; form.body = "Reviewed notification body"
+        for language in ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"] {
+            for dark in [false, true] {
+                try await withUIRenderTurn(language: language) {
+                    let host = NSHostingView(rootView: Form {
+                        WorkflowActionFormView(form: .constant(form), conversations: [conversation])
+                    }.formStyle(.grouped).environment(\.locale, Locale(identifier: language))
+                        .environment(\.colorScheme, dark ? .dark : .light))
+                    host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                    host.frame = .init(x: 0, y: 0, width: 600, height: 360)
+                    let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                    window.contentView = host
+                    defer { window.contentView = nil }
+                    host.layoutSubtreeIfNeeded(); host.displayIfNeeded()
+                    #expect(host.fittingSize.width <= 600)
+                    let bitmap = try capture(host)
+                    let png = try #require(bitmap.representation(using: .png, properties: [:]))
+                    #expect(!png.isEmpty)
+                    if let output {
+                        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                        try png.write(to: output.appending(path: "workflow-form-\(action.rawValue)-\(language)-\(dark ? "dark" : "light").png"))
+                    }
+                }
+            }
+        }
+    }
+
     @Test(arguments: ["ready", "invalid", "saving"])
     func persistentNativeFooterHonorsKeyboardAndSavingState(state: String) async throws {
         var saves = 0, cancellations = 0
@@ -178,6 +272,9 @@ private func recipe(trigger: AgentWorkflowTrigger, enabled: Bool, source: String
     @Test func orderedStepControlsAreLocalized() {
         let keys = ["Action name", "Action payload", "Move step up", "Move step down", "Remove step",
             "Add prompt step", "Add action step", "Source reference",
+            "Choose an action", "Create draft", "Add conversation note", "Send local notification",
+            "Choosing an action replaces this step's current action and content.", "Edit advanced action",
+            "Edit action details", "This conversation is not available for the selected agent.",
             "Editing preserves the ordered steps, source and enabled state. Changing the recipe requires reviewing its session consent again."]
         for language in ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"] {
             for key in keys { expectNoDifference(FiliconLocalization.string(key, language: language) == key, language == "en") }
@@ -187,7 +284,7 @@ private func recipe(trigger: AgentWorkflowTrigger, enabled: Bool, source: String
 
     @Test func fullEditorScrollsAndKeepsSaveReachableInSevenLanguages() async throws {
         let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-workflow-editor-ui-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-workflow-editor-ui-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let profile = AgentProfile(id: UUID(uuidString: "00000000-0000-0000-0000-000000000095")!, name: "Fixture agent", instructions: "Fixture persona")

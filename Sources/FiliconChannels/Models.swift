@@ -21,6 +21,8 @@ public struct ChannelConnection: Identifiable, Codable, Hashable, Sendable {
     public var secretReference: String
     public var enabled: Bool
     public var cursor: String?
+    /// Durable progress for each remote channel. Nil denotes a legacy cursor.
+    public var channelCursors: [String: String]?
     public var lastActivityAt: Date?
     public var agentID: UUID?
     public var authKind: ChannelAuthKind?
@@ -36,7 +38,8 @@ public struct ChannelConnection: Identifiable, Codable, Hashable, Sendable {
         accountLabel: String = "", secretReference: String,
         enabled: Bool = true, cursor: String? = nil, lastActivityAt: Date? = nil,
         agentID: UUID? = nil, authKind: ChannelAuthKind? = nil,
-        accountID: String? = nil, profile: ChannelProfile? = nil, ownerAccountID: String? = nil
+        accountID: String? = nil, profile: ChannelProfile? = nil, ownerAccountID: String? = nil,
+        channelCursors: [String: String]? = nil
     ) {
         self.id = id
         self.connectorID = connectorID
@@ -45,6 +48,7 @@ public struct ChannelConnection: Identifiable, Codable, Hashable, Sendable {
         self.secretReference = secretReference
         self.enabled = enabled
         self.cursor = cursor
+        self.channelCursors = channelCursors
         self.lastActivityAt = lastActivityAt
         self.agentID = agentID
         self.authKind = authKind
@@ -55,6 +59,22 @@ public struct ChannelConnection: Identifiable, Codable, Hashable, Sendable {
 }
 
 public enum ChannelAuthKind: String, Codable, Hashable, Sendable { case botToken, oauth }
+
+public enum SlackConversationLookupError: LocalizedError, Equatable, Sendable {
+    case invalidName, unavailable, workspaceChanged, missingScope, notFound, ambiguous, tooManyPages
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidName: "Enter a Slack channel name starting with #."
+        case .unavailable: "Choose an active Slack connection for this routine."
+        case .workspaceChanged: "The Slack workspace changed. Verify the connection and try again."
+        case .missingScope: "Slack channel lookup requires channels:read and groups:read permissions."
+        case .notFound: "This Slack connection could not find that channel."
+        case .ambiguous: "More than one Slack channel has that name. Enter the conversation ID."
+        case .tooManyPages: "The Slack channel list is too large to search here. Enter the conversation ID."
+        }
+    }
+}
 
 public struct ChannelProfile: Codable, Hashable, Sendable {
     public let id: String
@@ -100,7 +120,11 @@ public struct ChannelReaction: Codable, Hashable, Sendable {
 }
 
 public struct ChannelEnvelope: Identifiable, Codable, Hashable, Sendable {
-    public var id: String { "\(connectionID.uuidString):\(externalEventID)" }
+    public var id: String {
+        channelScopedIdentity == true ? "\(connectionID.uuidString):v2:\(scopedEventID)" : "\(connectionID.uuidString):\(externalEventID)"
+    }
+    public var automationEventID: String { channelScopedIdentity == true ? "v2:\(scopedEventID)" : externalEventID }
+    private var scopedEventID: String { "\(address.channelID.utf8.count):\(address.channelID):\(externalEventID)" }
     public let connectionID: UUID
     public let externalEventID: String
     public let address: ChannelAddress
@@ -109,6 +133,8 @@ public struct ChannelEnvelope: Identifiable, Codable, Hashable, Sendable {
     public let text: String
     public let timestamp: Date
     public let cursor: String?
+    /// Nil in legacy envelopes; true means the source identifier and cursor are channel-scoped.
+    public let channelScopedIdentity: Bool?
     public let attachments: [ChannelAttachment]
     public let reactions: [ChannelReaction]
 
@@ -116,7 +142,7 @@ public struct ChannelEnvelope: Identifiable, Codable, Hashable, Sendable {
         connectionID: UUID, externalEventID: String, address: ChannelAddress,
         senderID: String, senderDisplayName: String, text: String,
         timestamp: Date = Date(), cursor: String? = nil,
-        attachments: [ChannelAttachment] = [], reactions: [ChannelReaction] = []
+        attachments: [ChannelAttachment] = [], reactions: [ChannelReaction] = [], channelScopedIdentity: Bool? = nil
     ) {
         self.connectionID = connectionID
         self.externalEventID = externalEventID
@@ -126,6 +152,7 @@ public struct ChannelEnvelope: Identifiable, Codable, Hashable, Sendable {
         self.text = text
         self.timestamp = timestamp
         self.cursor = cursor
+        self.channelScopedIdentity = channelScopedIdentity
         self.attachments = attachments
         self.reactions = reactions
     }
@@ -204,7 +231,7 @@ public struct ChannelFailureWake: Identifiable, Codable, Hashable, Sendable {
 
 public enum ChannelServiceError: LocalizedError, Equatable, Sendable {
     case unknownConnector(String), unknownConnection(UUID), disabledConnection(UUID)
-    case invalidConnection, invalidEnvelope, invalidOutbound, authExpired(String), unsupportedCapability(String)
+    case invalidConnection, invalidEnvelope, invalidOutbound, concurrentUpdate, handoffQueueFull, authExpired(String), unsupportedCapability(String)
 
     public var errorDescription: String? {
         switch self {
@@ -214,6 +241,8 @@ public enum ChannelServiceError: LocalizedError, Equatable, Sendable {
         case .invalidConnection: "Channel connection metadata is invalid."
         case .invalidEnvelope: "Inbound channel event is invalid."
         case .invalidOutbound: "Outbound channel message is invalid."
+        case .concurrentUpdate: "Channel data changed in another process. Review the current state and try again."
+        case .handoffQueueFull: "Channel event delivery is waiting for pending work to finish."
         case .authExpired(let detail): "Channel authorization expired: \(detail)"
         case .unsupportedCapability(let value): "This channel does not support \(value)."
         }

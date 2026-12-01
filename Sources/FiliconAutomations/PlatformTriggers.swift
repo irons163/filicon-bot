@@ -170,11 +170,10 @@ public struct TeamsAutomationTrigger: Codable, Hashable, Sendable {
         return uuid.uuidString.lowercased()
     }
 
-    func matches(_ payload: [String: Any]) -> Bool {
-        // There is no trusted application-user mapping on the native outgoing
-        // webhook path. Fail closed, including old queued authenticated=true
-        // payloads; do not silently relax the persisted policy.
-        guard !blockUnauthenticatedUsers, payload["supportedEvent"] as? Bool == true,
+    func matches(_ payload: [String: Any], verifiedTeamsUser: Bool = false) -> Bool {
+        // Only host-created authorization from a verified ingress and a
+        // Graph-verified identity can satisfy this policy; JSON flags cannot.
+        guard (!blockUnauthenticatedUsers || verifiedTeamsUser), payload["supportedEvent"] as? Bool == true,
               let tenant = Self.canonicalUUID(payload["tenantId"]), tenant == Self.canonicalUUID(tenantID),
               let botTeam = Self.identifier(payload["teamId"]) else { return false }
         let graphTeam = Self.canonicalUUID(payload["graphTeamId"])
@@ -351,7 +350,9 @@ public enum PlatformAutomationTrigger: Codable, Hashable, Sendable {
         switch self { case .slack: "slack"; case .github: "github"; case .microsoftTeams: "microsoftTeams"; case .linear: "linear"; case .sentry: "sentry"; case .pagerDuty: "pagerduty" }
     }
 
-    public func matches(_ event: AutomationEvent) -> Bool {
+    public func matches(_ event: AutomationEvent) -> Bool { matches(event, verifiedTeamsUser: false) }
+
+    func matches(_ event: AutomationEvent, verifiedTeamsUser: Bool) -> Bool {
         guard let payload = try? JSONSerialization.jsonObject(with: event.payloadJSON) as? [String: Any] else { return false }
         switch self {
         case .slack(let trigger):
@@ -390,7 +391,7 @@ public enum PlatformAutomationTrigger: Codable, Hashable, Sendable {
             }
             return payload["subjectPresent"] as? Bool != false || payload["admitMissingSubject"] as? Bool == true
         case .microsoftTeams(let trigger):
-            return event.kind == "microsoftTeams" && trigger.matches(payload)
+            return event.kind == "microsoftTeams" && trigger.matches(payload, verifiedTeamsUser: verifiedTeamsUser)
         case .linear(let trigger):
             return trigger.matches(event, payload: payload)
         case .sentry(let trigger):

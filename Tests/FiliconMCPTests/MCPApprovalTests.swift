@@ -28,7 +28,7 @@ private func receipt(from preparation: MCPDispatchPreparation) throws -> MCPAuth
     return receipt
 }
 
-private actor ApprovalDispatchConnection: MCPConnection {
+private actor ApprovalDispatchConnection: MCPGuardedConnection {
     private(set) var calls = 0
     func connect() async throws {}
     func listTools() async throws -> [MCPToolDescriptor] {
@@ -36,6 +36,11 @@ private actor ApprovalDispatchConnection: MCPConnection {
     }
     func callTool(name: String, arguments: MCPJSONValue) async throws -> MCPToolResult {
         calls += 1
+        return .init(content: [.init(type: "text", text: "ok")])
+    }
+    func callTool(name: String, arguments: MCPJSONValue, authority: MCPReplyAuthority,
+                  serverRequestHandler: MCPServerRequestHandler?) async throws -> MCPToolResult {
+        try authority.commit { calls += 1 }
         return .init(content: [.init(type: "text", text: "ok")])
     }
     func listResources() async throws -> [MCPResourceDescriptor] { [] }
@@ -208,6 +213,10 @@ struct MCPApprovalTests {
         let dispatcher = MCPAuthorizedDispatcher(service: service, authorization: coordinator)
         await #expect(throws: MCPAuthorizationError.targetMismatch) {
             _ = try await dispatcher.dispatch(target: target, arguments: .object(["to": .string("b")]), receipt: approvedReceipt)
+        }
+        await #expect(throws: MCPAuthorizationError.targetMismatch) {
+            _ = try await dispatcher.dispatch(target: target, arguments: arguments, receipt: approvedReceipt,
+                                               expectedConfigurationVersion: 1)
         }
         #expect(await connection.calls == 0)
         #expect(try await dispatcher.dispatch(target: target, arguments: arguments, receipt: approvedReceipt).content.first?.text == "ok")

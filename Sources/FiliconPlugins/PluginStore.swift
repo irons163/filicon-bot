@@ -29,6 +29,13 @@ public actor PluginStore {
         return plugin
     }
 
+    func upsert(_ plugin: InstalledPlugin, ifUnchanged expected: InstalledPlugin?) throws -> InstalledPlugin {
+        guard try load().plugins.first(where: { $0.id == plugin.id }) == expected else {
+            throw PluginError.invalidManifest("installed plugin changed during installation")
+        }
+        return try upsert(plugin)
+    }
+
     @discardableResult
     public func remove(id: String) throws -> InstalledPlugin? {
         var value = try load()
@@ -37,6 +44,13 @@ public actor PluginStore {
         try persist(value)
         state = value
         return removed
+    }
+
+    func remove(id: String, ifUnchanged expected: InstalledPlugin) throws -> InstalledPlugin? {
+        guard try load().plugins.first(where: { $0.id == id }) == expected else {
+            throw PluginError.invalidManifest("installed plugin changed during removal")
+        }
+        return try remove(id: id)
     }
 
     @discardableResult
@@ -97,6 +111,12 @@ public actor InMemoryPluginSecretStore: PluginSecretStore {
 public actor PluginSetupStore {
     private let fileURL: URL
     private let secrets: any PluginSecretStore
+    private let gate = PluginTransactionGate()
+
+    private struct SecretSnapshot: Sendable {
+        let name: String
+        let value: String?
+    }
 
     public init(fileURL: URL, secrets: any PluginSecretStore) {
         self.fileURL = fileURL
@@ -104,24 +124,29 @@ public actor PluginSetupStore {
     }
 
     public func save(values: [String: String], for manifest: PluginManifest) async throws {
-        var publicValues = try load()
-        var stored: [String: String] = publicValues[manifest.id] ?? [:]
-        for field in manifest.variables {
-            let value = values[field.name]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if field.required && value.isEmpty { throw PluginError.missingRequiredVariable(field.name) }
-            switch field.kind {
-            case .text:
-                if value.isEmpty { stored.removeValue(forKey: field.name) } else { stored[field.name] = value }
-            case .secret:
-                if value.isEmpty { try await secrets.remove(pluginID: manifest.id, name: field.name) }
-                else { try await secrets.set(value, pluginID: manifest.id, name: field.name) }
-            }
+        try await withSavedValues(values, for: manifest) { () }
+    }
+
+    func withSavedValues<T: Sendable>(_ values: [String: String], for manifest: PluginManifest,
+                                      operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        try PluginSecurity.validate(manifest)
+        return try await gate.run { [self] in
+            try await self.mutate(pluginID: manifest.id, fields: manifest.variables, values: values, operation: operation)
         }
-        publicValues[manifest.id] = stored
-        try persist(publicValues)
+    }
+
+    func withRemovedValues<T: Sendable>(pluginID: String, fields: [PluginVariableField],
+                                        operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await gate.run { [self] in
+            try await self.mutate(pluginID: pluginID, fields: fields, values: nil, operation: operation)
+        }
     }
 
     public func resolvedValues(for manifest: PluginManifest) async throws -> [String: String] {
+        try await gate.run { [self] in try await self.resolve(manifest) }
+    }
+
+    private func resolve(_ manifest: PluginManifest) async throws -> [String: String] {
         let publicValues = try load()[manifest.id] ?? [:]
         var values = publicValues
         for field in manifest.variables where field.kind == .secret {
@@ -134,8 +159,77 @@ public actor PluginSetupStore {
     }
 
     public func remove(pluginID: String, fields: [PluginVariableField]) async throws {
-        var values = try load(); values.removeValue(forKey: pluginID); try persist(values)
-        for field in fields where field.kind == .secret { try await secrets.remove(pluginID: pluginID, name: field.name) }
+        try await withRemovedValues(pluginID: pluginID, fields: fields) { () }
+    }
+
+    private func mutate<T: Sendable>(pluginID: String, fields: [PluginVariableField], values: [String: String]?,
+                                      operation: @Sendable () async throws -> T) async throws -> T {
+        if let values {
+            for field in fields where field.required {
+                if (values[field.name]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty {
+                    throw PluginError.missingRequiredVariable(field.name)
+                }
+            }
+        }
+        var publicValues = try load()
+        let previousPublic = publicValues[pluginID]
+        var previousSecrets: [SecretSnapshot] = []
+        for field in fields where field.kind == .secret {
+            previousSecrets.append(.init(name: field.name, value: try await secrets.value(pluginID: pluginID, name: field.name)))
+        }
+        try Task.checkCancellation()
+        do {
+            var stored = previousPublic ?? [:]
+            for field in fields {
+                try Task.checkCancellation()
+                let value = values?[field.name]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                switch field.kind {
+                case .text:
+                    if value.isEmpty { stored.removeValue(forKey: field.name) } else { stored[field.name] = value }
+                case .secret:
+                    if value.isEmpty { try await secrets.remove(pluginID: pluginID, name: field.name) }
+                    else { try await secrets.set(value, pluginID: pluginID, name: field.name) }
+                }
+            }
+            publicValues[pluginID] = values == nil ? nil : stored
+            try persist(publicValues)
+            try Task.checkCancellation()
+            return try await operation()
+        } catch {
+            let original = error
+            // Rollback must not inherit cancellation from the failed operation.
+            let snapshots = previousSecrets
+            let rollback = Task.detached { [self] in
+                try await self.restore(pluginID: pluginID, publicValues: previousPublic, secrets: snapshots)
+            }
+            do { try await rollback.value }
+            catch {
+                if case PluginError.installationRecoveryRequired(let path) = original {
+                    throw PluginError.setupAndFileRecoveryRequired(path)
+                }
+                if case PluginError.installationCleanupRequired(let path) = original {
+                    throw PluginError.setupAndFileRecoveryRequired(path)
+                }
+                throw PluginError.setupRollbackFailed
+            }
+            throw original
+        }
+    }
+
+    private func restore(pluginID: String, publicValues: [String: String]?, secrets snapshots: [SecretSnapshot]) async throws {
+        var failed = false
+        for snapshot in snapshots {
+            do {
+                if let value = snapshot.value { try await secrets.set(value, pluginID: pluginID, name: snapshot.name) }
+                else { try await secrets.remove(pluginID: pluginID, name: snapshot.name) }
+            } catch { failed = true }
+        }
+        do {
+            var current = try load()
+            current[pluginID] = publicValues
+            try persist(current)
+        } catch { failed = true }
+        if failed { throw PluginError.setupRollbackFailed }
     }
 
     private func load() throws -> [String: [String: String]] {

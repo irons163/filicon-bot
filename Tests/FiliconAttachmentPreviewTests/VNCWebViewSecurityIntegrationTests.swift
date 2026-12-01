@@ -32,7 +32,7 @@ struct VNCWebViewSecurityIntegrationTests {
     }
 
     @Test @MainActor func connectionPinsExactAccountAndComputerAuthority() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = TestScratch.directory
             .appending(path: "filicon-vnc-authority-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)

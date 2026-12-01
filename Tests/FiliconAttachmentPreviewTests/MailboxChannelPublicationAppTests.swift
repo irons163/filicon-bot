@@ -12,6 +12,13 @@ import FiliconProviderKit
 import FiliconLocalTools
 @testable import Filicon
 
+private func storedCredentialRevision(_ root: URL, connectionID: UUID) throws -> UUID? {
+    let object = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: root.appending(path: "channels.json"))) as? [String: Any])
+    guard let revisions = object["credentialRevisions"] as? [String: String],
+          let value = revisions[connectionID.uuidString] else { return nil }
+    return try #require(UUID(uuidString: value))
+}
+
 private actor AppMailboxChannelProbe {
     var requests: [InferenceRequest] = []
     var results: [NormalizedToolResult] = []
@@ -279,7 +286,7 @@ private struct AppMailboxChannelProvider: InteractiveToolProvider {
                          latePeerGate: AppMailboxChannelFailureGate? = nil,
                          manual: Bool = false, existingPeer: Bool = false, savedInput: String? = nil,
                          followUpInput: String? = nil, reacts: Bool = false, configuredChannels: Bool = true) async throws -> Fixture {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-app-mailbox-channel-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-app-mailbox-channel-\(UUID())")
         let profiles = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await profiles.create(name: "Origin owner", instructions: "OWNER_PRIVATE_PERSONA",
             providerID: "app-mailbox-channel", modelID: "fixture", at: date)
@@ -636,7 +643,8 @@ private struct AppMailboxChannelProvider: InteractiveToolProvider {
             address: .init(platform: "slack", channelID: "C_PEER"), outbound: .init(text: "EXACT_PEER_EXTERNAL_RESULT"),
             idempotencyKey: actual.idempotencyKey, nextAttemptAt: actual.nextAttemptAt, createdAt: actual.createdAt,
             authorization: .init(ownerAccountID: "local", agentID: f.peer.id,
-                configurationRevision: try #require(actual.authorization).configurationRevision),
+                configurationRevision: try #require(actual.authorization).configurationRevision,
+                credentialRevision: try storedCredentialRevision(f.root, connectionID: f.peerConnection.id)),
             origin: .init(route: .directConversation, conversationID: peer.id, senderID: peer.id,
                 senderName: f.peer.name, runID: origin.runID, callID: "peer-channel",
                 intent: .init(kind: .text, text: "EXACT_PEER_EXTERNAL_RESULT")))]
@@ -734,7 +742,7 @@ private struct AppMailboxChannelProvider: InteractiveToolProvider {
             await f.model.setAutomationEnabled(id: automation.id, enabled: false)
             await f.model.setAutomationEnabled(id: automation.id, enabled: true)
         }
-        if mode == "delete" { await f.model.deleteAutomation(id: automation.id) }
+        if mode == "delete" { await f.model.deleteAutomation(automation) }
         if mode == "membership-ABA" {
             await f.model.updateGroupMembers(groupID: group.id, memberIDs: [f.owner.id, f.peer.id])
             await f.model.updateGroupMembers(groupID: group.id, memberIDs: group.memberIDs)
@@ -769,7 +777,8 @@ private struct AppMailboxChannelProvider: InteractiveToolProvider {
                 address: .init(platform: "slack", channelID: "C_PEER"), outbound: .init(text: "EXACT_PEER_EXTERNAL_RESULT"),
                 idempotencyKey: actual.idempotencyKey, nextAttemptAt: actual.nextAttemptAt, createdAt: actual.createdAt,
                 authorization: .init(ownerAccountID: "local", agentID: f.peer.id,
-                    configurationRevision: try #require(actual.authorization).configurationRevision),
+                    configurationRevision: try #require(actual.authorization).configurationRevision,
+                    credentialRevision: try storedCredentialRevision(f.root, connectionID: f.peerConnection.id)),
                 origin: .init(route: .directConversation, conversationID: peer.id, senderID: peer.id,
                     senderName: f.peer.name, runID: origin.runID, callID: "peer-channel",
                     intent: .init(kind: .text, text: "EXACT_PEER_EXTERNAL_RESULT")))]
@@ -1147,7 +1156,8 @@ private struct AppMailboxChannelProvider: InteractiveToolProvider {
             address: .init(platform: "slack", channelID: "C_PEER"), outbound: .init(text: "EXACT_PEER_EXTERNAL_RESULT"),
             idempotencyKey: actual.idempotencyKey, nextAttemptAt: actual.nextAttemptAt, createdAt: actual.createdAt,
             authorization: .init(ownerAccountID: "local", agentID: f.peer.id,
-                configurationRevision: try #require(actual.authorization).configurationRevision),
+                configurationRevision: try #require(actual.authorization).configurationRevision,
+                credentialRevision: try storedCredentialRevision(f.root, connectionID: f.peerConnection.id)),
             origin: .init(route: .directConversation, conversationID: peer.id, senderID: peer.id,
                 senderName: f.peer.name, runID: origin.runID, callID: "peer-channel",
                 intent: .init(kind: .text, text: "EXACT_PEER_EXTERNAL_RESULT")))]
@@ -1265,8 +1275,10 @@ private struct AppMailboxChannelProvider: InteractiveToolProvider {
         try await eventually { f.model.runningAgentMessageScopes.isEmpty }
         let original = try #require(f.model.agentMessages.first), scope = try #require(original.delivery?.originConversationID)
         let peer = try #require(f.model.conversations.first { $0.agentBinding?.agentID == f.peer.id })
+        var incoming = original
+        var finalInput: (incomingID: UUID, publicationID: UUID)?
         for (index, kind) in [inputs.0, inputs.1].enumerated() {
-            let incoming = try #require(f.model.agentMessages.last), card = try #require(incoming.delivery?.publications?.first)
+            let card = try #require(incoming.delivery?.publications?.first)
             expectNoDifference(incoming.recipientID, f.peer.id)
             #expect(f.model.conversations.first { $0.id == peer.id }?.messages.contains { $0.id == card.id } == true)
             if kind == "question" {
@@ -1287,6 +1299,14 @@ private struct AppMailboxChannelProvider: InteractiveToolProvider {
                 expectNoDifference(f.model.pendingAutoReviewApprovals, [])
                 let queue = await f.channels.deliveries()
                 expectNoDifference(queue, [])
+                let matches = f.model.agentMessages.filter {
+                    ($0.questionResponse?.incomingMessageID == incoming.id && $0.questionResponse?.publicationID == card.id)
+                        || ($0.secretResponse?.incomingMessageID == incoming.id && $0.secretResponse?.publicationID == card.id)
+                }
+                #expect(matches.count == 1)
+                incoming = try #require(matches.first)
+            } else {
+                finalInput = (incoming.id, card.id)
             }
         }
         let review = try await channelReview(f)
@@ -1311,7 +1331,13 @@ private struct AppMailboxChannelProvider: InteractiveToolProvider {
             DirectMessageAddressing.assignMissing(in: &initial)
             expectNoDifference(expected, try persistedConversations([initial, f.other]))
         }
-        let response = try #require(f.model.agentMessages.last)
+        let input = try #require(finalInput)
+        let matches = f.model.agentMessages.filter {
+            ($0.questionResponse?.incomingMessageID == input.incomingID && $0.questionResponse?.publicationID == input.publicationID)
+                || ($0.secretResponse?.incomingMessageID == input.incomingID && $0.secretResponse?.publicationID == input.publicationID)
+        }
+        #expect(matches.count == 1)
+        let response = try #require(matches.first)
         #expect(!expected[targetIndex].messages.contains { $0.id == response.id || $0.agentMessageSource?.deliveryID == response.id })
         if mode == "target-stop" { f.model.selectRoute(.conversation(peer.id)); f.model.cancel() }
         await f.model.resolveGroupApproval(review, groupID: scope, approve: mode == "approve")
@@ -1324,7 +1350,8 @@ private struct AppMailboxChannelProvider: InteractiveToolProvider {
                 address: .init(platform: "slack", channelID: "C_PEER"), outbound: .init(text: "EXACT_PEER_EXTERNAL_RESULT"),
                 idempotencyKey: actual.idempotencyKey, nextAttemptAt: actual.nextAttemptAt, createdAt: actual.createdAt,
                 authorization: .init(ownerAccountID: "local", agentID: f.peer.id,
-                    configurationRevision: try #require(actual.authorization).configurationRevision),
+                    configurationRevision: try #require(actual.authorization).configurationRevision,
+                    credentialRevision: try storedCredentialRevision(f.root, connectionID: f.peerConnection.id)),
                 origin: .init(route: .directConversation, conversationID: peer.id, senderID: peer.id, senderName: f.peer.name,
                     runID: captured.runID, callID: "peer-channel", intent: .init(kind: .text, text: "EXACT_PEER_EXTERNAL_RESULT")))]
         } else { expectedQueue = [] }
@@ -1334,7 +1361,7 @@ private struct AppMailboxChannelProvider: InteractiveToolProvider {
             expected[targetIndex].messages.append(receipt.directMessage)
             expected[targetIndex].updatedAt = max(expected[targetIndex].updatedAt, receipt.queuedAt)
         }
-        let currentResponse = try #require(f.model.agentMessages.last)
+        let currentResponse = try #require(f.model.agentMessages.first { $0.id == response.id })
         if mode != "target-stop" {
             let report = try #require(currentResponse.delivery?.publications?.first)
             expected[targetIndex].messages.append(.init(id: report.id, role: .assistant, text: "EXACT_MANUAL_RESUMED_REPORT",
@@ -2269,7 +2296,8 @@ private struct AppMailboxChannelProvider: InteractiveToolProvider {
                     outbound: .init(text: "Reviewed peer file", attachments: [attachment]), idempotencyKey: delivery.idempotencyKey,
                     nextAttemptAt: delivery.nextAttemptAt, createdAt: delivery.createdAt,
                     authorization: .init(ownerAccountID: "local", agentID: f.peer.id,
-                        configurationRevision: try #require(delivery.authorization).configurationRevision), origin: expectedOrigin)
+                        configurationRevision: try #require(delivery.authorization).configurationRevision,
+                        credentialRevision: try storedCredentialRevision(f.root, connectionID: f.peerConnection.id)), origin: expectedOrigin)
                 expectNoDifference(queue, [expectedDelivery])
                 let publication = try #require(ChannelTranscriptProjection.publication(for: expectedDelivery))
                 expectedHistory[peerIndex].messages.append(publication.directMessage)
@@ -2313,9 +2341,11 @@ private struct AppMailboxChannelProvider: InteractiveToolProvider {
                 // A denied local read (or its retired publication lifetime)
                 // throws CancellationError from prepareMailboxFile. A denied
                 // HTTPS source instead returns a tool error to this fixture.
+                // A persona change cancels either source route because the
+                // original delegation lease now covers the whole peer wake.
                 // Preserve both actual outcomes, not a synthesized success.
                 let cancelled = mode.hasPrefix("stop-") || mode.hasPrefix("revoke-regrant-") || mode.hasPrefix("definition-ABA-")
-                    || (local && (mode == "deny-source" || mode == "persona-ABA-source"))
+                    || mode == "persona-ABA-source" || (local && mode == "deny-source")
                 let wake = try #require(f.model.groupMessages[group.id]?.first { $0.routineWake != nil })
                 let expectedRun = AutomationRun(id: try #require(wake.routineWake).runID, automationID: automation.id,
                     trigger: scheduled ? .schedule : .manual,

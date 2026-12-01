@@ -3,6 +3,7 @@ import Testing
 import CustomDump
 import FiliconAgents
 import FiliconAppServices
+import FiliconChannels
 import FiliconDomain
 import FiliconProviderKit
 
@@ -81,6 +82,18 @@ private struct MessagingReadTool: ToolExecutor {
     }
 }
 
+private struct MessagingInterruptedRemoteTool: ToolExecutor {
+    let probe: MessagingProbe
+    let descriptor = ToolDescriptor(name: "fixture_remote", inputSchema: Data(#"{"type":"object","properties":{},"additionalProperties":false}"#.utf8))
+    func execute(_ call: NormalizedToolCall, context: ToolContext) async throws -> NormalizedToolResult {
+        await probe.context(context)
+        do { try await Task.sleep(for: .seconds(10)) }
+        catch { throw ToolRemoteOutcomeUnknown() }
+        Issue.record("Remote fixture was not cancelled")
+        return .init(callID: call.id, content: [.text("unexpected")])
+    }
+}
+
 private func sendCall(_ target: UUID, _ text: String = "Review the layout", id: ToolCallID = "send") throws -> NormalizedToolCall {
     try .init(id: id, name: "SendToAgent", argumentsJSON: JSONEncoder().encode(["recipientID": target.uuidString, "message": text]))
 }
@@ -92,6 +105,259 @@ private func prioritySendCall(_ target: UUID, _ text: String, id: ToolCallID = "
 
 @Suite("SendToAgent messaging session", .timeLimit(.minutes(1)))
 struct AgentMessagingSessionTests {
+    @Test(arguments: ["sender", "recipient", "unrelated"])
+    func externalPersonaCycleDuringApprovalCannotQueuePeerMessage(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = try AgentService(storeURL: f.root.appending(path: "agents.json"))
+        let session = AgentMessagingSession(originConversationID: f.origin, agents: f.agents,
+            messenger: f.messenger, registry: f.registry, coordinator: f.coordinator,
+            authorize: { sender, recipient, _, _, _ in
+                if mode == "unrelated" { _ = try await other.create(name: "Other") }
+                else {
+                    let original = mode == "sender" ? sender : recipient
+                    var changed = original; changed.instructions = "Temporary external change"
+                    try await other.update(changed); try await other.update(original)
+                }
+            })
+        let result: NormalizedToolResult?
+        do { result = try await session.tool(for: f.sender.id).execute(sendCall(f.recipient.id), context: .init(conversationID: f.origin)) }
+        catch { result = nil }
+        if mode == "unrelated" { #expect(result?.isError == false) }
+        else { #expect(result == nil || result?.isError == true) }
+        let messages = await f.messenger.allMessages()
+        #expect(messages.count == (mode == "unrelated" ? 1 : 0))
+        try await session.close()
+    }
+
+    @Test(arguments: ["sender", "recipient", "unrelated"])
+    func externalPersonaCycleDuringApprovalCannotPostToGroup(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let groups = try GroupService(agents: f.agents, storeURL: f.root.appending(path: "groups.json"))
+        let group = try await groups.create(name: "Team", memberIDs: [f.sender.id, f.recipient.id])
+        let other = try AgentService(storeURL: f.root.appending(path: "agents.json"))
+        let session = AgentMessagingSession(originConversationID: f.origin, agents: f.agents,
+            messenger: f.messenger, registry: f.registry, coordinator: f.coordinator, groups: groups,
+            authorizeGroup: { sender, _, _, _, _ in
+                if mode == "unrelated" { _ = try await other.create(name: "Other") }
+                else {
+                    let original = mode == "sender" ? sender : f.recipient
+                    var changed = original; changed.instructions = "Temporary external change"
+                    try await other.update(changed); try await other.update(original)
+                }
+            }, postGroup: { dispatch, lifetime in
+                try await groups.postAgentMessage(dispatch.message, audience: dispatch.audience, lifetime: lifetime)
+            }, runGroup: { _, _ in })
+        let result: NormalizedToolResult?
+        do { result = try await session.tool(for: f.sender.id).execute(sendCall(group.id), context: .init(conversationID: f.origin)) }
+        catch { result = nil }
+        if mode == "unrelated" { #expect(result?.isError == false) }
+        else { #expect(result == nil || result?.isError == true) }
+        let messages = await groups.messages(groupID: group.id)
+        #expect(messages.count == (mode == "unrelated" ? 1 : 0))
+        try await session.close()
+    }
+
+    @Test(arguments: ["sender", "recipient", "unrelated"])
+    func queuedPeerWakeRejectsExternalPersonaCycle(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let session = f.session()
+        await f.registry.register(MessagingProvider { request, _ in
+            _ = await f.probe.request(request)
+            return "PASS"
+        })
+        let queued = try await session.tool(for: f.sender.id).execute(sendCall(f.recipient.id), context: .init(conversationID: f.origin))
+        #expect(!queued.isError)
+        let other = try AgentService(storeURL: f.root.appending(path: "agents.json"))
+        if mode == "unrelated" { _ = try await other.create(name: "Other") }
+        else {
+            let original = mode == "sender" ? f.sender : f.recipient
+            var changed = original; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(original)
+        }
+        try? await session.drain()
+        let requests = await f.probe.requests, messages = await f.messenger.allMessages()
+        #expect(requests.count == (mode == "unrelated" ? 1 : 0))
+        #expect(messages.first?.delivery?.state == (mode == "unrelated" ? .completed : .cancelled))
+        try await session.close()
+    }
+
+    @Test(arguments: ["sender", "recipient", "unrelated"], [false, true])
+    func humanMailboxWakeRejectsExternalPersonaCycle(mode: String, question: Bool) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        await f.registry.register(MessagingProvider { request, execute in
+            let count = await f.probe.request(request)
+            if question && count == 1 {
+                let widget = #"{"type":"widget","widget":{"prompt":"Choose","options":[{"label":"A"},{"label":"B"}]}}"#
+                _ = try await execute(.init(id: "question", name: "SendMessage", argumentsJSON: Data(widget.utf8)))
+            }
+            return "PASS"
+        })
+        let session: AgentMessagingSession
+        if question {
+            let first = f.session(questions: true)
+            try await first.enqueueUserMessage(senderID: f.sender.id, recipientID: f.recipient.id, text: "Choose")
+            try await first.drain(); try await first.close()
+            let incoming = try #require(await f.messenger.allMessages().first)
+            let publication = try #require(incoming.delivery?.publications?.first)
+            session = f.session(questions: true)
+            try await session.enqueueQuestionAnswer(incomingID: incoming.id, publicationID: publication.id, answer: .option(0))
+        } else {
+            session = f.session()
+            try await session.enqueueUserMessage(senderID: f.sender.id, recipientID: f.recipient.id, text: "Review")
+        }
+        let other = try AgentService(storeURL: f.root.appending(path: "agents.json"))
+        if mode == "unrelated" { _ = try await other.create(name: "Other") }
+        else {
+            let original = mode == "sender" ? f.sender : f.recipient
+            var changed = original; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(original)
+        }
+        try? await session.drain()
+        let requests = await f.probe.requests, messages = await f.messenger.allMessages()
+        #expect(requests.count == (question ? 1 : 0) + (mode == "unrelated" ? 1 : 0))
+        #expect(messages.last?.delivery?.state == (mode == "unrelated" ? .completed : .cancelled))
+        try await session.close()
+    }
+
+    @Test(arguments: ["sender", "recipient", "unrelated"], [false, true])
+    func credentialMailboxWakeRejectsExternalPersonaCycle(mode: String, provided: Bool) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        await f.registry.register(MessagingProvider { request, _ in
+            _ = await f.probe.request(request)
+            return "PASS"
+        })
+        let incoming = AgentMessage(senderID: f.sender.id, recipientID: f.recipient.id, text: "Connect",
+            delivery: .init(chainID: UUID(), originConversationID: f.origin))
+        try await f.messenger.send(incoming)
+        try await f.messenger.updateDelivery(id: incoming.id, state: .running)
+        let request = try AgentSecretRequest.parse(Data(#"{"label":"Bot token","connector":"slack","field":"token"}"#.utf8))
+        let connectionID = UUID()
+        let publication = try await f.messenger.publishSecretRequest(request, replyingTo: incoming.id, accountID: "local",
+            originID: f.origin, connectionID: connectionID, lifetime: .init())
+        try await f.messenger.updateDelivery(id: incoming.id, state: .completed)
+        let connection = ChannelConnection(id: connectionID, connectorID: "slack", displayName: "Fixture",
+            secretReference: "keychain://channels/\(connectionID)", agentID: f.recipient.id,
+            authKind: .botToken, accountID: "remote", ownerAccountID: "local")
+        let destination = try AgentSecretRequestDestination.resolve(request, accountID: "local", agentID: f.recipient.id,
+            conversationID: f.origin, connections: [connection])
+        let submission = AgentSecretSubmission(id: publication.id, destination: destination)
+        if provided {
+            let channels = try ChannelService(storeURL: f.root.appending(path: "channels.json"))
+            try await channels.saveConnection(connection)
+            _ = try await submission.submit(AgentSecretValue("FAKE-NOT-A-KEY"), accountID: "local", agentID: f.recipient.id,
+                conversationID: f.origin, channels: channels, write: { _, _ in })
+        }
+        let session = AgentMessagingSession(originConversationID: f.origin, agents: f.agents, messenger: f.messenger,
+            registry: f.registry, coordinator: f.coordinator,
+            publishSecret: { _, _, _, _ in throw AgentSecretRequestError.unavailable })
+        try await session.enqueueSecretResponse(incomingID: incoming.id, submission: submission, provided: provided)
+        let other = try AgentService(storeURL: f.root.appending(path: "agents.json"))
+        if mode == "unrelated" { _ = try await other.create(name: "Other") }
+        else {
+            let original = mode == "sender" ? f.sender : f.recipient
+            var changed = original; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(original)
+        }
+        try? await session.drain()
+        #expect(await f.probe.requests.count == (mode == "unrelated" ? 1 : 0))
+        let messages = await f.messenger.allMessages()
+        #expect(messages.first?.delivery?.publications?.first?.secretRequest?.state == (provided ? .stored : .dismissed))
+        #expect(messages.last?.delivery?.state == (mode == "unrelated" ? .completed : .cancelled))
+        try await session.close()
+    }
+
+    @Test(arguments: ["sender", "recipient"])
+    func humanMailboxPublicationRejectsPersonaCycleDuringInference(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = try AgentService(storeURL: f.root.appending(path: "agents.json"))
+        await f.registry.register(MessagingProvider { _, execute in
+            let original = mode == "sender" ? f.sender : f.recipient
+            var changed = original; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(original)
+            _ = try await execute(.init(id: "late", name: "SendMessage", argumentsJSON: Data(#"{"text":"LATE HUMAN WAKE PUBLICATION"}"#.utf8)))
+            return "LATE PRIVATE OUTPUT"
+        })
+        let session = f.session(questions: true)
+        try await session.enqueueUserMessage(senderID: f.sender.id, recipientID: f.recipient.id, text: "Review")
+        try? await session.drain()
+        let message = try #require(await f.messenger.allMessages().first)
+        #expect(message.delivery?.state == .cancelled)
+        #expect(message.delivery?.publications?.contains { $0.text == "LATE HUMAN WAKE PUBLICATION" } != true)
+        #expect(message.delivery?.response?.contains("LATE PRIVATE OUTPUT") != true)
+        try await session.close()
+    }
+
+    @Test(arguments: ["sender", "recipient"], [false, true])
+    func humanMailboxPublicPersonaChangeRespectsAdmission(mode: String, duringInference: Bool) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = try AgentService(storeURL: f.root.appending(path: "agents.json"))
+        let original = mode == "sender" ? f.sender : f.recipient
+        let change: @Sendable () async throws -> Void = {
+            var changed = original; changed.summary = "Temporary public summary"
+            try await other.update(changed); try await other.update(original)
+        }
+        await f.registry.register(MessagingProvider { request, _ in
+            _ = await f.probe.request(request)
+            if duringInference { try await change() }
+            return "PASS"
+        })
+        let session = f.session()
+        try await session.enqueueUserMessage(senderID: f.sender.id, recipientID: f.recipient.id, text: "Review")
+        if !duringInference { try await change() }
+        try? await session.drain()
+        #expect(await f.probe.requests.count == (duringInference ? 1 : 0))
+        #expect(await f.messenger.allMessages().first?.delivery?.state == (duringInference ? .completed : .cancelled))
+        try await session.close()
+    }
+
+    @Test(arguments: ["sender", "recipient", "unrelated"])
+    func queuedGroupWakeRejectsExternalPersonaCycle(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let groups = try GroupService(agents: f.agents, storeURL: f.root.appending(path: "groups.json"))
+        let group = try await groups.create(name: "Team", memberIDs: [f.sender.id, f.recipient.id])
+        let session = AgentMessagingSession(originConversationID: f.origin, agents: f.agents,
+            messenger: f.messenger, registry: f.registry, coordinator: f.coordinator, groups: groups,
+            authorizeGroup: { _, _, _, _, _ in },
+            postGroup: { dispatch, lifetime in
+                try await groups.postAgentMessage(dispatch.message, audience: dispatch.audience, lifetime: lifetime)
+            }, runGroup: { dispatch, _ in await f.probe.update(dispatch.message) })
+        let result = try await session.tool(for: f.sender.id).execute(sendCall(group.id), context: .init(conversationID: f.origin))
+        #expect(!result.isError)
+        let other = try AgentService(storeURL: f.root.appending(path: "agents.json"))
+        if mode == "unrelated" { _ = try await other.create(name: "Other") }
+        else {
+            let original = mode == "sender" ? f.sender : f.recipient
+            var changed = original; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(original)
+        }
+        try? await session.drain()
+        #expect(await f.probe.messages.count == (mode == "unrelated" ? 1 : 0))
+        #expect(await groups.messages(groupID: group.id).count == 1)
+        try await session.close()
+    }
+
+    @Test(arguments: ["sender", "recipient"])
+    func peerPublicationRejectsExternalPersonaCycleDuringInference(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let other = try AgentService(storeURL: f.root.appending(path: "agents.json"))
+        await f.registry.register(MessagingProvider { _, execute in
+            let original = mode == "sender" ? f.sender : f.recipient
+            var changed = original; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(original)
+            _ = try await execute(.init(id: "late", name: "SendMessage", argumentsJSON: Data(#"{"text":"LATE PEER PUBLICATION"}"#.utf8)))
+            return "LATE PRIVATE OUTPUT"
+        })
+        let session = f.session()
+        _ = try await session.tool(for: f.sender.id).execute(sendCall(f.recipient.id), context: .init(conversationID: f.origin))
+        try? await session.drain()
+        let messages = await f.messenger.allMessages()
+        #expect(messages.count == 1)
+        #expect(messages.first?.delivery?.state == .cancelled)
+        #expect(messages.first?.delivery?.publications?.contains { $0.text == "LATE PEER PUBLICATION" } != true)
+        #expect(messages.first?.delivery?.response?.contains("LATE PRIVATE OUTPUT") != true)
+        try await session.close()
+    }
+
     @Test func nativeMailboxCommitReturnsReceiptAndRejectsClosedWrites() throws {
         let lifetime = AgentPublicationLifetime()
         var values: [String] = []
@@ -132,7 +398,7 @@ struct AgentMessagingSessionTests {
         let directory = DirectReactionDirectory(conversation: chat, historyComplete: true)
         let session = AgentMessagingSession(originConversationID: f.origin, agents: f.agents,
             messenger: f.messenger, registry: f.registry, coordinator: f.coordinator,
-            mailboxReactionFactory: { incoming, profile, context, _, lifetime in
+            mailboxReactionFactory: { incoming, profile, context, _, lifetime, _ in
                 expectNoDifference(incoming.recipientID, f.recipient.id)
                 expectNoDifference(profile.id, f.recipient.id)
                 expectNoDifference(context.conversationID, f.origin)
@@ -374,6 +640,103 @@ struct AgentMessagingSessionTests {
         let again = try #require(await f.messenger.allMessages().first)
         expectNoDifference(again, saved)
         try await session.close()
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func unknownRemoteOutcomeSurvivesMailboxPublicationAndReload(published: Bool, unsaved: Bool) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        await f.registry.register(MessagingProvider { _, execute in
+            if published {
+                let result = try await execute(.init(id: "publication", name: "SendMessage",
+                    argumentsJSON: Data(#"{"text":"Already published"}"#.utf8)))
+                #expect(!result.isError)
+            }
+            throw ToolRemoteOutcomeUnknown(finalStateUnsaved: unsaved)
+        })
+        let session = f.session()
+        try await session.enqueueUserMessage(senderID: f.sender.id, recipientID: f.recipient.id, text: "Check remote operation")
+        await #expect(throws: ToolRemoteOutcomeUnknown.self) { try await session.drain() }
+        let saved = try #require(await f.messenger.allMessages().first)
+        let delivery = try #require(saved.delivery)
+        expectNoDifference(delivery.state, .failed)
+        expectNoDifference(delivery.publications?.map(\.text) ?? [], published ? ["Already published"] : [])
+        let encoded = try JSONEncoder().encode(delivery)
+        let object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(object["remoteOutcomeUnknown"] as? Bool == true)
+        #expect((object["remoteOutcomeFinalStateUnsaved"] as? Bool ?? false) == unsaved)
+        let reopened = try AgentMessenger(service: f.agents, storeURL: f.root.appending(path: "messages.json"))
+        let restored = try #require(await reopened.allMessages().first?.delivery)
+        expectNoDifference(restored.state, delivery.state)
+        expectNoDifference(restored.publications?.map(\.text), delivery.publications?.map(\.text))
+        let reencoded = try JSONEncoder().encode(restored)
+        let reopenedObject = try #require(JSONSerialization.jsonObject(with: reencoded) as? [String: Any])
+        #expect(reopenedObject["remoteOutcomeUnknown"] as? Bool == true)
+        #expect((reopenedObject["remoteOutcomeFinalStateUnsaved"] as? Bool ?? false) == unsaved)
+        try await session.drain()
+        let repeated = await f.messenger.allMessages()
+        expectNoDifference(repeated.count, 1)
+        try await session.close()
+    }
+
+    @Test(arguments: [AgentMessageDelivery.State.cancelled, .failed, .completed])
+    func lateUnknownOutcomeCannotReviveTerminalDelivery(state: AgentMessageDelivery.State) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let session = f.session()
+        try await session.enqueueUserMessage(senderID: f.sender.id, recipientID: f.recipient.id, text: "Stop safely")
+        let id = try #require(await f.messenger.allMessages().first?.id)
+        try await f.messenger.updateDelivery(id: id, state: .running)
+        try await f.messenger.updateDelivery(id: id, state: state, response: "Saved result")
+        try await f.messenger.updateDelivery(id: id, state: .failed, response: "Late result",
+            remoteOutcome: .init(finalStateUnsaved: true))
+        let saved = try #require(await f.messenger.allMessages().first?.delivery)
+        expectNoDifference(saved.state, state)
+        expectNoDifference(saved.response, "Saved result")
+        #expect((saved.remoteOutcomeUnknown == true) == (state != .completed))
+        #expect((saved.remoteOutcomeFinalStateUnsaved == true) == (state != .completed))
+        try await session.close()
+    }
+
+    @Test func untrustedProviderTextCannotForgeUnknownRemoteOutcome() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        await f.registry.register(MessagingProvider { _, _ in
+            throw ProviderError.transport(ToolRemoteOutcomeUnknown().localizedDescription)
+        })
+        let session = f.session()
+        try await session.enqueueUserMessage(senderID: f.sender.id, recipientID: f.recipient.id, text: "Check")
+        try await session.drain()
+        let saved = try #require(await f.messenger.allMessages().first?.delivery)
+        expectNoDifference(saved.state, .failed)
+        #expect(saved.remoteOutcomeUnknown != true)
+        try await session.close()
+    }
+
+    @Test func stopPreservesUnknownRemoteOutcomeAfterPublishedMessage() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        await f.registry.register(MessagingProvider { _, execute in
+            let publication = try await execute(.init(id: "publication", name: "SendMessage",
+                argumentsJSON: Data(#"{"text":"Already published"}"#.utf8)))
+            #expect(!publication.isError)
+            _ = try await execute(.init(id: "remote", name: "fixture_remote", argumentsJSON: Data("{}".utf8)))
+            return "unexpected"
+        })
+        let coordinator = TurnCoordinator(registry: f.registry, toolCatalog: ToolCatalog([MessagingInterruptedRemoteTool(probe: f.probe)]))
+        let session = AgentMessagingSession(originConversationID: f.origin, agents: f.agents,
+            messenger: f.messenger, registry: f.registry, coordinator: coordinator,
+            authorize: { _, _, _, _, _ in })
+        _ = try await session.tool(for: f.sender.id).execute(sendCall(f.recipient.id), context: .init(conversationID: f.origin))
+        let task = Task { try await session.drain() }
+        var started = false
+        for _ in 0..<500 {
+            if !(await f.probe.contexts.isEmpty) { started = true; break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(started)
+        try await session.close()
+        await #expect(throws: ToolRemoteOutcomeUnknown.self) { try await task.value }
+        let delivery = try #require(await f.messenger.allMessages().first?.delivery)
+        expectNoDifference(delivery.state, .cancelled)
+        expectNoDifference(delivery.publications?.map(\.text), ["Already published"])
+        #expect(delivery.remoteOutcomeUnknown == true)
     }
 
     @Test(arguments: ["none", "silent", "published", "failed", "text-only", "unconfigured"])

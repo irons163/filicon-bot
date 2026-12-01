@@ -1,11 +1,19 @@
 # Offline Mermaid rendering
 
-Filicon bundles the clean public **Mermaid 11.16.0** IIFE distribution and its
+Filicon bundles the security-updated public **Mermaid 12.3.0** IIFE distribution and its
 dependency notices. A serialized offline renderer now produces independently
 validated SVG for the actual direct and group transcripts and their native
 diagram viewer. Twelve diagram families have real UI fixtures; unsafe, invalid
 or unavailable output stays readable as the original source. This is not proof
 of every Mermaid grammar or the reference's missing shipped assets.
+
+On 2026-11-16 the bundled engine, standalone KaTeX and all 73 identified
+component identities were checked against OSV; the 75 distinct npm
+package/version pairs had no matching advisories at that time. This is a
+point-in-time version check, not a guarantee that the code is vulnerability-free.
+The update replaces the older engine affected by, among others,
+[GHSA-2v8p-3f2j-5mp7](https://github.com/advisories/GHSA-2v8p-3f2j-5mp7) and
+[GHSA-3rrr-jr9j-h3q3](https://github.com/advisories/GHSA-3rrr-jr9j-h3q3).
 
 ## Reference and provenance
 
@@ -23,21 +31,21 @@ The additional [journey](https://mermaid.js.org/syntax/userJourney.html),
 [requirement](https://mermaid.js.org/syntax/requirementDiagram.html) fixtures use
 original labels and documented syntax as candidates. Those rolling documentation
 pages are not a pinned-version oracle: actual rendering, output validation and
-native UI tests run against the bundled 11.16.0 engine.
+native UI tests run against the bundled 12.3.0 engine.
 
-The imported [public archive](https://registry.npmjs.org/mermaid/-/mermaid-11.16.0.tgz)
+The imported [public archive](https://registry.npmjs.org/mermaid/-/mermaid-12.3.0.tgz)
 is verified with SHA-512 before reading entries. The engine is copied unchanged,
 including its bundled copyright notices; no dependency installation, package
 scripts, opaque recovered shims or source-map execution is involved.
 
-The archive's `mermaid.min.js.map` identifies 59 outer package/version paths and
-12 additional identities inside pre-bundled parser sources. Its 32 parser source
-entries match the public `@mermaid-js/parser` 1.2.0 archive byte-for-byte. That
-parser's own notice is included too: 72 component notices, plus Mermaid's MIT
-license and engine. This proves the inspected public distribution's provenance,
-not the reference's missing shipped tree. Patched `roughjs` and peer-resolution
-suffixes remain recorded in the source identities rather than being presented
-as standalone registry code equivalence.
+The archive's `mermaid.min.js.map` identifies 65 outer package identities and
+additional identities inside 32 pre-bundled parser chunks. The tagged upstream
+parser package declares version 2.0.1, but these monorepo-built chunk bytes do
+not match its separately published archive, so no byte equivalence is claimed.
+The pinned inputs contain 73 component identities and 74 original notices,
+plus Mermaid's MIT license and unchanged engine. The original fastdom README
+contains its MIT notice and is retained in full. Patched package and peer suffixes
+remain recorded rather than presented as standalone registry code equivalence.
 
 `scripts/mermaid-vendor-lock.json` records exact archive integrities, source-map
 hash, package versions and original notice paths/hashes. The notices are copied
@@ -59,9 +67,10 @@ with `core.autocrlf=true` checks every Mermaid resource remains byte-identical;
 it never commits, invokes user hooks or changes this repository's Git settings.
 
 ```sh
-ruby scripts/import-mermaid.rb /explicit/path/mermaid-11.16.0.tgz /explicit/path/notice-archives
+ruby scripts/import-mermaid.rb /explicit/path/mermaid-12.3.0.tgz /explicit/path/notice-archives
 ruby scripts/verify-mermaid.rb Sources/FiliconRichContent/Resources/Mermaid
-FILICON_MERMAID_IMPORT_ARCHIVE=/explicit/path/mermaid-11.16.0.tgz \
+python3 scripts/audit-mermaid-source-map.py /explicit/path/mermaid-12.3.0.tgz /explicit/path/mermaid-parser-2.0.1.tgz
+FILICON_MERMAID_IMPORT_ARCHIVE=/explicit/path/mermaid-12.3.0.tgz \
 FILICON_MERMAID_NOTICE_ARCHIVES=/explicit/path/notice-archives ruby scripts/test-mermaid.rb
 ```
 

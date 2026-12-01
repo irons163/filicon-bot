@@ -97,9 +97,8 @@ struct RemotePreviewFixture: RemoteAttachmentDownloading {
             expectNoDifference(rendered.width, Int(width))
             #expect(rendered.height > 150 && rendered.height < 620)
             if language == "zh-Hant" {
-                let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-                try #require(NSBitmapImageRep(cgImage: rendered).representation(using: .png, properties: [:]))
-                    .write(to: root.appending(path: ".build/validation/mixed-gallery-cells-\(Int(width)).png"))
+                let png = try #require(NSBitmapImageRep(cgImage: rendered).representation(using: .png, properties: [:]))
+                try saveGalleryReviewPNG(png, named: "mixed-gallery-cells-\(Int(width)).png")
             }
         }
     }
@@ -135,9 +134,8 @@ struct RemotePreviewFixture: RemoteAttachmentDownloading {
             #expect(colors[2].redComponent > 0.8 && colors[2].greenComponent > 0.4 && colors[2].blueComponent < 0.2)
             #expect(colors[3].greenComponent > 0.8 && colors[3].redComponent < 0.2)
             if language == "zh-Hant" {
-                let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-                try #require(pixels.representation(using: .png, properties: [:]))
-                    .write(to: root.appending(path: ".build/validation/mixed-gallery-grid-\(Int(width)).png"))
+                let png = try #require(pixels.representation(using: .png, properties: [:]))
+                try saveGalleryReviewPNG(png, named: "mixed-gallery-grid-\(Int(width)).png")
             }
         }
     }
@@ -205,9 +203,8 @@ struct RemotePreviewFixture: RemoteAttachmentDownloading {
         let right = try #require(pixels.colorAt(x: 540, y: rendered.height / 2)?.usingColorSpace(.deviceRGB))
         #expect(left.blueComponent > 0.8 && left.redComponent < 0.2)
         #expect(right.redComponent > 0.8 && right.blueComponent < 0.2)
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        try #require(NSBitmapImageRep(cgImage: rendered).representation(using: .png, properties: [:]))
-            .write(to: root.appending(path: ".build/validation/gallery-inline.png"))
+        let png = try #require(NSBitmapImageRep(cgImage: rendered).representation(using: .png, properties: [:]))
+        try saveGalleryReviewPNG(png, named: "gallery-inline.png")
     }
 
     @Test(arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"], [320.0, 620.0])
@@ -232,19 +229,18 @@ struct RemotePreviewFixture: RemoteAttachmentDownloading {
             let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)
             if language == "en", width == 620 {
-                let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-                let output = root.appending(path: ".build/validation/gallery-ui.png")
                 let renderer = ImageRenderer(content: host.rootView)
                 renderer.scale = 2
                 let image = try #require(renderer.cgImage)
-                try #require(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])).write(to: output)
+                let png = try #require(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+                try saveGalleryReviewPNG(png, named: "gallery-ui.png")
             }
         }
     }
 
     @Test(arguments: ["success", "foreign", "removed", "switched", "invalid"], [false, true])
     func galleryPreviewRequiresExactSavedImage(mode: String, inline: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "gallery-preview-\(UUID())")
+        let root = TestScratch.directory.appending(path: "gallery-preview-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         defer { model.dismissAttachmentPreview() }
@@ -288,7 +284,7 @@ struct RemotePreviewFixture: RemoteAttachmentDownloading {
 
     @Test(arguments: ["approve", "deny", "switch", "dismiss", "account"])
     func redirectDecisionRevalidatesMessageScope(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "redirect-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "redirect-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         defer { model.dismissAttachmentPreview() }
@@ -358,7 +354,7 @@ struct RemotePreviewFixture: RemoteAttachmentDownloading {
 
     @Test(arguments: [false, true], [false, true])
     func videoPreviewUsesVerifiedBytesAndCleansUp(quickTime: Bool, cancelled: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "remote-video-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "remote-video-app-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appending(path: quickTime ? "fixture.mov" : "fixture.mp4")
@@ -426,7 +422,7 @@ struct RemotePreviewFixture: RemoteAttachmentDownloading {
 
     @Test(arguments: ["success", "pdf", "removed", "switched", "dismissed", "mismatch", "invalid"])
     func directPreviewIsIdentityBoundAndCleanedUp(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "remote-preview-\(UUID())")
+        let root = TestScratch.directory.appending(path: "remote-preview-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         defer { model.dismissAttachmentPreview() }
@@ -537,7 +533,7 @@ struct RemotePreviewFixture: RemoteAttachmentDownloading {
             let mailboxBitmap = try #require(mailbox.bitmapImageRepForCachingDisplay(in: mailbox.bounds))
             mailbox.cacheDisplay(in: mailbox.bounds, to: mailboxBitmap)
 
-            let root = FileManager.default.temporaryDirectory.appending(path: "remote-direct-ui-\(UUID())")
+            let root = TestScratch.directory.appending(path: "remote-direct-ui-\(UUID())")
             defer { try? FileManager.default.removeItem(at: root) }
             let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
             let message = ChatMessage(role: .assistant, text: "", remoteAttachment: reference)

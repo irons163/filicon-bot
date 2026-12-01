@@ -25,18 +25,27 @@ public enum AgentGroupPostError: LocalizedError, Sendable {
 /// Stop fences the actual durable post, not just the approval callback.
 public final class AgentGroupPostLifetime: @unchecked Sendable {
     private let lock = NSLock()
+    private let parent: AgentGroupPostLifetime?
+    private let executionLease: AgentWorkflowExecutionScope.Lease?
     private var active = true
-    public init() {}
+    public init(parent: AgentGroupPostLifetime? = nil, executionLease: AgentWorkflowExecutionScope.Lease? = nil) {
+        self.parent = parent; self.executionLease = executionLease
+    }
     public func close() { lock.withLock { active = false } }
     public func check() throws {
+        try parent?.check()
+        try executionLease?.check()
         try Task.checkCancellation()
         try lock.withLock { if !active { throw CancellationError() } }
     }
     func commit(_ operation: () throws -> Void) throws {
-        try lock.withLock {
+        func ownCommit() throws {
+          try lock.withLock {
             guard active else { throw CancellationError() }
             try Task.checkCancellation()
-            try operation()
+            if let executionLease { try executionLease.commit(operation) } else { try operation() }
+          }
         }
+        if let parent { try parent.commit { try ownCommit() } } else { try ownCommit() }
     }
 }

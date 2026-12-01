@@ -107,6 +107,6 @@ struct GroupMemberEditingTests {
     }
 
     private func temporaryRoot() -> URL {
-        FileManager.default.temporaryDirectory.appending(path: "filicon-member-editor-\(UUID().uuidString)", directoryHint: .isDirectory)
+        TestScratch.directory.appending(path: "filicon-member-editor-\(UUID().uuidString)", directoryHint: .isDirectory)
     }
 }

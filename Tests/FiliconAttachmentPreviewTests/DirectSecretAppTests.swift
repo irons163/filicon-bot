@@ -54,7 +54,7 @@ private struct DirectSecretProvider: AIProvider {
 struct DirectSecretAppTests {
     @Test(arguments: ["provided", "dismissed", "receipt-failure", "dismissal-failure", "account", "archive", "stop", "new-human", "delete", "disabled", "unbound", "restart", "foreign-binding"])
     func requestInputReceiptAndResume(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "direct-secret-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "direct-secret-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await agents.create(name: "Owner", providerID: "direct-secret", modelID: "test",

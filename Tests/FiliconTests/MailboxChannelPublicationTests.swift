@@ -174,7 +174,7 @@ struct MailboxChannelPublicationTests {
 
     private func session(_ f: Fixture, mode: String = "approve", attachment: Bool = false) -> AgentMessagingSession {
         let origin = self.origin, date = self.date
-        let factory: AgentMessagingSession.MailboxChannelPublisherFactory = { incoming, sender, lifetime in
+        let factory: AgentMessagingSession.MailboxChannelPublisherFactory = { incoming, sender, lifetime, _ in
             guard sender.id == f.recipient.id else { return nil }
             await f.probe.event("mailbox factory")
             expectNoDifference(incoming.recipientID, sender.id)

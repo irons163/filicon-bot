@@ -700,9 +700,10 @@ private struct DelegatingGroupProvider: InteractiveToolProvider {
 
     private func removeQuestionProjections(model: AppModel, root: URL, peerID: UUID) async throws {
         let index = try #require(model.conversations.firstIndex(where: { $0.id == peerID }))
+        let removed = Set(model.conversations[index].messages.filter { $0.agentMessageSource != nil }.map(\.id))
         model.conversations[index].messages.removeAll { $0.agentMessageSource != nil }
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
-        try await store.upsert(model.conversations[index], replacingLoadedMessageIDs: [], historyComplete: true)
+        try await store.upsert(model.conversations[index], replacingLoadedMessageIDs: removed, historyComplete: true)
     }
 
     @Test(arguments: ["missing-chat", "missing-message", "deleted", "foreign", "write-failure", "conflict", "restart", "restart-deleted"])
@@ -725,8 +726,9 @@ private struct DelegatingGroupProvider: InteractiveToolProvider {
         let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
         for id in [origin, peer.id] {
             let index = try #require(model.conversations.firstIndex { $0.id == id })
+            let removed = Set(model.conversations[index].messages.filter { $0.agentMessageSource != nil }.map(\.id))
             model.conversations[index].messages.removeAll { $0.agentMessageSource != nil }
-            try await store.upsert(model.conversations[index], replacingLoadedMessageIDs: [], historyComplete: true)
+            try await store.upsert(model.conversations[index], replacingLoadedMessageIDs: removed, historyComplete: true)
         }
         if mode == "missing-chat" {
             // Remove only the canonical row to simulate missing projection data.
@@ -800,7 +802,7 @@ private struct DelegatingGroupProvider: InteractiveToolProvider {
     }
 
     private func fixture() async throws -> (URL, AppModel, UUID, UUID, UUID, AgentWakeProbe) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-delegating-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-delegating-app-\(UUID())")
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let sender = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "", providerID: "delegate-fixture", modelID: "test"))
         let recipient = try #require(await model.createAgent(name: "Designer", summary: "", instructions: "", providerID: "delegate-fixture", modelID: "test"))

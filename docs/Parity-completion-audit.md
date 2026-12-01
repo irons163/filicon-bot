@@ -1,5 +1,1321 @@
 # 完成驗收入口（2026-09-27）
 
+## 2024 MCP HTTP＋SSE 相容傳輸（2026-11-10）
+
+先前 `legacySSE` 設定實際仍只使用單一 POST 端點，無法連線至 [2024 HTTP＋SSE 規範](https://modelcontextprotocol.io/specification/2024-11-05/basic/transports) 的伺服器。現在仍先保留原有 2025 Streamable HTTP 初始化；收到 400／404／405 才開啟舊版 SSE，讀取 `endpoint` 事件後，將訊息 POST 到該端點，並在同一 SSE 串流接收 JSON-RPC 回覆。401／403 與不安全轉址不會觸發回退。舊版初始化宣告 `2024-11-05` 與空能力；沒有宣告或處理表單、sampling 或 roots，未支援的伺服器請求回覆錯誤。2025 傳輸路徑的既有能力保持不變。
+
+伺服器提供的 POST 端點必須安全且與原 SSE URL 同來源；兩端均拒絕轉址，憑證不送往其他來源。共用串流上的客戶端請求序列化，串流事件與伺服器請求有界；ping 獨立回覆，取消先到時在讀取回呼同步撤銷尚未交接的 ping 回覆。請求須等 POST 接受及相符的串流回覆，錯誤、逾時、取消或串流中斷會退休連線；已交接的遠端動作可能結果未知。SSE GET 認證失敗可在來源與權限有效時更新並重試一次；唯讀 POST 的重試使用新的串流 ID，忽略已退休 ID 的遲到回覆，工具呼叫不自動重放。每連線最多保留 256 個退休 ID，超出時停止而非無限累積。
+
+`filicon-http-plus-sse-refresh-red.log` 與 `filicon-http-plus-sse-post-refresh-red.log` 分別重現 SSE GET 與唯讀 POST 不更新過期憑證；`filicon-http-plus-sse-compile-v1.log`、`focused-v1.log`、`focused-v4.log`、`focused-v11.log` 為開發中的編譯失敗，不計為通過。`filicon-http-plus-sse-mcp-v1.log` 曾因測試伺服器回覆 405 前未讀完請求本文，造成重用連線的 HTTP 501；替身已修正，該輪不計為通過。`filicon-http-plus-sse-focused-v14.log` 的 22 項 XCTest 通過，含真實 URLSession／隔離 loopback 伺服器、工廠與服務的工具和資源讀取、來源及憑證檢查、重試 ID、舊回覆、ping 取消及佇列取消。Loopback 原測試另連續十輪通過；服務與資源路徑加入後的最後完整回歸另列。這些是本機替身，非真實第三方服務驗收。
+
+`filicon-http-plus-sse-mcp-final.log` 的 331 項 MCP XCTest 與 74 項相關 Swift Testing 通過；`filicon-http-plus-sse-repeat-{1,2,3,4,5}.log` 的 22 項新測試連續五輪通過，包含服務與資源路徑。完整回歸及建置另列。
+
+`filicon-http-plus-sse-full-v1.log` exit 0：各 bundle 共 3,041 項 Swift Testing 通過、7 項選擇性真實 Codex 測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。略過項目不作外部服務驗收。
+
+`filicon-http-plus-sse-release.log` 的 Release 建置及 `filicon-http-plus-sse-native.log` 的未簽章 Xcode Debug 建置成功，後者確認兩個新傳輸檔案已編譯。`filicon-http-plus-sse-package.log` 與獨立 `filicon-http-plus-sse-package-verify.log` exit 0，隔離 `.build/validation/MCPHTTPPlusSSE2026/Filicon.app` 的四個執行檔、離線資源、app／XPC entitlements 與 deep strict 簽章通過。此為 Debug／ad-hoc 套件，沒有啟動，不是正式簽章、公證或乾淨安裝；既有編譯淘汰警告仍存在。
+
+此批只針對明確設定 `legacySSE` 的帳號回退，不代表所有 Streamable HTTP 設定自動探索 2024 SSE；舊 SSE 的互動表單與主動客戶端取消通知仍未實作。舊版共享串流無法可靠證明伺服器請求屬於哪次呼叫，因此不能把它靜默當作已核准的表單。正式簽章、公證、乾淨安裝及真人無障礙與真實服務仍待驗收。
+
+## MCP 帳號資源瀏覽（2026-11-10）
+
+伺服器帳號設定新增「瀏覽資源」視窗，使用者明確選取資源後才讀取；文字與 Base64 二進位內容可預覽並由使用者複製，內容不會自動送進對話或寫入檔案。超過 100,000 字元的內容只顯示前段，複製仍包含完整內容。需要確認時，該讀取的表單顯示在同一個視窗，沿用欄位驗證與過期機制；舊版 stdio 的表單關聯仍只能推定，畫面明示此限制。
+
+清單按頁在實際 I/O 邊界核對帳號、工作階段、設定版本與權限，最多 1,000 項／4 MiB；關閉、權限改變或設定退休會使未交接的讀取與表單答覆失效，已交接的遠端動作無法撤回。視窗使用獨立識別，不綁定或修改對話；切換資源及多視窗不共用表單或結果。自訂連線須遵守新的 guarded 清單與互動讀取契約，否則拒絕操作。
+
+`filicon-resource-browser-focused-v1.log` 的截圖測試因透明背景而無法辨識；`v2.log` 另顯示英文視窗錯用系統語言，均不計為通過。視窗改用自己的 locale 後，`filicon-resource-browser-focused-v5.log` 的 13 項資源 XCTest 及 25 項相關 App Swift Testing 通過，包含設定模型入口、表單、內容、不同視窗、權限撤銷及分頁交接；英文與繁中清單、英文表單與結果已用隔離 hosting view 目視檢查。七語各 1,956 個字串、0 missing；尚未驗證實際點擊設定按鈕、真人 VoiceOver 或真實服務。完整回歸與建置另列。
+
+`filicon-resource-browser-full-v1.log` 在發現空資源完成後缺少提示時由操作者中斷（exit 130），不計為完整回歸；現已加入完成狀態與空內容提示，`filicon-resource-browser-focused-v6.log` 的 13 項資源 XCTest 與 26 項相關 App Swift Testing 通過，空結果提示也已用 hosting view 檢查。`filicon-resource-browser-localization-final.log` 七語各 1,957 字串、0 missing。最後來源完整回歸與建置另列。
+
+`filicon-resource-browser-full-v2.log` exit 0：各 bundle 共 3,041 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。略過的真實 Codex 測試不作外部服務驗收。
+
+`filicon-resource-browser-repeat-{1,2,3,4,5}.log` 的 13 項資源 XCTest 與 8 項 App Swift Testing 連續五輪通過。`filicon-resource-browser-release.log` 的 Release 建置及 `filicon-resource-browser-native.log` 的未簽章 Xcode Debug 建置成功，後者日誌確認新瀏覽視窗 source 已編譯；既有淘汰警告仍存在。
+
+`filicon-resource-browser-package.log` 與獨立 `filicon-resource-browser-package-verify.log` 均 exit 0；全新隔離 `.build/validation/MCPResourceBrowser2026/Filicon.app` 的四個執行檔、離線資源、app／XPC entitlements 及 deep strict 簽章檢查通過。此為 Debug／ad-hoc 套件，沒有啟動，不代表正式簽章、公證或乾淨安裝。預設 `legacySSE` 傳輸目前仍未啟用表單能力；真實服務、實際點擊入口及真人無障礙操作仍待驗證。
+
+本節取代下方歷史紀錄中「App 沒有資源挑選與表單入口」的描述；目前資源只在設定視窗中瀏覽，尚未提供直接附加至對話的流程。
+
+## MCP 資源讀取與多輪互動（2026-11-10）
+
+`filicon-resource-read-red.log` 重現兩版協定的標準資源內容缺少工具內容使用的 `type` 欄位時，原讀取程式會拒絕合法結果。現在依資源的 `uri`、`text` 或 Base64 `blob` 解析，保留文字與二進位內容，不再靜默截斷；格式不符、超過 1,000 項或結果編碼超過 4 MiB 時回報錯誤。多個資源內容各保留其 URI 與 MIME 類型。協定依據：[2025 資源](https://modelcontextprotocol.io/specification/2025-11-25/server/resources)與 [2026 資源](https://modelcontextprotocol.io/specification/2026-07-28/server/resources)。
+
+`filicon-resource-read-red-v2.log` 另重現新版資源讀取收到 `input_required` 時被當成缺少內容的錯誤。現可依 [新版多輪請求](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr)保留 URI、原樣狀態及獨立新請求 ID 繼續；需要使用者輸入時，呼叫端必須提供綁定原讀取的處理器及權限，沒有處理器則明確拒絕。服務介面在設定更動、取消或授權撤銷時阻止尚未交接的重試與遲到結果；已交接的遠端行為無法撤回。App 目前沒有資源挑選與表單入口，`prompts/get` 也尚未實作，不能視為整體資源／提示功能完成。
+
+`filicon-resource-read-focused-v3.log` 的 15 項資源及 HTTP 協商 XCTest 通過，含兩版標準內容、格式及大小限制、實際 stdio 子程序、HTTP 測試載入器、多輪互動、撤銷與服務設定移除。`filicon-resource-read-mcp-v1.log` 是最後一次服務層回傳檢查與正向服務測試加入前的 MCP 回歸；完整回歸與建置另列。這些均為隔離替身，不等於真實服務驗收。
+
+`filicon-resource-empty-red.log` 重現空 `inputRequests` 被誤認成必須取得表單處理器；現在空集合回送空 `inputResponses`，非空集合仍需實際處理器。`filicon-resource-read-full-v1.log` 在發現此缺陷後由操作者中斷（exit 130），不計為完整回歸。
+
+最後來源的 `filicon-resource-read-mcp-final.log` 有 307 項 MCP XCTest 與 66 項相關 Swift Testing 通過。`filicon-resource-read-full-v2.log` exit 0：各 bundle 共 3,033 個 Swift Testing 通過、7 個選擇性測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。略過的真實 Codex 測試不是外部服務驗收。
+
+`filicon-resource-read-repeat-{1,2,3,4,5}.log` 的 16 項資源與 HTTP 協商 XCTest 連續五輪通過。`filicon-resource-read-release.log` 的 Release 建置與 `filicon-resource-read-native.log` 的未簽章 Xcode Debug 建置成功，既有淘汰警告仍存在。這些不等於正式簽章、公證、乾淨安裝、真人無障礙或真實服務驗收。
+
+## MCP HTTP 呼叫完成後的表單（2026-11-10）
+
+`filicon-http-lifecycle-red.log` 重現舊版 HTTP 工具已回傳最終結果，等待使用者輸入的表單卻使呼叫持續阻塞。現在收到經檢查、ID 相符的最終 SSE 回覆時，會原子地撤銷尚未決定的表單，並在有限時間內盡力回覆取消；已決定並開始送出的回覆仍受原授權及工作階段圍欄約束。遲到的處理器結果不會送出；無法召回已交接的外部效果。無效的最終回覆會失敗並取消等待中的處理器。重複伺服器請求 ID 仍依本串流的已見集合拒絕，工作階段跨串流的完整唯一性尚未驗證。
+
+`filicon-http-lifecycle-focused-v2.log` 觸發 Swift 編譯器在測試巨集後直接呼叫閉包時的內部 assertion，該輪不計為通過；拆開測試表達式後 `filicon-http-lifecycle-focused-v3.log` 的三個傳輸層案例與 18 個 App 案例通過，涵蓋處理器不配合取消、已決定的回覆、錯誤結果 ID、畫面撤除與過期表單不能提交。`filicon-http-lifecycle-mcp-v1.log` 的 293 個 MCP XCTest 與 65 個相關 Swift Testing 通過；該輪早於新增兩個傳輸層與一個 App 案例。以上均為隔離替身，完整回歸及建置結果另列。
+
+`filicon-http-lifecycle-full-v1.log` exit 0：各 bundle 共 3,033 個 Swift Testing 通過、7 個選擇性測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。略過的真實 Codex 測試不能算作外部服務驗收。
+
+`filicon-http-lifecycle-repeat-{1,2,3,4,5}.log` 的三個新增傳輸案例與 App 表單案例五輪均通過。`filicon-http-lifecycle-release.log` 的 Release 建置與 `filicon-http-lifecycle-native.log` 的未簽章 Xcode Debug 建置成功；建置仍有既有淘汰警告。這些結果不代表真實 MCP 服務、正式簽章、公證、乾淨安裝或真人無障礙驗收完成。
+
+## MCP 舊版伺服器 ping（2026-11-10）
+
+`filicon-server-ping-red.log` 重現舊版 stdio 初始化與閒置時無法回覆 ping、HTTP 獨立事件串流回覆錯誤，以及呼叫中的 ping 被交給表單處理器。現會在舊版 stdio 初始化、閒置及呼叫中回覆空物件，並以連線圍欄、有限數量與寫入期限控制回覆；同一方向的重複未完成 ID 會失敗，伺服器取消可撤銷尚未交接的回覆。HTTP 也會在舊版事件串流回覆 ping；等待使用者表單時 ping 可獨立處理，表單仍依收到順序處理。新版 wire 不接受舊版伺服器請求；探索期間若尚未知道伺服器版本，stdio 的 ping 依舊版相容處理。依據：[2025 ping](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/ping) 與 [2026 版本相容性](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)。
+
+`filicon-server-ping-parallel-red.log` 重現 HTTP 表單阻塞後續 ping；`filicon-server-ping-initialize-red.log` 重現初始化串流已指定工作階段，但 ping 回覆沒有帶上該 ID。預設載入器現先提供經來源檢查的回應標頭，回覆前核對端點、狀態、工作階段與協定版本，串流結束再核對標頭一致；自訂載入器須實作同等標頭回報契約，否則初始化期間的 ping 會失敗。回覆收到同端點 401 時會在授權與工作階段仍有效的情況下更新憑證並最多重試一次；伺服器收到的既有輸入與外部效果無法撤回。
+
+`filicon-server-ping-refresh-red.log` 重現回覆 401 未更新授權；`filicon-server-ping-modern-wire-red.log` 重現新版 HTTP 標頭仍將舊版 ping 交給處理器。`filicon-server-ping-focused-v1.log` 的 stdio 假伺服器錯誤假設下一行一定是 ping 回覆，已改成可處理並行輸入，該輪不計為通過。`filicon-server-ping-repeat-1.log` 發現重複 ID 錯誤可能被取消掩蓋，現先保留原始協定錯誤。`filicon-server-ping-focused-v11.log` 的 292 項 MCP XCTest、24 項 MCP Swift Testing 與 41 項相關 App Swift Testing 通過；`filicon-server-ping-focused-v12.log` 的 118 項相關 XCTest 通過；`filicon-server-ping-fixed-repeat-{1,2,3,4,5}.log` 五輪通過。stdio 相同已完成 ID 連續重用測試另重複十輪。
+
+`filicon-server-ping-full-v1.log` exit 0：各 bundle 共 3,032 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；仍有 6 筆原因未確認的 Core Data XPC 診斷。`filicon-server-ping-release.log` 的 Release 建置與 `filicon-server-ping-native.log` 的未簽章 Xcode Debug 建置成功。
+
+更正先前說法：2025 版 MCP 規範要求請求發送方在同一工作階段不得重用 ID，因此 HTTP 串流拒絕已見 ID 不是拒絕符合該版規範的重用；先前將它描述為合法重用有誤。現有 HTTP 檢查的範圍是單一事件串流，尚未證明跨串流涵蓋整個工作階段；stdio 對已完成 ping ID 的重用是對不合規伺服器的寬容，不代表該重用符合 2025 規範。[2025 MCP 請求 ID 規則](https://modelcontextprotocol.io/specification/2025-11-25/basic/index)
+
+仍未實作定期主動 ping；真實服務、正式簽章、公證、乾淨安裝及真人無障礙驗收仍未完成。本節取代下方「閒置伺服器 ping 尚未支援」的歷史描述。
+
+## MCP 舊版 stdio 表單互動（2026-11-10）
+
+`filicon-legacy-stdio-interaction-red.log` 重現舊版 stdio 初始化未宣告表單能力。預設工廠現宣告並處理舊版表單請求；同一連線的請求序列化，等待請求完整寫出後才開始處理，回覆在實際寫入邊界檢查呼叫、表單與連線授權。伺服器取消會撤銷待處理表單；重複 ID、超過 20 個未完成互動及過量資料會關閉連線。排隊請求取消不應中斷其他呼叫；工具已結束時會取消尚未送出的表單工作。已交接的程序輸入或外部效果不能撤回。協定依據：[stdio 傳輸](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)、[表單互動](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)與[取消](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation)。
+
+舊版 stdio 未提供可驗證的原始呼叫識別，序列化只能按接收時正在執行的請求推定歸屬；伺服器仍可能在另一個呼叫期間送出遲到或主動發起的表單。App 在此類表單明確顯示關聯無法驗證，並保留使用者拒絕／取消與欄位驗證；這不是密碼或支付資料輸入流程。無進行中請求的伺服器主動 ping 尚未支援，URL 模式與其他伺服器互動也不因此完成。自訂客戶端需明確啟用舊版 stdio 表單，原有只啟用新版選項的行為保留。
+
+`filicon-legacy-stdio-focused-v4.log` 發現同次讀取中工具已結束時仍可能啟動表單；現先確認呼叫仍有效再啟動。`filicon-legacy-stdio-focused-v9.log` 因畫面測試使用不支援的三組參數而編譯失敗，均不計為通過。`filicon-legacy-stdio-focused-v12.log` 的 262 項 MCP XCTest、24 項 MCP Swift Testing 及 41 項相關 App Swift Testing 通過，包含同次讀取、阻塞寫入、並行呼叫、排隊取消、重複 ID、互動上限、伺服器取消、授權撤銷與 App 表單；`filicon-legacy-stdio-repeat-{1,2,3,4,5}.log` 的相關案例連續五輪通過。英文與繁中窄版畫面已檢視；真人無障礙操作仍未驗證。
+
+`filicon-legacy-stdio-full-v1.log` exit 0：各 bundle 共 3,032 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；仍有 6 筆原因未確認的 Core Data XPC 診斷。`filicon-legacy-stdio-release.log` 的 Release 建置及 `filicon-legacy-stdio-native.log` 的未簽章 Xcode Debug 建置成功。
+
+上述均為隔離替身，非真實服務、正式簽章、公證或乾淨安裝驗收。本節取代下方歷史紀錄中舊版 stdio 表單尚未支援的描述。
+
+## MCP 目錄背景重連與審核撤銷（2026-11-10）
+
+`filicon-mcp-background-red-v2.log` 重現工具訂閱失效後，服務未在背景重新探索，也未處理移除伺服器與延遲關閉的競態。新版 HTTP 與 stdio 訂閱失效時，服務先撤銷舊連線與目錄版本，再關閉舊連線、背景重試探索並通知 App；連線持續失敗或快速失效時採退避，設定移除、停用或替換會取消過時工作。App 收到更新後會替換工具清單，按目錄版本撤銷舊審核與表單，並以版本序號避免延遲畫面更新覆蓋新狀態。已交接的遠端操作仍無法撤回；背景重連可能重新啟動使用者設定的子程序或重新連線到使用者設定的伺服器。
+
+`filicon-mcp-background-red.log` 的首個測試替身可能掛住而中止，不能作為有效結果；`filicon-mcp-background-focused-v2.log` 因測試程式的非同步 XCTest 寫法編譯失敗，已修正，不計為通過。`filicon-mcp-background-focused-v5.log` 的 34 項相關 XCTest 與 39 項 Swift Testing 通過，涵蓋失效後自動探索、失敗重試、移除期間延遲關閉、舊版與遲到審核撤銷、審核通知排序及 App 工具清單更新。`filicon-mcp-background-final-repeat-{1,2,3}.log` 的相關案例三輪通過。這些是隔離替身，並非真實服務驗收。
+
+`filicon-mcp-background-full-v1.log` exit 1，不計為通過：已撤銷的 stdio 授權原預期直接取消，實際收到遠端結果可能未知；另有 6 筆 Core Data XPC 診斷。其後新增進入呼叫流程前的授權檢查及不啟動連線測試；`filicon-mcp-background-focused-v6.log` 的 53 項 XCTest 和 39 項 Swift Testing 通過，包含原失敗案例，`filicon-mcp-background-fixed-repeat-{1,2,3,4,5}.log` 五輪通過。修正後的整輪結果待驗證；已交接的遠端動作仍可能結果未知。
+
+`filicon-mcp-background-full-v2.log` exit 0：各 bundle 共 3,030 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；仍有 6 筆原因未確認的 Core Data XPC 診斷。
+
+`filicon-mcp-background-release.log` 的 Release 建置與 `filicon-mcp-background-native.log` 的未簽章 Xcode Debug 建置成功；不等於正式簽章、公證、乾淨安裝或實際服務驗收。
+
+本節取代下方歷史紀錄中工具清單背景重連尚未實作的描述。其他訂閱類別、舊版 stdio 表單、真實服務、正式簽章、公證、乾淨安裝及真人無障礙操作仍待驗證，不可據此宣稱整體可正式上線。
+
+## MCP 新版 stdio 工具目錄訂閱（2026-11-10）
+
+`filicon-stdio-subscription-red.log` 重現伺服器宣告工具變更能力後，客戶端未建立新版訂閱，無法取得要求先訂閱的目錄。stdio 現在先以 `subscriptions/listen` 傳送篩選並等待相同 subscription ID 的確認，再取得目錄；共用 stdout 的訂閱通知依 ID 核對。工具清單變更、無效 ID、訂閱結束或程序中斷會使連線失效；下次服務目錄查詢重新探索並更新目錄版本。關閉會盡力送出取消通知並終止子程序；寫入忙碌或程序退出時不保證取消通知送達。舊版未宣告此能力的通知行為保持既有路徑。規範見 [MCP Subscriptions](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions)。
+
+stdio 現有健康檢查及寫入交接圍欄；訂閱變更與工具清單回應落在同一次 stdout 讀取時，不交付舊目錄。已交給子程序的請求與外部效果無法撤回。`filicon-subscription-cleanup-red.log` 另重現 HTTP 連線因其他請求失效時背景訂閱未取消；現在連線失效會取消相應串流與等待確認的工作。
+
+`filicon-stdio-subscription-focused-v3.log` 的 247 項 MCP XCTest、24 項 MCP Swift Testing 與相關 App 測試通過，涵蓋確認／錯誤 ID、關閉、同次讀取競態、服務重新探索及 HTTP 訂閱清理；`filicon-stdio-subscription-repeat-{1,2,3,4,5}.log` 的訂閱與子程序完整回覆後立即退出案例五輪通過。隔離測試不等於實際服務驗收；其他訂閱類型、自動背景重連、舊版 stdio 表單、正式簽章、公證與乾淨安裝仍待處理或驗證。
+
+`filicon-stdio-subscription-full-v1.log` exit 0：各 bundle 共 3,027 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。
+
+`filicon-stdio-subscription-release.log` 的 Release 建置及 `filicon-stdio-subscription-native.log` 的未簽章 Xcode Debug 建置成功；不等於真實服務、正式簽章、公證或乾淨安裝驗收。
+
+## MCP 新版 HTTP 工具目錄訂閱（2026-11-10）
+
+`filicon-modern-subscription-red.log` 重現新版 HTTP 伺服器宣告工具變更通知時，客戶端沒有開啟訂閱。現在該伺服器在 `server/discover` 宣告 `tools.listChanged` 時，客戶端以 `subscriptions/listen` POST 取得確認後才探索及發布目錄；依 JSON-RPC ID 核對確認及通知的 subscription ID。收到工具變更時在網路回呼同步撤銷連線權限；串流結束或中斷也撤銷舊目錄，後續 `catalog()` 會重新連線、探索及更新目錄版本。這不是背景即時重連；斷線期間未接收的通知不會重播。若伺服器拒絕確認工具變更，或自訂載入器不支援受保護的串流，本實作拒絕公開目錄。規範見 [MCP Subscriptions](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions)。
+
+串流使用同端點、受授權圍欄保護的 POST，不送 `Last-Event-ID`；認證 401 最多更新一次，跨端點挑戰不更新。工具清單尚未返回時失去串流會拒絕舊清單，變更先於工具交接時會阻止交接；已開始的遠端動作不能撤回。自訂串流載入器必須自行遵守同端點驗證、事件順序、取消與實際 I/O 交接契約。
+
+`filicon-modern-subscription-focused-v2.log` 的 URLProtocol 替身未正確處理 URLSession 的上傳 body stream，導致探索逾時；該輪不計為通過。修正替身後，`filicon-modern-subscription-focused-v7.log` 的 239 項 MCP XCTest、24 項 MCP Swift Testing 與相關 App 測試通過；`filicon-modern-subscription-focused-v8.log` 加上服務層重新探索與版本變更的案例後通過，`filicon-modern-subscription-repeat-{1,2,3}.log` 三輪通過。涵蓋預設 URLSession、確認／ID 錯誤、斷線、取消、交接競態、401 與跨端點。這些是隔離測試，不等於真實服務驗收。
+
+`filicon-modern-subscription-full-v1.log` exit 0：各 bundle 共 3,027 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；另有 5 筆原因未確認的 Core Data XPC 診斷。
+
+`filicon-modern-subscription-release.log` 的 Release 建置及 `filicon-modern-subscription-native.log` 的未簽章 Xcode Debug 建置成功，不等於真實服務、正式簽章、公證或乾淨安裝驗收。
+
+本節記錄當時 HTTP 的工具清單變更訂閱；新版 stdio 工具清單訂閱以其後上方專節為準。其他通知類型及完整自動重連仍未實作或驗收。下方歷史紀錄中新版 HTTP 訂閱未實作的描述以本節為準；真實服務、正式簽章、公證與乾淨安裝仍待驗收。
+
+## MCP HTTP 工具參數標頭（2026-11-10）
+
+`filicon-http-param-red.log` 重現無效 `x-mcp-header` 工具仍出現在目錄、有效參數沒有送出標頭，以及使用者設定可能覆蓋參數標頭。新版 Streamable HTTP 工具探索現檢查標註的路徑、欄位名稱、型別與不區分大小寫的唯一性；不合規的工具從目錄排除。有效標註依已探索的 schema 擷取原工具參數，安全編碼後只放入 HTTP 標頭，互動重試沿用同一組值；null／缺值省略，型別不符或超出安全整數範圍拒絕送出。設定不可覆蓋 MCP 協定與參數標頭。完整重新探索前先使舊 schema 的傳送權限失效；已交接的遠端動作不能撤回。規範見 [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)。
+
+`filicon-http-param-focused-v1.log` 因直接呼叫新版 HTTP 工具現在先探索目錄，既有測試仍預期不探索而失敗；斷言已依新流程更新，該輪不計為通過。`filicon-http-param-focused-v4.log` 的 225 項 MCP XCTest、24 項 MCP Swift Testing 與相關 App 測試通過，涵蓋目錄過濾、巢狀參數、編碼、授權派送、重試、重新探索競態、null、型別及整數邊界；`filicon-http-param-repeat-{1,2,3}.log` 三輪通過。隔離替身不等於真實服務驗收。
+
+`filicon-http-param-full-v1.log` exit 0：各 bundle 共 3,027 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。
+
+`filicon-http-param-release.log` 的 Release 建置與 `filicon-http-param-native.log` 的未簽章 Xcode Debug 建置成功；不等於真實服務、正式簽章、公證或乾淨安裝驗收。
+
+本節取代下方歷史紀錄中 `x-mcp-header` 尚未實作的描述。此實作對 schema 走訪設有深度與節點上限，超出者排除；HTTP 名稱值超過 8 KiB 拒絕。新版 `subscriptions/listen`、舊版 stdio 表單、真實服務、正式簽章、公證與乾淨安裝仍未完成驗收。
+
+## MCP HTTP 新舊協定與名稱標頭（2026-11-10）
+
+`filicon-http-negotiation-red-v2.log` 重現雙版本 HTTP 伺服器被選成舊版；先前測試 `red.log` 含替身無法解碼通知的錯誤，不計為有效結果。標準 Streamable HTTP 現先以新版探索，若 HTTP 400／404 帶有可辨識的新版 JSON-RPC 錯誤，保留並驗證回應 ID，不將它當成舊版而回退；未認證及不安全轉址也不回退。未辨識的 400／404／405 才嘗試舊版初始化。既有 legacy SSE 與自訂傳輸維持原行為。規範見 [Streamable HTTP backward compatibility](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)。
+
+`filicon-http-name-red.log` 重現工具名稱含空白、Unicode 或較長時被刪改，以及資源 URI 沒有送出 `Mcp-Name`。現在保留安全 ASCII，其他值及碰撞 sentinel 以 UTF-8 Base64 編碼，超過 8 KiB 則拒絕；不再截斷後傳出不一致的標頭。新版 `x-mcp-header` 工具參數標頭及 `subscriptions/listen` 通知尚未實作；本批不宣稱完整新版 HTTP 支援。
+
+`filicon-http-negotiation-focused-v2.log` 因舊版授權測試替身未處理新版探索而失敗，不計為通過；替身現明確以 400 表示舊版。`filicon-http-negotiation-focused-v4.log` 的 218 項 MCP XCTest、24 項 MCP Swift Testing 與相關 App 測試通過，涵蓋新版雙版本選擇、舊版回退、版本／標頭錯誤、錯誤 ID、401、表單回合及名稱編碼。`filicon-http-negotiation-repeat-{1,2,3}.log` 的探索與標頭案例三輪通過。以上為隔離替身，不等於真實服務驗收。
+
+`filicon-http-negotiation-full-v1.log` exit 1，不計為通過：兩項 MCP App 測試的舊版替身未處理新版探索；另有兩項離線圖表／聊天圖表案例未就緒。測試期間系統有一段時間指令與檔案讀取緩慢，但不能據此確定圖表失敗的原因；已補正 MCP 測試替身，並須重跑這些案例及完整回歸。
+
+`filicon-http-negotiation-retry.log` 的 16 項相關測試通過，包括上述兩項 MCP App 案例及兩組圖表案例（4 和 26 組參數）；獨立重跑不能取代完整回歸，也不能確定先前圖表失敗原因。
+
+後續 `filicon-http-negotiation-full-v2.log` exit 0：各 bundle 共 3,027 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；先前的 MCP App 與圖表案例也在整輪通過。另有 6 筆原因未確認的 Core Data XPC 診斷；這輪結果不能證明前一輪圖表失敗原因。
+
+`filicon-http-negotiation-release.log` 的 Release 建置及 `filicon-http-negotiation-native.log` 的未簽章 Xcode Debug 建置成功；不等於正式簽章、公證、乾淨安裝、真人操作或真實服務驗收。
+
+## MCP stdio 新舊協定探索（2026-11-08）
+
+`filicon-stdio-negotiation-red.log` 重現同時支援兩版的子程序被選成舊版，以及舊版錯誤／沉默情境無法正確回退。stdio 現先送出新版 `server/discover`；辨識新版版本錯誤時不回退，舊版錯誤則在原程序初始化。探索已完整寫入而逾時時才回退，並丟棄該探索的一筆遲到回應；未完成寫入、其他不相關或重複回應仍會關閉連線。並行連線共用一次探索，取消不啟動回退。
+
+`filicon-stdio-negotiation-focused-v3.log` 發現部分舊版子程序對未知方法直接退出，導致既有工具授權案例失敗；不計為通過。現在僅在確認探索程序已經結束後，以新的程序嘗試舊版握手；若原程序不結束則不啟動替代程序。新程序啟動本身可能有外部效果，並不能保證任意伺服器啟動具冪等性。`filicon-stdio-negotiation-focused-v4.log` 的 212 項 MCP XCTest、24 項 MCP Swift Testing 與相關 App 測試通過，包括雙版本、舊版錯誤、靜默與遲到、退出重啟、仍存活不重啟、取消、並行連線和既有授權。隔離測試不等於真實服務驗收。
+
+`filicon-stdio-negotiation-repeat-{1,2,3}.log` 的協定探索與回退案例三輪均通過。
+
+`filicon-stdio-negotiation-full-v1.log` 完整回歸 exit 0：各 bundle 共 3,027 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。`filicon-stdio-negotiation-release.log` 顯示 Release 建置完成；`filicon-stdio-negotiation-native.log` 的未簽章 Xcode Debug 建置成功，這些結果不等於真實服務、正式簽章、公證或乾淨安裝驗收。
+
+`filicon-stdio-service-integration.log` 的 32 項相關 XCTest 通過；新增隔離子程序案例經預設工廠、工具目錄、一次性授權與 dispatcher，驗證雙版本伺服器使用新版表單並將回覆送回原呼叫。這是測試替身，不是實際服務或真人介面驗收。
+
+本節取代下方對 stdio 固定優先舊版握手的描述；HTTP 與自訂傳輸仍維持原握手順序。舊版 stdio 表單、真實服務、正式簽章、公證與乾淨安裝等仍待驗收，不能據此宣稱整體完成。協定依據：[stdio backward compatibility](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio)。
+
+## MCP 新版 stdio 工具表單（2026-11-08）
+
+`filicon-modern-stdio-red.log` 的隔離子程序重現：新版伺服器在探索時收不到表單能力，連線因而結束。現對實際選用 2026-07-28 的 stdio 連線宣告 form 能力；工具回應若要求表單，在原工具呼叫的上下文中取得答案，使用新的 JSON-RPC ID、原工具參數及原樣 requestState 進行下一輪，並在送出時檢查原呼叫及全部答案的權限。每次最多十輪、每輪最多 16 個請求，未宣告支援的 sampling、roots、URL 表單或不明請求會拒絕。此處僅處理 tools/call；resources/read 的新版互動仍未實作。協定依據：[MCP multi round-trip requests](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr)。
+
+`filicon-modern-stdio-focused-v4.log` 通過 204 項 MCP XCTest、24 項 MCP Swift Testing 與相關 App 測試，涵蓋隔離子程序、同時呼叫的答案歸屬、撤銷、取消後遲到答案及不支援的互動。這些測試不是實際服務驗收；遠端收到的工具請求及其影響不能撤回。
+
+`filicon-modern-stdio-full-v1.log` exit 0：各 bundle 共 3,027 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；另有 4 筆原因未確認的 Core Data XPC 診斷。
+
+`filicon-modern-stdio-release.log` 的 Release 建置及 `filicon-modern-stdio-native.log` 的未簽章 Xcode Debug 建置成功；兩者不等於正式簽章、公證、乾淨安裝、真人操作或真實服務驗收。
+
+現有連線順序仍先嘗試 2025-11-25 initialize，僅在特定不支援錯誤時回退新版探索；同時支援兩種版本的伺服器會優先選到舊版，舊版 stdio 表單仍未支援。新版協定建議先探索（[stdio backward compatibility](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio)），安全探測、逾時後的程序恢復與更多伺服器的相容性尚需實作及驗證。整體尚未達正式上線驗收。
+
+## MCP 串流 OAuth 更新及回覆授權（2026-11-08）
+
+`filicon-mcp-listener-oauth-red.log` 重現背景通知串流遇 401 後持續使用舊憑證，未觸發更新。現在經端點驗證的背景 GET、其未確認伺服器回覆及工具 POST 恢復 GET 可使用既有 OAuth 更新機制；只重試安全的 GET 或未確認通知回覆，不重送原工具 POST。連續拒絕會停止受影響連線，避免無限輪換憑證；成功接收串流或確認回覆後可處理未來的再次到期。更新期間若工作階段已關閉或重建，不會再啟動舊 GET；更新綁定原端點，其他端點不可觸發更新。
+
+`filicon-mcp-resume-oauth-reply-red.log` 及 `filicon-mcp-custom-refresh-reply-red.log` 重現恢復後的表單回覆仍使用舊憑證；現將更新後憑證傳到同一次互動的回覆。`filicon-mcp-resume-reply-authority-red.log` 另重現傳輸層呼叫者撤銷原工具授權後，未自行附加權限的表單回覆仍可送出；現在回覆交接同時檢查原呼叫、回覆及工作階段權限，重複權限會去重。已交接的資料與遠端動作不能撤回。
+
+`filicon-mcp-listener-oauth-focused-v10.log` 的 MCP 與相關 App 測試通過，涵蓋背景與恢復 GET 的 401、反覆拒絕、成功連線後再次到期、跨端點、重建／關閉／撤銷、更新後互動與自訂載入器。自訂載入器仍須遵守端點驗證、回呼與授權交接契約；隔離測試不等於真實服務驗收。
+
+`filicon-mcp-listener-oauth-repeat-{1,2,3}.log` 的背景串流、恢復及權限圍欄案例三輪均通過。
+
+最終 `filicon-mcp-listener-oauth-full-v1.log` exit 0：各 bundle 共 3,027 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。
+
+`filicon-mcp-listener-oauth-release.log` Release 建置及 `filicon-mcp-listener-oauth-native.log` 未簽章 Xcode Debug 建置成功。以上隔離結果不等於真實服務、正式簽章、公證或乾淨安裝驗收。
+
+## MCP 已完成回應的串流結束（2026-11-08）
+
+`filicon-mcp-complete-response-red.log` 重現完整工具回應後網路中斷，舊實作仍嘗試恢復，重播回應可能被誤判為重複；`filicon-mcp-complete-open-red.log` 重現完整回應後伺服器保持串流開啟，呼叫會等到逾時。預設載入器現在收到完整 JSON-RPC 回應並處理當前資料後結束串流；如果網路已中斷，也保留完整收到的回應。呼叫仍須通過原有回應 ID、格式、工作階段及授權驗證；尚未完成的伺服器互動仍須處理，不會因提早結束而略過。
+
+`filicon-mcp-complete-response-focused-v3.log` 的 MCP 與相關 App 測試通過，涵蓋結果後斷線、無游標、錯誤回應 ID、伺服器不關閉串流及前置表單互動。隔離測試不等同真實服務驗收；資料已交給遠端後，其結果仍不可撤回。
+
+`filicon-mcp-complete-response-full-v1.log` 完整回歸出現多個審核、圖片與原生畫面案例失敗，不計為通過。檢查時系統回報 Mac 已鎖定且負載偏高；這是環境觀察，不足以證明各項失敗的根因，需在適當環境下逐項確認及重跑。
+
+`filicon-mcp-complete-response-release.log` Release 建置及 `filicon-mcp-complete-response-native.log` 未簽章 Xcode Debug 建置成功。獨立 MCP 重複測試第一輪通過，第二輪 `testNetworkDisconnectResumesUsingCursor` 在三秒期限下逾時，日誌記錄該案例耗時約 250 秒（`filicon-mcp-complete-response-repeat-2.log`）；未執行第三輪，原因未確認，需在解鎖後重測。
+
+後續系統仍回報鎖定時，`filicon-mcp-complete-response-lock-diagnostic.log` 的 11 項隔離 MCP 恢復測試通過。這只能證明該次局部執行結果，不能解釋先前逾時，也不取代解鎖後的完整 App 回歸。
+
+在鎖屏狀態下進一步以較低並行度隔離診斷，原失敗的審核卡片 14 組及圖片發布 12 組均通過（`filicon-mcp-complete-response-lock-review-diagnostic.log`、`filicon-mcp-complete-response-lock-gallery-diagnostic.log`）。`filicon-mcp-complete-response-lock-remaining-diagnostic.log` 的另外六項先前失敗案例通過，但大圖庫 30 組中的 100 張混合圖片直接路徑再次失敗：等待閒置的十秒期限結束時仍有執行工作，後續配額檢查仍有一筆預留。此診斷不能證明失敗根因，也不能取代解鎖後的完整回歸。
+
+暫停前 `filicon-mcp-complete-response-gallery-repeat-1.log` 的大圖庫 30 組均通過；第二輪因使用者要求暫停而中止（exit 130），不計為通過。恢復工作時系統回報已解鎖，後續驗證需重新執行。
+
+解鎖後 `filicon-mcp-complete-response-unlocked-focused.log` 通過 11 項 MCP 恢復 XCTest 及大圖庫 30 組案例。此結果不能解釋先前失敗的根因，也不取代完整回歸。
+
+後續解鎖狀態的 `filicon-mcp-complete-response-unlocked-full.log` exit 1：11 項 stdio XCTest 因子程序逾時、未產生訊號檔等失敗，另有 `fileTransportHonorsALockHeldByAnotherProcess` 跨程序訊號未出現。檢查時系統顯示解鎖，但 10 核心系統的負載平均值約 66；其他程式亦在使用資源。這些觀察不足以證明失敗原因，此輪不計為通過。
+
+`filicon-mcp-complete-response-unlocked-stdio-retry.log` 的 stdio 生命週期與讀取測試共 30 項，以及跨程序鎖案例獨立重跑均通過；獨立重跑不能取代完整回歸，也不能證明前次失敗原因。
+
+後續解鎖狀態的 `filicon-mcp-complete-response-unlocked-full-v2.log` exit 0：各 bundle 共 3,027 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。此輪使用較低 Swift Testing 並行度，不能據此確定先前失敗根因。
+
+完整回歸中的 XPC 診斷出現在三個原生 App 測試的輸出附近；`filicon-coredata-xpc-isolated.log` 獨立重跑這三個案例均通過，且沒有 Core Data XPC 訊息。專案來源搜尋未發現直接使用 Core Data；上述觀察不足以確定訊息來源或根因。
+
+## MCP 工具 POST 串流恢復（2026-11-07）
+
+`filicon-mcp-post-resume-red.log` 重現伺服器送出游標後正常關閉工具 POST SSE 時，舊實作直接報沒有回應。預設 URLSession 現可在 2025-11-25 工作階段中，以最後收到的完整事件 ID 和同一 session 發出 GET 接續，遵守伺服器 retry、原始呼叫期限與授權；不重送原工具 POST。表單互動仍由原呼叫的處理器處理。若沒有游標、期限耗盡或伺服器不提供恢復，呼叫仍會失敗，已送出的遠端動作結果可能不明，需先確認再重試；伺服器未重播的訊息無法由客戶端還原。自訂載入器需實作恢復介面並自行遵守交接權限及事件順序。規範見 [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)。
+
+`filicon-mcp-post-resume-focused-v3.log` 與 `v4.log` 的網路斷線測試失敗：替身立刻報錯時，URLSession 尚未交付游標，不能判斷失敗由錯誤型別造成；改為先交付游標後再模擬斷線，`filicon-mcp-post-resume-focused-v5.log` 通過。`filicon-mcp-post-resume-focused-v6.log` 的 MCP 與相關 App 測試通過，涵蓋正常關閉、網路中斷、互動、無游標、原期限及授權撤銷。這些隔離測試不等於真實服務驗收。
+
+`filicon-mcp-post-resume-full-v1.log` exit 1：郵箱互動案例 `returnedMailboxReactionCanUseAdmittedOwnersHumanHistory` 未在等待範圍內到達預期狀態，原因未確認，此輪完整回歸不計為通過。
+
+該案例獨立重跑三次均通過（`filicon-mcp-post-resume-mailbox-retry-{1,2,3}.log`）；獨立重跑不能取代完整回歸，也不足以證明失敗原因。
+
+後續 `filicon-mcp-post-resume-full-v2.log` exit 0：各 bundle 共 3,027 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；郵箱案例亦通過，另有 6 筆原因未確認的 Core Data XPC 診斷。
+
+`filicon-mcp-post-resume-repeat-{1,2,3}.log` 的恢復案例三輪均通過；`filicon-mcp-post-resume-release.log` Release 建置及 `filicon-mcp-post-resume-native.log` 未簽章 Xcode Debug 建置成功。這些隔離結果不等於真實服務、正式簽章、公證或乾淨安裝驗收。
+
+## MCP 獨立串流長時間接收（2026-11-07）
+
+`filicon-mcp-standalone-lifetime-red.log` 重現獨立 SSE 即使每個事件正常，累積超過 4 MiB 仍遭強制中止；`filicon-mcp-standalone-deadline-red.log` 重現固定總期限會中止仍開啟的串流，可能在伺服器不支援重播時產生通知空窗。
+
+預設載入器現對獨立串流限制單一事件的累積大小（4 MiB），不保留整個串流的內容，也不施加固定總回應期限；一般請求仍保留原本的整體大小與期限限制。系統網路閒置或資源期限仍可能結束連線，斷線後依既有游標與重連設定處理。`filicon-mcp-standalone-lifetime-focused-v1.log` 的相關案例通過，包含累積超過 4 MiB 的多個事件、單一超量事件及取消長連線；隔離測試不證明所有伺服器均支援重播。
+
+`filicon-mcp-standalone-lifetime-full.log` exit 0：各 bundle 共 3,027 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。
+
+`filicon-mcp-standalone-lifetime-repeat-{1,2,3}.log` 的長串流與重連案例三輪均通過；`filicon-mcp-standalone-lifetime-release.log` Release 建置及 `filicon-mcp-standalone-lifetime-native.log` 未簽章 Xcode Debug 建置成功。這些隔離驗證不等於真實服務、正式簽章、公證或乾淨安裝驗收。
+
+## MCP 獨立 HTTP 通知串流（2026-11-07）
+
+2025-11-25 初始化後，預設 URLSession 現可開啟獨立 GET SSE 串流，攜帶工作階段、協定版本及已處理事件游標；伺服器以 405 表示不支援時停止監聽。串流會遵守 `retry` 欄位並在斷線後以 `Last-Event-ID` 重連；事件佇列有界，游標只在該事件處理完成後前進。未綁定對話的表單請求回覆取消，其他未支援請求回覆錯誤；不會把它們誤顯示在任一對話。工具清單變更立即撤銷交接權限並退休傳輸，下次讀取目錄會重新探索並產生新版本。重新初始化或關閉會取消舊串流，舊事件不能退休新工作階段。
+
+`filicon-mcp-standalone-focused-v6.log` 的 MCP 與相關 App 測試通過，涵蓋分段解析、空白啟始事件、游標重設、伺服器重連時間欄位、預設 URLSession、斷線重連、未綁定的確認回覆、405、目錄變更與工作階段切換。自訂載入器必須實作獨立串流介面並正確遵守權限與事件回呼契約；一般通知尚未顯示。此恢復僅適用獨立 GET，原工具 POST 回應串流的恢復仍未完成，資料一旦交接遠端便無法撤回。規範見 [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 與 [SSE event parsing](https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream)。
+
+`filicon-mcp-standalone-full-v1.log` exit 0：各 bundle 共 3,027 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。測試使用隔離伺服器，不等同真實服務驗收。
+
+`filicon-mcp-standalone-repeat-{1,2,3}.log` 的串流與目錄失效案例三輪均通過；`filicon-mcp-standalone-release.log` Release 建置及 `filicon-mcp-standalone-native.log` 未簽章 Xcode Debug 建置成功。正式簽章、公證、乾淨安裝及真實服務仍待驗收。
+
+## MCP HTTP 工作階段失效（2026-11-07）
+
+`filicon-mcp-session-expiry-red.log` 重現帶有 session ID 的請求收到 HTTP 404 後，並行等待交接的工具仍可能啟動；`filicon-mcp-session-expiry-resource-red.log` 重現資源列舉或讀取發現失效後仍保留舊目錄與核准。互動回覆失效也曾因取消期限而把 404 掩蓋成普通取消（`filicon-mcp-session-expiry-interaction.log`）。
+
+現在有狀態工作階段收到 404 時會退休連線、撤銷其交接權限，下一次探索建立新連線與目錄版本；不會自動重送原工具動作。預設 URLSession 收到 404 標頭即撤銷權限並停止下載，不必等待內容結束；自訂非 session-aware 載入器只能在完整結果返回時發現。舊工作階段的晚到 404 不得關閉新工作階段，無 session ID 的一般 404 也不會被當作工作階段失效。互動與資源路徑均會傳播連線失效；已交接的動作仍可能有未知遠端結果。協定要求見 [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)。
+
+端到端測試替身的首次嘗試未能由 URLSession 請求讀取測試內文而逾時（`filicon-mcp-session-expiry-real-http.log`），第二次替身未提供內容型別，並再次逾時（`filicon-mcp-session-expiry-real-http-v2.log`）；加入內容型別後 `filicon-mcp-session-expiry-real-http-v3.log` 通過，尚未證明第二次逾時的完整原因。`filicon-mcp-session-expiry-focused-v3.log` 的 MCP 與相關 App 案例通過，但不含後加的完整 URLSession 案例；此次修正並未完成獨立 HTTP 通知串流、SSE 恢復或 stdio 表單。
+
+`filicon-mcp-session-expiry-full.log` exit 1：遠端執行恢復測試未觀察到輪詢或取消；該測試先前只讓出執行緒 100 次就中斷，未確保輪詢已開始，現改為有限時間內確認實際輪詢後再中斷，保留原斷言。另有圖片審核英文深色 320 點案例的 OCR 未辨識到完整標題，原因尚未確認；此輪不可計為通過。
+
+修正後 `filicon-mcp-session-expiry-unrelated-retry.log` 的遠端執行案例與 28 組圖片審核畫面均通過；獨立重跑不能取代完整回歸，也不足以證明上次 OCR 失敗原因。
+
+後續 `filicon-mcp-session-expiry-full-v2.log` exit 0：各 bundle 共 3,027 項 Swift Testing 通過、7 項選擇性測試略過，XCTest 零失敗；先前兩項案例也在此輪通過，仍有 6 筆原因未確認的 Core Data XPC 診斷。
+
+`filicon-mcp-session-expiry-repeat-{1,2,3}.log` 的工作階段失效案例三輪均通過；`filicon-mcp-session-expiry-release.log` 的 Release 建置及 `filicon-mcp-session-expiry-native.log` 的未簽章 Xcode Debug 建置成功。這些隔離驗證不等於真實服務、正式簽章、公證或乾淨安裝驗收。
+
+## MCP 原始工具請求啟動邊界（2026-11-07）
+
+`filicon-mcp-tool-start-red.log` 的受控 HTTP 載入器重現：撤銷對話授權或移除伺服器先於實際送出時，舊程式仍可能啟動工具；`filicon-mcp-tool-start-cancel-red.log` 另重現呼叫取消後，不配合取消但會遵守權限檢查的載入器仍可能晚到啟動。`filicon-mcp-tool-start-redirect-red.log` 重現請求開始後撤銷權限仍會跟隨同來源轉址。
+
+已將對話、帳號、伺服器、授權 generation、呼叫取消及連線權限綁到預設 HTTP 的 URLSession 啟動與 stdio 的寫入交接；HTTP 轉址交接也重新檢查權限。先撤銷者阻止尚未交接的工具請求；一旦交接先發生，遠端動作及其後果不能撤回，應先確認結果再重試。尚不支援 guarded 介面的自訂連線或 HTTP 載入器會拒絕授權工具派送；宣稱支援的自訂實作必須自行在真正 I/O 交接點遵守 authority，非合作實作或外部程序不受保證。這些保護針對工具派送，並不聲稱保護所有探索、通知或其他網路操作。
+
+`filicon-mcp-tool-start-reinitialize-red.log` 重現工具請求在解析標頭期間發生重初始化時仍可使用新權限啟動；`filicon-mcp-tool-start-old-notification-red.log` 重現舊工作階段的晚到通知會關閉新工作階段；`filicon-mcp-session-notify-red.log` 也重現舊通知可能送出。現於請求開始時固定工作階段及權限，舊初始化回覆與舊事件不能覆蓋或關閉新工作階段；預設 HTTP 通知的交接亦核對該工作階段，自訂一般載入器只能在返回前後核對。期間中止的 `filicon-mcp-tool-start-final-full.log` exit 130，不計為通過。
+
+`filicon-mcp-tool-start-focused-v9.log` 通過 153 項 MCP XCTest、24 項 MCP Swift Testing 與 36 項相關 App 測試，涵蓋撤銷、取消、移除、轉址、交接後不明結果、工作階段重初始化、預設 URLSession／stdio 子程序、自訂實作拒絕及 App 對話授權。這些隔離測試不等於真實服務驗收；獨立 HTTP 通知串流、stdio 表單互動及 SSE 斷線恢復仍未完成。
+
+`filicon-mcp-tool-start-final-full-v2.log` exit 1：例行工作的 `confirmationsPreserveClickOrderEvenIfTheWallClockMovesBack` 未在等待範圍內到達預期狀態，不計為通過。該案例獨立重跑三次均通過（`filicon-mcp-tool-start-routine-retry-{1,2,3}.log`）；完整回歸失敗的原因仍未確認，不能以單獨重跑取代完整結果。
+
+後續 `filicon-mcp-tool-start-final-full-v3.log` exit 0，前述案例亦在完整回歸中通過：各 bundle 共 3,027 項 Swift Testing，7 項選擇性測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。此次回歸設置較低的 Swift Testing 並行度，但不足以證明前次失敗的根因。
+
+`filicon-mcp-tool-start-final-release.log` Release 建置成功，含既有棄用警告；`filicon-mcp-tool-start-final-native.log` Xcode 原生 Debug 建置成功，關閉簽章且未啟動 App。這些結果不等於正式簽章、公證、乾淨安裝或真實服務驗收。
+
+## MCP 輸出通知與重新探索（2026-11-07）
+
+`filicon-stdio-read-red.log` 的隔離子程序重現：合法通知會被當成錯誤回覆；子程序寫完完整回覆立即退出時，呼叫也可能逾時。stdio 現以有背壓的逐段讀取保留 stdout／stderr 順序，接受格式有效的單向通知，處理已讀的完整回覆後再關閉；未完成的行及超過 4 MiB 的行會拒絕。程序退出但後代仍持有 stdout 時，最多等待三秒後結束連線。一般通知目前不顯示，stdio 的伺服器互動請求仍不支援。
+
+`filicon-stdio-rediscovery-red.log` 重現相同設定重新探索後，舊目錄仍可派送；現在每次成功探索都更新目錄版本，舊核准和長期授權不會沿用至新目錄。stdio 或 HTTP 請求的 SSE 串流收到 `notifications/tools/list_changed` 時會關閉舊連線，需手動重新整理目錄並重新核准。`filicon-http-list-change-red.log` 重現該通知原本可被後續成功回覆掩蓋；`filicon-http-change-reply-red.log` 另重現通知已讀取但載入器尚未回報時，另一表單回覆仍可能送出。現在具事件回呼的 HTTP 載入器在讀到該通知時同步使回覆權限失效；僅交回完整緩衝結果的自訂載入器只能在結果交回後檢查，HTTP 獨立通知串流及 SSE 斷線恢復仍未支援。遠端動作已開始時結果可能不明，應先確認再重試。協定依據見 [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 與 [notifications](https://modelcontextprotocol.io/specification/2025-11-25/basic)。
+
+`filicon-stdio-read-focused-v4.log` 的一項舊斷言因錯誤文字更新而失敗；`v7.log` 的初始化測試替身對事件載入的行為與一般載入不一致，已修正替身。最終 `filicon-stdio-read-focused-v10.log` 通過 137 項 MCP XCTest、24 項 MCP Swift Testing 與 35 項相關 App 測試；`filicon-stdio-read-repeat-{1,2,3}.log` 的 stdio 讀取與 HTTP 同步競態案例三輪均通過，涵蓋分段與大小邊界、立即退出、未完成行、受限排水、標準錯誤輸出、通知驗證、重新探索授權及 HTTP 並行回覆競態。隔離測試不等於真實服務驗收。
+
+`filicon-stdio-read-final-full.log` exit 0：各 bundle 共 3,026 項 Swift Testing，7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。
+
+`filicon-stdio-read-final-release.log` Release 建置成功，含既有棄用警告；`filicon-stdio-read-final-native.log` 原生 Debug 建置成功並編入 stdio 讀取程式，關閉簽章且未啟動 App。這些建置不是正式簽章、公證或乾淨安裝驗收。
+
+## MCP stdio 管線寫入（2026-11-07）
+
+`filicon-stdio-blocked-write-red.log` 以不讀取 stdin 的隔離子程序重現：大請求填滿管線後，關閉無法及時完成；子程序退出時測試程序另收到 SIGPIPE（signal 13）。這一輪測試失敗，不計為通過。
+
+stdio 現以可停止的非同步 I/O 序列化完整 JSON-RPC 行，避免慢速子程序的寫入阻塞傳輸 actor；管線斷開時轉為錯誤而非向宿主送 SIGPIPE。請求寫入尚未完成時即使先收到回覆，也須等完整寫入成功才交付回覆。取消或關閉會停止待處理寫入並關閉連線；若完整請求已送出、仍在等待回覆且管線閒置，會以有限長度非阻塞原子寫入盡力送出取消通知，部分訊息、忙碌或已滿的管線不插入通知，也不取消 `initialize`。協定依據見 [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 與 [cancellation](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation)。
+
+`filicon-stdio-blocked-write-focused-v6.log` 的 119 項 MCP XCTest、24 項 MCP Swift Testing 及 20 項相關 App 測試通過；`filicon-stdio-blocked-write-final-repeat-{1,2,3,4,5}.log` 的 stdio 案例五輪均通過，涵蓋未讀取的子程序、逾時、取消、關閉、斷線、並行大訊息、取消排隊中的通知、過早回覆與取消通知。這些隔離結果取代下方歷史節點對同步寫入的描述；stdio 表單互動及共用串流上的互動歸屬仍未實作。已交給作業系統或子程序的資料、已開始的外部動作不能撤回；取消通知只盡力送出，子程序也可能忽略終止訊號。
+
+其後 `filicon-stdio-cancel-id-red.log` 重現取消通知將超過浮點精確範圍的整數請求 ID 改變；已改為直接以整數編碼，`filicon-stdio-blocked-write-focused-v7.log` 的相關測試通過。補強期間中止先前的 `filicon-stdio-blocked-write-final-full.log`（exit 130），該輪不計為通過，最終版本需重新完整回歸。
+
+最終 `filicon-stdio-blocked-write-final-v2-repeat-{1,2,3,4,5}.log` 的 stdio 案例五輪均通過；`filicon-stdio-blocked-write-final-full-v2.log` exit 0：各 bundle 共 3,025 項 Swift Testing，7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。隔離測試不等於真實服務或正式發行驗收。
+
+`filicon-stdio-blocked-write-final-release.log` Release 建置成功，含既有棄用警告；`filicon-stdio-blocked-write-final-native.log` 原生 Debug 建置成功並編入 stdio 寫入程式，關閉簽章且未啟動 App。這些建置不是正式簽章、公證或乾淨安裝驗收。
+
+## MCP stdio 啟動與期限（2026-11-07）
+
+隔離子程序測試 `filicon-stdio-start-red-v2.log` 重現：憑證解析期間關閉連線後仍會啟動子程序並送出請求；兩個並行請求也可能各自啟動子程序。`filicon-stdio-cancel-start-red.log` 另重現取消後仍可能啟動程序；`filicon-stdio-deadline-red.log` 重現解析器不配合時，關閉或逾時無法及時結束等待。
+
+現在同一傳輸的啟動作業會排隊並共用程序，在解析後重新核對取消及關閉狀態。請求期限涵蓋憑證解析和排隊，關閉也會解除等待中的請求及通知；逾時後仍在執行的不合作解析器無法被強制停止，但晚到結果不能啟動程序。已送出的 stdio 請求逾時仍會關閉共用連線；已開始的外部動作無法撤回。請求以獨立的內部識別碼追蹤，防止舊取消影響其他使用相同 RPC ID 的呼叫。`filicon-stdio-start-focused-v4.log` 通過 109 項 MCP XCTest、24 項 MCP Swift Testing 與 20 項相關 App Swift Testing。
+
+stdio 表單互動仍未實作；此變更沒有解決共用串流上的互動歸屬。現行 stdio 寫入仍為同步操作，若子程序不讀取而填滿管線，尚不能保證傳輸可及時取消；這是後續需處理的限制。協定背景見 [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)。
+
+`filicon-stdio-start-final-full.log` exit 0：各 bundle 共 3,025 項 Swift Testing，7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。隔離測試不等於真實服務或正式發行驗收。
+
+`filicon-stdio-start-final-release.log` Release 建置成功，含既有棄用警告；`filicon-stdio-start-final-native.log` 原生 Debug 建置成功，關閉簽章且未啟動 App。這些建置不是正式簽章、公證或乾淨安裝驗收。
+
+## MCP 回覆撤銷與目錄版本（2026-11-07）
+
+`filicon-mcp-reply-fence-red.log` 的受控測試重現：互動處理器返回後、回覆開始送出前撤銷授權或移除伺服器，舊實作仍會啟動回覆。現在預設 URLSession 載入器在同一同步邊界核對對話、帳號、伺服器、單次呼叫及連線的回覆權限，並啟動回覆；撤銷先取得該邊界時不會啟動，送出先交給 URLSession 則無法撤回。自訂連線或載入器必須在自己的實際送出邊界遵守回覆 authority；非合作實作或外部程序不受此協調。此保護針對互動回覆，不能撤銷或保證尚未完成的原始工具呼叫。
+
+`filicon-mcp-stale-catalog-red.log` 另重現舊工具目錄在設定替換後將核准導向新端點。應用程式現在把工具綁定目錄的伺服器設定版本，在顯示核准前及工具派送前核對；設定改回原值也使用新版本。`filicon-mcp-reply-fence-final-focused-v2.log` 通過相關隔離測試，涵蓋撤銷先後順序、帳號與對話隔離、HTTP 回覆、舊目錄、設定改回原值及核准畫面開啟期間更換設定。這些檢查不等於真實服務驗收。
+
+隨後發現長期核准也須綁定設定版本，否則更換設定期間取得的舊核准可能適用於新設定；因此補上版本比對與跨版本測試，`filicon-mcp-reply-fence-final-focused-v3.log` 通過 101 項 MCP XCTest、24 項 MCP Swift Testing 及 34 項 App 測試。補強期間中止了舊版的 `filicon-mcp-reply-fence-final-full.log`（exit 130），不計為通過，最終版本須重新完整回歸。
+
+`filicon-mcp-reply-fence-final-full-v2.log` 在核心測試停滯，取樣 `filicon-mcp-reply-fence-full-v2-stall.sample.txt` 顯示主執行緒停在 `independentProcessWriteIsPreservedWhenAnEventIsAccepted` 的 `Process.waitUntilExit()`，檢查時子程序已不在程序列表。該輪中止（exit 130），不計為通過；測試改在背景等待子程序，保留跨程序寫入斷言，`filicon-process-wait-focused.log` 與五次 `filicon-process-wait-repeat-{1,2,3,4,5}.log` 均通過。取樣顯示等待位置，不能單憑此證明停滯的完整原因。
+
+最終版本 `filicon-mcp-reply-fence-final-full-v3.log` exit 0：各 bundle 共 3,025 項 Swift Testing，7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。隔離測試不等於真實服務或正式發行驗收。
+
+`filicon-mcp-reply-fence-final-release.log` Release 建置成功，含既有棄用警告；`filicon-mcp-reply-fence-final-native.log` 原生 Debug 建置成功，關閉簽章且未啟動 App，並非正式簽章、公證或乾淨安裝驗收。
+
+## MCP HTTP 表單確認（2026-11-07）
+
+標準 Streamable HTTP 連線現在宣告表單 elicitation。已授權的工具呼叫收到 `elicitation/create` 時，在原對話顯示伺服器、帳號、工具、參數摘要、訊息及欄位；使用者可送出、拒絕或取消。表單支援文字、數字、布林、單選及多選，檢查必填、預設值及支援的限制；未知限制、無效表單及未宣告的 URL 模式回報錯誤。畫面提示不要輸入密碼、存取權杖或付款憑證。沒有對話範圍的表單請求回覆取消，不會借用另一個呼叫的處理器。依據見 [MCP elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation) 與 [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)。
+
+每個工具呼叫有獨立處理器與期限，回覆使用原 session、版本及授權標頭另行 POST；預設載入器對回覆禁止所有重新導向，並要求原端點回傳空的 202。取消、逾時、伺服器移除及授權 generation 失效時會拒絕晚到結果；若遠端請求已送出，無法撤回或保證其結果。這些檢查和協調限於合作的執行個體，不能保證外部程序或最後檢查之後的競態。自訂注入載入器必須自行實作無轉址回覆；最終 SSE 也核對已處理的請求，避免漏送事件被當成成功。
+
+`filicon-mcp-elicitation-app-v1.log` 與 `filicon-mcp-elicitation-app-v3.log` 分別因測試初始化介面及巢狀測試巨集編譯失敗；`filicon-mcp-interaction-transport-v3.log` 的 URLProtocol 測試未讀取 URLSession 提供的 body stream 而逾時。調整測試後，`filicon-mcp-elicitation-app-v7.log` 的 63 項 MCP XCTest、24 項相關 App／MCP Swift Testing 通過，涵蓋同 session 的實際隔離 URLSession 往返、並行呼叫、401 更新、不可重新導向、重複 ID、逾時與晚到回覆、對話撤銷、表單驗證及 App 到 HTTP 的模擬整合。原生 hosting view 以英文、繁中、日文及 380／650 點寬度呈現，人工檢視英文及繁中窄版；七語各 1,946 keys、0 missing。
+
+此功能尚未支援 URL 模式、stdio 互動、SSE 斷線恢復或任意 JSON Schema；未支援的表單限制會拒絕而不忽略。表單與規則有大小及時間上限，正規表示式由 Foundation／ICU 處理，不保證與所有 JSON Schema 正規表示式完全一致。尚未用真實 Gmail、帳號及敏感動作驗收，也未完成正式簽章、公證與乾淨安裝驗收。
+
+首次完整回歸 `filicon-mcp-elicitation-final-full.log` 因重複圖片卡片的英文 320 點畫素比較 exit 1。這次取得兩張合成畫面：320×800 中有 14 個像素不同，均為文字或圖示邊緣灰階相差 1／255，位置分散；以 `sips` 轉為同格式後逐像素比較。該測試保留尺寸與版面比對，僅允許最多 32 個像素、每個通道相差最多 1；另測較大色差及超過 32 個像素均不通過。首次整輪仍記為失敗，後續須重新執行。
+
+第二輪 `filicon-mcp-elicitation-final-full-v2.log` 中圖片案例通過，但例行工作確認順序及郵件通道一個參數案例未在測試等待期間抵達預期狀態，整輪 exit 1；`filicon-mcp-interaction-cancel-red.log` 中兩項隔離重跑通過，不能據此確認原始失敗原因。該紅燈測試另重現單一表單授權撤銷、HTTP 取消或逾時會關閉其他呼叫共用的連線；現將這些 HTTP 單次呼叫中止與連線故障分開處理，stdio 取消仍關閉其程序連線。遠端動作可能已開始，呼叫不會自動重送。
+
+第三輪 `filicon-mcp-elicitation-final-full-v3.log` exit 0：各 bundle 共 3,015 項 Swift Testing，7 項選擇性 live Codex 測試略過，XCTest 零失敗，另有 4 筆原因未確認的 Core Data XPC 診斷。之後將表單狀態及提交驗證集中，並限制同時最多 20 項待處理表單；`filicon-mcp-elicitation-final-focused-v4.log` 的相關狀態、超額拒絕、畫面及 MCP 測試通過，最終程式仍須完整回歸。
+
+`filicon-mcp-elicitation-native-actions-v1.log` 因測試主執行緒標記編譯失敗；修正後 `filicon-mcp-elicitation-native-actions-v2.log` 的隔離 hosting view 找不到獨立的 AppKit 按鈕。`filicon-mcp-elicitation-accessibility-v1.log` 與 `v2.log` 也只取得 hosting group，無法在此測試環境直接操作 SwiftUI 無障礙子元素。故目前以原生 hosting 畫面與畫面使用的狀態／提交路徑測試驗證，尚未證明實體點擊或 VoiceOver 操作，仍列為人工驗收項。
+
+第四輪 `filicon-mcp-elicitation-final-full-v4.log` exit 0：各 bundle 共 3,018 項 Swift Testing，7 項選擇性 live Codex 測試略過，XCTest 零失敗，另有 3 筆原因未確認的 Core Data XPC 診斷。隨後 `filicon-mcp-interaction-close-red.log` 重現關閉或重新初始化後，等待中的不合作處理器使呼叫持續至逾時；現在會主動取消該連線的進行中互動。`filicon-mcp-elicitation-final-focused-v5.log` 涵蓋單一與多個並行互動、關閉、重新初始化及晚到回覆；最終程式仍須完整回歸。
+
+最終產品程式的 `filicon-mcp-elicitation-final-full-v5.log` exit 0：各 bundle 共 3,018 項 Swift Testing，7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。之後只新增測試，`filicon-mcp-elicitation-final-focused-v6.log` 使用隔離模型及原生面板，以 OCR 檢查本對話的表單可見而另一對話的表單不顯示，並重跑相關測試通過；未變更產品程式。這不等於真實服務或實體點擊驗收。
+
+`filicon-mcp-elicitation-final-release.log` Release 建置 exit 0，含既有棄用警告；`filicon-mcp-elicitation-final-native.log` 原生 Debug 建置成功，確認表單、互動傳輸與 UI 程式均編入，關閉簽章且未啟動 App。上述建置並非正式簽章、公證、乾淨安裝或真實 Gmail 驗收。
+
+## MCP SSE 漸進事件解析（2026-11-07）
+
+`filicon-mcp-interactive-stream-red.log` 的隔離案例重現兩個問題：標準允許的空白啟始事件遭拒；伺服器送出確認請求並等待時，客戶端要到逾時才會失敗。現在預設 HTTP 載入器在接收時解析 SSE 行及事件，支援跨封包 UTF-8、CR、LF、CRLF、BOM、多行資料與空白啟始事件；不支援的伺服器請求會立即中止並回報，不會繼續等待串流結束。回應仍受 4 MiB 上限與總期限約束。規範依據為 [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)。
+
+這仍未實作伺服器確認的表單、使用者介面、授權綁定或 JSON-RPC 回覆，也未支援 SSE 中斷後恢復；客戶端沒有宣告 elicitation 能力。自訂載入器不保證在接收期間解析；最終回應仍會以既有檢查拒絕未處理請求。遠端已進行的動作不能撤回。`filicon-mcp-interactive-stream-focused-v3.log` 通過相關 MCP 與 App 測試，包含合法啟始事件、開放串流內的請求、僅 CR 行尾、逐位元組分段、無效 UTF-8 與未完成事件；使用隔離假伺服器，並非真實 Google 驗收。
+
+首次完整回歸 `filicon-mcp-interactive-stream-final-full.log` exit 1：重複圖片卡片英文 320 點案例的兩張畫面像素不一致，與上一節先前的偶發失敗相同。測試增加僅在不一致時盡力保存合成影像的診斷，保留原逐位元組斷言；`filicon-mcp-interactive-stream-final-full-v2.log` exit 0，未重現差異，因此未取得差異影像，也未釐清原因。第二輪各 bundle 合計 3,009 項 Swift Testing，其中 7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 5 筆原因未確認的 Core Data XPC 診斷。之後將診斷存檔改為盡力執行、避免存檔失敗遮蔽原斷言，並以 `filicon-mcp-interactive-stream-final-focused.log` 重測該案例及 MCP 串流測試通過；第二輪完整回歸使用的是該項測試診斷調整前的程式，產品程式碼相同。
+
+`filicon-mcp-interactive-stream-final-release.log` Release 建置 exit 0，含既有棄用警告；`filicon-mcp-interactive-stream-final-native.log` 原生 Debug 建置成功並編入漸進解析程式碼，關閉簽章且未啟動 App，並非正式簽章、公證或乾淨安裝驗收。
+
+## MCP HTTP 回應接收與伺服器請求（2026-11-07）
+
+`filicon-mcp-streaming-safety-red.log` 的隔離假伺服器重現：回應超過 4 MiB 後仍完整下載，取消以網路錯誤傳出，以及串流中先出現的伺服器互動請求被後面的成功結果掩蓋。預設 HTTP 載入器現在在接收期間檢查宣告及實際大小、以請求期限限制整體接收時間，並中止取消、超時、超量和不安全的重新導向。RPC 請求完成後的 SSE 回應逐一檢查訊息，允許通知，但對尚不支援的伺服器請求明確報錯，拒絕格式錯誤及多個回應。自訂注入的載入器仍須自行在接收期間實施上限；傳輸層只能檢查它交回的結果。
+
+當時版本先緩存整個回應才解析 SSE，可能等到期限才失敗；上方「MCP SSE 漸進事件解析」記錄後續改進。遠端已開始或完成的動作不能因本地報錯而撤回，結果可能不明。MCP 支援伺服器在串流內提出請求，以及表單／URL 確認，參見 [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 和 [elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)；完整的綁定原工具呼叫、使用者確認及回覆仍待實作與驗收。
+
+`filicon-mcp-streaming-safety-focused-v1.log` exit 0：64 項 MCP XCTest、24 項 MCP Swift Testing 及 14 項 App 測試通過；新增案例涵蓋宣告與實際超量、恰好上限、取消、總期限、通知、被掩蓋的伺服器請求、格式錯誤與多個回應。使用隔離 URLProtocol，不代表真實服務驗收。
+
+首次完整回歸 `filicon-mcp-streaming-safety-final-full.log` exit 1：一項重複圖片卡片的英文 320 點畫素比較不符，一項郵件通道案例未在等待期間抵達預期狀態。兩項在 `filicon-mcp-streaming-safety-app-retry-{1,2,3,4,5}.log` 隔離重跑皆通過，但原始失敗原因未確認；首次整輪不計為通過。
+
+降低 Swift Testing 並行數的第二輪 `filicon-mcp-streaming-safety-final-full-v2.log` 在既有 `independentProcessWriteIsPreservedWhenAnEventIsAccepted` 案例中長時間停滯，程序取樣 `filicon-mcp-safety-test-wait.sample.txt` 顯示該測試位於 `Process.waitUntilExit()`；檢查時子程序已不在程序列表，確切原因未確認。該輪由本次驗證中止，exit 130，不計為通過。
+
+第三輪 `filicon-mcp-streaming-safety-final-full-v3.log` exit 0：各 bundle 合計 3,009 項 Swift Testing，其中 7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。前兩輪問題的原因仍未確認，隔離假服務與略過案例不算真實服務驗收。
+
+`filicon-mcp-streaming-safety-final-release.log` Release 建置 exit 0，含既有棄用警告；`filicon-mcp-streaming-safety-final-native.log` 原生 Debug 建置成功並編入新傳輸程式碼，關閉簽章且未執行 App，並非正式簽章、公證或乾淨安裝驗收。
+
+## Gmail MCP 預覽設定與授權目的地（2026-11-07）
+
+MCP Servers 新增 Google Gmail MCP 的使用者操作設定入口：固定 Google 官方端點、桌面 OAuth 用戶端 ID、單次 loopback PKCE 與 `access_type=offline`；預設僅請求 Gmail 讀取權限，選擇草稿時才增加 `gmail.compose`，畫面明示該 scope 也可傳送郵件。每次新增使用獨立識別碼，既有伺服器不被覆蓋。Google 將此服務列為開發者預覽，需使用者的 Google Cloud 專案、預覽資格及標記為 AI 代理人的 OAuth 用戶端；依據見 [Google Gmail MCP 設定文件](https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server) 與 [Gmail 權限說明](https://developers.google.com/workspace/gmail/api/auth/scopes)。這是遠端 MCP 預覽設定，不是內建 Gmail API 連接器或聊天安裝卡；部分伺服器確認請求尚未支援，真實 Google 連線、帳號、權限與動作仍未驗收。
+
+`filicon-mcp-oauth-destination-red.log` 的隔離 App 測試重現授權交換期間替換 MCP 端點仍可提交憑證。現於 OAuth 流程核對原設定識別與端點；新 OAuth 與手動 HTTP 授權的 Keychain 項目亦綁定原始端點，解析或更新時拒絕缺少或不符的目的地。含秘密標頭的預設 HTTP 載入器拒絕重新導向。舊版未綁定的 OAuth Keychain 格式需要重新授權；舊版純文字憑證為相容性仍可使用，不具新綁定保障。非合作程序與自行注入的網路載入器不受同一個執行個體協調，已送往遠端的請求也不能撤回。
+
+`filicon-mcp-standard-handshake-red.log` 重現標準 MCP HTTP 伺服器拒絕初始化前的版本標頭，以及客戶端先送非標準探索請求。現先送 `initialize`，成功後使用協商的 `2025-11-25` 版本及伺服器 session ID；只有明確不支援初始化時才回退原本的探索擴充。假伺服器測試不是 Google 真實服務驗收；目前不支援所有 MCP 版本、伺服器向客戶端提出的互動請求或完整 session 恢復。標準握手依據見 [MCP lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) 和 [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)。
+
+`filicon-mcp-oauth-destination-focused-v1.log` 與 `filicon-gmail-mcp-focused-v1.log` 分別在取消／期限測試未觀察到 URLProtocol 停止時失敗；測試改為等待實際開始與停止，期限案例仍使用獨立總期限。`filicon-gmail-mcp-focused-v2.log` 的重新導向替身未完成回應而逾時，修正替身後保留不接觸目標的斷言。最終 `filicon-gmail-mcp-focused-v7.log` 通過 MCP XCTest、24 項 MCP Swift Testing 與 14 項 App 測試，涵蓋固定 Google URL／scope、既有伺服器不覆蓋、無效 client 不建立設定、目的地替換、舊 OAuth 格式、重新導向、標準握手及隔離 Keychain。初次使用 ImageRenderer 的 Form 預覽是空白；改用原生 hosting view 後，以英文、繁中、日文和 380／650 點寬度產生畫面，人工檢視英文與繁中窄版，並以 OCR 檢查英文標題。七語各 1,940 keys、0 missing。
+
+首次完整 `filicon-gmail-mcp-final-full.log` exit 1：App 1,107 項測試通過，但 FiliconTests 程序未輸出完成摘要，也沒有明確單項失敗或對應崩潰報告；該輪不計為通過。`filicon-gmail-mcp-core-retry.log` 的 1,329 項核心測試單獨重跑通過；事後螢幕未鎖定，原終止原因仍未確認。
+
+`filicon-gmail-mcp-final-full-v2.log` exit 0：各 bundle 合計 3,009 項 Swift Testing，其中 7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。`filicon-gmail-mcp-final-release.log` Release 建置 exit 0，含既有棄用警告；`filicon-gmail-mcp-final-native.log` 獨立原生 Debug 建置成功，關閉簽章且未執行 App。這些隔離測試不算真實 Google、Codex 或其他服務驗收，也不是正式簽章、公證或乾淨安裝驗收。
+
+## MCP OAuth 權杖更新（2026-11-07）
+
+OAuth provider 發給的 access token、refresh token、公開 client ID、token endpoint 與到期資訊現在一起保存在受保護的 Keychain 項目，帳號／伺服器 JSON 只保存引用。請求會在已知期限前更新，或在收到同來源 401 後使用 refresh token 更新；讀取／探索請求可重試一次，工具呼叫不自動重送，並提示先確認遠端結果。舊版已授權帳號只有 access token，須重新授權才能取得 provider 發出的 refresh token；provider 未提供 refresh token 時仍須在到期後重新授權。此功能目前使用 public client，並不支援需要 client secret 的 provider。
+
+同一 credential store 以引用為單位協調更新與刪除；更新回應提供新 refresh token 時先保存整組資料，寫入失敗時在程序存活期間保留新資料供後續重試。這不能保證 provider 已輪替而回應遺失、或尚未持久化就當機時仍能恢復；可能需要重新授權。不同程序或直接存取 Keychain 的非合作程式不受此鎖協調。開始新 OAuth 授權仍先使舊授權失效；本機登出亦不撤銷 provider 上已發出的權杖。實際 provider 與正式上線驗收仍待完成。
+
+本節取代下方歷史紀錄中「refresh token 尚未保存或更新」的當時狀態；協定依據見 [OAuth 2.0 RFC 6749](https://www.rfc-editor.org/rfc/rfc6749.html#section-6) 及 [HTTP 401 RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.2)。
+
+`filicon-mcp-oauth-refresh-focused-v2.log` 因到期處理的 Swift 初始化錯誤編譯失敗，修正後 `filicon-mcp-oauth-refresh-focused-v4.log` 通過 49 項 MCP XCTest、24 項 MCP Swift Testing 和 9 項 App 測試。涵蓋輪替與重啟讀取、並行 401、寫入失敗及不明結果、更新期間登出、無 refresh token、錯誤與欄位驗證、HTTP 請求重試、關閉期間的憑證解析，以及隔離 Keychain／假 token 服務；不等同真實 provider 驗收。
+
+首次完整 `filicon-mcp-oauth-refresh-final-full.log` exit 1：一項郵件通道的晚到回應案例未在期限內到達預期狀態；單獨 `filicon-oauth-refresh-mailbox-repeat-{1,2,3,4,5}.log` 均通過，但原失敗原因未確認。首次完整回歸不計為通過。
+
+`filicon-mcp-oauth-refresh-final-full-v2.log` exit 0：各 bundle 合計 3,004 項 Swift Testing，其中 7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。`filicon-mcp-oauth-refresh-final-release.log` Release 建置 exit 0，含既有棄用警告；`filicon-mcp-oauth-refresh-final-native.log` 獨立原生 Debug 建置成功，關閉簽章且未執行 App。略過案例不算真實服務驗收，這些建置也不是正式簽章、公證或乾淨安裝驗收。
+
+## MCP 連線與設定並行（2026-11-07）
+
+`filicon-mcp-service-coordination-red.log` 使用暫停的假連線重現：移除伺服器後，晚完成的舊連線仍能執行工具及重建目錄；舊連線失敗會恢復已移除的錯誤狀態；先前的設定更新在等待關閉連線時可能覆蓋較新的設定。現在設定變更會在等待關閉之前先失效該伺服器的既有連線及建立嘗試，同一版本的並行建立會共用進行中的嘗試；完成與失敗均須核對版本才能發布。移除後重加完全相同設定也有不同版本。工具和資源結果在交付前再核對連線；若工具已開始執行時設定變更，會提示遠端結果可能不明，不能宣稱已撤回遠端動作。這些協調限於同一 MCPService 實例，已提交至遠端的操作無法由此撤銷。
+
+`filicon-mcp-service-coordination-focused-v2.log` 通過 6 項連線競態 XCTest、24 項 MCP Swift Testing 和 8 項 App 測試，涵蓋移除、晚到錯誤、重疊更新、相同設定重加、全部斷線及已開始的工具呼叫。假連線不等於真實 MCP 服務驗收；OAuth refresh token 更新仍未完成。
+
+首次完整回歸 `filicon-mcp-service-coordination-final-full.log` exit 1：外掛目錄取消測試未觀察到預期的兩次停止、並行附件安裝測試回報損壞，以及通道測試未在期限內觀察到第二筆事件。這一輪不算通過。受控的 `filicon-attachment-install-race-red.log` 將安裝暫停於目的檔已出現而暫存硬連結尚未移除的時點，三種寫入路徑均重現誤判；改為排他性原子搬移後，`filicon-mcp-and-attachment-recovery-focused-v1.log` 的三種路徑與既有附件安全案例通過，未放寬連結或內容檢查。檔案系統若不支援排他搬移會回報失敗，不會覆寫既有檔案。
+
+外掛取消測試現以個別請求的啟動和停止事件同步，避免固定延遲下請求尚未開始或停止回呼尚未送達。通道測試單獨重跑五次通過；檢視後發現測試在重啟監聽器後未等待替代串流就緒，事件可能送至舊測試串流，現增加明確就緒等待。這兩項調整不證明原始整輪失敗的唯一原因，仍須完整回歸。
+
+最終 `filicon-mcp-service-attachment-final-full-v2.log` exit 0：各 bundle 合計 3,003 項 Swift Testing，其中 7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。`filicon-mcp-service-attachment-final-release.log` Release 建置 exit 0，含既有棄用警告；`filicon-mcp-service-attachment-final-native.log` 獨立原生 Debug 建置成功，關閉簽章且未執行 App。略過案例不算真實服務驗收，這些建置也不是正式簽章、公證或乾淨安裝驗收。
+
+## MCP 帳號與憑證保存（2026-11-07）
+
+隔離測試 `filicon-mcp-account-durability-red.log` 重現帳號儲存失敗時先刪除舊憑證、共用憑證遭提前刪除、登出後沿用舊 Authorization，以及已移除帳號由舊設定復活。現在先持久化帳號變更及待清理引用，再嘗試刪除憑證；同一帳號庫或共用設定儲存中仍引用的憑證會保留。刪除結果不明或失敗時保留清理佇列，後續啟動、帳號重載、重新整理或設定變更可重試。已移除 runtime 使用持久化標記防止舊設定自動復活，使用者明確新增時可重用識別碼。HTTP runtime 以帳號狀態重建 Authorization；手動重新授權採用每次獨立的 Keychain 引用，並在保存前核對帳號狀態。
+
+OAuth 回傳後同樣以待授權帳號狀態核對提交，失敗時清理未提交的測試或使用者憑證；啟動 OAuth 仍會先移除舊授權，refresh token 仍未儲存或自動更新。這些保障限定同程序中合作的單一帳號庫及共用設定儲存實例，不保證其他程序、其他儲存實例或直接編輯檔案的程式遵守；遠端管理操作也無法在本地保存失敗時回滾。刪除以冪等操作為前提，未能辨識的其他憑證使用者不在保證範圍。帳號檔支援讀取舊陣列及 schema 1，寫入後升為 schema 2；舊版程式無法讀取，降版前須備份。原有檔案保護未降低。
+
+最初 `filicon-mcp-account-durability-focused-v1.log` 中測試程序以 SIGBUS 結束，原因未確認，當時檢查螢幕未鎖定；後續獨立重跑不代表已找出原因。`filicon-mcp-account-durability-focused-v3.log` 通過帳號持久化與 OAuth 傳輸 XCTest、24 項 MCP Swift Testing 及 8 項 App 測試，涵蓋保存失敗、共用引用、清理失敗與不明結果後重啟、舊格式升級、並行變更及登出期間晚到權杖。使用隔離資料和合成 Keychain，並非真實服務驗收；七語字串檢查各 1,931 keys、0 missing。
+
+`filicon-mcp-account-durability-final-full.log` exit 0：各 bundle 合計 3,002 項 Swift Testing，其中 7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 4 筆原因未確認的 Core Data XPC 診斷。略過案例不算真實服務驗收。`filicon-mcp-account-durability-final-release.log` Release 建置 exit 0，含既有棄用警告；`filicon-mcp-account-durability-final-native.log` 獨立原生 Debug 建置成功，關閉簽章且未執行 App，不是正式簽章、公證或乾淨安裝驗收。
+
+## MCP OAuth 授權邊界（2026-11-07）
+
+`filicon-mcp-oauth-safety-red.log` 使用隔離 URLProtocol 與假授權代碼重現：權杖回應完整下載後才檢查上限；不符預期或非 HTTPS 的端點仍可能先收到請求；取消被包成一般網路錯誤；授權設定在 prepare 後改變仍可交換；取消、全部取消或新嘗試後，已開始交換的舊嘗試仍可回傳權杖。`filicon-mcp-oauth-query-red.log` 另重現 endpoint 預先帶入 `state`、`redirect_uri` 或 token 交換欄位時會形成歧義。這些是 coordinator／transport 的隔離案例；App 原本也有 account attempt 檢查，不能把每個 library 紅燈都描述成已證實的 App 權杖提交。
+
+現在 token 請求在送出前核對 HTTPS、精確端點及 POST，逐段限制 1 MiB、30 秒期限並拒絕所有重新導向，即使注入的 session delegate 允許轉址亦然。`filicon-mcp-oauth-response-origin-red.log` 另重現自訂 transport 回報不同端點或 3xx 時，原 coordinator 仍可能接受回應；現在 coordinator 也核對其回報的 endpoint 與 status，這不保證惡意 transport 回報的資料真實。授權／token URL 拒絕預先指定由流程管理的協定欄位，仍允許 `login_hint` 等無衝突的提供者參數。Prepared request 綁定完整設定；交換後重新檢查取消、generation 與期限，`cancelAll` 也失效已進入交換的嘗試。App 入口另有真實 loopback／fake transport 的登出中斷測試，檢查晚到憑證不會寫入該測試帳號。回應已從遠端領取後無法自動撤銷，外部程式在最後檢查後仍須依自己的生命週期邊界驗證；這不代表真實 Google／其他服務驗收。Refresh token 仍未持久保存或自動更新，Gmail 連接器與安裝卡仍未實作。
+
+拒絕重複協定欄位的依據是 [OAuth 2.0 RFC 6749](https://www.rfc-editor.org/rfc/rfc6749.html) 對 endpoint query、TLS、POST 及重複參數的規定；PKCE 欄位見 [RFC 7636](https://www.rfc-editor.org/rfc/rfc7636.html)。`filicon-mcp-oauth-safety-focused-final.log` 通過 10 項傳輸／邊界 XCTest、24 項 MCP Swift Testing 與 7 項 App 測試；`filicon-mcp-oauth-timing-{1,2,3}.log` 的傳輸邊界測試各自通過。外部服務、資料及權杖均使用測試替身；App 套件中既有其他案例使用隨機識別的合成 Keychain 項目，不能當作真實帳號驗收。
+
+首次完整 `filicon-mcp-oauth-safety-final-full.log` 因發現前述 transport 回報端點缺口而由本輪主動中止，exit 130，不計作完整回歸；修正後須重新執行。
+
+`filicon-mcp-oauth-safety-focused-v5.log` 以最後程式碼通過 11 項傳輸／邊界 XCTest、24 項 MCP Swift Testing 及 7 項 App 測試，另涵蓋自訂 transport 回報錯誤端點、3xx 和 query 控制字元。
+
+`filicon-mcp-oauth-safety-final-full-v2.log` exit 0：各 bundle 合計 3,001 項 Swift Testing，其中 7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷及 1,192 筆色彩空間訊息。略過測試不算真實服務驗收。`filicon-mcp-oauth-safety-final-release.log` Release 建置 exit 0，含既有 API 棄用警告；`filicon-mcp-oauth-safety-final-native.log` 獨立原生 Debug 建置成功，關閉簽章且未執行 App，不是正式簽章、公證或乾淨安裝驗收。
+
+## 外掛目錄傳輸與快取（2026-11-07）
+
+`filicon-catalog-transport-red.log` 使用封閉的假 URLProtocol 重現：目錄即使宣告或實際超過 10 MiB，舊實作仍下載完整回應才拒絕；注入自訂 URLSession 時，跨來源重新導向亦會被跟隨。現在每個請求直接設定 delegate，接收時檢查宣告與實際大小、限制 60 秒總期限及最多五次同來源 HTTPS 重新導向；拒絕網址中的憑證／片段，僅在同來源重新導向保留 bearer token。相同限制亦適用於有自訂 delegate 的注入 session。測試不連接真實網路，無法取代真實目錄／TLS 驗收。
+
+`filicon-catalog-cache-red.log` 重現清除快取後舊請求仍能重新寫回，以及手動重新整理失敗被舊資料掩蓋。現在清除會取消等待者並丟棄舊結果；多個等待者共用請求，個別取消不會中斷其他等待者，最後一人取消才停止底層請求。明確重新整理回報錯誤；一般瀏覽只在指定的暫時網路錯誤時可回退舊資料。系統時間倒退不再使快取永久新鮮，重複外掛 ID 會拒絕。已經交給畫面或使用者的舊目錄仍可能過時；這不是政策撤銷機制、簽章或來源身分驗證。
+
+設定入口現在在寫入偏好前套用相同網址驗證，既有不合法設定不會自動啟動目錄請求；不刪除原設定。`filicon-catalog-final-related-v2.log` 的 71 項外掛／技能 XCTest 與 3 項 App 測試通過；`filicon-catalog-timing-{1,2,3}.log` 的目錄非同步測試各自通過。涵蓋有寬鬆 session delegate 的跨來源重新導向、同來源授權、重新導向迴圈、大小邊界、逾時、取消、快取失效及時間倒退。`filicon-catalog-localization.log` 七語各 1,930 keys、0 missing。目錄與下載內容仍未驗證簽章或 digest。
+
+`filicon-catalog-final-full.log` exit 0：各 bundle 合計 2,999 項 Swift Testing，其中 7 項選擇性 live Codex 測試略過，XCTest 零失敗。另有 4 筆原因未確認的 Core Data XPC 診斷及 1,192 筆色彩空間訊息；略過測試不算真實服務驗收。`filicon-catalog-final-release.log` Release 建置 exit 0，含既有 API 棄用警告；`filicon-catalog-final-native.log` 獨立原生 Debug 建置成功，關閉簽章且未執行 App，不是正式簽章、公證或乾淨安裝驗收。
+
+## 外掛安裝與設定回復（2026-11-07）
+
+`filicon-plugin-transaction-red.log` 使用隔離資料重現四項問題：未登記的同名目錄被覆蓋、個人匯入取代必要的團隊外掛、必填欄位驗證失敗後憑證已變更，以及安裝紀錄寫入失敗後設定未回復。現在同名目的地必須有相符的已安裝紀錄；更新不得變更擁有者，團隊更新必須符合已保存的 team ID，必要政策不可降級。舊團隊紀錄沒有 team ID 時不自動覆寫；這個識別只是目錄中繼資料，不證明來源或套件真實性。
+
+安裝與移除在同一 installer 中序列化；設定寫入先驗證全部必填欄位、保存原有設定及受影響憑證，操作失敗或取消時嘗試回復。紀錄變更使用同一 store actor 的比較後寫入，避免等待憑證時覆蓋較新的紀錄；成功更新保留上一版於 `plugins/.Replaced`，移除仍移至 `.Removed`。若檔案或設定無法回復，明確回報並保留可用的復原副本。App 的 Keychain adapter 僅將明確的項目不存在視為空值，其他讀取錯誤會中止操作；測試使用模擬錯誤，尚非實際鎖定 Keychain 驗收。
+
+`filicon-plugin-transaction-final-focused-v3.log` 共 57 項外掛／技能 XCTest 與 2 項 App 測試通過，涵蓋更新成功、備份、Team ID 與政策、安裝／移除持久化失敗、寫入後憑證失敗、回復失敗、等待中及寫入期間取消、並行紀錄更新，以及 App 同名目錄錯誤顯示。隔離測試不使用真實帳號或憑證。序列化與比較寫入限於合作的單一 installer／store 實例；不同程序、直接改檔、非合作實例及斷電中途不受這個交易保證。舊版團隊外掛缺乏可信來源時需要另行遷移；復原副本需自行管理，且可能含敏感檔案。
+
+`filicon-plugin-transaction-final-full.log` exit 0：各 bundle 合計 2,999 項 Swift Testing，其中 7 項選擇性 live Codex 測試略過，XCTest 零失敗。另有 3 筆原因未確認的 Core Data XPC 診斷及 1,192 筆色彩空間訊息；略過測試不算真實服務驗收。`filicon-plugin-transaction-final-release.log` Release 建置 exit 0，含既有 API 棄用警告；`filicon-plugin-transaction-final-native.log` 獨立原生 Debug 建置成功，關閉簽章且未執行 App，不是正式簽章、公證或乾淨安裝驗收。
+
+## ZIP 實際內容的解壓前驗證（2026-11-07）
+
+`filicon-zip-forged-red.log` 使用隔離封存檔重現兩個情境：中央目錄與本機檔名不一致時，`ditto` 寫入本機檔名；即使兩份紀錄都謊報較小的展開大小，也可先寫出較大的實際內容，之後才被既有檢查拒絕。現在 ZIP 預檢核對中央與本機紀錄、資料描述、路徑和項目類型，拒絕未列入或重疊的本機資料，並用 zlib 固定大小緩衝區驗證實際展開大小與 CRC；驗證不寫入解壓內容。ZIP64、加密、非標準前綴及非 stored／deflate 格式不支援。目的地必須為空，避免覆蓋既有項目。
+
+`filicon-zip-validation-focused-final.log` 的 41 項外掛／技能測試通過，包含偽造檔名、展開大小、路徑穿越、符號連結、損壞資料和未列入資料，以及系統 `zip`／`ditto` 產生的檔案、空檔和串流資料描述。相容性測試亦發現 `ditto` 無法解開合法的無簽章資料描述；此類 ZIP 在相同預檢後改用系統 `unzip`。兩者皆為系統工具，這些測試不證明兩個解壓器對所有可能額外欄位的解讀一致，也不處理非合作程序在驗證後直接改寫私人快照。目錄 artifact 仍缺少來源簽章或摘要驗證。
+
+`filicon-zip-validation-final-full.log` exit 0：各 bundle 合計 2,999 項 Swift Testing，7 項選擇性 live Codex 測試略過，XCTest 零失敗。日誌另有 6 筆原因未確認的 Core Data XPC 診斷，及 1,192 筆色彩空間相關訊息；上一輪完整回歸也有同數量色彩空間訊息。略過的測試不算真實服務驗收。`filicon-zip-validation-final-release.log` Release 建置 exit 0，含既有 API 棄用警告；`filicon-zip-validation-final-native.log` 的獨立原生 Debug 建置成功，且產生的 App 執行檔連結系統 `libz.1.dylib`。此原生建置關閉簽章，未執行 App，不是正式簽章、公證或乾淨安裝驗收。
+
+## 外掛封存匯入與下載（2026-11-07）
+
+`filicon-plugin-tar-preflight-red.log` 以隔離的 1 MiB 高壓縮檔重現原 tar 解壓先寫入內容才拒絕的情況。現在先檢查 tar 目錄中的路徑、項目類型、數量、宣告大小與總壓縮比；ZIP 仍使用既有中央目錄檢查。解壓執行程序限制輸出與時間，並處理取消；封存來源先複製到有大小上限的私人快照，避免原路徑在檢查與解壓之間被替換。手動匯入改用同一次暫存內容驗證並安裝，目錄下載改為 HTTPS 限量串流到專屬目錄，不再刪除共用暫存區的同名檔案。
+
+`filicon-plugin-focused-final.log` 的 36 項外掛／技能 XCTest 通過，包含真實 tar、ZIP 替換、取消、執行程序輸出上限、假 HTTP 回應與來源替換；測試使用隔離檔案及假網路。目錄 artifact 目前只比對 ID／版本，沒有簽章或摘要驗證；任意其他程序直接更改檔案、真實目錄重新導向及外部連線仍未完整驗證。私人快照有額外磁碟與複製成本。真正 Gmail 設定卡、真實服務、乾淨 Mac、正式簽署及公證仍未驗收；[OpenAI 官方文件](https://learn.chatgpt.com/docs/mcp-server)亦將現有 Codex app-server 介面列為實驗性且不支援正式環境。
+
+`filicon-plugin-archive-final-full.log` exit 0：各 bundle 合計 2,999 項 Swift Testing，7 項選擇性 live Codex 測試略過，XCTest 零失敗；另有 3 筆原因未確認的 Core Data XPC 診斷。這些略過的測試不算真實服務驗收。`filicon-plugin-archive-final-release.log` Release 建置 exit 0，含既有 API 棄用警告；這不是正式簽章或公證。
+
+## 大附件驗證與既有副本完整性（2026-11-07）
+
+`filicon-attachment-existing-corruption-red.log` 重現接收資料時，已損壞的現存 blob 被新增引用；`filicon-selected-store-integrity-red.log` 另重現直接選檔會重用損壞 blob，或沿 shard 符號連結寫到其他目錄。現在既有副本必須與輸入逐段一致，選檔來源與儲存目錄使用固定描述符、拒絕符號連結及非正規檔案，並檢查複製期間來源是否改變；資料安裝保留原有的 `completeFileProtectionUnlessOpen` 寫入設定。測試涵蓋同長度損壞、8 個分段邊界／副本位置組合、符號連結、硬連結、FIFO、目錄與隔離恢復；直接修改路徑的非合作程序仍不受生命週期鎖協調。
+
+以隔離測試將 200 MiB 影片重建為 active 與 quarantine 雙副本，再以相同資料重暫存，分別在修改前後各跑三次。修改前 `filicon-attachment-benchmark-before*.log` 的程序峰值 RSS 約 1.466–1.531 GB；最終 `filicon-attachment-benchmark-pool-{1,2,3}.log` 約 281.2 MB。量測包含測試程序與其資料配置，只代表此 Mac 上該合成情境，不代表整個 App 的記憶體上限或正式負載。改善來自分段比對及釋放讀取暫存物件；未依少量快取敏感測試宣稱通用速度改善。
+
+`filicon-attachment-streaming-final-related.log` 的 61 項核心／通道與 129 項 App 測試通過。最初完整回歸 `filicon-attachment-streaming-pool-final-full.log` 有一項例行工作確認測試未在等待期限內到達預期狀態；該案例單獨六次及後續完整回歸均通過，但初次失敗原因未確定。先前 `filicon-attachment-streaming-final-full.log` 因發現進一步記憶體改善而主動終止，不計作完整回歸。相同程式的 `filicon-attachment-streaming-pool-final-full-v2.log` exit 0：Swift Testing 各 bundle 合計 2,999 tests、7 項 opt-in live Codex tests skipped，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。`filicon-attachment-streaming-pool-final-release.log` 的 Release 建置 exit 0，含既有棄用警告。實際服務、乾淨 Mac、正式簽署及公證仍須另行驗收。
+
+## 附件重複副本的保全（2026-11-07）
+
+`filicon-attachment-duplicate-safety-red.log` 在隔離資料上重現：active 與 quarantine 同時有同名項目時，原 restore／quarantine 會直接移除來源，即使它是唯一完整副本或同名目錄。現在只有兩份都是直接正規檔案、各自符合檔名所代表的 SHA-256，且檔案在讀取期間未改變，才會移除多餘副本；損壞、目錄、符號連結或硬連結會報錯並保留原狀。取消後的清理仍可完成已開始的驗證與隔離；此保證依賴合作程序遵守附件生命週期鎖，直接修改路徑的其他程式不受協調。
+
+`filicon-attachment-duplicate-safety-final-related.log` 首次相關回歸的副本測試通過，但草稿預覽測試因帳號還原後的非同步草稿載入尚未完成而失敗。啟動現會等待當前帳號／對話的草稿還原，既有 generation 檢查仍保護期間的輸入與導航。修正後 `filicon-attachment-duplicate-safety-fixed-related.log` 的 47 項生命週期與 130 項 App 測試通過；`filicon-attachment-duplicate-safety-repeat-{1,2}.log` 再各通過 130 項。包含 6 種副本內容、4 種連結、目錄、取消清理、實際 reconcile 與修復後重試；代理人提問文件亦依已驗證的直接聊天與受支援 peer 路徑更新。
+
+`filicon-attachment-duplicate-safety-final-full.log` exit 0：Swift Testing 各 bundle 合計 2,992 tests、7 項 opt-in live Codex tests skipped，XCTest 零失敗；另有 6 筆原因未確認的 Core Data XPC 診斷。`filicon-attachment-duplicate-safety-final-release.log` 的 Release 建置 exit 0，含既有棄用警告。這些是隔離資料與假服務的結果；大檔重複驗證效能、實際服務、乾淨 Mac、正式簽署及公證仍須另行驗收。
+
+## 損壞附件的恢復隔離（2026-11-06）
+
+中斷送出恢復遇到單一損壞／遺失檔案或訊息不一致時，保留該項的草稿與送出標記，繼續處理其他項目，再回報第一個完整性錯誤；系統性儲存錯誤與取消仍會停止該次處理。啟動時遇到損壞的既有附件，仍會為其他正常附件補齊引用，但跳過當輪附件清理，避免移動或刪除可疑資料。對話草稿載入只恢復同一帳號及對話的標記，不再因其他對話的損壞資料誤報失敗。損壞項目仍需修復後重試；這不是對任意外部寫入或所有儲存故障的自動修復。
+
+`filicon-attachment-recovery-isolation-app.log` 的 42 項生命週期與 2 項實際 App 測試通過，涵蓋同帳號與跨帳號隔離、損壞檔案和不一致訊息、正常項目繼續恢復、修復後重試及切換對話。先前 `filicon-attachment-recovery-isolation-full.log` 因發現需要增加對話範圍隔離而主動終止，不計作完整回歸。最終 `filicon-attachment-recovery-isolation-final-full.log` exit 0：Swift Testing 各 bundle 合計 2,987 tests、7 項 opt-in live Codex tests skipped，XCTest 零失敗，另有 4 筆原因未確認的 Core Data XPC 診斷。`filicon-attachment-recovery-isolation-final-release.log` 的 Release 建置 exit 0，含既有棄用警告。測試使用隔離資料；實際服務、乾淨 Mac、正式簽署及公證仍須另行驗收。
+
+## 暫存附件送出與中斷恢復的完整性（2026-11-06）
+
+草稿送出準備、暫存附件提交與已保存訊息的中斷恢復，現在在更改持久化歸屬前，驗證索引所指向的 active／quarantine 實體檔案。整批草稿先逐一驗證，全部通過後才寫入送出標記；驗證失敗時保留暫存上傳與恢復標記，修復後可重試。檢查在合作中的附件生命週期鎖內執行，不保證能阻止未遵守該鎖的程式直接修改資料。大檔重複雜湊的效能尚未完成正式負載驗收。
+
+`filicon-attachment-handoff-integrity-app.log` 的 40 項生命週期與 127 項 App 恢復測試通過，包含同長度損壞檔案、整批草稿不建立部分標記、恢復保留與修復後重試，以及實際 App 保留未送出文字和附件。先前 `filicon-attachment-handoff-integrity-full.log` 因使用者暫停而終止，不能作為完整回歸。恢復後的 `filicon-attachment-handoff-integrity-resumed-full.log` exit 0：Swift Testing 各 bundle 合計 2,983 tests、7 項 opt-in live Codex tests skipped，XCTest 零失敗，另有 4 筆原因未確認的 Core Data XPC 診斷。`filicon-attachment-handoff-integrity-release.log` 的 Release 建置 exit 0，包含既有棄用警告。隔離測試不能取代真實服務、乾淨 Mac、正式簽署及公證驗收。
+
+## 附件引用的內容完整性（2026-11-06）
+
+既有附件新增引用時，現在先以固定目錄及檔案描述符分塊核對長度與 SHA-256，並檢查讀取期間檔案是否改變；若 active 與 quarantine 同時存在，驗證與後續 restore 相同的 active 副本。接收資料建立引用時，也先核對宣告的 digest 與大小，才安裝檔案。這避免同長度的損壞檔案取得新引用，以及不匹配的資料先留下額外 CAS 檔案。檢查與引用寫入都在合作中的 attachment lifecycle 鎖內；直接修改檔案或不遵守鎖的舊版本仍不在此保證範圍。
+
+`filicon-attachment-integrity-final.log` 的 37 項生命週期及 127 項 App 整合測試通過，包含 active／quarantine 損壞、錯誤 digest／大小、重啟恢復及 30 個代理人圖片案例。先前無並行上限的 `filicon-attachment-integrity-integration.log` 有三項 issues：配額重試可能在測試讀取兩份狀態之間完成，另有重送測試在 UI 恢復 gate 解除前觸發；測試改為控制重試與等待可觀察的恢復狀態，保留原失敗紀錄。完整 `filicon-attachment-integrity-full.log` exit 0：Swift Testing 各 bundle 合計 2,979 tests、7 項 opt-in live Codex tests skipped，XCTest 零失敗；另有 3 筆 Core Data XPC 診斷，原因未確認。
+
+完整回歸後，高並行 `filicon-attachment-integrity-parallel-final.log` 又顯示一項測試有相同的配額重試競爭；修正該測試及另一個有相同時間假設的測試後，產品程式未再變更。`filicon-attachment-integrity-parallel-final2.log` 與 `filicon-attachment-integrity-repeat-{1,2}.log` 的 127 項 App 整合測試連續三次通過。`filicon-attachment-integrity-release.log` 的 Release 建置 exit 0，含既有 Keychain API 棄用警告。這些是隔離資料與假服務的結果，不能取代實際服務、乾淨 Mac、正式簽署及公證驗收。
+
+## 通道待交接事件的公平輪詢（2026-11-06）
+
+`channel-handoff-fairness-red-v2.log` 在實際 App 入口重現：前 50 筆待交接事件持續因識別衝突而失敗時，原 worker 每次都只重試這 50 筆，後續健康事件無法處理。現在每輪仍最多嘗試 50 筆，但會記住同一帳號下接續掃描的順序；失敗項目保留並在繞行後再試。若另一實例已移除下一筆，會從原快照中仍存在的後繼項目繼續，不會永遠回到前 50 筆。帳號變更仍由原執行票據與來源 fence 保護。
+
+`channel-handoff-fairness-related-v1.log` 的 51 tests／5 suites 通過，包含實際 App 的 50 筆失敗與後續健康事件、另一實例先確認下一筆、重複交付及跨帳號隔離；`channel-handoff-fairness-repeat-v1.log` 的 11 項相關測試連續六輪通過。完整串行 `channel-handoff-fairness-full-v1.log` exit 0：2,904 tests／299 suites、7 項 live Codex 測試預設略過，另有 5 項 Core Data XPC 診斷。原生 Debug、全新獨立 Debug／Release 建置與各自驗證通過，日誌為 `channel-handoff-fairness-native-v1.log`、`channel-handoff-fairness-package-{debug,release}-v1.log` 及其 `-verify-v1.log`。
+
+輪詢位置只在 App 記憶體中，重啟會從最早項目重新掃描；此修正不保證失敗事件的嚴格順序，也不解決已撤銷來源的待交接管理、目標在首次接收時擷取、舊版混用或 10,000 筆容量限制。以上為隔離假通道與 ad-hoc 簽章，真實平台、正式簽署及公證仍待驗收。
+
+## 收據查詢記憶體用量（2026-11-06）
+
+封存查詢仍會逐段讀取、驗證雜湊及每筆紀錄，並以 key 集合檢查重複；現在只保留符合查詢或待封存 key 的完整收據，不再保留整段所有收據物件。追加封存時仍會拒絕已存在的 key。`workflow-receipt-memory-related-v1.log` 的 59 tests／5 suites 通過，新增案例確認目標以外的損壞／重複紀錄仍被拒絕，且已存在 key 不能被追加。
+
+`workflow-receipt-isolated-benchmark-v1.log` 使用同一份 28,243,486 bytes、99,488 筆集中於單一分片的合成資料，以 `swiftc -Onone` 分別編譯變更前後的掃描器，交錯各執行三輪、每輪四次查詢。測試程序峰值 RSS 由約 144.7–145.0 MB 降至 64.9–67.4 MB；耗時分別為 2.99–3.29 秒與 2.84–3.27 秒，波動重疊，不宣稱速度改善。這是隔離程序的集中壓力情境，不代表整個 App 的記憶體上限、Release 效能或長期流量；查詢仍隨相關分片資料量增加，key 集合亦隨單段筆數增長。
+
+完整串行 `workflow-receipt-memory-full-v1.log` exit 0：2,903 tests／299 suites、7 項 live Codex 測試預設略過，另有 6 項 Core Data XPC 診斷。`workflow-receipt-memory-repeat-v1.log` 的完整性、輪替與 App 入口重點案例連續六輪通過；原生 Debug、全新獨立 Debug／Release 建置與各自驗證通過，日誌為 `workflow-receipt-memory-native-v1.log`、`workflow-receipt-memory-package-{debug,release}-v1.log` 及對應 `-verify-v1.log`。這些結果不取代長期效能、真實平台、正式簽署與公證驗收。
+
+## 收據讀取的系統錯誤與截斷（2026-11-06）
+
+`workflow-receipt-read-error-red-v1.log` 使用真實 `pread` 錯誤重現：封存讀取原先把系統 I/O 錯誤與檔案提早結束都回報為格式損壞。現在保留 I/O 的 POSIX 錯誤碼，繼續在 `EINTR` 時重試；真正的提早 EOF 和不合法的讀取長度仍視為資料損壞，不會接受不完整收據。`workflow-receipt-read-error-related-v1.log` 58 tests／5 suites 通過，涵蓋真實目錄讀取錯誤、截斷及工作流程與實際事件入口。此修正保留錯誤來源，不能單憑它宣稱所有下游重試情境均已驗收。
+
+完整串行 `workflow-receipt-read-error-full-v1.log` exit 0：2,902 tests／299 suites、7 項 live Codex 測試預設略過，另有 5 項 Core Data XPC 連線診斷。原生 Debug、全新獨立 Debug／Release 建置及各自驗證通過，日誌為 `workflow-receipt-io-native-v1.log`、`workflow-receipt-io-package-{debug,release}-v1.log` 及對應 `-verify-v1.log`。以上為隔離測試與 ad-hoc 簽章，正式簽署、公證、真實平台與長期效能驗收仍待完成。
+
+## 工作流程收據分段輪替（2026-11-06）
+
+`workflow-receipt-rollover-red-v1.log` 使用縮小的分段上限重現：單一分片寫滿後，即使仍有空間也不能接收新事件。現在每個分片可依序增加檔案，每段仍有 128 MiB 上限；原分片檔名與資料保留，主紀錄明確保存後續各段的已提交長度、筆數與雜湊。查詢封存時會檢查該分片的所有已提交分段，任何一段損壞或缺失都會拒絕該查詢，不因先前段找到收據而掩蓋問題。新段先同步寫入，再由主紀錄提交；中斷時未提交段不生效，重試可安全覆寫其未提交內容。
+
+執行紀錄升為 schema 5，可讀 schema 1–4 及原有單段封存；舊版程式不能讀取更新後格式。`workflow-receipt-rollover-related-v1.log` 的 65 tests／6 suites 涵蓋單次大量舊紀錄遷移、多次輪替、跨段去重與內容衝突、中斷後重試、分段遺失／損壞／符號連結、錯誤格式拒絕、多實例競爭，以及實際 App 入口重開後去重；`workflow-receipt-rollover-repeat-v1.log` 七項重點測試連續六輪通過。
+
+完整串行 `workflow-receipt-rollover-full-v1.log` exit 0：2,901 tests／299 suites、7 項 live Codex 測試預設略過，另有 2 項 Core Data XPC 連線診斷。原生 Debug、全新獨立 Debug／Release 建置與各自驗證通過，日誌為 `workflow-receipt-rollover-native-v1.log`、`workflow-receipt-rollover-package-{debug,release}-v1.log` 及對應 `-verify-v1.log`。查詢仍須讀取並驗證相關分片的所有已提交段，極長期資料量下的效能未完成驗收；磁碟容量、異常中斷留下的未參照檔案及備份／還原整個資料根目錄仍需處理。以上是隔離測試及 ad-hoc 簽章，正式簽署、公證與真實平台驗收仍未完成。
+
+## 更新簽章金鑰傳遞（2026-11-06）
+
+`release-key-argument-red-v1.log` 以隔離的發行腳本和假金鑰重現：公鑰產生器收到一個命令列參數，原流程會將更新簽章私鑰放入程序參數。現在由標準輸入傳遞，並從公鑰產生器的環境移除該變數；產生器拒絕命令列參數及過大的輸入。`release-key-stdin-focused-v1.log` 的 5 項測試通過，涵蓋假金鑰的實際 Ed25519 公鑰、無效輸入、參數與環境、發行網址預檢及封裝 stub。私鑰仍由發行程序持有並供後續 feed 簽署使用，這不是對同一使用者所有程序或記憶體的保密保證；未使用真實金鑰或執行正式發行。
+
+## 發行網址預檢（2026-11-06）
+
+`release-url-preflight-red-v1.log` 使用隔離的發行腳本副本與封裝 stub 重現：沒有主機、無效／超範圍連接埠及不完整 IPv6 等網址會通過舊的字串預檢，並在建立發行目錄後才遇到後續問題。現在更新來源及 release notes 網址均先解析 HTTPS、主機、連接埠、IPv6 與跳脫語法，拒絕憑證、查詢、片段、空白及反斜線，且在讀取更新簽章金鑰或建立產物之前失敗。網址經標準輸入傳給驗證器，不把其內容放入命令列。
+
+`release-url-preflight-focused-v2.log` 的隔離測試以更新來源及 notes 兩條入口檢查 13 類不合法網址，確認既不建立發行目錄也不到封裝步驟；另確認無效網址不會觸發 Keychain 查詢，合法 HTTPS／IPv6 到達 stub。這不是實際簽署或發行，尚需原本的正式環境驗收。
+
+## Codex 正式環境與驗證方式限制（2026-11-06）
+
+唯讀確認本機 `codex-cli 0.166.0-alpha.6` 的 `codex app-server --help` 仍將 app-server 標示為 experimental。當時 Filicon 的推論橋接與模型目錄均使用此命令。OpenAI 將 app-server 列為實驗介面，正式環境需依上游支援狀態驗收。[Codex MCP 遷移文件](https://learn.chatgpt.com/docs/mcp-server)
+
+OpenAI 的 [app-server 驗證文件](https://learn.chatgpt.com/docs/app-server#auth-endpoints) 另區分本機／開源應用與商業或託管服務：前者可繼續既有驗證並建議遷移至 Sign in with ChatGPT；文件表示後者從未獲准使用 app-server 驗證。README 已補上此區別。是否採用何種發行模式及是否取得適用的上游授權尚未確定；單獨變更登入方式也不會消除 app-server 命令的正式環境限制。
+
+## 發行政策與離線資源驗證（2026-11-06）
+
+在 Mac 鎖定期間，以不含使用者資料的隔離 fixture 驗證發行輔助政策：`release-policy-entitlements-v1.log` 11 項測試通過；`release-policy-resource-signing-v1.log` 7 項測試、84 個 assertions 通過；`release-policy-localization-v1.log` 七語各 1,896 keys、零缺漏。這些檢查不等於實際 Developer ID 簽章、Gatekeeper 或公證驗收。
+
+`release-policy-katex-v1.log`／`release-policy-mermaid-v1.log` 最初因缺少匯入來源封存檔而分別略過 2／3 項測試。依專案鎖定檔從公開 npm registry 取得 Mermaid 及 72 個元件封存檔，逐一核對 SHA-512，元件另核對鎖定的大小與 SHA-256；73 個檔案共 34,343,089 bytes，留於 `.build/validation/release-inputs-v1/`。`release-policy-katex-import-v1.log` 6 項測試／127 assertions、`release-policy-mermaid-import-v1.log` 9 項測試／420 assertions 均通過，兩者皆零略過，涵蓋重複匯入與來源資源位元組一致、目的地符號連結及缺檔拒絕。未執行下載的套件程式。
+
+這批只補足發行政策和離線資源的隔離證據；受保護資料的實際 App 整合及完整回歸仍待解鎖，正式簽章、公證、乾淨安裝和真實平台驗收仍待完成。
+
+## 工作流程事件收據封存（2026-11-06，驗證進行中）
+
+`workflow-receipt-capacity-red-v1.log` 以舊版格式的 100,000 筆已完成收據重現：即使沒有待執行目標，新事件也因固定筆數上限遭拒。現有實作將已完成收據分片追加至受保護的獨立檔案，主執行紀錄保存各分片的已提交長度、筆數與 SHA-256；新事件及待執行目標仍由主紀錄保存。舊事件重送會查詢封存並核對原內容、帳號與觸發條件，不因封存而重新執行。分片先同步寫入，再由主紀錄原子提交參照；中斷後超出已提交長度的尾端資料不生效，重試會重新寫入。
+
+檔案格式升為 schema 4，可讀取 schema 1–3；舊版程式不能讀取新版紀錄。封存目錄與主紀錄位於同一資料根目錄，備份和還原必須保留兩者；分片損壞、遺失、被替換為符號／硬連結或權限不安全時，受影響事件會失敗，不假裝是新事件。每個分片目前有 128 MiB 上限，磁碟容量、極長期效能、斷電後檔案系統保證及異常中斷留下的未參照目錄仍需考量；此設計不是無限容量或完整備份方案。
+
+`workflow-receipt-capacity-focused-v1.log` 驗證 100,000 筆舊收據遷移後仍可接收新事件並識別舊重送；`workflow-receipt-archive-focused-v4.log` 驗證中斷前後重試、已有入場的取消、寫入已提交但回報失敗、存活中的待辦、不同實例競爭，以及 256 個分片的重開。`workflow-receipt-archive-related-v1.log` 的 53 tests／6 suites 通過。後續補充了目錄／硬連結檢查與實際 App 入口測試；`workflow-receipt-archive-integration-v1.log` 遇到受保護暫存檔 `Operation not permitted`，該輪未通過，解鎖後仍須重跑並完成完整回歸，不將本節視為最終驗收。
+
+原生 Debug 及全新獨立 Debug／Release 的建置與各自套件驗證通過，日誌為 `workflow-receipt-archive-native-v1.log`、`workflow-receipt-archive-package-{debug,release}-v1.log` 及對應 `-verify-v1.log`；使用 ad-hoc 簽章，尚非正式簽章或公證。
+
+後續 `workflow-receipt-overflow-red-v1.log` 重現待執行佇列滿載時仍先建立無法提交的封存目錄；現在先檢查佇列容量、重複 run ID 與序號，再開始封存。`workflow-receipt-overflow-focused-v2.log` 涵蓋三種拒絕情況並確認主紀錄及封存目錄未改動。最後 source 的原生 Debug、全新獨立 Debug／Release 建置與驗證通過，日誌為 `workflow-receipt-admission-native-v1.log`、`workflow-receipt-admission-package-{debug,release}-v1.log` 及對應 `-verify-v1.log`；受保護資料的整合與完整回歸仍待解鎖後重跑。
+
+`workflow-receipt-synthetic-validation-v3.log` 使用無敏感資料、未加檔案保護的合成唯讀 fixture，在鎖屏期間補充驗證封存內容格式與檔案拒絕規則：17 種正常／損壞／權限／連結情境，以及中斷後未提交尾端不取代主紀錄。另重跑三種入場拒絕情境，4 個測試方法均通過。這些合成讀取不能取代受保護寫入、實際 App 入口或完整回歸。
+
+`workflow-receipt-missing-directory-red-v1.log` 另重現封存目錄遺失時，查詢未曾使用的分片會直接回傳不存在，使新事件可能繼續入場；現在只要已有封存清單，查詢任何分片前都會開啟並檢查目錄。`workflow-receipt-missing-directory-focused-v1.log` 使用合成 fixture 驗證 21 種讀取情境，包含目錄遺失、符號連結及權限不安全時查詢未使用分片均拒絕，正常目錄的未使用分片仍可查詢；另重跑前述入場及中斷尾端檢查。最後 source 的原生 Debug、全新獨立 Debug／Release 建置及驗證通過，日誌為 `workflow-receipt-directory-native-v1.log`、`workflow-receipt-directory-package-{debug,release}-v1.log` 及其 `-verify-v1.log`。受保護寫入、實際 App 入口與完整回歸仍未重跑。
+
+解鎖後 `workflow-receipt-final-integration-v1.log` exit 0：99 tests／6 suites，包含受保護寫入、100,000 筆舊收據、實際 App 入口封存後重送、工作流程持久協調及通道整合。完整回歸 `workflow-receipt-final-full-v1.log` 出現五項子程序輸出或跨程序鎖等待逾時後中止，exit 130；當時多個 iOS 模擬器服務大量使用 CPU，不能直接將全部失敗歸因於負載，相關案例與完整回歸仍須重驗。該輪不計為通過。
+
+五個逾時案例在 `workflow-receipt-timeout-recheck-v1.log` 單獨重跑均通過；重新執行完整串行 `workflow-receipt-final-full-v2.log` exit 0：2,894 tests／299 suites、7 項 live Codex 測試預設略過，日誌另有 4 項 Core Data XPC 診斷。`workflow-receipt-final-repeat-v1.log` 對 100,000 筆遷移、中斷、損壞、入場復原、多實例及實際 App 入口連續六輪通過。這些是隔離 fixture 及 ad-hoc 簽章結果；不取代 live 平台、正式簽署、公證、實機相容性或長期容量驗收。
+
+## 通道 HTTP 回應大小與重新導向（2026-11-06）
+
+`channel-http-limit-red-v1.log` 以超過 16 MiB 的有效 JSON 重現 Slack／Discord 原先會完整接收並接受過大的 API 回應。現在 API 回應以串流讀取，成功回應的資料上限為 16 MiB；附件成功回應限制於已驗證的宣告大小，提前宣告超限或實際串流超限均取消傳輸。非成功回應有獨立預算，避免短附件遇到較長的 429／5xx 錯誤內容時無法依原規則重試。讀取前及取得回應後均檢查 HTTPS、允許的來源與 URL userinfo，且拒絕自動重新導向。
+
+隔離的 Slack／Discord fixture 驗證超大 API 回應、超大 Content-Length、分塊附件超限、停止 listener 時取消下載，以及失敗時不保存 blob 或推進游標；另涵蓋短附件遇到較長 503 內容後重試成功、含 userinfo 的附件 URL 在發出請求前遭拒，以及重新導向不會送往不受信任的目的地。`channel-http-redirect-red-v1.log` 暫時允許重新導向後，兩平台的測試均偵測到送往不受信任來源；保護已還原，最終 `channel-http-limit-repeat-v2.log` 八項測試連續六輪通過。最初的重新導向 fixture 只等到逾時，已修正為立即結束且檢查明確錯誤；`channel-http-limit-full-v1.log` 因測試預期誤改而失敗並中止，已修正，不計為通過。
+
+最後完整串行 `channel-http-limit-full-v2.log` exit 0：2,882 tests／299 suites，7 項 live Codex 測試預設略過；日誌含 6 項 Core Data XPC 連線診斷。原生 Debug、全新獨立 Debug／Release 建置及各自驗證均通過，日誌為 `channel-http-limit-native-v1.log`、`channel-http-limit-package-{debug,release}-v1.log` 及其 `-verify-v1.log`；Release 編譯有棄用警告。
+
+上限限制應用程式累積的個別回應 Data，並非 URLSession／作業系統緩衝、多請求或整個程序的嚴格記憶體上限；16 MiB API 限制可能拒絕真正較大的合法回應，逐 byte 讀取接近附件上限時的效能亦未完成實測。測試使用隔離假 HTTP 與 ad-hoc 簽章，未完成真實平台驗收、Developer ID 簽署或公證，其他上線項目仍待完成。
+
+## 通道積壓的有界快取與需求驅動串流（2026-11-06）
+
+`channel-backlog-rescan-red-v1.log` 在 Slack／Discord 各 205 則訊息的隔離 HTTP fixture 重現重複掃描：處理每 100 則後重新取得剩餘分頁，原本各查詢六頁。現在在單次已驗證掃描後，將尚未交付的訊息以最多 10,000 筆、估計編碼大小加每筆開銷共 8 MiB 的全連線共用預算保留於記憶體，並在掃描開始後 60 秒過期；各頻道仍輪流處理最多 100 則。超額時保留最舊一批並從最後持久游標重新掃描，避免丟訊息；過期或程序中斷同樣依游標重掃。Slack 分頁 token 另有單項 4,096 bytes、累計 2 MiB 及循環檢查。這是快取資料的預算，不是整個程序、HTTP 回應或 fallback 最舊批次的嚴格記憶體上限。
+
+`channel-demand-stream-red-v1.log` 另重現公開串流消費緩慢時的緩衝溢位。Slack／Discord 公開串流改為由下一次讀取需求推動，producer 最多等待一則訊息；消費者取消或釋放串流會取消 producer，錯誤仍傳回呼叫端。這取代下節「公開串流最多緩衝 256 則並報錯」的當時行為；ChannelService 的逐則持久接收與重試契約不變。
+
+隔離測試確認 Slack／Discord 各 205 則只掃描三頁、2,000 則 Slack fixture 掃描 20 頁並依序交付、55 則後中止再依持久游標接收其餘訊息；另涵蓋兩個頻道的處理順序、筆數／大小上限退回、時效與預算釋放、循環／超大分頁 token、慢消費、取消與錯誤。`channel-backlog-cache-related-v2.log` 相關回歸通過；最後取消檢查另由 `channel-demand-stream-focused-v3.log` 與 `channel-backlog-cache-repeat-v3.log` 六輪驗證。中間 `channel-backlog-cache-repeat-v1.log` 顯示舊公開串流消費後仍可能發出下一次請求，已以需求驅動修正，保留該失敗紀錄。
+
+完整串行 `channel-backlog-cache-full-v1.log` exit 0：2,875 tests／299 suites、7 項 live Codex 測試預設略過，另有 4 項 Core Data XPC 連線診斷。原生 Debug、全新獨立 Debug／Release 建置及各自驗證均通過，日誌為 `channel-backlog-cache-native-v1.log`、`channel-backlog-cache-package-{debug,release}-v1.log` 及其 `-verify-v1.log`。以上為隔離假 HTTP 測試和 ad-hoc 簽章驗證；超出快取預算或過期後仍可能重複掃描，極大 HTTP 回應、真實平台限流及長期效能未完成驗收，Developer ID 簽署、公證及其他上線項目仍待完成。
+
+## 通道 listener 背壓與暫時失敗恢復（2026-11-06）
+
+`channel-backpressure-red-v1.log` 以隔離 Slack HTTP 回應及受控 host gate 重現：第一則事件已保存、host 仍在處理時，原 connector 仍繼續抓取後續批次並累積非同步串流。Slack／Discord 的實際 ChannelService listener 現改用逐則等待的入口：每則須完成持久接收及 host callback 才交付下一則並繼續下一輪抓取；選取一批之前仍需掃描相關分頁。直接使用原公開串流的呼叫端改為最多緩衝 256 則，消費太慢時回報明確錯誤，不默默丟棄後繼事件；其他未實作背壓協定的 connector 保留原本串流行為。
+
+`channel-listener-retry-red-v1.log` 另重現 channel store 已原子寫入但回報錯誤後，listener 停止且未處理下一則。Slack／Discord 現對佇列滿載、跨程序衝突、儲存錯誤、指定網路錯誤及 HTTP 429／5xx 使用有上限的指數退避，重新讀取持久連線與游標再啟動；已寫入但未 callback 的事件仍由待交接紀錄恢復。容量恢復後會重試原游標，Stop、設定／憑證替換或取消會阻止舊 listener 重啟。錯誤來源、無效事件、憑證失效及其他不屬於可恢復類別的錯誤仍停止並保留失敗提示，不無限重試。這不保證外部服務或第三方 connector 完整可用。
+
+`channel-backpressure-related-v1.log` 的 147 tests／10 suites 及 `channel-backpressure-focused-v4.log` 通過，涵蓋兩平台實際 listener、串流滿載、已寫入但回報錯誤、HTTP 503、10,000 項佇列滿載後釋出、Stop／設定替換及原通道生命週期。`channel-backpressure-repeat-v1.log` 六輪通過。中間 `channel-listener-retry-focused-v2.log` 的舊測試因一般 connector 收到其他連線事件後未再處理下一則而超時；已保留一般 connector 的原過濾行為，將嚴格停止限制於具排序契約的入口，後續相關及完整回歸通過。
+
+完整串行 `channel-backpressure-full-v1.log` exit 0：2,866 tests／299 suites，7 項 live Codex 測試預設略過；日誌含 6 項 Core Data XPC 連線診斷。原生 Debug、全新獨立 Debug／Release 建置及各自驗證皆通過，日誌為 `channel-backpressure-native-v1.log`、`channel-backpressure-package-{debug,release}-v1.log` 及其 `-verify-v1.log`。測試使用隔離資料與假 HTTP，產物為 ad-hoc 簽章，未使用真實平台帳號、未完成 Developer ID 簽署或公證。大量積壓反覆掃描分頁的效能、下游收據長期容量、跨版本混用及 live 平台驗收仍待解決。
+
+## 多頻道游標與分頁順序（2026-11-06）
+
+`channel-multicursor-red-v1.log` 重現兩種漏收風險：一個連線的多個頻道原先共用單一游標，先接受較新頻道後重啟可能跳過較舊頻道；Slack 第一頁的新訊息先於後續頁的舊訊息入場，中斷後游標可能越過舊訊息。[Slack 文件](https://docs.slack.dev/reference/methods/conversations.history/)說明歷史訊息由新到舊及分頁方式；[Discord 文件](https://docs.discord.com/developers/resources/message#get-channel-messages)同樣說明訊息順序及 `before`／`after` 互斥。
+
+Slack／Discord 現按遠端頻道保存獨立游標，持久入場與對應游標仍在同一次 channel store 寫入。兩種 connector 掃描分頁後每輪選取最舊 100 則合格訊息，按順序交給 listener；再以每頻道的最後入場進度處理下一批。重複／循環分頁與不合法游標會回報失敗，不推進受影響的游標。Slack 的時間分頁 `has_more` 亦有 fallback；每次掃描最多 10,000 頁，超出時失敗而不冒充完成。相同 Slack 時間戳可能屬於不同頻道，新 listener envelope 使用含頻道的識別，原始時間戳仍保留給 Slack reaction API；工作流程／自動化也使用區分頻道的識別。已留存的舊 envelope 以其既有格式讀取，同頻道的舊識別重送仍會去重。
+
+舊版單一游標在第一次使用新格式時作為原本已設定頻道的基準；修改設定增加頻道時，新頻道不繼承舊頻道游標。同一來源的設定編輯會保留目前游標，切換帳號／遠端工作區／憑證參照時重設；不合法或明確 null 的新游標格式拒絕保存或讀取。這些機制不能找回升級前已越過的事件，亦不能讓已被淘汰的舊格式接收紀錄與新格式識別永久去重。Discord 新增且沒有游標的頻道仍從最近一頁開始，不宣稱匯入全部歷史。掃描大積壓時可能重複查詢大量分頁，現有非同步串流也沒有完整的消費者背壓；長期效能、記憶體及現場平台限流仍需驗證。
+
+`channel-multicursor-related-v2.log` 的 152 tests／11 suites 包含兩平台各 205 則跨頁排序、中途重開另一頻道、相同時間戳的兩個真實 App 工作流程入場、舊格式、設定變更及損壞資料；`channel-multicursor-repeat-v1.log` 六輪通過。完整串行 `channel-multicursor-full-v1.log` exit 0：2,860 tests／299 suites，7 項 live Codex 測試預設略過；日誌含 5 項 Core Data XPC 診斷。原生 Debug、全新獨立 Debug／Release 建置及各自驗證通過，日誌為 `channel-multicursor-native-v1.log`、`channel-multicursor-package-{debug,release}-v1.log` 及其 `-verify-v1.log`。此為離線假 HTTP 回應與 ad-hoc 簽章驗證，未使用真實 Slack／Discord 帳號，尚未完成 Developer ID 簽署、公證或 live 驗收。
+
+## 通道事件的持久交接（2026-11-06）
+
+`channel-automation-handoff-red-v1.log` 重現已驗證的通道 listener 先保存接收紀錄、再呼叫 host，但在 host 交接前沒有任何可恢復的工作流程／自動化待送紀錄。現在 listener 接收事件時，會在保存原始 envelope 與游標的同一次寫入中記錄待交接項目及原帳號、連線設定版本與憑證版本；一般匯入／直接 `ingest` 不會憑空取得 listener 認證。啟動後的通道更新及定期 worker 以原帳號重試，只有工作流程和自動化兩個持久入口都接受後才確認並移除待交接項目；重送利用兩個下游既有去重。交接過程切帳號會撤銷原 lease，不會將事件轉給新帳號。
+
+兩個下游的最後入場各自持有通道儲存鎖，重新核對確切 envelope、原帳號、連線啟用狀態、設定及憑證版本，與跨程序設定修改有明確先後。已接受的兩個下游寫入仍不是單一交易；若兩者之間連線遭撤銷，先前已接受的效果不會回滾。每輪最多嘗試 50 項，尚未交接的 envelope 不會因保留上限被淘汰；滿載、過長事件識別、無效時間或超大事件資料會停止 listener 並保留原游標，不繼續處理後續輸入。
+
+`channel-automation-handoff-related-v1.log` 相關 131 tests／8 suites 通過，包含實際 App 交接失敗後重試與跨帳號、重開、回報錯誤但實際已寫入、跨程序設定修改／憑證撤銷、持鎖先後、10,000 項容量與無效輸入；`channel-automation-handoff-repeat-v1.log` 六輪通過。`channel-automation-handoff-focused-v1.log` 曾重現 Swift 排他存取衝突，已將設定版本先取至局部值再修改 state，後續相關及完整回歸通過。完整串行 `channel-automation-handoff-full-v1.log` exit 0：2,852 tests／299 suites，7 項 live Codex 測試預設略過；另有 2 項 Core Data XPC 連線診斷。原生 Debug、全新獨立 Debug／Release 建置及各自驗證皆通過，日誌為 `channel-automation-handoff-native-v1.log`、`channel-automation-handoff-package-{debug,release}-v1.log` 及其 `-verify-v1.log`；仍使用 ad-hoc 簽章，未公證，未使用真實通道帳號。
+
+仍有實際限制：待交接項目的工作流程與自動化目標是在下游成功接收時擷取，並非在通道事件首次落盤時擷取；失敗期間的定義改動可能影響後續目標。連線修改或憑證替換後的舊項目會保留但不能入場，尚缺明確管理介面；達 10,000 項時 listener 停止，沒有自動重新連線。舊版 ChannelService 不認識此新增欄位，混用舊版程序可能覆寫待交接資料，尚不能宣稱跨版本安全升級。原 connector 的多通道共用游標及完整 live 平台驗收、工作流程長期收據容量、外部效果恰好一次及正式簽署／公證亦未完成。
+
+## 工作流程持久檔案讀寫上限一致（2026-11-06）
+
+`workflow-storage-bound-red-v1.log` 以隔離資料重現兩種資料完整性問題：個別工作流程均符合欄位限制，但合併後定義 JSON 可能超過讀取上限而仍被寫入；事件收據也可能讓執行紀錄超出其讀取上限。兩者原本都會先覆寫原檔，然後連重新開啟都失敗。現在定義序列化及執行紀錄儲存皆在原子取代之前檢查實際編碼後 bytes，超限即回報錯誤並保留可讀原檔。工作流程定義測試使用實際上限與大型資料，確認失敗後重開、刪除部分定義及重試；執行紀錄測試以可注入的小上限核對同一生產寫入路徑，確認原有收據完整並於增加測試容量後可重試。
+
+`workflow-storage-bound-related-v1.log` 的 81 項相關測試及 `workflow-storage-bound-focused-v2.log` 通過。完整串行 `workflow-storage-bound-full-v1.log` exit 0，2,843 tests／298 suites、7 項 live Codex 測試預設略過；日誌含 5 項 Core Data XPC 連線診斷，未構成測試失敗，也不視為實際 packaged XPC 驗收。原生 Debug、全新獨立 Debug／Release 建置及各自驗證均通過，日誌名稱為 `workflow-storage-bound-native-v1.log`、`workflow-storage-bound-package-{debug,release}-v1.log` 及其 `-verify-v1.log`；簽章仍為 ad-hoc，未進行公證。
+
+此修正不會清除已接受的事件收據，也不解除 100,000 筆收據或檔案大小上限。收據沒有共同的最晚重送期限，單純按時間刪除可能使舊事件再執行，須先設計兩個接收端一致的長期儲存與保留契約；當記錄達容量上限，新的持久寫入仍會拒絕，已開始的工作之終態保存亦可能失敗並保留待重試。這批修正避免覆蓋可讀資料，並未解決容量規劃、無界重送、正式簽署／公證或其餘未完成驗收。
+
+## 已驗證事件的工作流程入場（2026-11-06）
+
+`workflow-event-duplicate-red-v1.log` 重現同一通道事件重送會再次執行工作流程。另核對實際接線發現簽章驗證後的 webhook 原先只進入自動化服務，不會觸發工作流程。現在兩條入口保留事件識別，先將已驗證事件的工作流程目標持久入場，再交給自動化服務；兩者分別持久去重，若第二次交接失敗，webhook 回報失敗並可用相同識別重送。兩份儲存並非單一交易，不宣稱外部效果恰好一次；通道呼叫端原有的交接失敗處理仍有待補強。
+
+事件 receipt 僅保存識別及內容的摘要、原帳號、觸發條件與目標，不保存原始本文；相同識別但不同內容或帳號會拒絕。同一工作流程的事件按入場順序等候，不打斷執行中的工作；不同工作流程可獨立入場。跨程序使用同一鎖及執行歷史，待執行目標與 running 紀錄原子交接；原程序中斷後未開始的工作會留下失敗紀錄，不會自動重播。執行期間沿用入場時的帳號、代理人身分與對話授權；晚加的對話授權不會被先前入場的事件取得。兩個接收端使用同一原始帳號生命週期 fence，切帳號時舊事件不能改由新帳號接受。
+
+執行歷史升為 schema 3，可讀舊版 v1／v2；舊版程式不能讀取升級後檔案。receipt 目前上限為 100,000 筆，沒有清除策略，達上限後會拒絕新事件；資料量增加也會增加讀寫成本，正式長期運行前須處理保留政策與效能。程式執行期間仍需合作式取消，不能回滾已發生的外部效果。
+
+`workflow-event-unavailable-red-v2.log` 重現其中一個已啟用工作流程的代理人不存在時，整個事件交接被拒絕，其他工作流程無法執行。現在在原始目標快照標記不可用代理人，為其留下失敗紀錄，不執行該目標；其他工作流程及自動化入口仍可接收同一事件。`workflow-event-unavailable-related-v1.log` 相關回歸與 `workflow-event-unavailable-ingress-v1.log` 實際入口重送測試通過。代理人身分在擷取期間改變、儲存無法讀取或帳號切換等其他暫時性錯誤仍會安全地拒絕交接，不當成已成功。
+
+隔離的實際 webhook 測試使用臨時 Keychain、假密鑰及簽章，核對無效簽章、有效事件與重送；另測事件排序、忙碌排隊、程序中斷、已寫入但回報錯誤、重複識別衝突、帳號切換及晚加對話授權。`workflow-event-related-v6.log` exit 0（115 tests／10 suites）；`workflow-event-fence-v1.log` 通過額外帳號 fence 測試；`workflow-event-repeat-v1.log` 六輪通過。未使用真實外部帳號或 webhook。
+
+不可用目標修正之前，完整串行 `workflow-event-full-v1.log` exit 0：2,840 tests／298 suites，7 項 live Codex 測試預設略過；原生 Debug 與獨立 Debug／Release 的建置及驗證亦通過。由於此後有 source 變更，不以該輪作為最終 gate。產物使用 ad-hoc 簽章，尚非 Developer ID 簽署／公證的正式發行品；也未啟動使用者 App 或操作真實帳號。
+
+最後 source 的 `workflow-event-unavailable-focused-v2.log` 與 `workflow-event-unavailable-repeat-v2.log` 六輪通過；完整串行 `workflow-event-unavailable-full-v1.log` exit 0，2,841 tests／298 suites、7 項 live Codex 測試預設略過。日誌含 Core Data 無法建立 XPC 連線的診斷，測試未失敗，不將診斷當成 packaged XPC live 驗收。原生 Debug 建置與獨立驗證（`workflow-event-unavailable-native-v1.log`、`workflow-event-unavailable-native-verify-v1.log`）以及全新獨立 Debug／Release 建置與各自驗證（`workflow-event-unavailable-package-{debug,release}-v1.log` 及對應 `-verify-v1.log`）皆 exit 0。最後唯讀查詢本機 code signing identity 為 0，尚無正式 Developer ID 發行簽章；未公證、未啟動使用者 App 或存取真實帳號。
+
+## 等待中的工作流程不阻塞其他排程（2026-11-06）
+
+`workflow-schedule-fairness-red-v1.log` 重現一個已到期工作流程等待時，同批另一個已到期工作流程無法開始。排程服務現在獨立處理同批到期工作，仍由原持久游標和入場交易阻止跨實例重複；同一代理人的模型推論仍由既有代理 lane 協調。排程時鐘不等待前一批全部完成，稍後到期的工作可以入場。停止排程會取消其結構化子工作，較晚結束的舊批次不會把畫面上的下次時間倒退。
+
+為支援最多 100 個工作流程各有一項動作等待核准，工作流程動作審核及已核准佇列上限由 32 調整至工作流程數量上限；每項仍需獨立核准，超出上限仍拒絕，原有逾時及帳號／工作生命週期保護不變。排程時鐘同時最多保留 101 個尚未結束的批次，防止未合作工作無限累積；若達上限，時鐘會等待已有批次結束。`workflow-schedule-fairness-related-v5.log` 的 85 個 Swift Testing 方法涵蓋同批與稍後到期工作、取消、過期畫面結果、最多 100 個審核、跨實例去重及原 App 整合；`workflow-schedule-fairness-repeat-v2.log` 的相關案例連續六輪通過。
+
+最後完整串行回歸 `workflow-schedule-fairness-full-v1.log` exit 0：2,829 個 Swift Testing 方法／296 suites，七項真實 Codex 測試預設略過，先前已另行通過。原生 Debug 建置與驗證（`workflow-schedule-fairness-native-v1.log`、`workflow-schedule-fairness-native-verify-v1.log`），以及獨立 Debug 與 Release 封裝和驗證（`workflow-schedule-fairness-package-debug-v1.log`、`workflow-schedule-fairness-package-debug-verify-v1.log`、`workflow-schedule-fairness-package-release-v1.log`、`workflow-schedule-fairness-package-release-verify-v1.log`）均通過。產物為臨時簽章，尚未正式簽署或公證。
+
+## 工作流程排程的持久入場（2026-11-06）
+
+`workflow-schedule-coordination-red-v1.log` 以兩個隔離 AppModel 重現：各自從不同時刻開始計算 `@every`，同一週期會執行兩次。排程游標現在按工作流程保存在執行紀錄，首次計算後由各實例共用；到期時游標推進與 running 紀錄在同一跨程序鎖及同一次原子寫入中完成。只有取得入場紀錄的執行器開始工作；寫入已完成但回報失敗時重新核對該筆入場。程序不在時錯過的週期於下次啟動後合併為一次，進行中的工作會等待，而不將同一到期工作入場兩次。
+
+工作流程定義新增各排程版本，停用／重新啟用、修改觸發條件、代理人或重建流程會更新版本；單純編輯文字不重設原排程。入場與清除舊游標時持有已驗證定義版本，過期實例不能覆蓋新定義。時區變更會重新計算下次時間。原執行紀錄 v1 與工作流程定義 v1／v2 可讀並於後續保存升級至 v2／v3；舊版程式不能開啟新版本的檔案。舊版沒有持久排程時間，升級後第一次讀取才建立新的時間基準。
+
+`workflow-schedule-coordination-related-v5.log` 的 97 個 Swift Testing 方法涵蓋同時及先後開啟的實例、同一排程的多個工作流程、重開、錯過週期、停用重啟、定義過期、舊格式與損壞資料、已提交但回報錯誤、原 App 取消及對話流程；`workflow-schedule-coordination-repeat-v1.log` 另連續六輪通過競爭與持久排程案例。owner 已退出的排程入場以核心鎖釋放模擬，復原後標記失敗而不自動重複，不能保證外部效果恰好一次；使用者可依執行紀錄判斷是否重播。App 必須執行中才會派送；非本排程協定的舊版程式或直接呼叫手動派送入口不受此去重保護。相關回歸 v1 的舊測試直接修改畫面快取而未修改持久游標、v3 的未來 schema 常數隨升版成為現行版本，均失敗並已依新契約修正，不列為通過。
+
+當時完整串行回歸 `workflow-schedule-coordination-full-v1.log` exit 0：2,823 個 Swift Testing 方法／296 suites，七項真實 Codex 測試預設略過，先前已另行通過。原生 Debug 建置與驗證（`workflow-schedule-coordination-native-v1.log`、`workflow-schedule-coordination-native-verify-v1.log`），以及獨立 Debug 與 Release 封裝和驗證（`workflow-schedule-coordination-package-debug-v1.log`、`workflow-schedule-coordination-package-debug-verify-v1.log`、`workflow-schedule-coordination-package-release-v1.log`、`workflow-schedule-coordination-package-release-verify-v1.log`）均通過。最新結果見上節。
+
+## 工作流程動作表單（2026-11-06）
+
+編輯器現可直接選擇建立草稿、加入對話註記或傳送本機通知，並填寫對話、文字、標題及內容；新增空白動作時不必先編輯 JSON。對話選單只列目前帳號及所選代理人的可見對話，原有目標若不在選單中會保留識別並提示不可用。表單依執行時相同的嚴格解析與長度規則驗證，內容無效不能儲存；每次實際執行仍須個別核准。
+
+開啟可辨識且有效的既有動作時，未修改前保留原始 payload；不支援或不合法的既有資料保留在進階編輯器，不會自動改寫。進階內容只有完整通過嚴格解析才能切回表單，重複 JSON 欄位不會被靜默丟棄；明確選擇另一種動作會取代該步驟內容並於畫面提示。`workflow-action-form-related-v2.log` 涵蓋精確欄位與跳脫、長度、舊資料、進階切換、三類動作的 App 審核，以及七語明暗表單渲染；本地化七語各 1,896 keys、零缺漏。首輪完整回歸在修正空白動作預設畫面前由本次測試程序主動中止（`workflow-action-form-full-v1.log` exit 130），不列為通過。
+
+當時完整串行回歸 `workflow-action-form-full-v2.log` exit 0：2,815 個 Swift Testing 方法／294 suites，七項真實 Codex 測試預設略過，先前已另行通過。原生 Debug 建置與驗證（`workflow-action-form-native-v1.log`、`workflow-action-form-native-verify-v1.log`），以及獨立 Debug 與 Release 封裝和驗證（`workflow-action-form-package-debug-v1.log`、`workflow-action-form-package-debug-verify-v1.log`、`workflow-action-form-package-release-v1.log`、`workflow-action-form-package-release-verify-v1.log`）均通過。最新結果見上節。
+
+## 已移除保留草稿的重試（2026-11-06）
+
+`workflow-draft-dismissal-red-v1.log` 重現使用者移除工作流程保留草稿後，同一動作重試會重新建立草稿。現在移除保留草稿時，在同一把跨程序鎖及同一次持久寫入中保存已消耗識別；相同帳號和對話的後續重試不再建立草稿，其他目標不能借用同一識別。為相容修正前已建立的草稿，所有保留草稿的明確移除都會記錄識別；紀錄不保存被移除的文字，且一般草稿保存與清空仍會保留識別。識別已移除後不比較原文字，同一目標重用該識別一律視為已消耗。
+
+`workflow-draft-dismissal-related-v2.log` 的 43 個 Swift Testing 方法通過，包含重開、同時移除及重試、帳號和目標隔離、一般儲存與清空、已刪文字不留在檔案、損壞與重複識別拒絕，以及實際 App 工作流程草稿核准案例。已消耗識別會持續累積；舊版程式不遵守此紀錄時無法提供相同保護。
+
+當時完整串行回歸 `workflow-draft-dismissal-full-v1.log` exit 0：2,812 個 Swift Testing 方法／294 suites，七項真實 Codex 測試預設略過，先前已另行通過。原生 Debug 建置與驗證（`workflow-draft-dismissal-native-v1.log`、`workflow-draft-dismissal-native-verify-v1.log`），以及獨立 Debug 和 Release 封裝與驗證（`workflow-draft-dismissal-package-debug-v1.log`、`workflow-draft-dismissal-package-debug-verify-v1.log`、`workflow-draft-dismissal-package-release-v1.log`、`workflow-draft-dismissal-package-release-verify-v1.log`）均通過；產物使用臨時簽章。最新結果見上節。
+
+## 首次併發開啟的儲存協調（2026-11-06）
+
+兩個實例首次同時建立鎖檔時，macOS 的 `openat` 可能暫時回報 `ENOENT`。草稿、工作流程、通道、排程、入口 nonce、配額及附件協調鎖現在只對該暫時錯誤及中斷做有期限的重試，保留 `O_NOFOLLOW`、檔案型別、連結數及原有鎖定檢查；持續錯誤仍會回報失敗。`workflow-first-lock-red-v2.log`、`channel-automation-first-lock-red-v1.log`、`all-first-lock-related-v1.log` 與 v2 分別重現工作流程、通道、排程、配額及附件的首次開啟失敗。
+
+`conversation-first-open-v1.log` 另重現兩個實例首次開啟對話資料庫時的 WAL 競爭。復原檢查、SQLite 建立、升級與完整性檢查現在維持在同一把跨程序復原鎖內；SQLite busy timeout 也在啟用 WAL 前設定，避免另一個實例把尚在建立或升級的資料庫當成損壞資料。`conversation-hardlink-red.log` 另重現復原鎖若是硬連結，會錯誤修改其目標的權限；現在先以檔案描述符檢查一般檔案及連結數，並拒絕符號連結及 FIFO。`conversation-first-open-related-v3.log` 的 146 項測試方法涵蓋上述路徑、已有聊天紀錄的並行重開、復原、對話交易、附件、配額、排程及工作流程動作。`all-first-open-repeat-v2.log` 的競爭與不安全鎖檔案例連續六輪通過。
+
+當時完整串行回歸 `first-open-full-v2.log` exit 0：2,809 個 Swift Testing 方法／294 suites，七項真實 Codex 測試預設略過，已於先前另行通過，見下方紀錄。測試前直接驗證受保護暫存檔可讀取；雖然系統仍顯示鎖屏，這次完整回歸沒有發生先前的檔案權限失敗。最新結果見上節。
+
+當時原生 Debug 建置及驗證（`first-open-native-v2.log`、`first-open-native-verify-v2.log`）、獨立 Debug（`first-open-package-debug-v2.log`、`first-open-package-debug-verify-v2.log`）與 Release（`first-open-package-release-v1.log`、`first-open-package-release-verify-v1.log`）均通過，使用臨時簽章。較早 `workflow-actions-package-release-v1.log` 在編譯期間來源被更新，因模組不一致而失敗，不列為通過。最新結果見上節。
+
+## 工作流程動作核准的進行中基礎（2026-11-06）
+
+動作請求現在保留執行時的原始工作流程、步驟、世代與生命週期，並以嚴格、無重複鍵的 JSON 解析三種允許的動作內容。新增的一次性核准協調器綁定完整請求，拒絕、逾時、取消、帳號切換及過期核准均不能產生可重用的執行權限。
+
+手動、事件、排程及重播派送時會攜帶持久工作流程版本；最終同步寫入可同時持有生命週期與資料版本鎖。工作流程由合作的程式修改後即使恢復原內容，舊版本仍會失效。目前使用整份工作流程資料的版本，因此其他工作流程的修改也會使舊版本失效。
+
+`workflow-action-definition-v2.log` 的 23 項測試方法及 `workflow-action-definition-dispatch-v1.log` 的派送案例通過，涵蓋四種派送、版本修改及恢復、拒絕、取消、逾時、帳號切換和重複使用。`workflow-action-plan-v3.log` 的持久紀錄測試因系統再次鎖屏而無法讀取受保護的暫存檔，未通過；後續完整回歸及封裝結果見上節。
+
+共用核准元件另修正取消先於登記時的競爭；同 ID 的另一請求被取消時，不會取消或污染已登記的原請求。每個工作流程動作使用獨立的暫時核准管理器，避免每次執行都在長期存活的管理器中累積狀態。`workflow-approval-cancellation-v2.log` 的 21 項 XCTest 與 24 項 Swift Testing 方法通過；v1 編譯器無法推斷 continuation 型別而失敗，已明確標註型別並重跑。
+
+對話動作可在審核前綁定指定帳號與代理人的持久聊天身分，核准及同步寫入時再次核對；跨實例隱藏、改綁、重建或出現重複擁有者後，原核准會失效。草稿基礎寫入會另存到既有的保留草稿，不覆蓋編輯中的內容、待傳送資料或舊草稿；相同動作識別與內容可安全重試。
+
+`workflow-action-destination-v1.log` 和 v3 在兩個實例首次開啟草稿鎖檔時重現 `ENOENT`，未通過。macOS 的安全開檔在此情況加入有限重試，保持拒絕符號連結；`workflow-action-destination-v4.log` 的 21 項 XCTest 與 42 項 Swift Testing 方法通過，包含各八輪已存在及首次建立目錄的併發寫入。`workflow-draft-lock-repeat.log` 又連續通過六輪相同的競爭測試。
+
+草稿動作現已接入 App 的人工審核、精確核准、目標聊天保護及保留草稿寫入；未核准、內容變更、帳號失效、目標變更或工作流程版本變更都不能寫入。單次工作流程現在另有獨立生命週期，取消該工作流程、取消執行或呼叫端取消均會撤銷已交出的步驟租約；執行結束後租約也會失效。`workflow-draft-run-scope-v1.log` 的 21 項 XCTest 與 64 項 Swift Testing 方法通過，包含上述個別取消路徑。`workflow-draft-app-integration-v3.log` 在隔離 App 模型以記憶體執行紀錄測試核准、拒絕、取消、改綁、帳號切換及工作流程修改，並呈現七種語言的亮色與深色審核卡片。v2 的卡片影像測試因透明背景使辨識不到文字而失敗；設定測試背景後 v3 通過。該輪不涵蓋鎖屏時無法讀取的持久執行紀錄。
+
+本機通知已接入獨立審核，顯示完整標題及內容，送交 macOS 前後核對帳號與工作流程；未授權、系統失敗、取消或已失效的帳號與版本不會回報成功。送交後的顯示仍由 macOS 設定控制，已開始顯示的通知不能撤回。`workflow-notification-integration-v1.log` 在隔離 App 模型及替身系統通知中心測試核准、拒絕、取消、帳號切換、配方修改、無權限與系統錯誤，並呈現七種語言的亮色與深色審核卡片；沒有傳送真實系統通知。v1 建置曾遇到通知中心非 Sendable 的編譯錯誤，改為主執行緒隔離的介面後重測通過。
+
+通知權限查詢的等待也可取消；`workflow-notification-cancellation-v1.log` 驗證取消後才收到權限回覆，以及等待期間切換帳號時都不會送出通知。
+
+對話註記已接入獨立審核及持久對話交易。註記以本機卡片保存，不會作為訊息傳送或加入模型指令；同一動作重試不會重複新增，使用者刪除後也不會被重試復原。提交時核對帳號、代理人、對話擁有者世代、重建身分及工作流程版本，並透過既有配額機制保存。`workflow-note-core-v1.log` 涵蓋跨實例改綁、隱藏、重建、競爭、重試與刪除，`workflow-note-app-v1.log` 在隔離 App 模型測試核准、拒絕、取消、帳號切換及過期目標，並呈現七種語言的亮色與深色審核卡片。
+
+`workflow-all-actions-related-v1.log` 以帶小數秒的真實時間戳測試時，重現 SQLite 轉換造成微小精度差而拒絕相同註記重試；首次寫入不會重複。相等比較已保留完整身分及內容核對，並容許小於一毫秒的時間戳往返誤差；`workflow-all-actions-related-v2.log` 的 21 項 XCTest 與 39 項 Swift Testing 方法通過，也驗證不同文字或時間不能冒用同一註記 ID。
+
+三種工作流程動作已接入，最新完整回歸與臨時簽章封裝結果見上節；正式簽章與公證仍未完成。
+
+## 通道建立的中斷復原與帳號範圍（2026-11-06）
+
+手動 Token 與 OAuth 建立連線時，先在通道資料中保存建立意圖並取得核心程序鎖，再寫入 Keychain；發布連線與移除建立意圖在同一次持久交易中完成。其他實例不會回收仍存活的建立作業或借用其連線 ID／憑證參照；擁有者退出後，後續重載會退役並清理未發布的憑證。OAuth 的主要與更新權杖分別清理，取消或保存結果不確定時依持久資料保守處理。
+
+建立作業捕捉開始時的帳號生命週期，寫入憑證前後及最終發布時重新檢查；最終保存期間持有帳號保護。帳號切換或取消使未發布作業失效，已提交的連線不會因後續清理而丟失憑證。建立紀錄只含連線設定及憑證參照，不含 Token。
+
+`channel-create-crash-red.log` 重現程序中斷留下憑證，`channel-create-account-red.log` 重現帳號切換後仍發布；`channel-create-crash-related-v4.log` 的 218 個測試方法涵蓋存活及獨立程序退出、OAuth 兩項憑證、取消、損壞紀錄、帳號切換、最終保存鎖與既有通道 App 流程。較早 `channel-create-crash-related-v2.log` 有一個畫面文字辨識斷言失敗；`channel-create-crash-ocr-retry.log` 的單獨重跑及後續 v4 通過，該輪不計為通過。
+
+完整串行回歸 `channel-create-crash-full-v1.log` exit 0：2,772 個 Swift Testing 方法／276 suites，七項真實 Codex 測試預設略過。`channel-create-crash-native.log`、`channel-create-crash-native-verify.log` 的原生 Debug 建置及驗證通過，使用臨時簽章。
+
+完整回歸開始後新增的兩項競爭案例另由 `channel-create-crash-concurrency.log` 通過：同一憑證的同步建立只能有一個成功，且等待資料鎖時取消不會發布連線。
+
+最新獨立 Debug 與 Release 封裝及驗證（`channel-create-crash-package.log`、`channel-create-crash-package-verify.log`、`channel-create-crash-release.log`、`channel-create-crash-release-verify.log`）均通過，使用臨時簽章。`channel-create-crash-repeat.log` 在 Release 編譯期間的最後一輪有四個獨立程序五秒內未回應，該輪未通過；封裝完成後 `channel-create-crash-repeat-v2.log` 六輪均通過。
+
+協調僅涵蓋遵守相同鎖及建立紀錄的程序。儲存或 Keychain 持續故障時，清理會保留於待辦並在後續重新載入時重試；無法持久化紀錄時會保守保留憑證。OAuth 認證網頁可能已在切換帳號前開啟，已發生的外部互動無法撤回。
+
+## 已安裝 Codex 的實際整合重測（2026-11-06）
+
+完整回歸預設略過的七項真實 Codex 測試均已另行通過：`codex-catalog-live-20261106.log` 的模型目錄、`codex-core-live-20261106.log` 的動態工具、原生工具隔離、純文字隔離及純文字回覆、`codex-resume-live-20261106.log` 的隔離檔案恢復與雙重核准，以及 `codex-max-live-20261106.log` 對 CLI 目錄中 `gpt-6.1-sol` 最大推理強度的測試。測試使用合成提示及暫存檔，會消耗實際模型用量；結果不代表其他模型或所有原生工具均已驗證。
+
+[OpenAI 官方文件](https://learn.chatgpt.com/docs/mcp-server) 仍將本專案依賴的 `codex app-server` 列為實驗性，且明確表示不支援正式工作負載；這項上游限制不能由個別整合測試消除。
+
+## 工作流程執行紀錄的跨程序協調（2026-11-05 至 2026-11-06）
+
+多個執行器在同一把跨程序鎖下登記執行、分配持久世代及合併結果；不同工作流程不會再互相覆蓋。同一工作流程若已由另一個存活實例執行，新執行會失敗並要求稍後重試。同一來源的重播在鎖內核對及登記，兩個實例不能同時重播；同一實例的既有取消與世代規則維持不變。
+
+每個執行器以核心鎖持有擁有權，其他實例只復原真正已退出程序的執行；舊格式沒有擁有權的執行仍依原規則標記中斷。已知完成結果暫時無法保存時先保留於記憶體，之後重新讀取或開始工作前重試。寫入回報錯誤但實際已提交時，先以執行 ID 重新核對；若暫時無法確認，恢復後會把未執行的登記標記失敗，而不執行外部動作。
+
+`workflow-run-coordination-red.log` 重現覆蓋、存活工作誤判及重複重播；`workflow-run-coordination-related-v8.log` 的 91 項測試方法及 `workflow-run-coordination-repeat.log` 八輪測試涵蓋跨實例競爭、獨立程序退出與持鎖、損壞或不安全鎖檔、舊格式、故障注入、重播、取消及實際 App 整合。
+
+`workflow-run-coordination-full-v1.log` 在後續取消修正前已完整通過：2,762 個 Swift Testing 方法／276 suites，七項真實 Codex 測試預設略過。`workflow-parent-cancellation-red.log` 另重現呼叫端取消後仍開始下一步；執行器已將取消傳遞給步驟工作，並在持久登記後、開始步驟前再次檢查。
+
+最新完整回歸 `workflow-parent-cancellation-full-v2.log` exit 0：2,764 個 Swift Testing 方法／276 suites，七項真實 Codex 測試預設略過。`workflow-parent-cancellation-related-v2.log` 驗證呼叫端取消、登記期間取消與相關 App 整合；`workflow-parent-cancellation-native.log` 及 `workflow-parent-cancellation-native-verify.log` 的原生 Debug 建置及驗證均通過，使用臨時簽章。
+
+取消競爭案例 `workflow-parent-cancellation-repeat.log` 連續八輪通過。最新獨立 Debug 和 Release 封裝及驗證（`workflow-parent-cancellation-package.log`、`workflow-parent-cancellation-package-verify.log`、`workflow-parent-cancellation-release.log`、`workflow-parent-cancellation-release-verify.log`）均通過，使用臨時簽章。先前 `workflow-run-coordination-release.log` 因優先驗證取消問題而中止，不列為通過。
+
+協調限於遵守此持久協定的程序；跨程序變更在下一次讀取或提交時才會看到。已開始的外部動作不能撤回，程序在外部動作完成但結果尚未保存時退出，仍不能保證遠端恰好執行一次。等待保存的完成結果只在擁有程序存活期間保留於記憶體；持續儲存故障或程序退出後，後續只能保守標記中斷。
+
+## 通道資料與存活工作的跨程序協調（2026-11-05）
+
+通道設定、接收資料、傳送佇列及回條在跨程序鎖內比較持久快照，保存時更新世代；舊實例遇到其他寫入會載入新狀態並回報衝突，避免覆蓋。接收事件的無關競爭可在重新核對原始連線後重試；核准中的通道中斷遇衝突不會執行，App 會重新載入最新畫面。憑證寫入在宿主身分鎖及通道資料鎖內重新核對連線，過期設定不能寫入；通道已保存後若監聽器啟動失敗，保留其憑證並顯示已保存的設定。
+
+正在傳送、接收及處理失敗回條的工作以程序持有的核心鎖標示擁有者。另一實例不會把仍存活工作當作崩潰；程序退出後，新實例或既有實例下次排程掃描可復原未完成工作。傳送完成後若有無關寫入，會在最新狀態中合併已知結果；結果暫時無法保存時保留於記憶體，供下一次掃描重試，而不在同次掃描重新傳送。外部設定變更在接收驗證及相關讀取時重新檢查；被拒絕的設定寫入不會先取消原本仍有效的接收工作。憑證世代獨立於接收來源世代：憑證變更撤銷舊傳送核准及在途接收工作，但已完成的接收來源仍可用於原對話的卡片回覆。
+
+`channel-cas-red-v1.log` 重現資料覆蓋與存活工作誤判；`channel-cas-boundary-red.log`、`channel-cas-invalidation-red.log` 及 `channel-create-recovery-red.log` 分別重現過期接收／憑證寫入、失敗寫入錯誤取消及已保存設定的憑證被移除。`channel-cas-related-v5.log` 因 Swift 同時存取狀態而中止，`channel-cas-related-v6.log` 有三項失敗；首次完整回歸 `channel-cas-full-v1.log` 因憑證變更使已完成的來源卡片失效而中止，均不算通過。`channel-credential-epoch-red.log` 及 `channel-inbound-credential-red.log` 重現來源失效及在途工作錯誤完成；修正後 `channel-cas-related-v14.log` 涵蓋 184 個相關測試方法，包括獨立程序退出、跨程序鎖、同時寫入與傳送、憑證、復原、實際 App 衝突及先前失敗的卡片案例。第二輪完整回歸 `channel-cas-full-v2.log` 因兩組卡片測試仍預期舊的空憑證世代而中止；測試改為獨立讀取已保存的世代後，`channel-cas-related-v15.log` 的 80 個測試方法通過。
+
+`channel-cas-repeat-v2.log` 的跨程序協調測試連續六次通過。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`channel-cas-native-v2.log`、`channel-cas-native-verify-v2.log`、`channel-cas-package-v2.log`、`channel-cas-package-verify-v2.log`），均為臨時簽章。
+
+第三輪完整回歸 `channel-cas-full-v3.log` 跑到結束，信箱及排程卡片的四組案例有 34 個斷言仍預期空憑證世代，其餘執行結果見日誌；測試已改為從保存資料核對世代，待重新驗證。`channel-shared-credential-red.log` 另以獨立 Keychain 和跨實例測試重現共用憑證寫入未撤銷其他通道舊授權及刪除共用憑證的問題。
+
+共用憑證更新會在寫入前一併推進所有使用同一 Keychain 項目的通道世代，包括 OAuth 更新權杖與另一通道主要權杖名稱重疊的情形；無關通道不受影響。人工刪除通道時，同一次通道資料交易會為不再被使用的項目保存待清理紀錄與永久退役標記。App 清除 Keychain 後才確認紀錄；若中斷或清理失敗，後續重新載入會重試。已退役的參照不能重新使用，避免另一程序的延遲清理刪到新連線。代理自行中斷通道仍維持既有保留憑證行為。
+
+`channel-shared-credential-red.log` 重現跨實例共用憑證更新及刪除的失敗；`channel-shared-related-v2.log` 的 89 項測試方法與 `channel-shared-focused-v3.log` 驗證共用／無關通道、OAuth 別名、存活接收、過期發布、真實隔離 Keychain、重啟後恢復、過期程序及損壞清理紀錄。
+
+完整串行回歸 `channel-shared-full-v4.log` exit 0：2,745 個 Swift Testing 方法／275 suites，七項真實 Codex 測試預設略過。原生 Debug 建置及驗證（`channel-shared-native.log`、`channel-shared-native-verify.log`）與獨立 Debug 封裝及驗證（`channel-shared-package.log`、`channel-shared-package-verify.log`）均通過，使用臨時簽章。
+
+新增通道時，`channel-create-ambiguous-red.log` 以寫入完成後回報失敗的故障注入，重現已保存連線的憑證被刪及畫面未更新。修正後，失敗路徑重新核對持久資料，只有未被任何連線使用的參照才在跨程序鎖下退役及排程清理；無法確認或持久化清理紀錄時保留憑證。`channel-create-ambiguous-related-v1.log` 的 91 個測試方法驗證了不確定結果、共用及其他既有通道流程。
+
+最終串行回歸 `channel-create-ambiguous-full-v5.log` exit 0：2,748 個 Swift Testing 方法／275 suites，七項真實 Codex 測試預設略過。最新原生 Debug 建置與驗證為 `channel-create-ambiguous-native.log`、`channel-create-ambiguous-native-verify.log`，均使用臨時簽章。
+
+最新獨立 Debug 及 Release 封裝均完成並通過驗證：`channel-create-ambiguous-package.log`、`channel-create-ambiguous-package-verify.log`、`channel-create-ambiguous-release.log`、`channel-create-ambiguous-release-verify.log`。兩者均為臨時簽章的本機產物，尚未正式簽章或公證。
+
+協調限於遵守同一鎖與世代的程序；外部變更在下一次檢查時才會被偵測，已開始的外部動作無法撤回。程序在遠端已接收、但本機尚未保存結果時退出，重試會沿用同一個冪等鍵，不能保證所有遠端服務恰好執行一次。退役參照持續保存在通道資料中；舊版程式或外部工具若不遵守此協定，不能得到相同保護。無法確認或保存清理紀錄時，可能保留未使用的憑證供後續人工處理。工作流程執行紀錄的後續協調見上節；正式簽章及公證仍待處理。
+
+## 工作流程資料檔的跨程序寫入（2026-11-05）
+
+工作流程資料檔讀寫使用獨立的跨程序鎖；保存時在同一把鎖內比對讀取快照及持久世代，再原子寫入新的世代。其他實例已提交時，舊寫入失敗並載入目前資料，不覆蓋其他工作流程；即使內容被修改後還原，新的持久世代仍使舊快照失效。舊格式在下一次保存時加入世代。代理的工作流程核准在衝突後失效，手動編輯器及畫面上的啟用、刪除操作也使用看到資料時的版本，衝突時更新畫面並要求重新檢視。
+
+執行、排程觸發、重播、教學工作流程及直接對話授權使用可失敗的最新資料讀取；若檔案或世代損壞，不執行快取中的舊內容。畫面重新載入遇到錯誤會顯示錯誤並停用需要版本的編輯操作。
+
+`workflow-cas-red-v1.log` 重現舊實例覆蓋、內容還原後的過期提交、同時寫入及跨程序鎖缺失。`workflow-cas-related-v2.log` 因電腦鎖定導致受保護檔案無法讀取而失敗，不列為通過；解鎖後 `workflow-cas-related-v6.log` 驗證跨程序鎖、衝突重試、世代、舊格式、損壞及不安全鎖檔、代理核准、手動過期編輯／啟用／刪除與執行拒絕；`workflow-cas-learning-red.log` 另重現教學工作流程使用損壞資料時的舊快取，修正後包含在相關測試。`workflow-cas-repeat-v1.log` 的跨程序協調測試連續六次通過。完整串行回歸 `workflow-cas-full-v1.log` exit 0：2,714 Swift Testing methods／274 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`workflow-cas-native-v2.log`、`workflow-cas-native-verify-v2.log`、`workflow-cas-package-v2.log`、`workflow-cas-package-verify-v2.log`），均為臨時簽章。
+
+協調限於遵守同一鎖及世代協定的程序；舊版程式或直接還原原始檔案的外部工具不受約束。跨程序更新不會主動推送至另一實例，既有已開始執行的工作仍保留其快照；執行紀錄與通道資料檔的跨程序協調仍需另行處理。正式簽章及公證亦待可用憑證與設定。
+
+## 工作流程、排程與通道變更的原回合身分（2026-11-05）
+
+代理新增或刪除工作流程、修改排程，以及中斷自己的通道時，沿用原回合身分票據；核准前後檢查，並在各自資料檔的同步保存期間持有票據。其他程序修改回合相關代理的身分再還原，舊核准不能提交；無關代理變更仍可完成。排程與通道模組透過共用同步票據介面接收宿主保護，不相容的票據組合拒絕執行。
+
+通道刪除的持久保存完成並釋放票據後，才撤銷其接收工作；否則通道接收回合中斷自己時會嘗試在持鎖期間撤銷同一回合，造成死鎖。`channel-persona-deadlock-red.log` 重現該鎖定順序，後續測試驗證同一接收範圍可正確撤銷且已有成功回條。
+
+`management-commit-persona-red-v2.log` 重現工作流程新增與刪除、排程暫停及通道中斷在身分失效後仍提交。`management-commit-persona-related-v2.log` 的相關測試涵蓋核准期間與提交前變更、無關變更、嵌套票據、接收回合撤銷，以及直接對話、群組和信箱實際核准。完整串行回歸 `management-commit-persona-full-v1.log` exit 0：2,702 Swift Testing methods／273 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`management-commit-persona-native.log`、`management-commit-persona-native-verify.log`、`management-commit-persona-package.log`、`management-commit-persona-package-verify.log`），均為臨時簽章。
+
+此保護只處理遵守票據協定的回合身分；工作流程和通道資料檔的跨程序寫入協調仍須另行處理。已開始的外部動作無法撤回，正式簽章及公證亦待可用的發行憑證與設定。
+
+## 代理頭像、設定及專案的原回合身分（2026-11-05）
+
+代理更新自己的頭像、通知設定及專案成員資格時，繼承原回合身分票據，在核准前後檢查，並在代理資料最終保存時持有票據和資料檔鎖。圖片頭像在開始讀取來源前檢查票據，安裝核准的圖片 bytes 則移入同一個已驗證身分及資料檔版本的保存範圍；側欄設定同時維持原本的對話綁定檢查。其他程序修改身分再還原，即使本程序重新載入最新資料，也不能將過期變更保存；無關代理變更仍可完成。
+
+`agent-state-persona-red-v1.log` 重現頭像、通知設定及專案操作的過期保存，`agent-image-persona-red-v1.log` 重現過期回合讀取並安裝圖片。`agent-state-persona-related-v1.log` 和 `agent-state-persona-focused-v2.log` 涵蓋這些情境、圖片儲存、無關變更及側欄雙重綁定；`agent-state-persona-app-v1.log` 涵蓋直接對話、群組及信箱的實際核准路徑。原生 Xcode Debug 建置與獨立 Debug 封裝及驗證通過（`agent-state-persona-native.log`、`agent-state-persona-native-verify.log`、`agent-state-persona-package.log`、`agent-state-persona-package-verify.log`），均為臨時簽章。
+
+完整回歸 `agent-state-persona-full-v1.log` 因跨程序測試等待已退出的子程序而中止，未列為通過；`agent-state-persona-hang-sample.txt` 記錄等待位置。相關測試改用有期限的程序訊號，子代理復原另確認程序實際退出；`agent-lock-process-focused-v2.log` 與 `agent-lock-process-repeat-v1.log` 驗證三項測試及八次連續重跑。重新執行的完整回歸 `agent-state-persona-full-v2.log` exit 0：2,698 Swift Testing methods／272 suites，七項真實 Codex 測試預設 skipped。
+
+票據失效不能撤回已開始的來源讀取；若圖片安裝後資料檔寫入失敗，仍可能留下無主的圖片 blob。此保護不涵蓋尚未接入票據的其他代理管理操作；正式簽章及公證仍待可用的發行憑證與設定。
+
+## 代理公開資料變更的原回合身分（2026-11-05）
+
+建立代理、修改其他代理公開資料及修改自己的公開資料，沿用原本執行回合的身分票據。核准前後檢查票據，最終保存時同時持有票據與代理資料檔鎖；其他程序修改身分再還原，即使本程序重新載入最新快照，也不能讓舊核准寫入。公開名稱或簡介更新不撤銷已開始的回合，無關代理變更亦可正常完成。
+
+`profile-persona-red-v2.log` 重現三種操作在核准期間或核准後、最終提交前發生跨實例身分修改再還原時，過期變更仍被保存。`profile-persona-related-v1.log` 涵蓋 72 個相關測試方法，`profile-persona-app-live-v1.log` 另驗證直接對話、群組與信箱核准流程及無關變更。完整串行回歸 `profile-persona-full-v1.log` exit 0：2,694 Swift Testing methods／271 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 建置和獨立 Debug 封裝及驗證通過（`profile-persona-native.log`、`profile-persona-native-verify.log`、`profile-persona-package.log`、`profile-persona-package-verify.log`），均為臨時簽章。
+
+真實 Codex 測試中，`codex-live-20261105-v1.log` 的模型目錄、受控工具呼叫、一般回覆及兩項禁止原生工具存取隔離檔案的測試通過；群組測試因模型使用絕對路徑遭隔離測試拒絕而失敗。明確要求工具使用相對路徑後，`profile-persona-app-live-v1.log` 的真實群組恢復及兩道核准測試通過。`codex-live-max-20261105-v1.log` 使用目錄中支援最高推理強度的 `gpt-6.1-sol` 通過。這些結果只涵蓋所測模型、提示與環境，並不保證其他模型輸出穩定。
+
+此保護僅適用上述資料變更；其他代理管理工具仍須個別驗證。此電腦目前沒有可用的正式簽章身分，因此尚未產生已簽章、公證的正式發行版本。
+
+## 群組與信箱圖片草稿（2026-11-05）
+
+群組及代理信箱介面選取圖片時，只把驗證過的原始 bytes 保存於有總容量上限的程序記憶體；預覽及放大使用相同快照，移除或替換草稿釋放該選取，不觸碰可能已被其他草稿或歷史訊息共用的持久 blob。送出時核對帳號、身分及精確選取內容，完成群組模型相容性檢查後才預留整批配額並安裝 bytes。進行中的送出會固定持有草稿，畫面退場或移除不會讓工作遺失來源；帳號切換撤銷草稿。離開的 composer 不再持有草稿時，記憶體副本也會釋放。
+
+信箱在圖片安裝前捕捉原始傳送者及接收者身分，入列時沿用原始票據；群組圖片則捕捉原始完整名單，包括封存或缺席的成員，在訊息落盤時持有票據，並在每次把圖片送進模型前重驗。身分在這些等待期間變更再還原，不會將舊選取交給新的執行身分；無關代理變更仍可正常完成。
+
+`agent-image-drafts-persona-red.log` 重現信箱圖片安裝期間及群組模型預檢期間身分變更再還原後仍送出的問題；`agent-image-drafts-persona-focused-v3.log` 驗證傳送者、接收者、封存成員恢復、公開資料及無關變更，並驗證群組訊息的最終保存與模型入場。`agent-image-drafts-related-v4.log` 的 263 項測試與 `agent-image-drafts-focused-v3.log` 另涵蓋草稿移除、共用內容、送出後重開、配額錯誤重試、擁有者釋放和無效草稿識別。`agent-image-drafts-related-v5.log` 在 336 項相關案例通過後，因既有跨程序測試等待已退出的子程序而中止；該案例及相關鎖測試在 `agent-image-drafts-process-retry.log` 單獨重跑通過。
+
+`agent-image-drafts-full-v1.log` 與 `agent-image-drafts-full-v2.log` 因工作期間新增草稿容量與身分競爭修正而主動中止，不算通過。最終完整回歸 `agent-image-drafts-full-v3.log` exit 0：2,692 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`agent-image-drafts-native-v3.log`、`agent-image-drafts-native-verify-v3.log`、`agent-image-drafts-package-v3.log`、`agent-image-drafts-package-verify-v3.log`），均為臨時簽章。
+
+既有 `agent-message-images` 歷史圖片不因移除草稿而刪除。送出安裝已開始後若發生儲存或訊息提交失敗，仍可能留下已計費的孤立 blob；早期版本留下的孤立內容也不自動清理。群組及信箱草稿原本即不保證重啟後恢復，這項改動不新增重啟持久化。
+
+## 群組與代理信箱圖片批次匯入（2026-11-05）
+
+使用者多選圖片時，先擷取並驗證整批不可變資料、依內容去重並檢查總大小，再為所有不同圖片預留配額；任一檔案無效、遺失、是符號連結或整批配額不足時，不安裝前面已驗證的圖片。相同內容保留第一個選取的檔名並只預留一次配額。重疊批次依固定順序取得本程序內寫入鎖，配額帳本處理跨程序競爭；預留釋放若暫時失敗會重試。
+
+`agent-image-preflight-red.log` 重現後續檔案無效時前一張圖片仍被保存並計入配額；`agent-image-batch-red.log` 重現配額不足時的部分匯入。`agent-image-batch-related-v2.log` 的 214 項測試及 `agent-image-batch-focused-v2.log` 涵蓋批次格式與總額、配額失敗、重複內容、重疊批次、釋放重試及部分儲存故障的保守記帳。完整回歸 `agent-image-batch-full-v1.log` exit 0：2,677 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 及獨立 Debug 封裝與驗證通過（`agent-image-batch-native.log`、`agent-image-batch-native-verify.log`、`agent-image-batch-package.log`、`agent-image-batch-package-verify.log`），均為臨時簽章。
+
+儲存開始後若發生取消、磁碟或配額提交故障，已安裝的部分內容仍可能留存；配額會保守記帳並可由後續掃描重新核對。新選取草稿改用記憶體的後續整合見上一節；圖片 blob 可由其他草稿、已保存訊息或其他程序共用，因此未刪除無法確認為無主的內容。
+
+## 代理記憶工具的原回合身分（2026-11-05）
+
+直接對話、群組成員與信箱喚醒的記憶寫入及刪除，沿用實際執行回合的身分票據；審核前後檢查票據，並在代理資料的最終持久寫入時，同時持有票據與資料檔鎖。其他程序修改身分再還原，即使本程序其後重新載入最新快照，也不能讓舊核准寫入記憶。記憶搜尋與自動注入在取得內容前後檢查回合票據。公開資料改動不撤銷已開始的回合；無關代理變更不撤銷票據。
+
+`memory-persona-red.log` 重現舊回合在跨實例身分修改與本程序重新載入後仍能寫入。`memory-persona-related-v3.log` 的 134 項測試及 `memory-persona-focused-v3.log` 覆蓋提交前才變更、無關變更、搜尋、直接對話／群組／信箱實際核准及獨立程序的資料鎖。首次完整回歸 `memory-persona-full-v1.log` 有一項離線 Mermaid WebView 載入逾時，其餘同套件的 WebView 測試通過；該案例於 `memory-persona-mermaid-retry.log` 單獨重跑通過，但首次回歸仍為失敗。第二輪完整回歸 `memory-persona-full-v2.log` exit 0：2,669 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 及獨立 Debug 封裝與驗證通過（`memory-persona-native.log`、`memory-persona-native-verify.log`、`memory-persona-package.log`、`memory-persona-package-verify.log`），均為臨時簽章。
+
+此保護適用已傳入原回合票據的記憶工具，不等於所有代理管理工具及所有背景記憶整理皆已涵蓋；已送交外部 provider 的內容不能撤回。其他儲存交接、正式簽章及真實 Codex 測試仍待驗證。
+
+## 人類啟動的代理信箱身分世代（2026-11-05）
+
+手動信箱訊息及問題、憑證回覆在保存前捕捉兩位代理的排隊與回合身分票據，並在同一次提交時持有排隊票據；開始執行時再次檢查排隊票據，後續回覆及委派沿用回合票據。私人執行身分被其他程序修改再還原後，舊工作不能執行；已保存的問題答案或憑證結果保留，不會自動重新執行。公開名稱或簡介變更會撤銷待執行工作，但不撤銷已開始的回合。
+
+`human-mailbox-persona-red.log` 重現手動訊息及問題答案在身分變更後仍喚醒代理。首次完整回歸 `human-mailbox-persona-full-v1.log` 發現公開簡介更新使已執行的信箱回合取消，因而中止；改用分開的排隊與回合票據後，`human-mailbox-persona-focused-v3.log` 驗證手動訊息、問題答案、提供或取消憑證、執行期間拒絕遲到發布、公開資料變更的時點，以及實際 App 自我更新。無關代理變更仍可正常完成。完整回歸 `human-mailbox-persona-full-v2.log` exit 0：2,665 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`human-mailbox-persona-native-v2.log`、`human-mailbox-persona-native-verify-v2.log`、`human-mailbox-persona-package-v2.log`、`human-mailbox-persona-package-verify-v2.log`），均為臨時簽章。
+
+憑證實際寫入與後續信箱回條是獨立操作：回條提交失敗或工作取消不會撤回已寫入的憑證。跨程序記憶工具、其他尚未接入票據的入口，以及正式簽章和真實 Codex 測試仍待驗證。
+
+## 代理委派的身分世代（2026-11-05）
+
+代理間委派在核准前捕捉傳送者與接收者的持久身分票據，群組委派則捕捉原始完整成員票據；最終佇列或群組貼文寫入時持有這些票據。已排隊的工作在喚醒時重驗，代理回覆、私人歷史、通道及反應提交繼續帶入原票據；後續委派也沿用上游票據。群組貼文已成功保存後若票據失效，保留貼文並停止排隊的回覆工作。無關代理變更不撤銷工作；這些委派採較保守的排隊身分票據，執行期間公開名稱或簡介變更也會撤銷。
+
+`delegation-persona-focused-v2.log` 驗證核准期間及排隊後跨實例修改再還原；`delegation-persona-related-v1.log` 的 98 項測試涵蓋群組喚醒與既有委派、直接對話及背景工作。首次完整回歸 `delegation-persona-full-v1.log` 因四個 HTTPS 附件案例仍預期身分變更後排程成功而失敗；測試改為核對新的取消結果後，`delegation-persona-routine-v2.log` 的 96 個附件案例通過。第二輪完整回歸 `delegation-persona-full-v2.log` exit 0：2,661 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 和獨立 Debug 封裝及驗證通過（`delegation-persona-native.log`、`delegation-persona-native-verify.log`、`delegation-persona-package.log`、`delegation-persona-package-verify.log`），均為臨時簽章。
+
+本次保護限於有繼承票據的委派路徑；人類手動啟動的信箱及回覆後續整合見上一節，既有投影與其他入口仍須個別驗證。保護在下一次檢查或提交偵測變更，不能主動撤回已送交外部服務的動作。其他儲存檔、草稿與附件交接、正式簽章及真實 Codex 測試仍待處理。
+
+## 直接對話的代理身分世代（2026-11-05）
+
+有代理綁定的直接回合在排隊前捕捉原始排隊及回合身分票據。真正取得執行通道時重驗排隊票據；執行後的串流畫面更新、對話保存、文字／圖片／檔案／遠端及圖集訊息保存，以及直接外部通道佇列提交使用原回合票據。其他操作若同時保存含該回合的對話，也會帶上票據，避免把失效的串流快照一併寫入。私人身分世代失效後，只針對原對話及原工作識別退休已保存的占位與審核狀態，不保存失效的串流文字。已開始回合的公開名稱與簡介變更仍不撤銷原提示；排隊期間的同類變更會撤銷入場。
+
+`direct-persona-red.log` 重現另一實例修改私人指示再還原後，舊串流及工具訊息仍被保存。`direct-persona-related-v2.log` 的 117 項測試涵蓋直接對話、通道、附件、問題、憑證、排程與入站工作；`direct-persona-focused-v5.log` 另涵蓋排隊與已開始回合、無關變更、配額保留後才變更身分的最終寫入競爭，以及外部通道核准期間的跨實例變更。完整回歸 `direct-persona-full-v1.log` exit 0：2,655 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`direct-persona-native.log`、`direct-persona-native-verify.log`、`direct-persona-package.log`、`direct-persona-package-verify.log`），均為臨時簽章。
+
+保護在下一個檢查或提交時偵測跨程序變更，不會主動通知正等待中的外部 provider；先前已合法交付的外部效果不能撤回。代理間委派、記憶工具、部分排程／事件入場及其他尚未繼承原票據的操作仍須各自驗證，不能視為所有入口均已完成。舊版程式、其他儲存檔、草稿與附件交接、正式簽章及真實 Codex 測試仍待處理。
+
+## 代理身分票據的持久世代（2026-11-05）
+
+代理資料分別保存排隊與已開始回合的身分世代。私人指示、角色、模型或封存狀態等執行身分改變會產生新世代；即使另一程序隨後還原原值，先前取得的票據仍不能通過。公開名稱與簡介改變會更新排隊世代，但保留已開始回合的世代；無關代理、在線狀態與未讀等變更不撤銷該票據。舊資料缺少世代時可讀取，第一次相關身分變更會建立世代；損壞紀錄不接受為有效票據。
+
+已接入的群組成員與直接反應身分票據在檢查及最終同步提交時讀取持久世代，並在提交期間持有代理資料鎖；合併多個同檔案票據只取得一次鎖。`persona-durable-red.log` 重現跨實例變更後還原仍可使用舊票據；`persona-durable-related-v2.log` 的 104 項測試涵蓋私人與公開欄位、無關變更、舊格式、損壞資料、群組真實回覆及獨立程序的最終提交鎖。完整回歸 `persona-durable-full-v1.log` exit 0：2,650 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`persona-durable-native.log`、`persona-durable-native-verify.log`、`persona-durable-package.log`、`persona-durable-package-verify.log`），均為臨時簽章。
+
+這只保護實際繼承上述票據的入口；一般直接回合的後續整合見上一節，部分排程／事件與其他尚未接入的路徑仍須逐一整合，不能視為全部代理執行已具跨程序身分保護。已交給外部服務的非同步效果不能撤回；舊版或直接修改資料的程序不受此協定約束。其他儲存檔、草稿與附件交接、正式簽章及真實 Codex 測試仍待處理。
+
+## 提醒對話投影的原始擁有者版本（2026-11-05）
+
+新建提醒 outbox 記錄原始對話資料庫身分與擁有者版本；同一提醒週期的不同階段必須沿用該版本。發出記錄時以原始活動觀察或新取得的唯一擁有者觀察保護寫入；投影、重播及無變更的重播均在對話資料庫的最終交易檢查原始版本，並持有復原協調鎖。聊天中的回覆也在應用排程選擇前重驗並持有相同擁有者觀察，避免跨實例綁定、隱藏或重複擁有者變更後還原，仍採用舊卡片。版本不符時不改寫對話或把舊紀錄移到新擁有者。
+
+歷史 outbox 若缺少原始版本，無法安全推定當時的擁有者：不自動投影或啟用其聊天卡片；使用者仍可在工作區明確選擇，不會把該選擇冒認成舊聊天的回條。
+
+`nudge-projection-red.log` 重現跨實例隱藏、重新綁定及重複擁有者改變後還原，仍接受舊投影。`nudge-projection-related-v2.log` 的 158 項測試涵蓋最終交易前變更、無變更重播、版本持久化、實際 App 回覆、重開後回條重播、舊紀錄及既有提醒功能。完整回歸 `nudge-projection-full-v1.log` exit 0：2,643 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`nudge-projection-native.log`、`nudge-projection-native-verify.log`、`nudge-projection-package.log`、`nudge-projection-package-verify.log`），均為臨時簽章。
+
+outbox 與聊天仍是兩個獨立提交，故障後可重試，但並非跨儲存系統原子交易；已交付外部 provider 的確認工作也不能回撤。舊版程式或直接修改資料的程序不受此協定約束。跨程序代理身分票據、其他儲存檔、草稿與附件交接、正式簽章及真實 Codex 測試仍待處理。
+
+## 子代理啟動與引導競爭（2026-11-05）
+
+子代理啟動在跨 actor 等待前預留名額，並在代理資料的持久提交處重新檢查全部活躍工作及同一父工作上限；資料衝突會重新載入後有限次重試，避免同時啟動及多個服務實例繞過上限。父工作取消也會撤銷尚在登記的啟動。排隊工作開始、等待輸入及重新排隊時，無關資料寫入造成的衝突會有限次重試。
+
+引導須先保存狀態才成為待送內容；保存失敗不會在之後被工作執行。執行及結束會等正在保存的引導完成，再判斷要繼續或結束；工作已進入結束程序時拒絕新的引導。
+
+`subagent-admission-red.log` 重現無關寫入造成排隊工作與引導失敗、被拒引導後來仍執行、同時啟動超出上限。`subagent-admission-related-v1.log` 的 59 項測試涵蓋以上情境、多個服務實例共享上限、停止與既有子代理流程。完整回歸 `subagent-admission-full-v1.log` exit 0：2,636 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`subagent-admission-native.log`、`subagent-admission-native-verify.log`、`subagent-admission-package.log`、`subagent-admission-package-verify.log`），均為臨時簽章。
+
+協調限於使用同一代理資料檔與鎖協定的程序；衝突持續超過重試次數時會回報失敗。不同程序的執行排程仍不共用同一條 agent lane；跨程序代理身分票據、其他儲存檔、提醒投影、草稿與附件交接及正式簽章仍待處理。
+
+## 子代理執行存活與重開復原（2026-11-05）
+
+每筆排隊、執行或等待輸入的子代理工作，現在在登記時持有獨立程序鎖，並將擁有者識別寫入代理資料；新實例只在鎖已釋放或舊資料沒有擁有者時，才將工作標記中斷並建立喚醒。只有持鎖實例能更新或結束該工作。正常結束在狀態與喚醒保存後釋放鎖；若完成時碰到無關資料衝突，會重新載入並有限次重試，持續儲存失敗則釋放鎖，供後續重開復原。損壞或矛盾的擁有者紀錄拒絕復原，不覆寫資料。
+
+`subagent-lease-red.log` 重現第二實例將存活工作誤判為中斷；`subagent-lease-focused-v2.log` 另重現完成時的並行寫入衝突。修正後 `subagent-lease-related-v2.log` 的 54 項測試涵蓋三種活躍狀態、真正獨立程序退出、非擁有者更新拒絕、舊格式、損壞擁有者資訊、衝突重試及儲存故障後復原。完整回歸 `subagent-lease-full-v1.log` exit 0：2,631 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`subagent-lease-native.log`、`subagent-lease-native-verify.log`、`subagent-lease-package.log`、`subagent-lease-package-verify.log`），均為臨時簽章。
+
+此機制只協調遵守該鎖的程序及子代理紀錄；舊版或直接修改資料的外部程序不受約束。儲存持續失敗的工作須等待後續重開復原，程序異常退出留下的空鎖檔不自動回收。跨程序代理身分票據、其他儲存檔、提醒投影、草稿與附件交接及正式簽章仍待處理。
+
+## 記憶片段清理的跨實例協調（2026-11-05）
+
+清理要求在代理資料鎖內合併至既有旁檔，先持久保存要求，再比對並更新主要資料；舊快照衝突時要求保留，供後續清理或啟動復原。一般代理資料寫入遇到待處理要求，會先依最新資料復原清理、拒絕原寫入並載入新快照；記憶片段讀取也檢查旁檔及資料版本。損壞的旁檔不被覆寫。另一實例完成清理後，本實例刷新資料會撤銷暫停中的記憶整理工作，避免舊結果落盤。旁檔僅含帳號及來源識別，不含對話文字。
+
+`episode-journal-red.log` 重現清理要求被覆寫及待清理資料仍可讀寫；`episode-journal-related-v1.log` 的 47 項測試涵蓋要求合併、舊快照衝突、損壞旁檔、啟動復原、實際 App 清理及外部清理後的暫停整理。完整回歸 `episode-journal-full-v1.log` exit 0：2,625 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`episode-journal-native.log`、`episode-journal-native-verify.log`、`episode-journal-package.log`、`episode-journal-package-verify.log`），均為臨時簽章。
+
+協調僅涵蓋遵守同一鎖的程序；若要求無法寫入旁檔，其他程序無法得知該要求。已送至外部 provider 的資料無法撤回。子代理存活復原見上一節；跨程序代理身分票據、其他儲存檔、提醒投影、草稿與附件交接及正式簽章仍待處理。
+
+## 代理資料的跨實例寫入（2026-11-05）
+
+`AgentService` 現在以固定鎖檔協調啟動復原與完整資料檔提交，寫入前比對上次讀取的檔案內容，每次成功提交產生新的持久版本。另一個遵守協定的實例先提交時，舊寫入會拒絕並載入最新資料，發布新的快照，也會撤銷舊的本機代理身分票據；呼叫端需重新檢視後重試。舊格式在首次提交時取得版本；外部檔案損壞時不會覆寫。鎖檔不含代理資料。
+
+`agent-cas-red.log` 重現另一實例新增代理被舊編輯覆蓋；`agent-cas-related-v3.log` 的 72 項測試涵蓋衝突與重試、同時建立、修改後還原、獨立程序持鎖、舊格式及損壞檔案。`agent-cas-full-v1.log` 因繁中窄版深色圖片審核的 OCR 遺漏字元而失敗；測試新增對同一畫面像素的放大辨識，仍精確比對完整文字，`agent-cas-ocr-v1.log` 的 56 個畫面組合通過。完整回歸 `agent-cas-full-v2.log` exit 0：2,620 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`agent-cas-native.log`、`agent-cas-native-verify.log`、`agent-cas-package.log`、`agent-cas-package-verify.log`），均為臨時簽章。
+
+這不是完整的跨程序代理身分撤銷：其他程序修改後，既有票據在本實例偵測到寫入衝突前仍可能有效；尚須將持久身分世代納入最終提交。記憶清理旁檔的後續協調見上一節；其他儲存檔與舊版程式也未由此協定完整協調，代理啟動時對其他存活程序的執行復原、提醒投影、草稿與附件交接及正式簽章仍待處理。
+
+## Webhook 憑證建立中斷復原（2026-11-05）
+
+設定畫面建立路由時，先在持久狀態記錄路由與憑證參照，並以程序鎖保護本次建立，再寫入 Keychain。發布路由時會在同一筆狀態寫入中移除建立紀錄；取消或確認建立程序已結束後，未完成的參照會轉為退役及待清理。其他實例不會清理仍持鎖的建立作業，也無法在其間借用相同路由 ID 或憑證參照。建立紀錄不保存憑證內容；重複或矛盾的紀錄會停止清理。
+
+`ingress-create-red.log` 重現憑證已寫入但路由尚未發布時無法復原；`ingress-create-related-v3.log` 的 103 項測試驗證隔離 Keychain、正常發布、取消後重試、跨實例保留活躍作業、獨立程序退出後恢復及損壞紀錄的防護。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`ingress-create-native.log`、`ingress-create-native-verify.log`、`ingress-create-package.log`、`ingress-create-package-verify.log`），均為臨時簽章。完整回歸 `ingress-create-full-v1.log` exit 1：圖片審核文字辨識在繁中窄版深色的一個案例辨識錯誤；同一方法的 28 個案例在 `ingress-create-ocr-retry.log` 單獨重跑通過。重新執行完整回歸 `ingress-create-full-v2.log` exit 0：2,614 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped，原失敗的 28 個案例全部通過。
+
+復原由設定資料重載觸發，清理失敗時仍保留待清理紀錄；舊版程式或直接修改 Keychain 的外部程序不受此協定約束。代理設定世代、提醒投影、草稿與附件交接及正式簽章仍未完成。
+
+## Webhook 路由憑證退役與重試（2026-11-05）
+
+設定畫面刪除路由時，若沒有其他路由共用該憑證參照，會在同一筆路由狀態寫入中將參照永久標記為退役並加入待清理清單。新路由與路由修改均拒絕退役參照，因而 Keychain 清理期間與中斷後重試不會刪除重建路由的憑證；仍被其他路由使用的參照會保留至最後一條路由刪除。Keychain 刪除失敗或完成前中斷會保留待清理紀錄，設定資料重載時可重試。建立路由時若 Keychain 寫入成功但路由保存失敗，也會先安全退役未使用參照，再清理憑證。
+
+`ingress-secret-retire-red.log` 重現刪除與憑證清理之間的參照重用；`ingress-secret-related-v4.log` 的 96 項測試驗證共用參照、清理期間的跨實例競爭、失敗後重開重試、損壞的清理紀錄及隔離 Keychain；亦驗證實際 App 設定的建立及刪除。完整串行回歸 `ingress-secret-full-v1.log` exit 0：2,607 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`ingress-secret-native.log`、`ingress-secret-native-verify.log`、`ingress-secret-package.log`、`ingress-secret-package-verify.log`），均為臨時簽章。
+
+此協定適用遵循退役紀錄的程序；舊版或直接修改 Keychain 的外部程序不受約束。憑證建立的中斷復原見上一節；代理設定世代、提醒投影、草稿與附件交接及正式簽章亦未完成。
+
+## Webhook 路由編輯與刪除世代（2026-11-05）
+
+路由建立及刪除在提交時核對路由自己的持久世代；舊實例不能覆蓋另一實例的修改、復活已刪除路由，或刪除重建後的路由。既有路由修改必須提供原始快照，避免重新載入後的舊編輯取得新版本。設定畫面取得並保留顯示時的快照，刪除動作傳遞該快照，即使畫面已重新載入也不會刪除另一世代。
+
+`ingress-edit-red.log` 重現過期修改與刪除；`ingress-edit-related-v3.log` 的 89 項測試驗證多實例修改、刪除重建、重新載入後的舊快照，以及實際 App 刪除動作。完整串行回歸 `ingress-edit-full-v1.log` exit 0：2,599 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`ingress-edit-native.log`、`ingress-edit-native-verify.log`、`ingress-edit-package.log`、`ingress-edit-package-verify.log`），均為臨時簽章。
+
+此協定只涵蓋遵守版本協定的程序。路由刪除與 Keychain 憑證交接的後續補強見上一節；代理設定世代、提醒投影、草稿與附件交接及正式簽章也尚未完成。
+
+## Webhook 接收狀態跨實例協調（2026-11-05）
+
+Webhook 路由、nonce 與稽核紀錄使用共用檔案鎖，在鎖內重新讀取並合併變更；路由每次修改或刪除均更新持久版本，等待憑證的舊請求不能跟隨另一實例刪除後重建的路由。同一 nonce 的非同步交接另持有限量分區的程序鎖，避免多實例同時交接；分區碰撞會回覆忙碌，程序結束則由系統釋放鎖。一般接收器保留先記錄 nonce 的防重播行為，明確標示為持久且冪等的接收器仍可在交接前中斷後重試。
+
+`ingress-peer-red.log` 重現另一實例接受已使用 nonce 與路由刪除重建後舊請求仍通過；`ingress-peer-related-v3.log` 的 84 項接收器與平台事件測試通過，包含真正子程序持鎖及退出後重試、稽核紀錄合併。完整串行回歸 `ingress-peer-full-v1.log` exit 0：2,594 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`ingress-peer-native.log`、`ingress-peer-native-verify.log`、`ingress-peer-package.log`、`ingress-peer-package-verify.log`），均為臨時簽章。
+
+此協調只涵蓋遵守同一鎖協定的程序；路由版本在交接前檢查，交接進入非同步接收器後無法撤銷已接受的外部效果。路由編輯的後續補強見上一節；代理設定世代、提醒投影、草稿與附件交接及正式簽章亦未完成。
+
+## 排程資料的跨實例協調（2026-11-05）
+
+排程資料升至版本 5。新實例以同一個檔案鎖、內容摘要及每次寫入更新的世代識別核對狀態；過期快照不會覆蓋另一實例的提交，事件接收會重新讀取並重試。各次執行持有獨立系統鎖，新實例不會把仍持鎖的工作標記為中斷；鎖持有者消失後才會復原為 interrupted。執行完成時只在鎖內更新該執行及其通知，保留期間由其他實例新增的事件與設定。過期定義編輯以及暫停後再恢復的舊編輯會遭拒；未改變的定義編輯保留其他實例更新的執行時間。
+
+`automation-peer-red-v1.log` 重現兩個實例互相覆蓋事件及誤判活躍工作；`automation-peer-completion-red.log` 重現執行完成與另一實例新增事件的衝突；`automation-peer-edit-red.log` 和 `automation-peer-pause-aba-red.log` 重現過期編輯。`automation-peer-process-v1.log` 以獨立子程序驗證鎖及程序結束後復原；`automation-peer-related-v8.log` 的 232 項相關測試通過。第一輪完整回歸發現測試以同一舊版定義反覆建立獨立情境，遭新的版本檢查拒絕；測試改為使用獨立定義。第二輪發現執行鎖識別留在已完成紀錄中，影響既有紀錄比對；完成及復原時已改為移除識別，`automation-peer-related-v10.log` 的受影響測試通過。這兩輪回歸及等待中的封裝均主動中止，不視為通過。
+
+最後完整串行回歸 `automation-peer-full-v3.log` exit 0：2,589 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`automation-peer-native-v2.log`、`automation-peer-native-verify-v2.log`、`automation-peer-package-v3.log`、`automation-peer-package-verify-v3.log`），均為臨時簽章。
+
+此協調適用遵守新鎖及版本協定的程序；已在執行的舊程式與未遵守協定的外部修改不能納入保證。Webhook nonce 的獨立儲存仍未建立跨程序協調；代理設定變更後還原的世代、提醒對話投影、草稿／附件交接及正式簽章仍待處理。升級後舊版程式無法開啟版本 5 資料。
+
+## 事件的持久交接與逐目標入場（2026-11-05）
+
+排程資料升至版本 4：接收事件時保存事件內容、帳號與符合條件的各目標版本；實際入場時在同一次儲存中保存執行紀錄並移除該目標。排程器會重試仍待入場的事件，重開及不同批次順序不會重複執行已入場目標。對話擁有者世代、直接／群組綁定識別、代理設定、定義或使用者暫停世代改變時，舊目標不會取得新權限；不同帳號不會取走原帳號的待辦。事件及其他排程資料以私有權限建立暫存檔並原子替換。App 的 webhook 接收使用明確標示的持久且冪等接收端，先完成事件交接再保存 nonce；一般接收端維持先保留 nonce 的既有安全行為。
+
+`event-partial-retry-red-v3.log` 重現部分目標成功後，重開仍無法重試其餘目標；`event-ingress-handoff-red.log` 重現接收端在交接前中斷後，先前 nonce 阻擋重送；`event-journal-private-red.log` 重現事件檔案權限過寬。`event-journal-focused-v1.log`、`event-journal-focused-v2.log`、`event-journal-pause-v1.log`、`event-journal-scope-v1.log`、`event-journal-identity-v1.log` 及 `event-journal-private-focused.log` 驗證重啟、帳號切換、暫停恢復、擁有者及代理設定變更、分批重排、儲存失敗、接收中斷與檔案權限。`event-journal-related-v5.log` 的 221 項相關測試通過。第一輪完整回歸及封裝因新增代理身分檢查而主動中止，不視為通過。
+
+最後完整串行回歸 `event-journal-full-v2.log` exit 0：2,578 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`event-journal-native-v2.log`、`event-journal-native-verify-v2.log`、`event-journal-package-v2.log`、`event-journal-package-verify-v2.log`），均為臨時簽章。
+
+事件入場後若程序在實際執行前中斷，現有執行紀錄標為 interrupted，不會自動重複可能已造成外部效果的工作。代理設定以欄位摘要比對，尚無持久世代識別來偵測設定變更後再還原；事件 JSON 的後續協調見上一節，ingress nonce 儲存仍待處理。舊版程式無法開啟版本 4 資料。提醒對話投影與重播、草稿及附件交接與正式簽章仍待處理。
+
+## 排程與事件的最終入場（2026-11-05）
+
+直接對話的背景排程與事件執行在持久化入場識別時，持有原始活動觀察並重新核對最新狀態；擁有者變更後還原、變更到需提醒／暫停的狀態，或已發布提醒變成過期狀態時，拒絕過期入場。排程在重新取得有效觀察後可重試。群組與手動執行保留其既有生命週期處理。
+
+`admission-owner-red-v1.log` 使用第二個 SQLite 連線重現兩種入口在擁有者變更循環後仍入場；`admission-owner-focused-v2.log`、`admission-owner-retry-v1.log` 驗證拒絕與排程重試，也驗證入場前新增未讀狀態會重新評估。`admission-owner-related-v1.log` 的 123 項相關測試通過。完整串行回歸 `admission-owner-full-v1.log` exit 0：2,567 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`admission-owner-native.log`、`admission-owner-native-verify.log`、`admission-owner-package.log`、`admission-owner-package-verify.log`），均為臨時簽章。
+
+事件接收與入場重試的後續補強見上一節；入場之後的非同步執行與其他資料庫／外部動作不是一個原子交易。提醒後續對話投影與重播、草稿及附件交接仍待處理。
+
+## 跨程序未讀狀態與排程保護（2026-11-05）
+
+資料庫升至版本 21，依帳號與代理保存擁有者版本；對話建立、刪除、綁定或隱藏狀態改變時在同一交易更新，包含變更後又還原的情況。排程保護實際使用未讀狀態時，在獨立資料庫連線內核對擁有者唯一性、版本及資料庫檔案身分，讀取最新狀態，並在同步決策期間持有 SQLite 寫入鎖；資料庫搶救時亦保留版本。與其他擁有者無關的變更不會撤銷觀察。
+
+`cross-process-unread-red.log` 重現另一實例的已讀變更未反映及擁有者變更後還原仍可使用舊觀察；`cross-process-unread-related-v2.log` 驗證跨實例更新、綁定／隱藏／重建／重複擁有者的變更循環、同一帳號的排程保護、並行升級及搶救。測試另啟動獨立 `sqlite3` 子程序，確認決策期間其他程序的寫入被鎖住，結束後可寫入。
+
+完整串行回歸 `cross-process-unread-full-v1.log` exit 0：2,563 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`cross-process-unread-native.log`、`cross-process-unread-native-verify.log`、`cross-process-unread-package.log`、`cross-process-unread-package-verify.log`），均為臨時簽章。
+
+排程提醒的 outbox 寫入現持有原始活動觀察的同步授權；另一實例若在先前檢查後改變並還原擁有者，寫入會遭拒絕。`nudge-publication-authority-red-v2.log` 重現授權撤銷後仍寫入，`nudge-publication-authority-focused.log` 及 `nudge-publication-authority-app-v1.log` 驗證拒絕撤銷的授權及實際 App 活動來源的跨實例擁有者循環。
+
+第一輪完整回歸 `nudge-publication-authority-full.log` 在實際排程測試發生鎖重入，取樣 `nudge-publication-authority-sample.txt` 確認原因後主動中止，不視為通過。提交檢查改讀同一 actor 內的持久保護欄位，避免重入活動觀察；`nudge-publication-authority-related-v2.log` 的 121 項相關測試通過。最後完整串行回歸 `nudge-publication-authority-full-v2.log` exit 0：2,565 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`nudge-publication-authority-native-v2.log`、`nudge-publication-authority-native-verify-v2.log`、`nudge-publication-authority-package-v2.log`、`nudge-publication-authority-package-verify-v2.log`），均為臨時簽章。
+
+此機制保護遵循資料庫鎖與復原協調的程序；它不使其他儲存系統的所有操作成為同一筆交易，也不處理所有草稿與附件交接。提醒 outbox 與對話資料庫仍是獨立提交；後續投影及重播的原始擁有者版本保護見本文件最上方。排程執行入場的後續補強見上一節。升級版本 21 後，舊版程式無法開啟新版資料庫。
+
+## 背景對話寫入與重建世代（2026-11-05，驗證進行中）
+
+頻道首次建立對話時在寫入交易內重新檢查唯一擁有者；頻道接收、排程活動、外送紀錄及取消收尾改為核對準備時的目標對話並只寫入該對話，避免覆蓋其他實例的變更。若同一對話在提交前改變，操作拒絕過期寫入；這不自動合併所有並行修改。
+
+綁定授權在同一資料庫交易中取得對話世代識別；頻道接收、外送重播、排程活動、取消收尾、代理反應及已讀操作核對該識別。一般 App 已讀操作則使用畫面載入時擷取的識別。`targeted-activity-write-red.log` 和 `incoming-owner-targeted-red.log` 重現無關重建對話阻擋背景寫入、目標更新被覆蓋與重複擁有者；`recreated-inbound-lease-red.log` 和 `recreated-read-state-red.log` 重現重建後新授權無法接收及舊授權仍能修改已讀。`background-incarnation-related-v1.log` 與 `background-incarnation-read-related-v1.log` 驗證相關修正及 App 已讀操作。
+
+完整串行回歸 `background-incarnation-full-v1.log` exit 0：2,556 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`background-incarnation-native.log`、`background-incarnation-native-verify.log`、`background-incarnation-package.log`、`background-incarnation-package-verify.log`），均為臨時簽章。
+
+這些變更仍未解決所有整批快照保存、跨程序即時撤銷、草稿與附件交接或各背景入口的世代問題。
+
+## 重建對話的畫面與刪除識別（2026-11-05，驗證進行中）
+
+刪除重建後的對話時，資料庫會在同一交易內核對重建識別；舊視窗和先前重建世代無法刪除新世代。主要對話清單在取得中繼資料時一併取得識別；訊息分頁與識別在同一資料庫快照讀取，若與畫面持有的世代不同則拒絕混合。App 的一般保存、卡片保存及刪除傳遞畫面持有的識別；搜尋結果及通知進入對話也使用成對讀取。
+
+`recreated-conversation-delete-red.log` 重現舊世代仍能刪除新對話；`recreated-conversation-app-focused-v1.log` 以實際 AppModel 驗證重建後載入、改名、刪除及舊 AppModel 無法改名或刪除新對話，儲存層另驗證前一世代識別遭拒絕。`recreated-conversation-app-related-v1.log` 啟動復原、搜尋及儲存相關測試通過。完整串行回歸 `recreated-conversation-app-full-v1.log` exit 0：2,547 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped；原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`recreated-conversation-app-native.log`、`recreated-conversation-app-native-verify.log`、`recreated-conversation-app-package.log`、`recreated-conversation-app-package-verify.log`），均為臨時簽章。
+
+此增量尚未涵蓋所有代理／背景入口和整批保存；刪除前的草稿與其他儲存狀態仍可能與不同世代競爭，不能據此宣稱跨資料庫刪除已完成。
+
+## 已刪除對話的跨實例寫入（2026-11-05，驗證進行中）
+
+資料庫升至版本 20。明確刪除對話時，將該 ID 的刪除識別與對話、索引刪除放在同一交易；對話尚未首次落盤時也記錄 ID。一般單筆及整批對話保存會在寫入交易中核對識別，拒絕以過期資料重建已刪除對話。明確重建相同 ID 時，資料庫建立新的版本識別，後續單筆寫入須提供該識別；舊版識別不能覆寫重建的對話。當可信的目前版本資料庫進行損壞資料搶救時，復原流程保留刪除與重建識別，無法讀取可信識別時停止復原。
+
+`deleted-conversation-fence-red.log` 重現刪除後舊實例及重開後儲存重新建立對話；`deleted-conversation-fence-focused-v3.log` 驗證阻止重建、未首次保存的刪除、交易回滾、可信資料庫搶救及並行升級。完整回歸 `deleted-conversation-fence-full-v1.log` 與原生及獨立封裝 v1 在修正測試期間主動中止；`deleted-conversation-fence-full-v2.log` 發現既有同 ID 重建流程被阻擋，主動中止，均不視為通過。新增明確重建及版本識別後，`deleted-conversation-fence-recreate-v1.log` 的儲存與訂閱案例通過。
+
+最後來源的 `deleted-conversation-fence-full-v3.log` exit 0：2,545 Swift Testing methods／270 suites，七項真實 Codex 測試預設 skipped；包含重建版本識別跨資料庫搶救的測試。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`deleted-conversation-fence-native-v3.log`、`deleted-conversation-fence-native-verify-v3.log`、`deleted-conversation-fence-package-v3.log`、`deleted-conversation-fence-package-verify-v3.log`），均為臨時簽章。
+
+此識別適用新版本使用這些資料庫保存入口的寫入；已在執行、未遵守新協定的舊版本及無法辨識架構的嚴重損壞資料庫不在此保證範圍。重建識別目前只接入儲存 API，尚未接入 App 的所有後續寫入及整批保存路徑；不能宣稱同 ID 重建已完整支援。自版本 20 升級後，舊版本程式無法開啟新版資料庫；其他快照式更新的跨實例衝突和附件刪除交接仍待處理。
+
+## 單一對話儲存的跨實例交錯（2026-11-05，驗證進行中）
+
+一般 `upsert` 在受保護的 SQLite 寫入交易內讀取當前資料、重新檢查綁定，並只更新目標對話；不再以交易前的全庫快照重寫其他對話。完整及分頁視圖均根據呼叫端已載入的訊息 ID，在同一交易保留未見過的持久訊息及其地址保留資訊，同時仍可刪除明確載入過的訊息。單一對話更新不會將原本未就緒的全域搜尋索引標成就緒。
+
+`targeted-upsert-red-v2.log` 重現另一個實例的更新、新增及刪除被過期儲存撤銷，並以觸發器重現不相關訊息遭重寫；`paged-upsert-red.log` 重現合併之後、提交之前到達的訊息被遺失。此修正不涵蓋同一訊息被多實例同時編輯的衝突、已刪除的目標對話被過期呼叫重建、其他快照式資料庫操作，或附件與對話資料庫之間的交接；相關許可在不同程序間也未形成即時撤銷機制。
+
+`targeted-upsert-focused-v4.log` 驗證多實例交錯、完整／分頁視圖、刪除已載入訊息、索引狀態及提交前綁定變更。第一輪完整回歸 `targeted-upsert-full-v1.log` 發現回滾時部分本地新訊息識別未保留，主動中止；修正本地訊息與回滾識別追蹤後，`targeted-upsert-rollback-v1.log` 的受影響案例通過。第二輪 `targeted-upsert-full-v2.log` 發現代理復原測試以空已載入清單要求刪除訊息，主動中止；測試資料建立流程改為提供確實移除的 ID，保留原有衝突與復原斷言，`targeted-upsert-peer-related-v1.log` 的相關案例通過。兩輪中止的完整回歸均不能視為通過。
+
+第三輪 `targeted-upsert-full-v3.log` exit 1：繁體中文窄視窗深色模式中，期望辨識的文字含 `EXACT`，Vision 的結果為 `EXAT`，其餘測試未報失敗。這輪不能視為完整回歸通過；`targeted-upsert-ocr-retry-v1.log` 單獨重跑相同介面案例的 28 種組合通過。原生 Xcode Debug 建置及驗證（`targeted-upsert-native-v2.log`、`targeted-upsert-native-verify-v2.log`）和獨立 Debug 封裝及驗證（`targeted-upsert-package-v3.log`、`targeted-upsert-package-verify-v3.log`）通過，均為臨時簽章。
+
+後續 `targeted-upsert-full-v4.log` 已到完整測試輸出末尾，所有測試批次顯示通過，合計 2,539 Swift Testing methods／270 suites；七項需明確啟用的真實 Codex 測試 skipped。先前 OCR 案例在此輪 28 種組合亦通過。回讀時程序控制代碼已失效，無法確認退出碼，因此不記為已驗證 exit 0。
+
+## 對話刪除的資料庫寫入範圍（2026-11-04，驗證進行中）
+
+刪除單一對話改為在 SQLite 交易中只刪除該對話及其搜尋索引，保留其他對話與索引；未讀觀察和綁定許可仍在刪除前撤銷。索引原本未就緒時，刪除不會將其標成就緒；索引清理失敗會回滾對話刪除。`targeted-conversation-delete-red.log` 以保護其他對話的資料庫觸發器重現舊實作重寫其他訊息；`targeted-conversation-delete-focused-v1.log` 的 30 methods 通過，涵蓋其他對話不重寫、搜尋、故障回滾及未讀觀察。
+
+`targeted-conversation-delete-full-v1.log` 完整串行回歸 exit 0：2,534 Swift Testing methods／270 suites，七項真實 CLI／服務測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`targeted-conversation-delete-native.log`、`targeted-conversation-delete-native-verify.log`、`targeted-conversation-delete-package.log`、`targeted-conversation-delete-package-verify.log`），均為臨時簽章。
+
+此修正只涵蓋刪除的資料庫寫入範圍：其他快照式寫入與刪除的跨實例競爭、附件索引與對話資料庫間的刪除交接仍需處理，不能據此宣稱所有並行資料遺失風險已排除。
+
+## Codex 純文字入口隔離（2026-11-04，驗證進行中）
+
+摘要、工作流程及背景任務等直接呼叫 Codex 純文字 provider 的路徑，改用與工具回合相同的暫時目錄、唯讀設定及受限 app-server 橋接，不再直接以預設工具設定執行 `codex exec`。純文字入口不提供 Filicon 動態工具，拒絕傳入工具清單與非預期原生工具／核准請求；模型、推理強度及 system 指令仍會傳遞。
+
+`codex-text-isolation-focused-v1.log` 驗證空工具清單、既有 MCP 伺服器停用、臨時目錄清理、最大推理及非預期工具拒絕；`codex-text-isolation-live-v2.log` 以已安裝 CLI 驗證一般文字回答與要求直接讀寫隔離檔案時的限制，`codex-text-isolation-live-v1.log` 另驗證動態工具仍可運作。這些測試不證明所有模型或所有原生工具類型的安全行為。
+
+`codex-text-isolation-full-v1.log` 完整串行回歸 exit 0：2,532 Swift Testing methods／270 suites；七項真實 CLI／服務測試預設 skipped，其中新增純文字案例已另行執行。原生 Xcode Debug 和獨立 Debug 封裝及驗證通過（`codex-text-isolation-native.log`、`codex-text-isolation-native-verify.log`、`codex-text-isolation-package.log`、`codex-text-isolation-package-verify.log`），均為臨時簽章。Codex app-server 正式環境限制仍見下方相容性紀錄。
+
+## 最大推理強度與資料庫升級（2026-11-04，驗證進行中）
+
+支援的 Codex 模型目錄及明確驗證的 OpenAI 模型現可選擇 `max`，並沿直接送出、重送、Codex CLI 與 OpenAI Responses 傳遞；預設選項標示為「模型預設」，不聲稱關閉推理。七語選項文字已補齊。`ultra` 涉及主動委派，目前橋接禁用原生子代理，尚未接入，不能視為已完成。
+
+資料庫升至版本 19，以交易方式重建對話表並在提交前檢查外鍵；測試涵蓋舊資料、訊息、搜尋、未讀狀態、同時升級與失敗回滾。不同資料庫版本之間仍應以備份與相容版本處理，舊版程式不能讀取較新版本。配額寫入按同一紀錄排隊，不同紀錄可並行；取消等待不執行寫入。`reasoning-max-related-v1.log`、`reasoning-max-upgrade-related-v1.log`、`reasoning-max-race-repeat-v2.log` 驗證相關流程；`reasoning-max-live-v1.log` 以已安裝 CLI 和目錄中的模型完成真實 `max` 推論。
+
+`reasoning-max-full-v1.log` 在前一工作階段中止且已有兩項測試仍固定期待舊 schema 版本，不能視為通過；更新斷言並重跑後，`reasoning-max-full-v2.log` exit 0，2,529 Swift Testing methods／270 suites，五項真實 CLI／服務測試預設 skipped。原生 Xcode Debug 與獨立 Debug 封裝及驗證通過（`reasoning-max-native.log`、`reasoning-max-native-verify.log`、`reasoning-max-package.log`、`reasoning-max-package-verify.log`），均為臨時簽章。
+
+## Codex CLI 動態模型目錄（2026-11-04，驗證進行中）
+
+Codex 模型選單改由安裝中的 CLI `model/list` 取得，保留「Codex CLI default」作為使用者設定的明確選項；依回傳分頁、可見狀態、模型識別與推理強度建構清單，不能由清單推定帳號權限。CLI 目前的傳送路徑只接受文字，因此不因目錄中有圖片能力而宣稱支援附件。當時 `max`／`ultra` 尚未接入；後續 `max` 進度以上節為準。
+
+目錄查詢使用暫時工作目錄、唯讀設定和受限功能，完成、逾時或取消時收尾程序；異常、循環分頁、重複模型與損壞資料不以硬編碼模型掩蓋。`codex-model-catalog-related-v1.log` 的 Provider／橋接／目錄 31 methods 及 App 目錄整合 6 methods 通過；`codex-model-catalog-live-v2.log` 以已安裝 CLI 驗證直接查詢與登錄表顯示。OpenAI 的 [app-server 模型目錄文件](https://learn.chatgpt.com/docs/app-server)與[帳號權限說明](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)亦區分目錄與實際推論權限；該介面的正式環境限制仍見下節。
+
+`codex-model-catalog-bridge-live-v1.log` 另驗證共用啟動設定重構後的真實動態工具及隔離讀寫防護。`codex-model-catalog-full-v1.log` 完整串行回歸 exit 0：2,517 Swift Testing methods／270 suites；四項真實服務測試在整輪預設 skipped，相關真實測試另行執行。原生 Xcode Debug 建置及獨立 Debug 封裝與各自驗證通過（`codex-model-catalog-native.log`、`codex-model-catalog-native-verify.log`、`codex-model-catalog-package.log`、`codex-model-catalog-package-verify.log`），為臨時簽章。
+
+## Codex CLI 近期相容性與真實工具測試（2026-11-04，驗證進行中）
+
+已安裝的 Codex CLI `0.166.0-alpha.5.1` 拒絕舊的 `approval_policy=untrusted`。橋接改用 `on-request`，保留唯讀沙箱、停用原生 shell／瀏覽器／code-mode 工具及已繼承 MCP 伺服器，並拒絕非 Filicon 動態工具的原生核准要求。新版 CLI 的動態工具轉送需要本機 code-mode 宿主；保留宿主並繼續停用模型可直接呼叫的 code-mode 功能。另攔截新版 `collabToolCall` 與 `imageView` 事件，並向使用者顯示有界的上游錯誤訊息。
+
+`composer-loaded-codex-live-v1.log` 記錄舊核准設定導致 CLI 無法啟動；`codex-approval-policy-live-v3.log` 與 `-v4.log` 顯示硬編碼及使用者預設模型不被目前帳號支援。真實測試現在可用 `FILICON_CODEX_LIVE_MODEL` 指定測試模型，不更改使用者設定。`codex-security-live-v1.log` 使用 CLI 模型清單中的 `gpt-6-luna`，隔離工具呼叫及請求模型直接讀寫隔離檔案的測試均通過；該案例不證明所有原生工具或模型組合均安全。`codex-code-host-live-v6.log` 以 `gpt-5.6-terra` 成功完成真實群組寫入前的兩道核准及隔離檔案寫入，但同次模型雖執行了工具，未正確轉述結果；`codex-code-host-live-v3.log`、`-v4.log` 和 `-v5.log` 也保留了模型輸出或測試參數不符的失敗，不將個別成功視為穩定性已驗收。
+
+OpenAI 官方將 [Codex app-server](https://learn.chatgpt.com/docs/mcp-server) 列為實驗功能，且指出不支援正式環境；因此即使上述個別真實測試通過，依賴該介面的 Codex 整合仍不可視為正式上線已驗收。CLI 模型清單亦不保證帳號有權使用每個模型。
+
+`codex-bridge-final-full-v1.log` 完整回歸 exit 1：繁中深色 320 點圖片審核畫面的 Vision 將 `EXACT` 識為 `EXAT`。`codex-bridge-ocr-recheck-v1.log` 的同組 28 畫面單獨重跑通過；已檢視 `codex-ocr-check-images/incoming-image-review-zh-Hant-dark-320.png`，文字完整顯示。單獨重跑不改變該輪完整回歸的失敗結果。
+
+第二輪完整串行回歸 `codex-bridge-final-full-v2.log` exit 0：2,511 Swift Testing methods／269 suites，三項真實服務測試預設 skipped，另行執行結果見上。最新原生 Xcode Debug 與獨立 Debug 封裝及各自驗證通過（`codex-bridge-final-native.log`、`codex-bridge-final-native-verify.log`、`codex-bridge-final-package.log`、`codex-bridge-final-package-verify.log`），均為臨時簽章；解鎖後仍無有效程式碼簽署憑證。
+
+## 已載入草稿的跨實例編輯（2026-11-04，驗證進行中）
+
+各 AppModel 記錄自己最後觀察或保存的帳號／對話草稿；保存時在跨程序鎖內比對該版本，若另一實例已更新，先保留其完整文字與回覆目標，再寫入新的輸入。未修改的舊視窗在導航時不以過期快取覆蓋較新的磁碟值。送出交接與手動恢復副本也更新同一實例的已知版本，後續輸入沿既有保存序列執行。
+
+`composer-loaded-concurrent-red.log` 重現兩個已載入實例交錯輸入時第一份內容遭覆蓋；`composer-loaded-concurrent-focused-v1.log` 與 `composer-loaded-concurrent-related-v1.log` 驗證修正，後者草稿儲存 32 methods、啟動復原／頻道 164 methods 通過，含競爭寫入、回覆目標、未修改快取、連續輸入、實際程序終止與既有送出復原。此驗證不涵蓋所有圖形 App 視窗與任意第三方舊版寫入情境。
+
+最新完整串行回歸 `composer-loaded-concurrent-full-v1.log` exit 0：2,509 Swift Testing methods／269 suites；兩項需明確啟用的真實 Codex 整合測試 skipped。原生 Xcode Debug 與獨立 Debug 封裝及各自驗證通過（`composer-loaded-concurrent-native.log`、`composer-loaded-concurrent-native-verify.log`、`composer-loaded-concurrent-package.log`、`composer-loaded-concurrent-package-verify.log`），使用臨時簽章。
+
+## 文字送出交接與中斷復原（2026-11-04，驗證進行中）
+
+一般送出及頻道插隊在清除輸入前，先將帳號、對話、完整原稿、回覆目標、預定訊息 ID 與程序身分寫入待送紀錄；同一帳號與對話後續輸入不會被舊送出清除。程序結束後以最新持久對話核對相同訊息：已保存則移除待送紀錄，未保存則保留獨立草稿副本，現有新稿不受覆寫。程序仍存活、儲存讀取失敗或訊息內容不一致時保留待送紀錄；同一程序的工作結束後及視窗取得焦點時可再次核對。
+
+`composer-send-recovery-focused-v1.log` 驗證程序存活、未送出及已保存訊息的復原；`composer-send-handoff-focused-v1.log` 驗證停止、帳號切換、刪除及送出準備時文字仍在磁碟，原本 disabled 的測試已啟用。`composer-send-concurrency-focused-v1.log` 驗證同程序另一 AppModel、取消後的新舊稿、頻道插隊及附件部分提交回滾。`composer-real-kill-related-v1.log` 另以獨立程序執行真正的 AppModel 送出，在訊息寫入前或後以 SIGKILL 強制終止，再由新 AppModel 重開；四種案例包含另一個 AppModel 在原程序仍存活時輸入新草稿，核對待送程序身分、回覆目標、持久訊息及新舊草稿。這是使用測試宿主而非完整圖形 App 的程序終止測試；圖形 App 端到端強制結束及已載入同一對話後跨實例同時編輯的所有衝突仍未完成驗收。
+
+`composer-send-fence-focused-v1.log` 驗證晚到草稿／附件載入、取消時新回覆目標及頻道插隊。完整回歸 `composer-send-handoff-full-v3.log` exit 0，2,505 Swift Testing methods／269 suites；兩項需明確啟用的真實 Codex 整合測試 skipped。`composer-send-handoff-full-v1.log` 與 `-v2.log` 在補強期間主動中止，不算通過。原生 Xcode Debug 建置及獨立 Debug 封裝與各自驗證通過（`composer-send-handoff-native.log`、`composer-send-handoff-native-verify.log`、`composer-send-handoff-package.log`、`composer-send-handoff-package-verify.log`），使用臨時簽章；本機仍無有效程式碼簽署憑證。
+
+## 載入期間輸入的草稿衝突（2026-11-04，驗證進行中）
+
+尚未顯示原草稿便開始輸入時，首次保存會在同一把跨程序鎖及同一筆原子寫入中保留磁碟草稿、可能尚未保存的記憶體版本及新輸入；後續連續輸入不會逐字產生副本。保存失敗時保留待保護的記憶體版本，修復儲存並切回原帳號後重試。副本依帳號及對話分開，保留回覆目標；舊版草稿檔損壞不阻止查看新版副本。使用者可在聊天中查看、恢復或確認移除副本；恢復前會先把目前輸入另存，因此可在版本間切換。多個區塊在窄視窗中可捲動，副本有獨立識別，舊的移除操作無法刪除新的副本。
+
+`composer-unloaded-conflict-red.log` 重現舊稿被覆寫；該測試已啟用並通過。`composer-unloaded-preservation-related-v7.log` 的儲存 28 methods、App／頻道 113 methods 通過，涵蓋連續輸入、回覆目標、兩個實例競爭、舊檔損壞、保存失敗後重試及恢復時保留未存輸入。`composer-preserved-ui-v5.log` 產生七語與短視窗畫面，已檢視法文及繁中多副本情境；其後僅更新捲動提示與增加測試。七語各 1,839 keys、零缺漏。無 filter `composer-unloaded-final-full-v1.log` exit 0：2,489 Swift Testing methods／268 suites；送出中強制結束重現及兩項 opt-in live Codex tests skipped。
+
+當時一般送出與頻道插隊尚未接入待送文字交接；後續進度以上節為準。不同實例在已載入同一對話後同時編輯的所有衝突亦未完成驗收，不能據此宣稱可正式上線。
+
+原生 Xcode Debug 與獨立 Debug 封裝及各自驗證通過（`composer-unloaded-final-native.log`、`composer-unloaded-final-native-verify.log`、`composer-unloaded-final-package.log`、`composer-unloaded-final-package-verify.log`）；均為臨時簽章，非正式 Release。
+
+## 帳號分層與舊版草稿恢復（2026-11-04，驗證進行中）
+
+App 現以帳號與對話保存文字及回覆草稿；切換帳號時立即清空舊畫面，隔離各帳號記憶體快取，等待先前保存後再恢復新帳號。儲存暫時失敗時保留該帳號未存內容，切回後重試。尚未顯示的空白狀態不會因導航而覆蓋已存草稿。新版儲存在 `composer-drafts-v2.json`，與舊版原檔分開；兩者均列入啟動安全檢查及額度掃描。未標記帳號的舊稿僅在使用者選擇後複製到目前帳號的獨立副本；編輯新稿不會覆蓋副本，恢復後仍保留至使用者確認移除。原舊檔不刪除，以免與仍在執行的舊版寫入競爭；若舊版更新內容，視窗重新取得焦點時會再次提示。副本移除後新檔只保留用於辨識的 SHA-256 摘要；介面提醒使用者舊版可能仍保有原稿。
+
+`composer-account-isolation-red.log` 重現跨帳號顯示與覆蓋，相關測試已啟用並通過；`composer-account-fingerprint-related-v2.log` 的儲存 25 methods、啟動 106 methods 通過，含舊版並行寫入、兩帳號競爭認領、舊格式相容、儲存失敗與重試、額度及回覆目標。`composer-legacy-dismiss-red.log` 重現去重紀錄保留全文，已改存摘要並於相關測試通過。七語各 1,835 keys、零缺漏；`composer-legacy-ui-final-v2.log` 產生七語窄版及英語／繁中較寬版畫面，法文按鈕截斷已調整並檢視。`composer-account-separate-full-v1.log` 為修正摘要前主動中止，exit 130，不算通過；無 filter `composer-account-final-full-v1.log` exit 0，2,479 Swift Testing methods／268 suites，強制結束重現與兩項 opt-in live Codex tests skipped。該輪啟動後才加入下一段的載入競爭測試，因此未涵蓋它。
+
+`composer-unloaded-conflict-red.log` 重現切換對話後、舊稿尚未載入時立即輸入會覆寫舊稿；後續修正與驗證以上節為準。當時一般送出與頻道插隊仍未接入待送交接；後續進度以上節為準，不得據此宣稱可正式上線。
+
+加入上述待修測試後，`composer-account-final-related-v1.log` 的儲存 25 methods、啟動 107 methods 通過，兩項草稿遺失重現測試 skipped。原生 Xcode Debug 與獨立 Debug 封裝及各自驗證通過（`composer-account-final-native.log`、`composer-account-final-native-verify.log`、`composer-account-final-package.log`、`composer-account-final-package-verify.log`）；均使用臨時簽章，非正式 Release。
+
+## 文字送出交接儲存層（2026-11-04，歷史進度）
+
+草稿儲存層新增待送紀錄：在既有跨程序鎖內，比對目前草稿後原子保留文字、回覆目標、帳號、訊息及程序身分；一般保存保留待送紀錄。復原協調器先透過呼叫端判斷程序是否仍活著，再讀取最新持久訊息；訊息已存則移除紀錄，未存且草稿為空才恢復，已有新稿則保留衝突紀錄。未知或失敗的讀取不應被當成未送出；損壞或不一致的紀錄使讀寫失敗而非覆蓋。多個待送項彼此保留，紀錄依帳號篩選。
+
+當時此儲存層尚未接入 App；目前帳號分層及舊稿介面已有後續進度，送出交接及衝突顯示仍未接入。`composer-send-journal-store-v3.log` 的 18 methods 通過，含跨實例競爭、讀取錯誤、新草稿競爭及持有鎖；`composer-send-journal-related-v1.log` 為較早儲存層版本，草稿 14 methods、App／頻道 144 methods 通過，含上述已知 skipped 測試。該版無 filter `composer-send-journal-full-v1.log` exit 0，強制結束重現及兩項 opt-in live Codex tests skipped；後續又增加帳號隔離儲存層，不能將此結果當成最後來源的完整驗證。
+
+早期 `composer-account-isolation-red.log` 重現切換帳號後仍顯示舊帳號文字，且切回時顯示新帳號文字；後續修正與實際 App 整合以上節為準。`composer-account-scoped-store-v3.log` 的 21 methods 通過，`composer-account-scoped-startup-v2.log` 的 99 methods 通過（當時兩項待修案例跳過）。該版原生 Xcode Debug 和獨立 Debug 封裝及各自驗證通過（`composer-account-scoped-native.log`、`composer-account-scoped-native-verify.log`、`composer-account-scoped-package.log`、`composer-account-scoped-package-verify.log`）；均非正式 Release。
+
+## 直接送出準備期間的停止（2026-11-04，驗證進行中）
+
+一般直接送出在準備與初次保存期間納入可取消工作；按停止、刪除對話或切換帳號會取消準備，非附件送出同樣核對帳號與生命週期。停止發生在尚未持久化訊息之前、且輸入框仍空白時會恢復原稿；若使用者已輸入新草稿，原稿衝突的持久恢復尚待處理。`direct-preparation-stop-red.log` 重現停止後仍寫入訊息及呼叫模型；`direct-preparation-stop-green.log` 與 `direct-preparation-startup-suite.log` 驗證修正及停止／帳號切換／刪除案例，後者 97 methods 通過。這不解決送出過程中強制結束造成的文字草稿遺失。
+
+無 filter `direct-preparation-full.log` exit 1：其他測試組通過，App 958 methods／105 suites 中一項 OCR 斷言失敗；繁體中文、320 點寬的畫面辨識將 EXACT 讀成 EXAT。不得將這一輪記為完整通過。
+
+`direct-preparation-ocr-recheck.log` 相同 28 組畫面單獨重跑通過；這不改變完整回歸的失敗結果。`direct-preparation-startup-suite-v2.log` 包含帳號設定直接切換的額外案例，98 methods／1 suite 通過，其中強制結束重現測試跳過。
+
+`direct-preparation-crash-red.log` 以暫停點確認初次持久訊息仍不存在時，原始文字已從草稿檔移除；強制結束可能遺失。重現測試保留為 disabled，待完成可跨程序復原的文字交接及新舊草稿衝突處理後啟用。
+
+原生 Xcode Debug 與獨立 Debug 封裝及各自驗證通過（`direct-preparation-native.log`、`direct-preparation-native-verify-v2.log`、`direct-preparation-package.log`、`direct-preparation-package-verify.log`）；第一次原生驗證未加 `--xcode-debug`，因 Xcode Debug 的 sandbox 權限例外而失敗，補上正確模式後通過。這些產物均非正式 Release。解鎖後 `security find-identity -v -p codesigning` 仍顯示 0 valid identities。
+
+## 附件草稿跨重啟恢復（2026-11-04，驗證進行中）
+
+待傳附件以帳號、對話及暫存 token 在 SQLite 持久認領；清理過期暫存會保留已認領項。重開或切換回對話時重新驗證檔案內容，並以分段讀取限制驗證記憶體；損壞或無法恢復時保留認領，阻止使用者漏帶附件送出；無法讀取的附件會在草稿中標示並可移除，其餘有效附件保留。移除草稿附件須先完成持有關係的持久移除；刪除對話也查詢未載入的認領。其他對話的草稿查詢不等待正在進行的匯入；等待自身恢復及模型目錄期間若文字、附件、模型、帳號或對話已改變，不送出舊輸入。先前傳送仍待交接時允許新草稿持有相同檔案的獨立 token。
+
+傳送前為附件記錄對話、訊息與程序身分；程序已退出時查詢最新持久對話，依訊息是否存在決定恢復待傳附件或接到已存訊息。程序啟動時間可取得時亦核對以區分 PID 重用，無法核對時採保守等待；同一程序的傳送工作結束後，可在 App 不重啟的情況下重新核對。頻道插隊的部分附件提交失敗，在回滾訊息前先原子保留已提交附件；中斷時仍依持久訊息決定去向。不同實例同時編輯同一對話、刪除對話與傳送交錯後的孤兒認領，以及送出時文字草稿在強制結束下的完整交接仍待處理，不能視為正式上線驗收完成。
+
+`attachment-draft-restart-red.log` 重現重開附件遺失；`attachment-draft-process-identity-focused-v1.log`、`attachment-draft-partial-rollback-focused-v1.log`、`attachment-draft-independent-load-focused-v1.log` 與 `attachment-draft-concurrent-focused-v5.log` 分別驗證程序身分、部分提交回滾、跨對話等待及恢復期間重複匯入。中間版本 `attachment-draft-final-related-v1.log` 的跨對話匯入等待失敗已改用獨立讀取；`attachment-draft-concurrent-related-v1.log` 在繁體中文窄版畫面 OCR 將 EXACT 誤讀為 EXAT 而 exit 1，其他案例通過，截圖及 `attachment-draft-review-ocr-focused-v1.log` 的 28 組獨立重跑確認當次原文可見。`attachment-draft-invalid-removal-related-v1.log` 語音 12 methods／2 suites、附件／額度 63 methods／2 suites、管理／頻道／App 182 methods／3 suites 通過；其後僅為移除按鈕加入七語無障礙標籤。無 filter `attachment-draft-final-full-v1.log` 發現同步送出未等待恢復而主動中止，exit 130，不算通過；共同入口已修正並以 32 個管理組合及等待／取消測試驗證。`attachment-draft-final-full-v2.log` 的模型目錄競爭及 v3 的恢復期間新附件遭覆蓋均已重現與修正；兩次均主動中止 exit 130，不算通過。`attachment-draft-handoff-concurrent-related-v1.log` 通過附件／額度 65 methods／2 suites 及 App／頻道／代理人 217 methods／5 suites。無 filter `attachment-draft-final-full-v4.log` exit 0：2,451 Swift Testing methods／268 suites、135 XCTest／0 failures；兩項 opt-in live Codex tests skipped。原生與全新獨立 Debug 封裝及各自獨立驗證均通過（`attachment-draft-final-native-v1.log`、`attachment-draft-final-native-verify-v1.log`、`attachment-draft-final-package-v1.log`、`attachment-draft-final-package-verify-v1.log`）；均為 ad-hoc 簽章，非正式 Release。七語各 1,828 keys、零缺漏。
+
+## 回覆草稿跨重啟恢復（2026-11-04，驗證進行中）
+
+文字與回覆目標以同一草稿快照依序保存；舊文字草稿格式可讀取並於保存時遷移。切換對話時回覆目標依對話隔離；恢復時核對目標仍屬於該對話，已刪除的目標被清除，草稿文字保留。目標位於目前載入頁之前時保留預覽。附件草稿仍只存在執行中的記憶體；帳號切換、強制結束和不同實例同時編輯同一對話的所有情境未完成驗收。
+
+`composer-reply-restart-red.log` 重現重開時回覆目標遺失；`composer-reply-restart-focused-v4.log` 草稿儲存 8 methods／1 suite、App 9 methods／1 suite 通過，涵蓋舊格式、空文字回覆、已刪除目標、較早訊息、未保存的可見訊息及保存失敗；兩個切換案例連續五輪通過。`composer-reply-unsaved-red.log` 與後續 v1／v2 的失敗在歷史頁載入尚未穩定時觸發，測試先等待載入完成後再驗證可見訊息，產品恢復流程也優先採用目前可見訊息。`composer-reply-restart-full-v1.log` 為加入上述修正而主動中止；v2 原有頻道測試仍按舊的純文字字典格式解碼而失敗，主動中止，兩者均 exit 130，不算通過。測試已改為核對完整新快照並保留原隔離斷言，`composer-reply-restart-focused-v5.log` 的儲存 8 methods／1 suite 與 App 10 methods／2 suites 通過。無 filter `composer-reply-restart-full-v3.log` exit 0：2,425 Swift Testing methods／268 suites、135 XCTest／0 failures；兩項 opt-in live Codex tests skipped。原生及全新獨立 Debug 封裝與各自獨立 verify 通過（`composer-reply-restart-native-v1.log`、`composer-reply-restart-native-verify-v1.log`、`composer-reply-restart-package-v1.log`、`composer-reply-restart-package-verify-v1.log`）；均為 ad-hoc 簽章，並非正式 Release。
+
+## 文字草稿保存與錯誤提示（2026-11-04，驗證進行中）
+
+草稿儲存每次在持久的協作式跨程序鎖內重新讀取，避免不同實例使用過時快取覆寫彼此；解碼、鎖定或寫入失敗不會被當作成功。鎖檔不得在實例持有時移除，這只協調遵守相同鎖定協定的實例。App 在保存失敗時顯示錯誤，修復後可透過繼續編輯重試；刪除對話的草稿清除與先前保存依序執行，避免較早保存復活已刪草稿。
+
+`composer-draft-recovery-red.log` 重現跨實例覆寫、讀取錯誤後覆寫及寫入失敗後快取錯誤；`composer-draft-report-red.log` 重現保存失敗無提示。`composer-draft-report-focused-v1.log` 草稿／語音 19 methods／3 suites 與 App 3 methods／1 suite 通過，包含損壞後修復、真正的子程序持鎖及拒絕不安全檔案。其後僅新增測試的 `composer-draft-delete-queue-focused-v1.log` 驗證鎖住草稿檔時，刪除與後續另一對話保存依序完成。七語各 1,824 keys、零缺漏。無 filter `composer-draft-report-full-v1.log` exit 0：2,417 Swift Testing methods／268 suites、135 XCTest／0 failures；兩項 opt-in live Codex tests skipped。原生與全新獨立 Debug 封裝及各自獨立驗證通過（`composer-draft-report-native-v1.log`、`composer-draft-report-native-verify-v1.log`、`composer-draft-report-package-v1.log`、`composer-draft-report-package-verify-v1.log`），均為 ad-hoc 簽章；當時附件與回覆草稿僅存在記憶體中，回覆草稿的後續增量見上節；實際麥克風與系統語音辨識未驗收，不能據此宣稱正式上線就緒。
+
+## 原生錄音路徑與辨識器作業隔離（2026-11-04，驗證進行中）
+
+原生錄音每次使用不同暫存檔名。系統語音辨識的回呼、取消與 continuation 綁定個別作業；過期回呼或已取消的舊請求不能完成或取消新作業。`voice-recording-path-red.log` 重現 32 次產生同一路徑；`voice-speech-pre-cancelled-red.log` 重現已取消的請求中止正在執行的辨識。`voice-speech-session-focused-v3.log` 語音控制器／辨識器 12 methods／2 suites 與 App 2 methods／1 suite 通過，包含新舊回呼、取消、同步啟動失敗與草稿隔離；使用替身，不代表系統語音服務或麥克風實測。
+
+原生與全新獨立 Debug 封裝及各自獨立 verify 通過（`voice-speech-session-native-v1.log`、`voice-speech-session-native-verify-v1.log`、`voice-speech-session-package-v1.log`、`voice-speech-session-package-verify-v1.log`），均為 ad-hoc 簽章。Mac 鎖屏時受保護附件無法可靠讀取，最後來源的完整相關回歸及無 filter 全套仍待解鎖後執行。
+
+## 語音轉寫的過期回呼（2026-11-04，驗證進行中）
+
+每次麥克風授權及轉寫作業以身分隔離；取消舊錄音後開始新轉寫時，舊作業晚到的取消、錯誤或結果不能改變新作業狀態或清除新錄音的追蹤。`voice-transcription-stale-red.log` 重現舊取消／錯誤使新轉寫退出並遺留新檔；`voice-transcription-stale-focused-v2.log` 語音控制器 7 methods／1 suite 與 App 2 methods／1 suite 通過，包含舊取消、錯誤及成功結果。原生及全新獨立 Debug 封裝與各自獨立 verify 通過（`voice-transcription-stale-native-v1.log`、`voice-transcription-stale-native-verify-v1.log`、`voice-transcription-stale-package-v1.log`、`voice-transcription-stale-package-verify-v1.log`）；均為 ad-hoc 簽章。Mac 仍鎖屏，最後來源的完整相關回歸及無 filter 全套尚待；語音測試使用 fixture，並非實際設備或真人驗收。
+
+## 語音匯入的結果身分（2026-11-04，驗證進行中）
+
+語音結果有獨立識別，匯入完成時只認領最初選取的結果；若使用者重新錄製、丟棄或切換帳號，舊匯入不會取走新結果、加入附件或文字，並嘗試清理自己的暫存。正常匯入在導航後仍回到原對話。錄音設備與轉寫器使用 fixture，這不是麥克風、語音辨識或真人驗收。
+
+`voice-import-identity-focused-v1.log` 因閉包需明確 self 而編譯失敗，已修正；`voice-import-identity-focused-v4.log` 語音控制器 6 methods／1 suite、App 3 methods／1 suite 通過，含重新錄製、丟棄、帳號切換與導航。最後來源的原生及全新獨立 Debug 封裝與各自獨立 verify 通過（`voice-import-identity-native-v1.log`、`voice-import-identity-native-verify-v1.log`、`voice-import-identity-package-v1.log`、`voice-import-identity-package-verify-v1.log`），均為 ad-hoc 簽章。Mac 鎖屏時受保護附件無法可靠讀取，最後來源的完整相關回歸與無 filter 全套仍待解鎖後執行；未借用前批結果。
+
+## 匯入附件期間的傳送與並行狀態（2026-11-04，驗證進行中）
+
+匯入作業依對話計數；同一對話的匯入尚未完成時，送出按鈕、鍵盤送出及頻道插隊均等待，避免文字先送而漏掉附件。其他對話不被等待中的匯入阻擋；整體忙碌狀態直到所有匯入結束才解除。教學錄影匯入也納入計數，完成後才啟動其傳送。
+
+`attachment-overlap-import-red.log` 重現重疊匯入提前解除忙碌，`attachment-import-send-red.log` 重現附件尚未完成時文字先被送出；`attachment-import-send-focused-v1.log` 八項匯入、帳號、導覽與獨立對話案例通過。`attachment-import-send-related-v1.log` 附件／額度 52 methods／2 suites、啟動復原／頻道／導覽 123 methods／4 suites 通過；七語各 1,823 keys、零缺漏。無 filter `attachment-import-send-full-v1.log` 執行期間鎖屏，受保護暫存檔發生 `EPERM`，主動中止 exit 130，不算通過；最後來源完整回歸待解鎖後重跑。原生與全新獨立 Debug 封裝及各自獨立 verify 通過（`attachment-import-send-native-v1.log`、`attachment-import-send-native-verify-v1.log`、`attachment-import-send-package-v1.log`、`attachment-import-send-package-verify-v1.log`）；均為 ad-hoc 簽章，非正式 Release。
+
+## 帳號切換期間的附件匯入（2026-11-04，驗證進行中）
+
+選檔、剪貼簿、語音與教學錄影在匯入開始時擷取帳號及版本；帳號切換後完成的舊匯入不加入目前草稿，並嘗試取消自己的暫存憑證。語音結果在此情況保留供使用者處理。此變更只涵蓋進行中的匯入，不宣稱已存草稿跨帳號或重啟的所有權已完成。
+
+`attachment-import-account-red.log` 重現舊匯入跨帳號加入草稿；`attachment-import-account-focused-v1.log` 含帳號切換及五個既有導覽案例通過。`attachment-import-account-related-v1.log` 因繁體中文窄版畫面將 EXACT 辨識為 EXAT 而失敗；畫面測試在同一影像增加明確英文辨識備選，仍要求完整原文與其他原斷言，`attachment-import-account-ocr-focused-v1.log` 28 個畫面組合通過。`attachment-import-account-related-v2.log` 附件／額度 52 methods／2 suites、啟動復原／頻道／導覽 120 methods／4 suites 通過。無 filter `attachment-import-account-full-v1.log` exit 0：2,409 Swift Testing methods／268 suites、135 XCTest／0 failures；兩項 opt-in live Codex tests skipped。原生與全新獨立 Debug 封裝及各自獨立 verify 均通過（`attachment-import-account-native-v1.log`、`attachment-import-account-native-verify-v1.log`、`attachment-import-account-package-v1.log`、`attachment-import-account-package-verify-v1.log`）；為 ad-hoc 簽章，非正式 Release。
+
+## 對話草稿的附件與回覆隔離（2026-11-04，驗證進行中）
+
+切換對話時分別保存待傳附件、暫存憑證與回覆目標；選檔或其他匯入在切換後完成時仍回到原對話。刪除對話只清除該對話的待傳附件；直接傳送或頻道插隊在確認未保存後失敗時，將未送出的草稿還原至原對話。附件與回覆草稿目前僅存在執行中的記憶體，不宣稱跨重啟恢復；跨重啟 queued 狀態另待處理。
+
+`attachment-conversation-draft-red.log` 重現跨對話共用附件與回覆，`attachment-conversation-navigation-red.log` 重現切換後失敗未還原草稿；`attachment-conversation-draft-focused-v3.log` 六項切換、匯入、刪除與恢復案例通過，`attachment-conversation-priority-focused-v1.log` 頻道插隊新增案例與既有 24 cases 通過。`attachment-conversation-draft-related-v1.log` 附件／額度 52 methods／2 suites，啟動復原／頻道／導覽 119 methods／4 suites 通過。
+
+無 filter `attachment-conversation-draft-full-v1.log` 執行程序消失且缺少完成結果，不算通過。`attachment-conversation-draft-full-v2.log` exit 1：信箱連續卡片一個參數組合兩個斷言失敗，測試依陣列最後項選回覆，但同秒訊息以 UUID 決定順序；單獨重跑 48 cases 通過。測試改用卡片與回覆的入站 ID／publication ID 唯一關聯，保留其他斷言；`attachment-conversation-draft-mailbox-focused-v2.log` 兩個 methods／72 cases 及連續五輪 repeat 通過。無 filter `attachment-conversation-draft-full-v3.log` exit 1：繁體中文窄版深色審核畫面的 OCR 將 EXACT 誤辨為 EXAT，一項斷言失敗；原本 28 cases 在 `attachment-conversation-draft-image-recheck-v1.log` 單獨重跑通過，原斷言未放寬。無 filter `attachment-conversation-draft-full-v4.log` exit 0：2,408 Swift Testing methods／268 suites、135 XCTest／0 failures；兩項 opt-in live Codex tests skipped。原生及全新獨立 Debug 封裝與各自獨立 verify 通過（`attachment-conversation-draft-native-v1.log`、`attachment-conversation-draft-native-verify-v1.log`、`attachment-conversation-draft-package-v1.log`、`attachment-conversation-draft-package-verify-v1.log`），均為 ad-hoc 簽章，非正式 Release。
+
+## 存活草稿的附件逾期保護（2026-11-03，驗證進行中）
+
+附件暫存索引新增程序 PID；維護掃描遇到已逾期但所有者仍存活的 upload 時保留，所有者已結束後仍按原期限清理。無 PID 的舊索引沿用原期限；升級以 SQLite 寫入交易檢查並新增欄位。PID 重用或無權查詢會保守保留，可能延後清理；不保證未採此版本的舊程序或直接修改索引的程序遵循此保護，也不解決重啟後 queued 狀態的所有權。
+
+`attachment-live-draft-expiry-red.log` 重現另一實例刪除仍由存活程序使用的草稿附件；`attachment-live-draft-expiry-focused-v2.log` 共 22 methods 通過，涵蓋舊索引升級、實際子程序存活與結束、舊記錄期限及既有跨程序鎖。`quota-send-partial-attachments-focused-v2.log` 涵蓋第二份附件在資料庫寫入前／後失敗時，兩份原始 bytes 與單一使用者訊息的恢復。`attachment-live-draft-expiry-related-v1.log` 附件／額度 52 methods／2 suites、啟動復原／頻道 107 methods／2 suites 通過。無 filter `attachment-live-draft-expiry-full-v1.log` 長時間無輸出，取樣 `attachment-live-draft-expiry-full-sample-v1.txt` 顯示既有測試卡在 Foundation `Process.waitUntilExit`，子程序已不在程序清單；主動中止 exit 130，不算通過。相關測試改為最多五秒輪詢 PID 確認消失，保留所有者存活／結束斷言；`attachment-live-draft-owner-exit-v1.log` 及連續五輪 repeat 通過。無 filter `attachment-live-draft-expiry-full-v2.log` exit 0：2,401 Swift Testing methods／268 suites、135 XCTest／0 failures；兩項 opt-in live Codex tests skipped。原生與全新獨立 Debug 封裝及各自獨立 verify 通過（`attachment-live-draft-expiry-native-v1.log`、`attachment-live-draft-expiry-native-verify-v1.log`、`attachment-live-draft-expiry-package-v1.log`、`attachment-live-draft-expiry-package-verify-v1.log`），均為 ad-hoc 簽章，非正式 Release。
+
+## 額度預留與掃描的計費空窗（2026-11-03，驗證進行中）
+
+失效預留在掃描期間持續計費，只有權威掃描結果與帳本一起提交時才清除；未提供掃描結果的 reconcile 不清除失效預留。重建已掃描記錄時保留已提交及失效預留兩者的最高版本。縮小既有記錄時，在提交前仍計入舊大小；內容識別不同時，兩份內容在提交前分別計費。這些限制適用遵守此帳本鎖的新呼叫端，不保證其他 store 或未採鎖程序的全域一致性。
+
+`quota-scan-reservation-gap-red.log` 重現掃描前清除預留造成另一實例超額預留；`quota-scan-reservation-generation-red.log` 重現重建後版本倒退；`quota-shrinking-reservation-red.log` 重現縮小預留提前釋放容量。`quota-scan-reservation-gap-focused-v4.log` 額度 30 methods／1 suite 通過，含跨實例交錯、過期掃描拒絕、寫入前故障、兩種內容身分及原隔離轉移。`quota-scan-reservation-gap-app-v2.log` 不需讀取受保護附件的應用層相關 9 methods／1 suite 通過。最後來源的原生與全新獨立 Debug 封裝及各自獨立 verify 通過（`quota-scan-reservation-gap-native-v1.log`、`quota-scan-reservation-gap-native-verify-v1.log`、`quota-scan-reservation-gap-package-v1.log`、`quota-scan-reservation-gap-package-verify-v1.log`），均為 ad-hoc 簽章；解鎖後 `quota-scan-reservation-gap-related-v1.log` 附件／額度 49 methods／2 suites、啟動復原／頻道 106 methods／2 suites 通過；無 filter `quota-scan-reservation-gap-full-v1.log` exit 0：2,397 Swift Testing methods／268 suites、135 XCTest／0 failures，兩項 opt-in live Codex tests skipped。
+
+## 傳送期間相同附件的新草稿（2026-11-03，驗證進行中）
+
+已重現先前傳送因額度及附件引用失敗而等待恢復時，再把相同內容加入新草稿，恢復任務會誤消耗新草稿的暫存 token。傳送輸入現在擷取自己的暫存 token；正常提交、失敗回滾及延後復原均使用該快照，只有 token 一致時才移除目前草稿的索引。頻道插隊的人工傳送也在擷取輸入時固定 token。一般直接傳送在對話已存、附件索引單獨失敗時，也改走保留原訊息與重試引用的流程；該增量尚未執行測試。
+
+`quota-send-shared-draft-red.log` 重現 token 被錯誤消耗；`quota-send-shared-draft-focused-v1.log` 新情境通過，但其他附件讀取案例因鎖屏取得 `EPERM` 而失敗，不能當成通過。`quota-send-shared-draft-investigate-v1.log` 再次確認受保護 blob 讀取的權限錯誤；`quota-send-shared-draft-build-v3.log` 最後來源的測試 target 編譯成功；索引寫入前及寫入後回條失敗的測試已加入；`quota-send-shared-draft-locked-v1.log` 中保存、引用與憑證的前置斷言未報錯，但模型重送與直接讀取 blob 失敗，後者明確為鎖屏 `EPERM`，此輪不算通過。`quota-send-shared-draft-locksafe-v1.log` 三個不需讀取受保護附件的案例通過，`quota-send-shared-draft-quota-v1.log` 額度 27 methods／1 suite 通過；原生及全新獨立 Debug 封裝與各自獨立 verify 均通過（`quota-send-shared-draft-native-v1.log`、`quota-send-shared-draft-native-verify-v1.log`、`quota-send-shared-draft-package-v1.log`、`quota-send-shared-draft-package-verify-v1.log`），均為 ad-hoc 簽章。其後額度增量已變更來源：解鎖後 `quota-scan-reservation-gap-attachment-v1.log` 的 7 methods 通過，含索引寫入前後及刪除舊訊息後讀取新草稿附件；最後來源的相關回歸、完整測試與 build 以上節為準。
+
+## 額度回復期間的附件引用失敗（2026-11-03，驗證進行中）
+
+對話已存、quota 回條持續失敗且附件引用也無法寫入時，背景恢復會持續嘗試建立引用；直到引用及失敗狀態均保存完成才允許使用者重試。若暫存提交失敗但補建引用成功，會嘗試清理未消耗的暫存憑證，已消耗則清理為無操作。這不解決跨程序／重啟期間 queued 的所有權判定，也不保證儲存長期不可用或暫存逾期時檔案永久保留。
+
+`quota-send-attachment-recovery-red.log` 重現引用尚未建立卻開放重試；`quota-send-attachment-recovery-focused-v1.log` 新測試在狀態保存完成與背景任務退場之間立刻重試而失敗，調整測試等待可重試後，`quota-send-attachment-recovery-focused-v3.log` 的 5 methods 通過，包含故障解除後原始 bytes 和單次模型呼叫，以及暫存憑證清理。`quota-send-attachment-recovery-related-v1.log` 附件／額度 46 methods／2 suites、啟動復原／頻道 104 methods／2 suites 通過；無 filter `quota-send-attachment-recovery-full-v1.log` exit 0：2,392 Swift Testing methods／268 suites、135 XCTest／0 failures，兩項 opt-in live Codex tests skipped。原生及全新獨立 Debug 封裝與各自獨立 verify 通過（`quota-send-attachment-recovery-native-v1.log`、`quota-send-attachment-recovery-native-verify-v1.log`、`quota-send-attachment-recovery-package-v1.log`、`quota-send-attachment-recovery-package-verify-v1.log`）；均為 ad-hoc 簽章，非正式 Release。
+
+## 持續額度提交失敗後的直接傳送（2026-11-03，驗證進行中）
+
+直接傳送的對話已落盤，但額度回條及重播均失敗時，保留預留與已存訊息，將畫面中的回覆標為失敗；附件引用也會接到已存的使用者訊息。背景等待額度恢復後再保存失敗狀態，使用者可自行重試，並不自動呼叫模型。恢復期間暫緩新傳送、重試及刪除訊息；其他對話變更會更新待保存內容。刪除對話或切換帳號會撤銷舊保存任務，避免覆寫後續操作。帳號切換或程式結束發生在失敗狀態保存之前時，磁碟仍可能保留 queued，跨切換／重啟復原尚未完成；附件引用寫入失敗的後續增量與限制以上節為準。
+
+`quota-send-pending-red.log` 重現已存回覆停在 queued 且無法重試；`quota-send-pending-focused-v3.log` 因測試編譯期間再次修改來源而使用舊刪除程式碼，保留其失敗紀錄。重新建置後 `quota-send-pending-focused-v4.log` 的三項文字、附件與帳號切換案例通過，含新草稿、提早重試、訊息刪除及重新命名交錯。七語各 1,822 keys、零缺漏；`quota-send-pending-related-v1.log` 額度 27 methods／1 suite 及啟動復原、頻道 102 methods／2 suites 通過。無 filter `quota-send-pending-full-v1.log` 執行期間鎖屏，受保護暫存檔發生 `EPERM`，主動中止 exit 130，不算通過；解鎖後無 filter `quota-send-pending-full-v2.log` exit 0：2,390 Swift Testing methods／268 suites、135 XCTest／0 failures；兩項 opt-in live Codex tests skipped。原生及全新獨立 Debug 封裝與各自獨立驗證均通過（`quota-send-pending-native-v1.log`、`quota-send-pending-native-verify-v1.log`、`quota-send-pending-package-v1.log`、`quota-send-pending-package-verify-v1.log`）；均為 ad-hoc 簽章，並非正式 Release。
+
+## 直接傳送的額度回條重播（2026-11-03，驗證進行中）
+
+直接傳送在對話確實寫入後，若第一次額度提交回條失敗，但使用原 token 的冪等重播已成功，現在繼續建立附件引用與執行模型，而不是留下永遠排隊的空白回覆。只有儲存操作已正常返回且提交重播確認成功才採用這個結果；儲存操作自身失敗或重播仍失敗仍拋錯，後者保留預留。這項恢復只套用一般直接傳送的初次保存，頻道接收及其他寫入維持既有契約。
+
+`quota-send-replay-red.log` 真正重現模型未執行與空白 queued 回覆。`quota-send-replay-focused-v2.log`／v3 的附件測試 fixture 錯把可呼叫工具的 provider 當一般文字 provider，已修正 descriptor 並保留原紀錄；v4 的文字、附件、持續失敗及 rename 前重播 4 項通過。`quota-send-replay-related-v1.log` 的 quota 27 methods／1 suite 與 App／頻道 99 methods／2 suites 通過；另確認操作自身失敗不會誤報成功。
+
+無 filter `quota-send-replay-full-v1.log` exit 1，群組優先權測試兩個 review cases 共四 issues；相同 source 單獨重跑通過，但連續重跑第三次再次失敗。其等待工具在 predicate 曾成立後立即重做一次非原子的 predicate，瞬間狀態可能改變；測試工具改為在首次觀察成立時返回，保留原八秒時限、產品流程及後續斷言。`quota-send-group-recheck-v2.log` 及連續八輪 `quota-send-group-stable-*.log` 均通過，不能僅靠這些推定已消除所有原因。重新編譯後無 filter `quota-send-replay-full-v2.log` exit 0：2,387 Swift Testing methods／268 suites、135 XCTest／0 failures，兩項 opt-in live Codex tests skipped，原群組案例四種組合在全套通過。原生與獨立 Debug build 及各自獨立 verify 通過（`quota-send-replay-native-v1.log`、`quota-send-replay-native-verify-v1.log`、`quota-send-replay-package-v1.log`、`quota-send-replay-package-verify-v1.log`），為 ad-hoc 簽章，非正式發行。
+
+## 額度滿載時重用隔離附件（2026-11-03，驗證進行中）
+
+當附件 lifecycle 會驗證並重用相同 digest 的隔離副本，額度帳本可預留從隔離記錄轉到活躍記錄；預留落盤期間保留原記錄，並阻止其他實例修改兩端，提交時原子轉移，釋放則保留原記錄。附件內部容量檢查也不再把已索引的隔離副本重複計算；實際重用前仍須驗證檔案。這只適用已記帳、相同 SHA-256 與大小的附件轉移，其他 store 和生命週期轉換的限制不變。
+
+`quota-full-restage-red.log` 重現 256 MiB 滿載時原有附件遭拒；`quota-local-restage-red.log` 重現 lifecycle 容量檢查重複計費。`quota-full-restage-focused-v1.log` 有一個先前測試預期隔離帳目直到掃描才移除而失敗，已改為檢查新原子轉移後的實際狀態；`quota-full-restage-focused-v3.log` 的 53 methods／3 suites 通過，含雙實例衝突、釋放、預留／提交前後故障、重開重播與實際 lifecycle 容量。產品來源的無 filter `quota-transfer-full-v1.log` exit 0：2,381 Swift Testing methods／268 suites、135 XCTest／0 failures，兩項 opt-in live Codex tests skipped。其後只新增的滿載隔離檔損壞測試與轉移回歸在 `quota-transfer-corruption-focused-v1.log` 通過，確認拒絕重用時保留原檔並繼續計額；`quota-transfer-dead-owner-focused-v1.log` 以真實子程序 PID 模擬持有者結束，驗證檔案移動前後掃描都保留正確計額。原生與獨立 Debug build 及各自獨立 verify 通過（`quota-transfer-native-v1.log`、`quota-transfer-native-verify-v1.log`、`quota-transfer-package-v1.log`、`quota-transfer-package-verify-v1.log`），使用 ad-hoc 簽章，非正式發行。
+
+## 附件重用、大小上限與頻道額度（2026-11-03，驗證進行中）
+
+同一 digest 的隔離附件重新暫存時，lifecycle 在目錄鎖內核對檔案內容與身分，再重用單一副本；兩份歷史副本均符合時可合併，損壞、符號連結、硬連結、FIFO 及目錄均拒絕且保留原資料。寫入成功後排程重掃，修正可能殘留的舊隔離記帳。`quota-restage-duplicate-red.log` 與 `quota-restage-existing-red.log` 重現重複副本，`quota-restage-corruption-red.log` 重現未驗證隔離檔；`quota-restage-reuse-focused-v3.log` 涵蓋這些情境與額度回歸並通過。當時額度接近上限時仍可能雙倍預留而被拒，後續轉移增量以上節為準。
+
+live 帳本將狀態記錄維持 8 MiB，附件 blob 使用至多 200 MiB，所有記錄仍受 256 MiB 總額限制；實際選檔另外維持一般附件 25 MiB／影片 200 MiB 的格式限制。`quota-attachment-size-red.log` 重現 9 MiB 文件和 26 MiB 影片錯誤拒絕，`quota-attachment-size-focused-v2.log` 驗證較大檔案、200 MiB 帳本邊界、總額、重開及 MIME 偽裝防護。較大選檔目前以有界記憶體快照擷取，尚未完成串流擷取及高併發資源驗收。
+
+頻道下載與手動選檔改在安裝前預留 `channel-attachment-blob`，採用相同的 captured bytes，仍維持頻道 25 MiB 限制。`quota-channel-attachment-red.log` 重現兩條路徑可繞過損壞帳本；`quota-channel-attachment-focused-v1.log` 共 36 methods／2 suites 通過，包含兩條路徑、來源替換與頻道上限。`quota-channel-connectors-focused-v1.log` 另有 3 個模擬 Slack／Discord connector 測試通過，不代表真實外部服務驗收。
+
+解鎖後以本批來源重跑無 filter `quota-channel-full-v1.log` exit 0：2,376 Swift Testing methods／268 suites、135 XCTest／0 failures，兩項 opt-in live Codex tests skipped；前次鎖屏的 UI 斷言及受保護檔案 `EPERM` 歷史保留。原生與獨立 Debug build 及各自獨立 verify 通過（`quota-channel-native-v1.log`、`quota-channel-native-verify-v1.log`、`quota-channel-package-v1.log`、`quota-channel-package-verify-v1.log`），為 ad-hoc 簽章。附件 lifecycle 與其他 store 的剩餘跨程序／跨 store 限制，以及正式 Release、公證、真人及外部服務驗收仍未完成。
+
+## 附件掃描協調（2026-11-03，驗證進行中）
+
+配額掃描取得附件 lifecycle 的跨實例目錄鎖，持有至完整 inventory 與帳本提交結束；取消或失敗時釋放，鎖逾時會排程重試。寫入預留與掃描 fence 仍各自生效。`quota-attachment-scan-lock-red.log` 重現掃描暫停時另一 lifecycle 已完成隔離；`quota-attachment-scan-lock-focused-v2.log` 共 37 methods／3 suites 通過，包含正常及取消掃描時另一實例等待與恢復、既有新寫入 fence，以及本批附件額度案例。
+
+當時掃描結束後的附件隔離／還原／刪除仍不會原子更新帳本；後續同 digest 重用增量與剩餘限制以上節為準。其他 store 和未遵守鎖的程序也不受這把鎖保護。這只修掃描執行期間的交錯，不能稱全域 quota 競態已完成。當時來源的原生與獨立 Debug build 及各自 verify 均通過（`quota-scan-lock-native*.log`、`quota-scan-lock-package*.log`），為 ad-hoc 簽章；後續增量不能借用此 build 驗收。
+
+## 選檔附件額度（2026-11-03，驗證進行中）
+
+使用者選取的附件改以 no-follow／nonblocking descriptor 擷取有界 bytes，前後核對身分、大小及修改時間，在預留對應 digest 與大小之後才安裝同一份 bytes；保留原檔名及既有 MIME 推定。`quota-selected-attachment-red.log` 重現損壞帳本仍可寫入且無額度記錄；`quota-selected-attachment-focused-v3.log` 共 34 methods／3 suites 通過，包含預留後替換來源、符號連結／FIFO／超限拒絕、當時的 8 MiB 邊界，以及 blob 落盤而上傳索引失敗時仍記帳。當時 AppModel 附件單筆上限是 8 MiB，低於 `AttachmentLimits` 的 25／200 MiB 類型上限；後續調整以上節為準。
+
+當時來源的原生與獨立 Debug build 及各自 verify 均通過（`quota-source-snapshot-native*.log`、`quota-source-snapshot-package*.log`），為 ad-hoc 簽章；後續掃描鎖增量以上節為準。鎖屏狀態下，最後來源的無 filter 全套尚待。附件 lifecycle 轉換與額度的剩餘限制以上節為準。真實服務、真人／最低 macOS、Release／公證與全功能上線驗收亦未完成。
+
+## 剪貼簿與 peer 圖片額度（2026-11-03，驗證進行中）
+
+peer 圖片複製至聊天附件 store 前，以原 bytes 與 digest 預留 `attachment-blob`；剪貼簿附件亦先以擷取 bytes 預留額度，不再先寫一份多餘暫存檔。這些已接入的 blob 寫入若操作開始後拋錯，保守提交或保留預留並排程掃描核實，避免檔案已寫入但額度被釋放；掃描可移除實際沒有寫入的暫時記帳。此策略亦套用其他已經以 `attachment-blob`／`agent-image-blob` 預留的寫入；當時 file URL 附件與 lifecycle 移動仍是缺口，選檔增量以上節為準。
+
+`quota-peer-projection-red.log` 在真實 peer 圖集重現兩個實體檔無額度記錄，另有鎖屏期間的 `EPERM`；單獨驗證預掃描邊界的 `quota-peer-projection-v2.log` 通過，既有完整 persistence cases 未移除。`quota-partial-blob-red.log` 重現操作拋錯失去記帳；`quota-partial-projection-focused-v4.log` 的實際 lifecycle 在索引寫入後故障、額度 commit 故障重試、預留失敗不執行，以及 peer 投影共 5 methods 通過。`quota-clipboard-stage-red.log` 是新測試編譯失敗，`quota-clipboard-stage-red-v2.log` 重現損壞帳本仍可暫存；`quota-blob-final-focused-v1.log` 共 29 methods／3 suites 通過，早於移除剪貼簿暫存檔。系統仍回報鎖屏；`quota-partial-projection-focused-v1.log` 在代理圖片受保護 blob 讀取 `EPERM`，其餘相關新案例通過。最後來源的完整回歸、build 及獨立 verify 尚待；鎖屏造成的失敗不可當成通過。
+
+## 配額跨實例協調與傳送失敗復原（2026-11-03）
+
+新版帳本透過持久目錄鎖協調合作的不同實例，每次變更先讀取最新狀態；掃描前取得包含目錄身分與帳本版本的 fence，拒絕仍有預留或掃描期間已變動的結果。仍存活程序持有的預留不因逾時而被其他實例刪除；帳本與鎖檔拒絕不安全的符號連結、硬連結及非一般檔案。應用層在帳本不可用時拒絕受額度管理的寫入，修復後可重新開啟；已完成操作的 quota commit 失敗會保留預留並排程重試。直接傳送的初始儲存若失敗，重新讀取持久內容，僅在確認訊息未儲存時撤回畫面並還原草稿，避免將已儲存但回條失敗的訊息重複傳送。
+
+掃描的 conversation UUID 已統一與寫入相同的大小寫，正常與隔離目錄中的附件／代理圖片實體副本分別計額。真實紅燈與回歸紀錄在 `.build/validation/quota-cross-instance-red.log`、`quota-scan-fence-red.log`、`quota-scan-generation-red.log`、`quota-live-owner-red.log`、`quota-ledger-path-red.log`、`quota-authority-red.log`、`quota-direct-draft-red.log`、`quota-conversation-identity-red.log`、`quota-quarantine-copies-red.log`。`quota-identity-focused-v1.log` 有一個測試直接比較 SQLite 往返後不同精度時間戳的失敗，已改為比較 ID、內容與送達狀態；最終 focused v2 的 53 methods／3 suites 通過。`quota-coordination-full-v1.log` 因發現 conversation UUID 錯誤而主動中止 exit 130；修正後無 filter full v2 exit 0：2,348 Swift Testing methods／268 suites、135 XCTest／0 failures，兩項 opt-in live Codex tests skipped。原生與 standalone Debug 建置及各自獨立 verify 通過，為 ad-hoc 簽章，不是正式發行。
+
+其後使用者選取的代理圖片改為先透過 no-follow descriptor 擷取與驗證一份有界 bytes，依該份內容的 digest 和大小預留額度，再安裝同一份 bytes；重複內容沿用同一記錄。`quota-selected-image-red.log` 重現損壞帳本仍可寫入且無帳本記錄，`quota-selected-image-focused-v1.log` 32 methods／2 suites 通過；`quota-selected-image-limit-v1.log`／v2 因 fixture 產生相同圖片而失敗，改用不同尺寸後 `quota-selected-image-limit-v3.log` 證實滿額拒絕、原 blob 不變。圖片增量的原生與獨立 Debug 建置及各自 verify 通過，仍是 ad-hoc 簽章。圖片增量的無 filter `quota-selected-image-full-v1.log` 有群組側欄 UI 斷言失敗，並在大量暫存檔 `EPERM` 後主動中止 exit 130；同時系統回報 `CGSSessionScreenIsLocked=Yes`，原因尚待解鎖重跑確認，未關閉檔案保護或變更原測試。此輪不算通過；前述 full v2 早於圖片增量，不能作為本次全套證明。
+
+此協調僅適用遵守鎖的新帳本呼叫端；其他 app stores 尚未全面跨程序協調。當時一般附件暫存及部分圖片跨儲存投影仍未納入全域額度預留，後續增量與尚存限制以上方各節為準；外部服務、真人／最低 macOS 與 Release／公證仍待，不宣稱正式上線完成。
+
+## 配額帳本失敗復原（2026-11-03）
+
+寫入 atomic rename 前失敗時，reserve／commit／release／remove／reconcile 回復同一執行中帳本的完整狀態與版本；rename 後的失敗保留已落盤狀態。應用層在重整成功後才更新版本快取，並在寫入前讀取帳本最新版本；版本耗盡明確拒絕。底層操作已正常返回但 quota commit 失敗時，先冪等重試一次，仍失敗則保留預留額度供重整，不把已寫入內容當成免費空間。操作自身在拋錯前的部分副作用仍依各呼叫端復原；當時帳本尚未使用跨程序共同鎖，其後增量與邊界以上節為準。
+
+五種 rename 前失敗與重試有 18 個原始紅燈；另重現失敗重整污染版本、已持久重整的回條錯誤，以及已寫入資料在 quota commit 失敗後失去預留。相關回歸最後通過 78 methods／6 suites；先前 12 個頻道測試因原斷言依賴未提交的兩次虛假版本遞增而失敗，保留紀錄並按實際持久化次數修正後原範圍重跑通過。無 filter 串行 full v2 exit 0：2,328 Swift Testing methods／268 suites、135 XCTest／0 failures，兩項 opt-in live Codex tests skipped。原生與 standalone Debug 建置及各自獨立 verify 通過，使用 ad-hoc 簽章，不是正式發行。記錄在 `.build/validation/quota-*.log`，未稱整體 parity 或正式上線完成。
+
+## 附件跨程序協調（2026-11-03）
+
+共用同一附件目錄與索引的新版 lifecycle，以持久的目錄鎖協調所有檔案／索引操作；本實例佇列先序列化，鎖等待在背景執行並預設 30 秒逾時。符號連結、硬連結、目錄與 FIFO 鎖檔拒絕，正常釋放、程序被終止及逾時後恢復已有測試。鎖為 advisory：不支援鎖檔被移除／替換、未採鎖的舊版或直接修改儲存。跨實例紅燈重現登記前清理造成資料遺失；最後 focused v3 與 related 通過 74 methods／7 suites。無 filter 串行全套 exit 0：2,322 Swift Testing methods／268 suites、135 XCTest／0 failures，兩項 opt-in live Codex tests skipped。原生與 standalone Debug 建置及各自獨立 verify 通過；使用 ad-hoc 簽章，不是正式發行。記錄在 `.build/validation/attachment-cross-instance-*.log`。外部服務、真人／最低 macOS 與 Release／公證仍待驗證，整體 parity 維持 partial。
+
+## 附件復原與共用草稿（2026-11-03）
+
+未過期的 staged upload 現在參與 reachability，避免復原或垃圾收集把草稿檔案當成無主檔案。取消／過期其中一筆時也檢查其他 upload 與訊息引用；同一 lifecycle 的檔案／索引操作序列化，代理圖片投影改走同一協調器。當時跨程序或獨立 lifecycle 實例仍無共同鎖；其後的增量與邊界以上節為準。
+
+兩個真實紅燈分別重現草稿被清除及中斷後取消一筆使另一筆暫時無法讀取；最後相關測試 39 methods／6 suites 通過。無 filter 串行 full v4 exit 0：2,319 Swift Testing methods／268 suites、135 XCTest／0 failures，兩個 opt-in live Codex tests skipped。full v3 exit 1 的 AVIF 畫面像素差異與 HST／HAST 測試失敗保留；AVIF 原案例單獨及 full v4 通過，日期測試調整為接受兩個系統時區縮寫，仍檢查確切日期與時間。隔離原生 Debug 建置與全新 standalone Debug 封裝及各自獨立 verify 通過（含四個 executable、資源、entitlements、deep strict codesign）；ad-hoc 建置不是正式簽章。日誌在 `.build/validation/filicon-attachment-*.log`、`filicon-full-failures-recheck.log`、`attachment-native-*.log` 和 `attachment-package*.log`。live 服務、真人／最低 macOS 及 Release／公證未驗證，整體 parity 仍 partial。
+
 ## 靜態 WebP 輸入（2026-10-12，本批必要 gates 通過）
 
 基線 `e1707b7`，擴充手動 mailbox／群組、foreground direct publication／單一 peer 與當次 admitted channel 的有界圖片；WebP 在 provider wire／CAS／核准／外部首張回覆保留原始 bytes，拒絕動畫、損壞與超限 container／frame。真正 Slack／Discord 下載分類漏點亦已紅燈重現並修正，不信副檔名或遠端 MIME。最後 focused v2 的 57 methods／10 suites／425 cases、七語各 1,821 keys／0 missing、同一產品 source 的兩種隔離 Debug build／獨立 verify 通過；fresh 無 filter full v1 terminal exit 0：2,311 Swift Testing methods／268 suites＋135 XCTest／0 failures（各 17 runners；App 867／105、1,012.309 秒）。兩項 opt-in live skipped，原完整測試範圍與真正紅燈歷史保留；七語 peer 說明及兩張明暗／寬窄核准畫面已目視。最後 source hashes／diff check 通過，隨本批本機提交，未 push；完整證據見 [靜態 WebP 輸入驗收](Static-WebP-input-validation.md)。不借本批成功稱其他格式／host／真人／外部服務／Release／公證完成，48 分類及整體 partial 保留；未 launch／重啟使用者 App 或 Xcode／改真實資料。
@@ -1468,8 +2784,8 @@ reference `source/host/extensions/automations/extension.ts` 的 production compo
 | 分類／能力 | reference 的已確認契約 | Filicon 當前邊界與下一個必要條件 |
 | --- | --- | --- |
 | AUTO-03／GitHub CI | `sand-automation-cloud-sync.ts` 將 repo、branch、SUCCESS／FAILURE／ANY 編成 `GitCICompletedEvent`，後端 relay 交付已分類的 `ci-passed`／`ci-failed` | 本機 normalizer 只承認同 repo 的 completed push `workflow_run`；不是等同後端 CI-completed 契約。該 source 呼叫鏈沒有 all-checks 查詢／彙整演算法，proto 也僅有欄位，不能把歷史「checks 彙整」用語當成已讀過的完整實作。若補此能力，須先定義 CI 完成範圍、可信事件／查詢來源、branch／commit／重跑身分及 pending／取消語意，不能因單一 workflow success 就回報所有 checks 通過。 |
-| AUTO-03／Slack 名稱與自身反應 | relay 訂閱 channel 文字，後端回報 unresolved／bot membership；wire event 的 channelName／channelId 與 isSelf 由後端供應，cloud trigger 使用 onlyOwnerReactions | 本機入口接受明確 conversation ID 或 *，沒有可信的人類登入身分／名稱目錄，bySelf true 仍拒絕。`SlackChannelConnector.profile` 的 auth.test 回報配置 token 所屬 bot，不能冒充人類 owner。下一步須有帳號＋workspace 綁定的使用者授權／可信目錄及撤銷策略，不接受 webhook 自報 isSelf 或猜測名稱。 |
-| AUTO-03／Teams 已登入使用者限制 | cloud trigger 傳 tenant／team／channel、literal／regex 及 blockUnauthenticatedTeamsUsers；reference matcher 在 platformMatched 邊界依賴後端驗證 | Filicon outgoing HMAC 僅證明傳輸，aadObjectId 不證明登入 Filicon。預設登入限制下事件仍 fail closed；模型／人工只能保存受限定義。須補可信 tenant＋application-user 綁定、登入驗證與撤銷／帳號切換，不能把簽章、AAD 字串或 payload authenticated=true 當作該權限。 |
+| AUTO-03／Slack 名稱與自身反應 | relay 訂閱 channel 文字，後端回報 unresolved／bot membership；wire event 的 channelName／channelId 與 isSelf 由後端供應，cloud trigger 使用 onlyOwnerReactions | Routine 編輯器可透過目前 Filicon 帳號下的啟用 Slack 連線查詢 `#頻道名`，核對 token 工作區並儲存唯一的 conversation ID。仍可直接填 ID 或 `*`。自身反應需要可信的人類授權及撤銷機制，`bySelf` 目前拒絕寫入。真實 Slack 工作區待驗收。 |
+| AUTO-03／Teams 已登入使用者限制 | cloud trigger 傳 tenant／team／channel、literal／regex 及 blockUnauthenticatedTeamsUsers；reference matcher 在 platformMatched 邊界依賴後端驗證 | 已新增 Filicon 帳號與 Microsoft Graph 使用者的短效連結，並在簽章入口、持久佇列及執行交接檢查同一租用戶、發送者與登入世代。未連結、到期、撤銷或不相符時仍拒絕受限條件；不信任 payload 自稱的 authenticated。尚未以真實 Microsoft 帳號、應用程式註冊及正式簽署版本驗證，亦不提供即時遠端撤銷通知或 Graph 訂閱。 |
 
 `native-image-preview-unlocked-full.log` 中 `GitHub routine event boundaries`、`Slack routine event boundaries`、`Teams outgoing event boundaries` 三個現存 suite 均通過；包含九種 workflow conclusion、偽 self 拒絕，以及 signed webhook／AAD 不代表 application-user authentication。這些證明目前有限契約與 fail-closed 行為，不證明新平台能力已補齊。完整回歸及封裝證據見本檔最新圖片段落，沒有因 documentation 再核對修改 production 政策或重新執行 live 測試。
 
@@ -1565,3 +2881,375 @@ reference `a9f633e09d49a85829b8236331b9e21f7e612634` 的 `source/host/extensions
 依測試技能使用固定 conversation ID、受控 gate、假 provider／executor／transaction hook 與 CustomDump。`shared-runner-completion-red.log` 為新 6 項測試函式、49 初始案例的 56 個失敗斷言；另 `shared-runner-gemini-red.log` 為 2 項函式／7 案例的 9 個失敗斷言，包含 host effect 實際被執行的探針。修正後 runner completion 有 58 案例，Gemini 7 案例；實際 App 群組／mailbox／現有 background 入口、排程、Stop／切帳號、核准、provider contract、工具順序與舊批次回歸共 124 tests／9 suites 在 `shared-runner-completion-focused-final.log` 通過。早期普通 `xcodebuild` 因系統選用 CommandLineTools 無法啟動；指定完整 Xcode 的 `shared-runner-completion-native-final.log` BUILD SUCCEEDED，未變更 xcode-select 或使用者 Xcode 狀態。`shared-runner-completion-package.log` 四個執行檔、deep／strict 簽章與 app／XPC entitlements 通過，七語各 1,724 keys／0 missing。
 
 最後完整串行回歸 `shared-runner-completion-full.log` exit 0：135 XCTest＋1,640 Swift Testing（核心 877／100 suites、App 532／74 suites；兩項 opt-in live Codex 測試略過）。略過測試不算真實 Codex／外部服務驗收。日誌在 `.build/validation/`，不提交產物。本批未 push、未啟動／重啟使用者 App／Xcode、未修改真實帳號／群組／連線、未延伸 direct／group／mailbox 的記憶 consent。真正 automation／workflow background session、management／group runner、獨立工具與記憶授權及外部平台／其他分類驗收仍保留。
+
+## 2024 HTTP＋SSE 的客戶端取消通知（2026-11-10）
+
+依 [MCP 2024-11-05 cancellation 規格](https://modelcontextprotocol.io/specification/2024-11-05/basic/utilities/cancellation)，只取消已送出且仍可能執行的請求，初始化不可取消；伺服器可以忽略通知。前一批舊 SSE 支援所記錄的「尚未送出客戶端取消通知」由本節補上。
+
+- 共享串流的請求在 POST 確認 2xx、尚未觀察到相符最終回覆後，如遭取消或逾時，最多嘗試一次 `notifications/cancelled`，使用實際 wire ID；授權重試使用重試後的 ID。POST 尚未確認、初始化、已觀察到最終回覆均不發通知。
+- 在串流接收 callback 同步撤銷回覆 fence，避免 actor 事件佇列延遲使已完成請求被取消。通知使用原已驗證的同源 endpoint 和該 POST 的認證標頭，不另做憑證解析或更新；實際交付由 session 與回覆 fence 共同保護，關閉連線或已收到回覆可阻止尚未交付的通知。
+- 通知最多等待一秒，之後撤銷共用連線；不合作的載入器不能使呼叫無限等待，且連線撤銷後不能晚送。通知是盡力而為，不能保證伺服器中止、撤回已交付的封包或回滾已完成的遠端效果。
+- 隔離測試涵蓋已接受與尚未確認的 POST、初始化、逾時、重試 ID、最終回覆與關閉連線搶先、卡住的通知及 URLSession 載入器；不使用真實帳號或外部服務。最初紅燈記錄於 `/tmp/filicon-http-plus-sse-cancel-red.log`，修正後 31 項聚焦測試於 `/tmp/filicon-http-plus-sse-cancel-target3.log` 通過。
+
+最後完整串行回歸 `/tmp/filicon-http-plus-sse-cancel-full.log` exit 0，Swift Testing 共 3,041 項（其中 7 項略過），無失敗；測試含隔離 fixture，不能代替第三方服務與正式發布驗收。原版平台後端、live provider、簽署公證及先前 audit 記錄的其他未完成項仍須處理，本批不宣稱已可正式上線。
+
+本批完整回歸另有 530 項 XCTest 通過；需安裝或連接 Codex 的測試有略過，不計為 live 驗收。`/tmp/filicon-http-plus-sse-cancel-release.log` Release 建置成功；`/tmp/filicon-http-plus-sse-cancel-native.log` 使用完整 Xcode、關閉簽署的 Debug scheme 建置成功。31 項舊 SSE 聚焦測試另完整重跑五次皆通過（`/tmp/filicon-http-plus-sse-cancel-repeat-1.log` 至 `-5.log`）。未啟動使用者 App、未 push／部署，亦未修改真實帳號或憑證。
+
+## MCP 提示範本瀏覽與取得（2026-11-10）
+
+依 [MCP 提示範本規格](https://modelcontextprotocol.io/specification/2025-11-25/server/prompts)，提示應由使用者選取，`prompts/list` 支援分頁，`prompts/get` 可帶具名字串參數與多個角色／內容；[2026 多輪請求](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr)允許取得提示時要求互動輸入。先前「尚未實作 prompts/get」由本節補充。
+
+設定帳號提供「瀏覽提示範本」入口，也可在資源與提示之間切換；使用者選擇範本、填入多行參數，再主動取得及檢視結果。必填參數允許空字串，未填的可選參數不送出。可複製單則文字或完整 JSON（保留角色與內容）；內容不自動寫入或傳送至對話。編輯參數會清除先前結果，避免將舊輸出誤認為新輸入產生。文字、圖片、音訊、資源連結與嵌入資源保留結構及資料；不支援或不合法的內容明確失敗，不靜默丟棄。
+
+使用與資源瀏覽相同的帳號、設定版本、視窗及請求圍欄；伺服器表單仍由使用者在該視窗決定。新版 `input_required` 保留原名稱、參數及 opaque state，以新 ID 重試，且每次交接重驗權限。舊版 stdio 表單沿現有推定關聯機制；2024 共用 SSE 不宣告表單。列舉有頁數、項目及總大小上限，拒絕重複名稱及游標循環。伺服器若宣告能力但未包含 prompts，提示請求不送出；若宣告能力但沒有 tools，允許只提供提示的伺服器連線，不要求它實作 `tools/list`。已發送資料及已發生的伺服器效果不能撤回。
+
+`filicon-mcp-prompts-red.log` 是 API 尚未存在時的編譯紅燈；`filicon-mcp-prompts-related-v2.log` 的 351 項 MCP XCTest、24 項核心與 54 項 App Swift Testing 通過，含取消、設定移除、游標、表單與真實 stdio 子程序。隔離 loopback HTTP＋SSE 測試以預設工廠驗證沒有工具能力的舊版伺服器；未使用真實帳號或外部服務。英文與繁中視窗在 `.build/validation/mcp-prompt-browser/` 產生並目視檢查；七語各 1,969 keys／0 missing。
+
+仍未直接將多角色或媒體提示插入對話，也未支援提示參數自動完成及提示清單變更訂閱；複製結果需由使用者自行選擇如何使用。隔離測試與畫面渲染不等於真實服務、真人無障礙、正式簽署、公證或乾淨安裝驗收；整體專案仍未達正式上線驗收。
+
+最終完整串行回歸 `/tmp/filicon-mcp-prompts-full.log` exit 0：541 項 XCTest 無失敗、3,045 項 Swift Testing 中 7 項略過且無失敗。`/tmp/filicon-mcp-prompts-release.log` Release 建置及 `/tmp/filicon-mcp-prompts-native.log` 未簽署 Xcode Debug 建置成功。隔離 Debug 套件 `/tmp/filicon-mcp-prompts-package.log` 驗證四個執行檔、離線資源、app／XPC entitlements 與 deep strict 臨時簽章，並確認七語 bundle 均包含新入口文案；未啟動該 App。未提交、push、部署或修改真實帳號／憑證。
+
+## MCP 參數建議（2026-11-10）
+
+本節取代前節「提示參數自動完成尚未支援」的歷史描述；目前以使用者主動取得建議的方式提供，並非輸入時自動送出。
+
+依 [MCP completion 規格](https://modelcontextprotocol.io/specification/2025-11-25/server/utilities/completion)，伺服器需宣告 `completions` 能力；請求可以參照提示名稱或資源 URI／範本，並傳入目前值及其他參數。現有受保護的客戶端與 service 已支援這兩類 `completion/complete`；2026 請求帶既有版本 metadata，2024 SSE 與 2025 傳輸沿其既有連線模型。清單最多 100 項，型別、總數及四 MiB 輸入／輸出上限均驗證；不接受此方法不允許的 `input_required`。每個 MCPClient 每秒最多五次請求；超限明確回報，不退休原連線，一秒後可恢復。
+
+提示視窗由人類按「取得建議」後才送出目前值與其他已輸入參數，畫面標明這些內容會傳給伺服器；選擇建議才填入欄位。建議只留在視窗記憶體，輸入變更、選擇其他提示、重新整理、取得提示或關閉時清除。帳號設定版本、工作階段、視窗及請求圍欄在實際交接與回覆後檢查；撤銷先於交接時不得送出，已交接內容無法撤回。資源範本的 completion 參照已接通客戶端 API，但尚無資源範本清單與填值介面。
+
+`/tmp/filicon-mcp-completion-red.log` 記錄 API 尚不存在時的編譯紅燈；`/tmp/filicon-mcp-completion-related-v2.log` 的視覺 OCR 誤將畫面中的 SwiftUI 識別成其他字而失敗，人工檢視英文及繁中截圖確認兩個建議均可見，測試改為核對實際資料並以 OCR 檢查可見文字。最後 `/tmp/filicon-mcp-completion-related-v3.log` 的 361 項 MCP XCTest、24 項核心與 57 項 App Swift Testing 無失敗；涵蓋兩類參照、2024／2025／2026、實際 stdio、隔離 loopback HTTP＋SSE／HTTP、授權更新、速率恢復、移除伺服器及關閉視窗競態。七語各 1,973 keys／0 missing，截圖位於 `.build/validation/mcp-completion-browser/`。沒有使用真實外部服務或帳號；真人無障礙與實際服務仍待驗收。
+
+最終完整串行回歸 `/tmp/filicon-mcp-completion-full.log` exit 0：551 項 XCTest 無失敗；3,048 項 Swift Testing 中 7 項略過且無失敗。`/tmp/filicon-mcp-completion-release.log` Release 建置及 `/tmp/filicon-mcp-completion-native.log` 未簽署 Xcode Debug 建置成功。隔離 Debug 套件 `/tmp/filicon-mcp-completion-package.log` 已驗證四個執行檔、離線資源、app／XPC entitlements 與 deep strict 臨時簽章，七語 bundle 均含新文案；未啟動 App，也未提交、push、部署或更動真實帳號／憑證。
+
+## MCP 資源範本（2026-11-10）
+
+本節補上前節尚缺的資源範本清單及填值介面。依 [MCP resources 規格](https://modelcontextprotocol.io/specification/2026-07-28/server/resources)，設定中的資源視窗可列出 `resources/templates/list` 分頁，選擇範本並填入變數；支援文字、字串清單與字串物件、明確省略變數、參數建議及讀取前的完整展開 URI 預覽。只有使用者按「讀取資源」才透過原 MCP 連線讀取；不直接開啟 URI，也不將內容自動送入對話。複合值以 JSON 填入，無效輸入不啟動讀取。伺服器沒有宣告 completion 能力時，提示與資源範本均不顯示建議按鈕。
+
+URI 展開依 [RFC 6570](https://www.rfc-editor.org/rfc/rfc6570) 實作四個等級的運算子、prefix／explode、百分比編碼及 Unicode，並包含[已核實的單引號勘誤](https://www.rfc-editor.org/errata/rfc6570)。未定義與空字串分別處理；清單及物件的擴展方式依運算子決定。範本、變數及輸出有上限，無效語法不產生可讀取 URI。加入 Apache 2.0 授權的 `uritemplate-test` 四份資料與授權文字，納入日常測試；270 項相容性案例及額外邊界案例通過。
+
+帳號設定版本、連線、視窗與請求授權在列表、建議及資源讀取時重驗；停用或關閉先於交接可阻止請求，已交接內容或遠端效果不能撤回。2024 SSE、2026 HTTP 與 stdio 以隔離 loopback／子程序測試預設傳輸；沒有呼叫真實外部服務。UI 預覽限制與資料大小上限仍適用；資源結果目前仍需由使用者自行複製到對話，資源清單／內容訂閱及真正服務驗收未因此完成。
+
+`/tmp/filicon-mcp-resource-template-related-v1.log` 因 Swift 不接受非字元測試字面量而編譯失敗，改為執行期建立後通過；`/tmp/filicon-mcp-uri-corpus-integrated-v1.log` 驗證完整 270 項 URI 範本案例。七語各 1,985 keys／0 missing；七種語言的窄版畫面已隔離渲染並檢視，韓文值類型的錯誤舊翻譯已改為獨立文案。截圖位於 `.build/validation/mcp-resource-template/`；這不取代真人無障礙驗收。
+
+最後 `/tmp/filicon-mcp-resource-template-related-v5.log` 的 372 項 MCP XCTest、24 項核心與 64 項 App Swift Testing 通過；`/tmp/filicon-mcp-resource-template-full.log` 完整串行回歸 exit 0：562 項 XCTest 無失敗，3,055 項 Swift Testing 中 7 項略過且無失敗。Release 建置 `/tmp/filicon-mcp-resource-template-release.log`、未簽署 Xcode Debug 建置 `/tmp/filicon-mcp-resource-template-native.log` 與隔離 Debug 套件 `/tmp/filicon-mcp-resource-template-package.log` 均成功；套件檢查四個執行檔、app／XPC entitlements、離線資源、deep strict 臨時簽章及七語新文案。未啟動 App、未提交／push／部署，也未更動真實帳號或憑證。正式簽署、公證、乾淨安裝、真人無障礙及真實服務仍未完成，整體專案不可視為已正式上線。
+
+## MCP 內容加入直接對話草稿（2026-11-10）
+
+直接對話編輯區可選擇已啟用且允許瀏覽的 MCP 伺服器帳號，使用原有資源、範本與提示視窗先行讀取及預覽。使用者主動加入時，資源內容或完整提示結果連同伺服器、帳號與資源 URI／提示名稱，以 JSON 附加在目前草稿；此動作不送出訊息。提示的角色與媒體仍是單一使用者訊息內的 JSON，不偽裝成已發生的多角色對話。二進位資源除可作 Base64 JSON 外，亦可在內容類型與所選模型允許時，將原始位元組經既有配額、內容儲存及附件草稿索引加入為檔案；草稿同時寫入來源 URI 與附件識別資訊。實際檔案類型支援仍取決於供應商。
+
+瀏覽工作階段綁定原對話、帳號世代、草稿切換世代與 agent 綁定；寫入時重驗設定版本及權限。附件暫存期間若切換對話、重新整理內容、關閉視窗、切換帳號或撤銷權限，放棄暫存／草稿索引，不寫入任何新對話。重複內容不重複附加。來源文字沿既有草稿儲存機制非同步保存，附件索引則沿既有生命週期保存；這並非跨兩者的單一耐崩潰交易。
+
+隔離定向測試涵蓋草稿持久化、模型能力、原始位元組、附件索引、重複加入、七種匯入競態與實際送入離線假模型的內容；設定視窗不能自行寫入對話。英文與繁中畫面以隔離 hosting view 渲染並檢視，七語各 1,999 keys／0 missing。完整回歸曾因舊版 loopback 測試的 Foundation 同步子程序等待卡住而中止；已移除該測試清理中的無限同步等待，並重新執行回歸。沒有啟動使用者 App、連接真實服務或操作真實帳號。
+
+直接對話仍不支援將提示結果的各角色／媒體原生展開成多輪對話；群組及其他編輯器的 MCP 接入、資源／提示更新訂閱、真實服務驗收、正式簽署、公證、乾淨安裝及真人無障礙驗收仍未完成，整體尚不可視為可正式上線。
+
+## 自動化費用防護選項的交易重入（2026-11-10）
+
+完整回歸發現直接對話的費用防護選項可能在已持有 canonical 未讀狀態交易時，再次讀取同一狀態；程序採樣顯示同一呼叫鏈巢狀進入 SQLite transaction 並等待 busy handler。套用選項只需要已保存的防護欄位，現改用交易內的已保存值，避免重入；未讀數及執行次數仍由既有來源在讀取防護狀態時重新計算。各選項的授權、排程及持久化邊界未放寬。
+
+隔離真實 SQLite 的對話整合測試已涵蓋 keep、pause、neverAsk、resume、stayPaused 五種選項以及帳號／對話擁有權與失效保護；連同 MCP 資源瀏覽測試，`/tmp/filicon-mcp-draft-focused-v9.log` 的 83 項 Swift Testing 通過。完整回歸及建置結果以後續記錄為準。
+
+最終程式碼的完整串行回歸 `/tmp/filicon-mcp-draft-full-v3.log` exit 0：562 項 XCTest 無失敗；3,061 項 Swift Testing 中 7 項略過且無失敗。費用防護五個選項及 MCP 附件匯入七種失效情境均在完整回歸通過。Release 建置 `/tmp/filicon-mcp-draft-release.log`、未簽署 Xcode Debug 建置 `/tmp/filicon-mcp-draft-native.log` 成功。隔離 Debug 套件 `/tmp/filicon-mcp-draft-package.log` 驗證四個執行檔、app／XPC entitlements、離線資源與 deep strict 臨時簽章，七種語言的套件資源與來源檔逐位元相符；未啟動該套件。對話刪除、重新綁定、隱藏或模型切換會同步關閉原 MCP 工作階段，避免變更後還原時舊操作復活。未提交、push、部署或更動真實帳號／憑證。
+
+## MCP 提示展開為直接對話回合（2026-11-10）
+
+本節補上前節的多角色提示缺口。[MCP 提示規格](https://modelcontextprotocol.io/specification/2025-11-25/server/prompts)定義由使用者選取提示，其訊息角色可為 user 或 assistant，內容可包含文字、圖片、音訊、內嵌資源或資源連結。直接對話的 MCP 視窗現在允許使用者主動將整組提示寫成有序對話回合；不自動呼叫模型，原草稿保留。每個回合保存來源伺服器、帳號、提示名稱、原內容及順序，畫面標明來源與角色，避免把伺服器提供的 assistant 範例誤認為模型產生的回答。結果描述保存在第一個回合。文字完整保存；圖片、音訊與可支援的二進位資源保存原始位元組為附件。內嵌文字資源以保留 URI 的 JSON 文字呈現，資源連結保留為 JSON 文字，不自動開啟或讀取其 URI。模型與供應商仍可能不接受某些角色／媒體組合；未知或不支援的內容在匯入前明確拒絕，並非靜默丟棄。結果最多 1,000 則、編碼後四 MiB；超過 100,000 字元的畫面預覽會標明匯入仍包含完整內容。
+
+整組回合在單一 SQLite 交易中追加，提交時比較完整 canonical 對話、唯一綁定與 incarnation；視窗／內容、帳號、對話、模型清單、並行工作或本機對話變動的圍欄可在提交前撤銷。媒體先經既有配額與附件生命週期暫存；對話落盤後建立參照，失敗時保留暫存並提示復原，啟動時先依已保存對話補建參照。對話交易、附件索引、配額及 transcript 副本不是單一跨儲存交易；若提交後回報失敗，會讀取權威 SQLite 確認產物，無法確認時保留暫存並要求先檢查對話。伺服器內容的來源卡片亦使其不進入只接受純真人訊息的模型反應目錄。
+
+完整歷史載入現在重新讀取 canonical 資料，依既有錨點合併較舊與其他視窗新加的訊息，保留本機編輯／刪除；其他視窗改變綁定或隱藏狀態則拒絕合併；本機尚未保存的綁定變更可在權威狀態仍等於已知原值時保留。其他視窗的舊保存不得清掉已確認的短網址；若新訊息重用它看不到的訊息或已刪除訊息所保留的短網址，保存明確報錯並保留草稿，不呼叫模型。這些保護不聲稱跨進程操作恰好一次。
+
+隔離測試涵蓋多角色、圖片／音訊／PDF 原始位元組、完整來源 JSON、長文字、五種供應商轉換器的角色及圖片線路、Gemini 音訊／PDF 線路、十種提交前撤銷、不同帳號、持久化與啟動復原、SQL 回滾、副本故障、提交後的本機訊息順序、跨視窗歷史刷新及短網址衝突。英語與繁中提示視窗及對話來源標籤以隔離 hosting view 渲染；七語各 2,015 keys／0 missing。這些是本機假伺服器、假供應商與 URLProtocol 證據，不代表實際服務、真人無障礙、正式簽署、公證或乾淨安裝已驗收。群組及其他編輯器的 MCP 接入、資源／提示更新訂閱仍未完成，整體仍不可視為已正式上線。
+
+首次完整回歸 `/tmp/filicon-mcp-turns-full-v1.log` 發現歷史刷新把本機尚未保存的綁定變更當成外部改綁，使直接對話送出失敗；該次執行因此中止，不能計為通過。已根據載入時已知的權威綁定及隱藏狀態區分本機與外部變更，並於載入期間檢查本機狀態；`/tmp/filicon-mcp-turns-repair-focused-v1.log` 的 82 項相關 Swift Testing 通過，包括正常直接對話、外部跨帳號／同帳號改綁、解除綁定、隱藏及本機未保存綁定。完整回歸與最終建置以後續記錄為準。
+
+修正後最終完整串行回歸 `/tmp/filicon-mcp-turns-full-v2.log` exit 0：562 項 XCTest 無失敗；3,086 項 Swift Testing 中 7 項略過且無失敗。Release 建置 `/tmp/filicon-mcp-turns-release-v2.log` 與未簽署 Xcode Debug 建置 `/tmp/filicon-mcp-turns-native-v2.log` 成功。隔離 Debug 套件 `/tmp/filicon-mcp-turns-package-v2.log` 驗證四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章；七語套件文案與來源逐位元相符。未啟動 App、未提交／push／部署，也未使用真實帳號、憑證或外部供應商。提示原始內容及附件位元組分別保存，受既有單筆儲存配額限制，接近上限的結果可能明確被拒絕。正式簽署、公證、乾淨安裝、真人無障礙與真實服務驗收仍未完成。
+
+## 直接對話送出時的跨視窗歸屬競態（2026-11-10）
+
+上一節的歷史刷新後，其他視窗仍可能在送出保存之前改綁或隱藏對話。隔離測試 `/tmp/filicon-send-ownership-red.log` 重現同帳號改綁、跨帳號改綁及隱藏均被舊視窗覆蓋，模型亦收到訊息。現在直接對話送出在刷新時捕捉權威綁定及隱藏狀態，於同一 SQLite 交易內檢查後才寫入；不符時保留草稿、顯示錯誤且不呼叫模型。沒有現存資料的新對話另以不存在作條件，允許本機尚未保存的綁定變更。這是提交當下狀態比較，不保證偵測其他程序已改變再還原的 ABA，也不保證提交後外部狀態不再改變。
+
+`/tmp/filicon-send-ownership-focused-v1.log` 的唯一失敗為時間戳測試比較未落盤值與 SQLite 往返值的次微秒差異；v2 的三個斷言錯將繁中本地化訊息當英文，兩輪均不計為通過。最終 `/tmp/filicon-send-ownership-focused-v3.log` 的 85 項相關 Swift Testing 通過，涵蓋送出與草稿、外部解除／同帳號及跨帳號改綁／隱藏、新對話、未保存的本機綁定與既有直接對話及頻道。七語各 2,016 keys／0 missing。完整回歸與建置結果以後續紀錄為準。
+
+最終 `/tmp/filicon-send-ownership-full-v1.log` 完整串行回歸 exit 0：562 項 XCTest 無失敗，3,089 項 Swift Testing 中 7 項略過且無失敗。Release `/tmp/filicon-send-ownership-release.log`、未簽署 Xcode Debug `/tmp/filicon-send-ownership-native.log` 與隔離 Debug 套件 `/tmp/filicon-send-ownership-package.log` 均成功；套件驗證四個執行檔、app／XPC entitlements、離線資源與 deep strict 臨時簽章，七語套件文案與來源逐位元相符。未啟動 App、未提交／push／部署，也未使用真實帳號或外部供應商。保存期間同一視窗的本機綁定／模型變動與取消交錯尚需進一步核驗，不能由跨視窗測試推論其已涵蓋；MCP 清單與資源更新通知、真實服務、真人無障礙、正式簽署、公證及乾淨安裝仍未完成。
+
+## 直接對話送出準備期間的本機撤銷（2026-11-10）
+
+隔離測試 `/tmp/filicon-local-send-fence-red.log` 重現送出準備仍在配額保留時，同一視窗修改綁定、隱藏、供應商、模型或推理設定，或按停止，舊輸入仍可能被保存或交給模型。現在送出準備有獨立的同步撤銷圍欄：上述變動（包含改變後還原）、停止、帳號轉換或刪除會阻止尚未提交的 SQLite 寫入；寫入後、交給模型之前也會重驗。已提交的使用者訊息保留，不能當成未提交而恢復成重複草稿。一般標題變更不會單獨中斷送出。
+
+`/tmp/filicon-local-send-fence-settings-v1.log` 進一步重現設定變更自己的背景保存會把暫存回合一起寫入，即使原送出已被撤銷。現在其他對話／卡片保存會等該送出準備完成或回復後再取得當前快照；等待不延伸至模型回覆。準備本身的提交及必要回滾不等待自己。`/tmp/filicon-local-send-barrier-focused-v2.log` 的四項測試共 19 組情境通過，涵蓋送出前變更、ABA、停止、無關標題編輯、提交後撤銷、同時排入保存、真正的隱藏／切換模型、問題卡片與標題；既存的使用者訊息不重複。這不保證模型已收到的請求可以撤回，也不宣稱已解決其他進程的 ABA。
+
+`/tmp/filicon-local-send-fence-related-v1.log` 在加入等待機制之前的 216 項相關 Swift Testing 通過。後續 `/tmp/filicon-local-send-fence-related-v2.log` 執行時系統回報螢幕鎖定，部分受保護測試檔案報 Operation not permitted，該輪不計為通過；完整回歸、等待機制的擴大測試與建置以後續紀錄為準。七語各 2,016 keys／0 missing。
+
+最後程式的 Release `/tmp/filicon-local-send-barrier-release.log` 與未簽署 Xcode Debug `/tmp/filicon-local-send-barrier-native.log` 建置成功；隔離 Debug 套件 `/tmp/filicon-local-send-barrier-package.log` 驗證四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章，七語套件文案與來源逐位元相符。完整回歸與等待機制加入後的廣泛整合測試尚未完成：`CGSessionCopyCurrentDictionary` 回報鎖屏，上一輪多處受保護檔案無法讀取，須在解鎖後重跑；不以定向通過或建置成功代替完整回歸。未啟動 App、未提交／push／部署，也未使用真實帳號或外部服務。
+
+追加隔離驗證 `/tmp/filicon-send-barrier-isolation-v1.log` 兩項測試通過：某對話送出準備暫停時，其他對話仍可完成保存；同一對話的等待中保存遇到刪除時，不會重建對話或讓暫存訊息復活。系統再次確認仍處鎖屏，這些案例不取代需讀取受保護檔案的完整回歸。
+
+追加 `/tmp/filicon-send-barrier-durable-v1.log`：已提交後撤銷的四種情境，重新載入仍保留一次使用者訊息，助理回合持久化為失敗。`/tmp/filicon-send-barrier-attachments-v2.log`：停止／切換模型各在提交前、後四種情境下，草稿或已提交附件及原始位元組均可在重新載入後取得。`/tmp/filicon-send-barrier-draft-v1.log`：送出時另輸入的新草稿保留，未提交的原文保存為可恢復草稿，重新載入後均存在。這些是隔離定向測試；完整串行回歸與廣泛整合測試仍待解除鎖屏後執行。
+
+## 送出準備期間的模型目錄變更（2026-11-10）
+
+`/tmp/filicon-send-model-catalog-red.log` 重現：包含圖片的直接對話在尚未提交時，模型目錄移除所選模型、撤銷圖片能力或改變後還原，舊輸入仍可能送到模型。現在對已知所選模型捕捉能力，目錄刷新或可觀察的列表更新若移除模型或變更能力，即同步撤銷使用該供應商及模型的送出準備；其他模型及供應商的改動不會單獨撤銷。不同對話刷新同一供應商目錄也會檢查原本的背景送出。這不能撤回已交接給模型的請求，也不表示無法觀察的服務端變更一定能偵測。
+
+`/tmp/filicon-send-model-catalog-focused-v2.log` 有附件測試逾時，執行期間系統回報鎖屏；不能證實所有逾時的原因。`/tmp/filicon-send-model-catalog-diagnostic.log` 的一項模擬在空目錄下啟動送出，但介面本來就拒絕空目錄，因此無法形成要測的競態；已改成可實際發生的情境。`/tmp/filicon-send-model-catalog-focused-v4.log` 的四項測試共 14 組情境通過，涵蓋移除、能力變更及 ABA、其他模型／供應商、同一與不同對話的實際刷新、資料已提交後撤銷，以及推理能力重置時保存等待不會卡住或帶入暫存訊息。以上為隔離假供應商，實際服務仍需驗收；廣泛整合、完整回歸與最終建置以後續記錄為準。
+
+`/tmp/filicon-send-model-catalog-related-v1.log` 的 229 項相關 Swift Testing 通過。首次完整回歸 `/tmp/filicon-send-model-catalog-full-v1.log` 在頻道送出失敗後停滯；程序取樣及 `/tmp/filicon-send-model-catalog-concurrency.txt` 顯示 `retireInitialHumanSend` 在其自身尚未完成的準備圍欄上等待。該輪由操作者中止，不計為通過。已將原準備識別傳入自身回滾的保存路徑；`/tmp/filicon-send-preparation-rollback-focused-v1.log` 通過原始重現及 24 組頻道保存失敗／取消情境，亦涵蓋設定保存與模型刷新。修正後完整回歸與建置以後續紀錄為準。
+
+修正後 `/tmp/filicon-send-model-catalog-full-v2.log` 完整串行回歸 exit 0：562 項 XCTest 無失敗；3,100 項 Swift Testing 中 7 項略過且無失敗。先前卡住的頻道回滾案例及其 24 組相關情境亦在該輪通過。`/tmp/filicon-send-model-catalog-release-v2.log` 的 Release、`/tmp/filicon-send-model-catalog-native-v2.log` 的未簽署 Xcode Debug 及 `/tmp/filicon-send-model-catalog-package-v2.log` 的隔離 Debug 套件均成功；套件驗證四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章，七語各 2,016 keys／0 missing，套件文案與來源逐位元相符。測試期間使用 `caffeinate` 暫時防止閒置睡眠，隨測試結束；未啟動 App、未提交／push／部署，也未使用真實帳號或外部供應商。完整功能與正式上線仍未完成：MCP 資源／提示更新通知、真實服務及真人無障礙驗收、正式簽署、公證與乾淨安裝仍需完成。
+
+## MCP 連線退休與瀏覽內容使用（2026-11-10）
+
+`/tmp/filicon-mcp-content-retirement-red.log` 重現：MCP 連線同步退休後、背景目錄變更通知抵達視窗之前，舊資源或提示仍可加入草稿。現於取得內容後保留原服務租約及傳輸退休圍欄；資源／提示 JSON 草稿修改、附件草稿發布與提示多角色資料庫提交均在相同授權下檢查，退休先於交接時不發布舊內容。附件暫存期間退休會放棄草稿索引；已完成的內容或遠端請求不能因此撤回。沒有提供退休圍欄的自訂連線，只能依賴其服務租約及它實際提供的失效訊號，不宣稱可以偵測未知的網路變動。
+
+`/tmp/filicon-mcp-content-retirement-focused-v1.log` 的 62 項 MCP 瀏覽 Swift Testing 通過，包含同步退休後草稿、附件暫存期間退休、提示交易前退休，以及既有瀏覽與送出回歸。完整串行回歸 `/tmp/filicon-mcp-content-retirement-full-v1.log` exit 0：562 項 XCTest 無失敗，3,103 項 Swift Testing 中 7 項略過且無失敗。Release `/tmp/filicon-mcp-content-retirement-release.log`、未簽署 Xcode Debug `/tmp/filicon-mcp-content-retirement-native.log`、隔離 Debug 套件 `/tmp/filicon-mcp-content-retirement-package.log` 均成功；驗證四個執行檔、app／XPC entitlements、離線資源與 deep strict 臨時簽章，七語各 2,016 keys／0 missing，套件文案與來源逐位元相符。未啟動 App、未提交／push／部署，未使用真實帳號或外部供應商。
+
+本節建立連線退休的同步邊界，不代表已實作資源或提示清單變更通知、單一資源更新訂閱或自動刷新。那些協定能力、真實服務與真人無障礙驗收、正式簽署、公證及乾淨安裝仍未完成，整體不可視為已可正式上線。
+
+
+## MCP 資源與提示清單變更通知（2026-11-10）
+
+資源、資源範本及提示清單接收 list_changed 後，以各類獨立的同步圍欄使先前清單和已檢視內容失效；目前顯示的類別會合併短時間內的通知再刷新，其他類別不受清空。資源／提示取得、參數補全及文字、附件或多角色對話提交沿用原帳號、連線與清單授權，通知先於提交時不使用過期內容。舊版 stdio、streamable HTTP 獨立事件流及 2024 HTTP＋SSE 接收未經訂閱的清單通知；2026 stdio／HTTP 對宣告能力的類別使用 subscriptions/listen，驗證確認訊息和訂閱識別，並只接受伺服器確認的通知類別。伺服器未確認的類別不保證即時更新，仍可手動刷新。串流 callback 已處理的通知不在解析最終回應時重播。
+
+隔離測試包含 stdio 子程序、URLSession／URLProtocol 舊版 SSE、HTTP 獨立流及新版訂閱 fixture，檢驗不同類別隔離、取消、內容提交與串流重播競態。聚焦測試第一輪 `/tmp/filicon-mcp-list-updates-focused-v3.log` 的獨立流 fixture 因未實作新版 discover 而失敗，改為透過該 fixture 的舊版初始化入口驗證後，`/tmp/filicon-mcp-list-updates-focused-v4.log` 的三項修正案例通過；前輪 `/tmp/filicon-mcp-list-updates-focused-v2.log` 的新版訂閱、stdio 與畫面同步撤銷案例通過。最終完整串行回歸 `/tmp/filicon-mcp-list-updates-full-v1.log` exit 0：570 項 XCTest、3,106 項 Swift Testing，無失敗，7 項依條件略過。Release `/tmp/filicon-mcp-list-updates-release.log`、未簽署原生 Debug `/tmp/filicon-mcp-list-updates-native.log` 及隔離 Debug 套件 `/tmp/filicon-mcp-list-updates-package.log` 均成功；套件驗證四個執行檔、app／XPC entitlements、離線資源、deep strict 臨時簽章，七語各 2,017 keys／0 missing 且套件與來源逐位元一致。測試期間使用 caffeinate；未啟動使用者 App、提交、push、部署或操作真實帳號／憑證。
+
+本節僅完成清單變更通知，單一資源的 subscribe／updated 尚未實作；無法代表未確認訂閱的伺服器會即時通知。真實 MCP 服務、真人無障礙、正式簽署、公證與乾淨安裝仍未驗收，整體尚不可視為已正式上線。
+
+
+## MCP 單一資源更新監看（2026-11-10）
+
+資源讀取前依伺服器能力建立所選 URI 的監看；同一連線上的多個消費者共用訂閱，最後一位離開才解除。舊版使用 resources/subscribe 和 resources/unsubscribe；新版使用獨立的 subscriptions/listen，以訂閱 ID 與伺服器確認的 URI 子集關聯事件。若伺服器未宣告或未確認監看，仍可手動讀取，但不保證即時更新。事件到達後同步撤銷該 URI 的既有結果授權，畫面清除內容並要求重新讀取；其他 URI 不受影響。此圍欄同時保護文字草稿與附件暫存提交，資源更新先於互動回覆或本地提交時不發布舊結果。新版 stdio 對已取消的訂閱只容許丟棄相符 URI 的遲到更新，其他類型的冒用通知會使連線失效。清單變更和連線退休的既有圍欄仍然適用。
+
+聚焦測試 `/tmp/filicon-resource-watch-focused-v10.log` 通過，涵蓋共用、最後解除、排隊加入後取消、關閉連線後遲到回覆、伺服器未確認、不同 URI、互動讀取及附件暫存。真實 stdio 子程序和預設 URLSession 配合隔離 URLProtocol 測試 2024 HTTP＋SSE、2025 stdio 及 2026 HTTP／stdio，沒有使用真實外部服務。先前 `/tmp/filicon-resource-watch-focused-v1.log` 為 actor 隔離編譯失敗；`/tmp/filicon-resource-watch-focused-v5.log` 中舊 SSE fixture 因能力清單漏宣告原有工具而失敗，修正後通過。英文與繁中更新提示已渲染並目視檢查，截圖位於 `.build/validation/mcp-resource-watch/`。
+
+`/tmp/filicon-resource-watch-full-v1.log` 在最後共用訂閱授權修正前開始，雖然通過，不作為最終程式的回歸證據。最終 `/tmp/filicon-resource-watch-full-v2.log` exit 0：585 項 XCTest 及 3,111 項 Swift Testing 無失敗，其中 7 項依條件略過。Release `/tmp/filicon-resource-watch-release.log`、未簽署原生 Debug `/tmp/filicon-resource-watch-native-v2.log` 與隔離 Debug 套件 `/tmp/filicon-resource-watch-package.log` 均成功；套件驗證四個執行檔、app／XPC entitlements、離線資源與 deep strict 臨時簽章。七語各 2,018 keys／0 missing，套件文案與來源逐位元一致。未啟動使用者 App、提交、push、部署，亦未使用真實帳號或憑證。
+
+邊界：監看的是選取的請求 URI；一次讀取若回傳不同 URI 的多項內容，這些其他 URI 尚未分別訂閱，不能保證其各自更新會撤銷結果。舊版 streamable HTTP 若伺服器不提供獨立事件流，也不能保證閒置期間會收到更新；未確認新版訂閱的伺服器同樣只能手動重讀。取消尚在啟動中的新版 stdio 訂閱可能使共用連線退休，需後續改善。真實服務、真人無障礙、正式簽署、公證與乾淨安裝仍未驗收，整體尚不可視為已正式上線。
+
+
+## MCP 多資源結果的更新監看（2026-11-10）
+
+依 [MCP resources 規格](https://modelcontextprotocol.io/specification/2026-07-28/server/resources)，一次讀取可以回傳多個 URI。此前只監看請求 URI：`/tmp/filicon-mcp-child-watch-red.log` 重現子資源變更後仍能使用舊內容。現在先監看請求 URI，讀取後對新發現的各 URI 建立監看，再重新讀取以避開初次讀取與訂閱之間的空窗；每次重新讀取都保留原帳號、連線、清單與各 URI 圍欄。變更後的成員清單會解除已不在結果中的監看，重複 URI 共用一個監看；任何目前受監看的 URI 更新都撤銷整份已檢視結果及其草稿／附件提交。重新確認期間顯示提示，伺服器可能再次要求使用者輸入。
+
+單次結果最多同時監看 64 個 URI，最多確認 8 次，以免不斷變動的伺服器造成無界請求。若伺服器不支援或未確認部分監看、URI 過長，或超出上限，仍可查看結果，但會顯示部分資源無法監看、使用前應重新讀取的提示；授權失敗等其他錯誤仍會顯示，不被偽裝成成功。超出監看範圍的資源不保證即時失效。
+
+`/tmp/filicon-mcp-child-watch-focused-v3.log` 通過子 URI 時序、重複及變動成員、監看上限、部分拒絕、授權錯誤、互動與附件暫存案例；`/tmp/filicon-mcp-child-watch-focused-v4.log` 使用本機 stdio 假伺服器，驗證 2025 與 2026 實際連線由訂閱、重讀到子資源更新撤銷的整條瀏覽路徑。較早 `/tmp/filicon-mcp-child-watch-related-v1.log` 的 80 項瀏覽測試及相關 MCP 傳輸回歸通過。英文與繁中「重新確認」和「監看不完整」畫面已渲染、目視檢查，圖檔位於 `.build/validation/mcp-child-monitor/`。
+
+最終完整串行回歸 `/tmp/filicon-mcp-child-watch-full-v1.log` exit 0：585 項 XCTest、3,124 項 Swift Testing 無失敗，7 項依條件略過。Release `/tmp/filicon-mcp-child-watch-release.log`、未簽署原生 Debug `/tmp/filicon-mcp-child-watch-native.log` 與隔離 Debug 套件 `/tmp/filicon-mcp-child-watch-package.log` 均成功；檢查四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章，七語各 2,020 keys／0 missing，套件與來源逐位元一致。未啟動使用者 App、提交、push、部署或使用真實帳號／外部供應商。
+
+舊版 streamable HTTP 未提供獨立事件流時的閒置通知，以及取消啟動中新版 stdio 訂閱可能使共用連線退休，仍需處理。真實服務、真人無障礙、正式簽署、公證與乾淨安裝仍未驗收；整體尚不可視為已正式上線。
+
+
+## MCP 閒置事件流的監看狀態與斷線邊界（2026-11-10）
+
+[2025 傳輸規格](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 允許伺服器對獨立事件流回傳 405，且重連後的事件重播是選用能力。此前即使流不可用仍可能將資源標示為已監看；`/tmp/filicon-mcp-idle-stream-red.log` 重現此問題。現在舊版 HTTP 流連上、斷線與重連時會同步撤銷原資源／提示清單及資源監看授權，重連自動刷新；流不可用時不建立可靠監看，畫面顯示清單與資源無法即時監看的提示，仍可手動刷新和讀取。遲到的舊連線回呼不影響新連線。自訂載入器須明確符合完整生命週期回呼契約才能宣稱可靠監看；舊載入器仍可收通知，但不會誤報。新版連線也只在伺服器確認對應清單通知時顯示可監看。
+
+最終聚焦測試 `/tmp/filicon-mcp-idle-stream-focused-v9.log` 通過，涵蓋 405、預設 URLSession 的同步斷線撤銷、遲到回呼、監看啟動競態、未提供完整生命週期的載入器，以及瀏覽器斷線後阻止舊內容加入草稿和延遲連線後自動刷新。新版部分確認與服務租約重試亦在 `/tmp/filicon-mcp-idle-stream-focused-v5.log` 通過；之前 `/tmp/filicon-mcp-idle-stream-focused-v4.log` 的畫面測試在測試視窗已關閉後才操作草稿而失敗，已修正測試順序。英文及繁中警示畫面已渲染、目視檢查，截圖位於 `.build/validation/mcp-idle-stream/`。
+
+最終完整串行回歸 `/tmp/filicon-mcp-idle-stream-full-v2.log` exit 0：596 項 XCTest、3,127 項 Swift Testing 無失敗，7 項依條件略過。較早 `/tmp/filicon-mcp-idle-stream-full-v1.log` 開始於載入器能力標記修正之前，不作為最終程式的回歸證據。最終 Release `/tmp/filicon-mcp-idle-stream-release-v2.log`、未簽署原生 Debug `/tmp/filicon-mcp-idle-stream-native-v2.log` 及隔離 Debug 套件 `/tmp/filicon-mcp-idle-stream-package.log` 均成功；套件驗證四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章。七語各 2,021 keys／0 missing，套件文案與來源逐位元一致。測試期間使用 caffeinate；未啟動使用者 App、提交、push、部署或使用真實帳號／外部供應商。
+
+此修正涵蓋資源與提示；舊版事件流中斷或不可用時，若伺服器的工具目錄可變且通知遺失，既有工具目錄仍可能過期，需後續處理。沒有獨立事件流或未確認訂閱時，無法保證即時更新；取消啟動中的新版 stdio 訂閱仍可能使共用連線退休。資源監看仍受每次 64 個 URI 和最多 8 次重新確認的限制。真實服務、真人無障礙、正式簽署、公證與乾淨安裝尚未驗收，整體尚不可視為已正式上線。
+
+
+## MCP 工具目錄在通知空窗的授權（2026-11-10）
+
+`/tmp/filicon-mcp-tool-gap-red-v2.log` 使用隔離 HTTP 假伺服器重現兩個問題：獨立事件流斷線後，已審核的舊工具仍可送出；伺服器以 405 拒絕事件流後，工具定義變更也未被檢查。現在對宣告可變或能力未知的工具目錄捕捉同步圍欄，事件流連接與斷線時撤銷舊目錄及待送工具；服務背景退休舊租約並重新探索，更新審核版本。取得目錄期間若監看邊界變動，最多重試四次。舊審核的版本檢查、互動回覆與實際工具送出都受原目錄圍欄保護。
+
+對沒有可靠事件流的連線，在每次工具執行前重新讀取並比對整份已解析工具目錄，包括描述、輸入結構和註記；發現差異時不送出，退休目錄並要求新審核；沒有差異仍可執行。此比對使用原呼叫授權，取消或斷線先於交接時不得送出。新版伺服器若未確認所要求的工具清單通知，既有實作會拒絕該連線，不提供未監看的工具目錄。
+
+`/tmp/filicon-mcp-tool-gap-related-v5.log` 的 100 項相關 XCTest 通過，涵蓋事件流斷線和送出交接競態、405 下定義變更與不變、取消比對、變更後重新探索及舊審核失效、初次探索時事件流遲到、新版僅確認其他通知而拒絕工具目錄，並驗證既有 HTTP 標頭、stdio 與服務協調。較早 `/tmp/filicon-mcp-tool-gap-red.log` 的 fixture JSON 錯誤與 `/tmp/filicon-mcp-tool-gap-related-v2.log` 將新版拒絕部分確認誤認為允許的測試假設，皆已修正；`/tmp/filicon-mcp-tool-gap-focused-v2.log` 則是變數名稱編譯錯誤，不能作通過證據。
+
+`/tmp/filicon-mcp-tool-gap-unknown-red.log` 另重現舊伺服器完全省略 capabilities 時，程式仍容許列出工具卻誤以為目錄不可變。最終版將能力缺失或格式不明視為可能變動，沒有可靠事件流時同樣在執行前比對；明確未宣告工具或明確表示目錄不變時保留其原本行為。上述最終相關測試包括此情境。
+
+最終完整串行回歸 `/tmp/filicon-mcp-tool-gap-full-v2.log` exit 0：605 項 XCTest 與 3,127 項 Swift Testing 無失敗，7 項依條件略過。較早 `/tmp/filicon-mcp-tool-gap-full.log` 在能力未知修正之前開始，雖然通過，不作為最終程式的證據。最終 Release `/tmp/filicon-mcp-tool-gap-release-v2.log`、未簽署原生 Debug `/tmp/filicon-mcp-tool-gap-native-v2.log` 及隔離 Debug 套件 `/tmp/filicon-mcp-tool-gap-package.log` 均成功；套件檢查四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章。七語各 2,021 keys／0 missing，套件文案與來源逐位元一致。測試期間使用 caffeinate；未啟動使用者 App、提交、push、部署或使用真實帳號／外部供應商。
+
+無可靠事件流時的執行前比對不能偵測伺服器在比對完成後、工具請求交接前再次變更，也不能證明兩次比對之間未曾改變後還原；此協定條件下不保證即時監看。取消啟動中的新版 stdio 訂閱仍可能使共用連線退休。真實服務、真人無障礙、正式簽署、公證與乾淨安裝尚未驗收；整體尚不可視為已正式上線。
+
+
+## MCP stdio 資源訂閱啟動期間取消（2026-11-11）
+
+[2026 stdio 規格](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio) 使用共用逐行通道，取消已送出的請求須以其識別碼傳送通知。`/tmp/filicon-stdio-cancel-red.log` 以本機 stdio 假伺服器重現：資源訂閱已送出、仍等待確認時取消，會使整條連線退休，連帶撤銷其他資源監看。
+
+現在訂閱在啟動時使用獨立授權圍欄並記錄實際寫入交接。取消發生於交接前，不送出訂閱或無對象的取消通知；若請求已送出並在等待確認，會移入既有有界退休表並送出該識別碼的取消通知，保留其他監看。可能在通道上遲到的確認仍須通過原訂閱識別碼及 URI 子集驗證；不相符的通知仍會使連線失效。寫入器以個別寫入識別碼處理取消，避免已完成或排隊寫入的取消關閉另一項寫入。若取消發生在一行實際寫入途中，仍須關閉可能含不完整訊息的共用管線，避免後續訊息混入該行；已交接的遠端效果不能撤回。
+
+`/tmp/filicon-stdio-cancel-related-v4.log` 的 120 項相關 XCTest 通過，包含等待確認時取消仍保留既有監看及新監看、合法遲到確認、外來 URI 的遲到確認及確認前更新遭拒、未交接不發取消、10 秒確認逾時後連線仍可使用、排隊寫入取消、既有 stdio 中途寫入與其他傳輸回歸。先前聚焦測試 `/tmp/filicon-stdio-cancel-focused-v1.log` 已通過原始重現。以上均使用本機隔離假伺服器。
+
+最終完整串行回歸 `/tmp/filicon-stdio-cancel-full-v2.log` exit 0：611 項 XCTest 與 3,127 項 Swift Testing 無失敗，7 項依條件略過。較早 `/tmp/filicon-stdio-cancel-full.log` 在補上取消後確認與更新順序檢查前開始，因此主動中止，不作為最終回歸證據。最終 Release `/tmp/filicon-stdio-cancel-release.log`、未簽署原生 Debug `/tmp/filicon-stdio-cancel-native-v2.log` 及隔離 Debug 套件 `/tmp/filicon-stdio-cancel-package.log` 均成功；套件檢查四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章。七語各 2,021 keys／0 missing，套件文案與來源逐位元一致。測試期間使用 caffeinate；未啟動使用者 App、提交、push、部署或使用真實帳號／外部供應商。
+
+寫入中取消仍可能為保持逐行訊息完整而退休連線；無可靠事件流的工具定義比對仍有交接前空窗。真實服務、真人無障礙、正式簽署、公證與乾淨安裝尚未驗收；整體尚不可視為已正式上線。
+
+
+## MCP 工具目錄完整比對與核准參數檢閱（2026-11-11）
+
+`/tmp/filicon-mcp-catalog-metadata-red.log` 重現：無可靠事件流時，先前只比較已顯示的部分工具欄位；標題、輸出 schema、執行設定、擴充中繼資料，或被顯示清理折疊的描述變更，仍可沿用舊審核送出。現在對每個已解析工具 JSON 以排序鍵的序列化與 SHA-256 計算僅供本次連線使用的摘要，執行前連同原目錄比對；任何已解析欄位改變均需重新探索及審核，相同 JSON 的鍵順序不同不誤判。摘要不加入公開工具編碼或改變其原有 equality／hash 契約；不記錄原始工具內容。此比對不是原始 wire bytes 比對，JSON 數字精度及重複鍵受現有解析器限制。
+
+`/tmp/filicon-mcp-approval-full-args-red.log` 重現核准卡在長字串、陣列及欄位後段靜默截斷。現在核准卡以有界捲動區呈現完整非敏感 JSON 參數，敏感欄位值維持遮蔽並在卡片明示；超過 4 MiB、100,000 節點或 64 層的呼叫在核准及送出前拒絕。顯示以 JSON 跳脫保留原值，並將雙向文字控制字元顯示為跳脫形式，避免重排畫面。使用者仍看不到被遮蔽的敏感值；不宣稱已審閱其內容。工具及表單仍受原授權和有效期約束。
+
+畫面測試 `/tmp/filicon-mcp-approval-full-args-related-v1.log` 發現英文視窗沿用系統語言；核准卡現依視窗語系呈現標題、按鈕、風險與到期時間。英文與繁中長參數尾端及按鈕已以隔離 hosting view 擷取並目視，圖檔位於 `.build/validation/mcp-approval-full-args/`；未啟動使用者 App。真實 VoiceOver 操作仍待驗收。
+
+最終聚焦 `/tmp/filicon-mcp-approval-full-args-related-v5.log` 的 109 項 XCTest、40 項 Swift Testing 通過，涵蓋額外工具欄位變更、JSON 鍵順序、公開 descriptor 編碼相容、長參數與敏感欄位、大小／深度／節點上限、方向控制字元往返、授權撤銷、英文與繁中實際捲動及七語文案。README 的 MCP 互動 stdio、資源通知及核准檢閱說明亦依現行實作更新。
+
+最終完整串行回歸 `/tmp/filicon-mcp-review-full-v2.log` exit 0：614 項 XCTest 與 3,132 項 Swift Testing 無失敗，7 項依條件略過。`/tmp/filicon-mcp-review-full.log` 在加入明確的參數上限錯誤訊息前啟動，為避免混用版本而主動中止，不作最終證據。最終 Release `/tmp/filicon-mcp-review-release-v2.log`、未簽署原生 Debug `/tmp/filicon-mcp-review-native-v2.log` 及隔離 Debug 套件 `/tmp/filicon-mcp-review-package-v2.log` 成功；套件檢查四個執行檔、app／XPC entitlements、離線資源與 deep strict 臨時簽章。七語各 2,026 keys／0 missing，套件文案與來源逐位元一致。測試期間使用 caffeinate；未啟動使用者 App、提交、push、部署或使用真實帳號／外部供應商。
+
+Teams 事件預設的已登入使用者限制仍缺可信帳號綁定，因此該條件不會執行；沒有把 webhook 簽章或 payload 身分欄位當成登入證明。工具無可靠事件流時仍不能保證比對後到交接前伺服器不再變更。真人無障礙、真實服務、正式簽署、公證與乾淨安裝尚未驗收，整體尚不可視為已正式上線。
+
+
+## Teams Microsoft 身分查詢基礎（2026-11-11）
+
+[Teams outgoing webhook](https://learn.microsoft.com/en-us/microsoftteams/platform/webhooks-and-connectors/how-to/add-outgoing-webhook) 的共用金鑰簽章不能單獨證明發送者已登入 Filicon。新增隔離的 Microsoft 身分查詢 actor：以租戶專屬 OAuth authorization code、PKCE S256、隨機 state 和迴圈位址回呼交換短效憑證，再使用 [Microsoft Graph /me](https://learn.microsoft.com/en-us/graph/api/user-get?view=graph-rest-1.0) 及 [organization](https://learn.microsoft.com/en-us/graph/api/organization-get) 核對使用者與租戶。只在記憶體保留短效身分結果，不持久化 access token；限制回覆大小、拒絕重新導向與重複回呼參數，取消、過期或帳號切換撤銷舊結果。
+
+聚焦測試 `/tmp/filicon-teams-identity-focused-v3.log` 的 10 項 XCTest 使用隔離 URLProtocol，涵蓋 PKCE、固定目的地、惡意回覆、重複參數、取消、過期、重入與帳號切換；沒有連接外部服務或真實帳號。較早 `/tmp/filicon-teams-identity-focused-v1.log` 因測試替身未讀取 URLSession 轉成串流的 POST 本文而失敗，修正替身後通過。
+
+**尚未整合**：此元件目前沒有接入 App 登入、帳號登出／切換、Teams webhook 驗簽後的可信入口、持久佇列或執行前重驗，也沒有登入畫面和錯誤文案本地化。事件 JSON 的自稱身分或 webhook HMAC 不能取代可信帳號綁定；既有 Teams 已登入使用者限制仍保持拒絕執行。後續需建立不可由事件 JSON 偽造的入口證明，將實際登入帳號、Graph 使用者和租戶與 webhook sender 綁定，並在入列和執行時處理撤銷、重啟、到期與帳號切換。租戶應用程式註冊與 loopback 回呼仍須依 [Microsoft 文件](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url) 實際設定和驗證；目前未測試真實登入。此手寫 OAuth 流程仍需正式安全審查；真實服務、真人無障礙、正式簽署、公證及乾淨安裝尚未驗收，整體尚不可視為已正式上線。
+
+
+最終完整串行回歸 `/tmp/filicon-teams-identity-full.log` exit 0：624 項 XCTest、3,132 項 Swift Testing 無失敗，7 項依條件略過。測試日誌含 Core Data XPC 診斷訊息，相關測試通過。Release `/tmp/filicon-teams-identity-release.log`、未簽署原生 Debug `/tmp/filicon-teams-identity-native.log` 和隔離 Debug 套件 `/tmp/filicon-teams-identity-package.log` 均成功；原生建置包含新元件。套件驗證四個執行檔、app／XPC entitlements、離線資源與 deep strict 臨時簽章；七語各 2,026 keys／0 missing，套件文案與來源逐位元一致。測試期間使用 caffeinate；未啟動使用者 App、提交、push、部署或使用真實帳號／外部服務。
+
+
+## 驗簽入口到持久化交接的路由圍欄（2026-11-11）
+
+先前入口在讀取金鑰及正規化後檢查路由，但等待 sink 期間路由可能被替換或刪除；App 的工作流程與自動化持久佇列沒有在各自寫入前再次核對入口。現在 controller 驗簽後建立只供單次 sink 呼叫使用、不可由事件 JSON 建立或編碼的入口憑據，綁定原始正規化事件、簽發 controller、路由與持久版本。App 將憑據接入兩個既有持久寫入圍欄：提交時在入口路由鎖內核對事件與版本，路由替換無法穿過同一交接；停止或重啟該 controller 的監聽會撤銷尚未提交的憑據。其他呼叫者仍可使用舊 EventSink API；只有選用驗證 sink 並在持久提交時使用該 controller 的 authority，才得到此圍欄。
+
+`/tmp/filicon-ingress-admission-related-v5.log` 通過 10 項身分 XCTest 及 62 項相關 Swift Testing：包括不正確簽章、不同事件與 controller、憑據失效、路由同值替換、刪除後重建、停止監聽、持久寫入與路由替換的互斥。隔離 App 測試在真實簽章請求的工作流程讀取被阻塞時撤銷路由，確認沒有工作入列；自動化持久佇列亦測試四種路由變化及重開後重試。較早 `/tmp/filicon-ingress-admission-focused-v1.log` 在測試編譯期間修改來源而失敗；`/tmp/filicon-ingress-admission-related-v3.log` 因測試直接在 async 函式使用 semaphore wait 無法編譯，改用同步的非阻塞檢查後通過。
+
+依 [Microsoft redirect URI 文件](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url)，隨機埠的比對例外只明確適用 localhost，127.0.0.1 的 HTTP 回呼需要在應用程式 manifest 註冊。既有 loopback server 新增選擇固定 IPv4 埠，原有呼叫仍使用隨機埠；測試確認埠占用時不會靜默換埠，釋放後可在指定埠接收一次回呼。此能力尚未接入 Microsoft 登入流程，也沒有真實 Entra 應用程式註冊驗證。
+
+此圍欄僅涵蓋各項持久入列當下：工作流程與自動化是兩次獨立交接，期間撤銷可能讓已提交的一側保留；成功入列後撤銷路由也不會自動取消既有佇列。入口憑據只證明經指定路由金鑰驗簽，不證明 Teams 使用者已登入 Filicon。Teams 身分結果、App 登入、發送者比對與執行時重驗仍未串接，受限 Teams 事件維持拒絕執行。
+
+
+最終完整串行回歸 `/tmp/filicon-ingress-admission-full.log` exit 0：624 項 XCTest、3,138 項 Swift Testing 無失敗，7 項依條件略過。Release `/tmp/filicon-ingress-admission-release.log`、未簽署原生 Debug `/tmp/filicon-ingress-admission-native.log` 與隔離 Debug 套件 `/tmp/filicon-ingress-admission-package.log` 均成功。套件驗證四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章；七語各 2,026 keys／0 missing，套件文案與來源逐位元一致。測試期間使用 caffeinate；未啟動使用者 App、提交、push、部署或使用真實帳號／外部服務。
+
+
+## 已入列 webhook 事件的路由撤銷與順序（2026-11-11）
+
+上一節只保護入列瞬間。現在 App 對已驗簽 webhook 捕捉原路由及持久版本：自動化佇列將此來源與事件一起保存；重新開啟後在建立執行中紀錄前重新核對，且持有路由鎖完成該紀錄寫入。工作流程仍由原程序持有待執行工作，對等待中的目標也在寫入執行中紀錄前持有同一來源圍欄。原路由刪除、停用或同值重建後，尚未開始的工作會退役；已開始的工作不會因此自動撤銷。不同路由不互相影響。暫時無法讀取來源時，保留事件等待重試；同一自動化的後續事件不得越過它，不相關自動化仍可前進。前一批無法啟動時後一批不超車；定向觸發也不能越過仍有效的較早事件。已因定義、暫停世代或目的地變更失效的舊目標會先安全退役，不永久阻擋新事件。
+
+自動化持久格式升至版本 6，避免舊版程式忽略新來源欄位後執行工作；舊版資料可遷移，但版本 5 或更早已入列事件沒有保存路由來源，無法事後重建此保護，仍沿用其既有行為。來源資料只保存路由設定與版本，不包含簽章金鑰；它不證明 Teams 使用者身份。停止入口監聽不會自動撤銷已成功入列且路由仍有效的工作。
+
+`/tmp/filicon-route-queue-related-v7.log` 的 159 項相關 Swift Testing 通過，涵蓋路由不變、停用、替換、刪除後重建、不同路由、存取暫時失敗、重開後重試、檢查與寫入間撤銷、合併批次與 FIFO、舊版遷移，以及實際 App 工作流程排隊撤銷；原有帳號、支出防護與 Teams fail-closed 測試亦包含在內。較早 `/tmp/filicon-route-queue-focused-v4.log` 暴露失效舊目標阻擋新事件，修正清理順序後通過。尚需把 Teams Graph 身分結果與 Filicon 登入、已驗簽送件者、持久入列及執行時授權真正整合；Teams 已登入使用者限制仍保持拒絕執行。
+
+
+最終完整串行回歸 `/tmp/filicon-route-queue-full.log` exit 0：624 項 XCTest、3,146 項 Swift Testing 無失敗，7 項依條件略過。Release `/tmp/filicon-route-queue-release.log`、未簽署原生 Debug `/tmp/filicon-route-queue-native.log` 與隔離 Debug 套件 `/tmp/filicon-route-queue-package.log` 均成功；套件驗證四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章。七語各 2,026 keys／0 missing，套件文案與來源逐位元一致。測試期間使用 caffeinate；未啟動使用者 App、提交、push、部署或使用真實帳號／外部服務。
+
+
+## Teams 已連結使用者的受限自動化（2026-11-11）
+
+本節更新前述尚未整合的狀態。App 的 Teams 驗簽入口現在只在目前 Filicon 帳號已連結 Microsoft Graph 身分，且簽章路由、事件、租戶與發送者物件 ID 均符合時，為已登入使用者限制建立僅在本程序有效的授權。事件中的 authenticated 欄位不能自行建立授權；共用 webhook 金鑰的持有人仍可冒充送件，這不是 Microsoft 對單一使用者的獨立簽章。登入透過固定埠 IPv4 loopback、PKCE 與使用者提供的租戶／客戶端 ID，Graph 身分和期限只保留在記憶體，access token 不持久化。介面提供固定回呼 URI 與複製操作、連結及撤銷狀態，並提供七種語系。
+
+受限目標入列時記錄當次身分租約、帳號、租戶、使用者與原路由版本；自動化持久格式升至版本 7，舊資料仍可讀取，舊程式不可安全讀取版本 7。重試前及建立執行紀錄時重新核對，登出、切換帳號、到期、路由變更或重啟後，失效的受限目標會退役，重新登入不會復活舊目標；同批不依賴該身分的其他目標與獨立成立的 OR 條件仍可執行。帳號時限刷新不會延長已核發租約，可能需要重新連結。
+
+受限執行的路由與身分圍欄延續至一般推論及已審核的直接／群組對話，並在代理排隊後、每次工具迴圈建立模型串流時再次同步核對。已交給供應商的請求及外部效果無法撤回。聚焦測試 /tmp/filicon-teams-handoff-focused-v2.log 通過，涵蓋驗簽、租戶／使用者比對、撤銷與重新登入、混合目標、交接競態，以及實際 App 隔離路徑中的直接與群組連結有效／撤銷案例；一般、工具及互動式串流均測試撤銷時不交接，工具多輪則逐輪重驗。測試使用隔離 URLProtocol、臨時 keychain 與本機 loopback，未使用實際帳號或外部服務。
+
+真實 Microsoft 租戶註冊、consent、Graph、Teams 欄位及 webhook 投遞仍未驗證；若事件缺少必要發送者 ID，系統會拒絕受限目標。Microsoft 建議使用受支援的驗證程式庫，目前手寫 OAuth 流程仍需獨立安全審查，且不提供伺服器撤銷的即時通知或 webhook 簽章的新鮮度保證。真人 VoiceOver、正式簽署與公證、乾淨安裝和正式環境驗收仍未完成，整體尚不可視為已正式上線。
+
+
+最終相關測試 /tmp/filicon-teams-linked-ui-v2.log 的 22 項 Swift Testing 通過；英文及繁中設定畫面已在隔離 hosting view 中擷取並目視，欄位標籤裁切已修正，截圖位於 .build/validation/teams-linked-user-final-v2/。第一輪完整回歸 /tmp/filicon-teams-linked-full.log 僅因舊測試仍要求七語文案出現 blockUnauthenticatedUsers 而失敗，已依實際身分連結政策更新測試；/tmp/filicon-teams-linked-full-v2.log 為優先檢查畫面而在編譯階段主動中止，不作最終證據。
+
+最終完整串行回歸 /tmp/filicon-teams-linked-full-v3.log exit 0：627 項 XCTest、3,158 項 Swift Testing 無失敗，7 項依條件略過。日誌中的 Core Data XPC 診斷未使相關測試失敗。Release /tmp/filicon-teams-linked-release.log、未簽署原生 Debug /tmp/filicon-teams-linked-native-v2.log 和隔離 Debug 套件 /tmp/filicon-teams-linked-package.log 均成功；套件檢查四個執行檔、app／XPC entitlements、離線資源與 deep strict 臨時簽章。七語各 2,039 keys／0 missing，套件字串與來源逐位元一致。測試期間使用 caffeinate；未啟動使用者 App、提交、push、部署或使用真實帳號／外部服務。
+
+
+## MCP URL 模式協定核心（2026-11-11，尚未接入 App）
+
+依 [2025 MCP elicitation 規格](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)，URL 模式要求顯示完整網址與目標網域，使用者明確同意後才能開啟，且不得預先抓取網頁；接受只代表同意，並不代表第三方互動已完成。[2026 規格](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation) 使用多輪請求，在重送時回傳不含 content 的動作，是否完成由伺服器判定。
+
+新增供合作客戶端明確 opt-in 的協定核心：預設不宣告 URL 能力；已啟用時驗證完整原始 URL、訊息與大小上限，要求 2025 舊版提供 elicitationId，2026 不要求；只接受 HTTPS 或 loopback HTTP，拒絕內含帳密、控制字元、無效連接埠、含跳脫字元的主機等網址。國際化網域以原始 punycode 表示，保留原完整網址供未來畫面顯示，不預取或開啟。新式互動保留原請求狀態與輸入識別，接受／拒絕／取消回覆不可含 content，重送前仍受原本授權及各回答的撤銷圍欄約束；舊式互動對未宣告或無效 URL 回報協定錯誤，不把結果當成表單回覆。
+
+相關回歸 /tmp/filicon-mcp-url-related-v1.log 通過 431 項 XCTest 與 110 項 Swift Testing，包含驗證、預設拒絕、惡意 URL、無效 in-band 內容、撤銷後不重送，以及 2025／2026 真實本機 stdio 子程序的請求與回覆；未簽署原生 Debug /tmp/filicon-mcp-url-native.log 成功。較早 /tmp/filicon-mcp-url-focused-v4.log 因 Foundation 對 punycode host 的編碼方式與測試假設不同而失敗，修正為使用 URL 原始 host 後通過。以上均為本機隔離測試，未開啟外部網址或使用真實服務。
+
+尚未完成：預設 App、其同意畫面與系統瀏覽器交接沒有啟用此能力。接入前必須把傳輸層的請求、伺服器取消、連線及原對話授權圍欄傳遞到實際開啟瀏覽器的同步交接點；畫面需清楚顯示完整網址、原始網域及伺服器，提供拒絕和取消，並將同意與遠端完成分開。尚需處理 2025 的 URL_ELICITATION_REQUIRED 錯誤和完成通知，以及 2026 外部互動完成前的手動繼續／取消；不可自動重試可能已執行的工具。真實 MCP 服務、真人無障礙、正式簽署、公證與乾淨安裝仍未驗收，整體尚不可視為已正式上線。
+
+最終完整串行回歸 /tmp/filicon-mcp-url-full.log exit 0：634 項 XCTest、3,158 項 Swift Testing 無失敗，7 項依條件略過。Release /tmp/filicon-mcp-url-release.log、未簽署原生 Debug /tmp/filicon-mcp-url-native.log 和隔離 Debug 套件 /tmp/filicon-mcp-url-package.log 均成功；檢查四個執行檔、app／XPC entitlements、離線資源與 deep strict 臨時簽章，七語各 2,039 keys／0 missing，套件字串與來源逐位元一致。測試期間使用 caffeinate；未啟動使用者 App、提交、push、部署或使用真實帳號／外部服務。以上驗證不改變 URL 模式尚未接入 App 的狀態。
+
+
+## MCP 互動外部交接的撤銷邊界（2026-11-14）
+
+先前的 URL 模式協定核心僅保護送回伺服器的答案，不能確保瀏覽器開啟與原請求取消同步。現在 MCPServerRequest 可帶有由傳輸／請求範圍核發的 handoffAuthority，讓未來合作的宿主在實際開啟外部網址的同步交接點持有原呼叫、連線與互動圍欄；自行建立或不支援該契約的自訂傳輸不會憑空取得授權。HTTP、舊版 stdio 及新版多輪請求在處理器返回、請求取消或連線撤銷時使該權限失效；HTTP 收到最終回覆或指向特定伺服器請求的 notifications/cancelled 時會同步撤銷對應待處理互動，其他請求不受影響。已交接的外部操作不能撤回。
+
+聚焦測試 /tmp/filicon-mcp-handoff-focused-v2.log 通過 37 項 XCTest，涵蓋 HTTP 伺服器取消、呼叫端取消、終止回覆、不同請求隔離、舊版 stdio 真實本機子程序伺服器取消，以及新版請求與各版本互動完成後的授權失效；無需開啟瀏覽器或外部服務。最終後續回歸及建置另列。App 尚未實作 URL 請求的同意畫面或瀏覽器開啟，預設仍不宣告 URL 模式；2025 的 URL_ELICITATION_REQUIRED 錯誤與完成通知、2026 手動繼續等工作也仍待完成，不可視為此功能已上線。
+
+
+後續驗證：/tmp/filicon-mcp-handoff-related.log 有一項既有 stdio 測試因回覆已被伺服器讀取但本機完成通知尚未處理，將不符合協定的重複 ping ID 視為仍在執行而失敗；/tmp/filicon-mcp-handoff-failures-recheck.log 單獨重跑通過，該相容性競態仍存在，不放寬真正重複未完成 ID 的拒絕。第一輪完整回歸 /tmp/filicon-mcp-handoff-full.log 的 MCP 畫面測試在系統深色模式與測試固定白背景混用時呈現白字白底；測試現明確指定相符淺色外觀。Gmail 窄視窗的 OAuth client ID 輸入框原本不明顯，現改為堆疊標籤與有框輸入欄；英文 OCR 對 OAuth 使用詞彙提示，保留完整文字斷言。/tmp/filicon-mcp-handoff-fixed-focused-v2.log 通過相關畫面及交接測試，實際英文及繁中截圖位於 .build/validation/mcp-handoff-ocr-v2/。
+
+第二輪完整回歸 /tmp/filicon-mcp-handoff-full-v2.log exit 1，唯一失敗為 GIF 審查的一個深色窄版截圖未辨識到標題；/tmp/filicon-mcp-handoff-gif-recheck.log 的八組案例獨立重跑通過，重跑截圖 .build/validation/mcp-handoff-gif/incoming-image-review-en-dark-320-gif.png 已目視確認標題與按鈕可見。不能以重跑當成完整回歸通過。最終 Release /tmp/filicon-mcp-handoff-release-v2.log、未簽署原生 Debug /tmp/filicon-mcp-handoff-native-v2.log 及隔離 Debug 套件 /tmp/filicon-mcp-handoff-package.log 成功；套件四個執行檔、entitlements、離線資源、deep strict 臨時簽章與七語字串均已核對。未啟動使用者 App、提交、push、部署或使用真實帳號／外部服務。
+
+
+## MCP 網址互動的 App 同意與外部交接（2026-11-15）
+
+本節更新前述「尚未接入 App」的狀態。支援的標準 HTTP 與 stdio 連線現在宣告 URL elicitation，工具、資源讀取與提示取得共用同一個授權處理器。畫面顯示伺服器、帳號、原始網域、完整可捲動網址與伺服器訊息；只有使用者按下「在瀏覽器中開啟」才呼叫系統瀏覽器，不預取內容。畫面對國際化網域提示注意，允許拒絕或取消，且需使用者在外部操作後手動按「完成後繼續」；接受回覆只傳 action、不傳內容，不能代表外部授權已成功，也不由 App 讀取瀏覽器內容。表單模式沿用原驗證與授權流程。
+
+瀏覽器啟動時在同一同步交接中檢查原請求、帳號、對話、目錄、連線與互動授權。使用者取消、逾期或伺服器／連線撤銷先發生時不開啟；已交接瀏覽器無法撤回。新版多輪互動額外納入實際傳輸退休圍欄；若自訂傳輸不能提供可靠退休圍欄，不宣告 URL 能力或不提供外部交接權限。監看任一權限失效後撤除等待中的網址卡，避免舊卡持續可用。其他受影響的表單／資源／提示交接保持獨立。
+
+/tmp/filicon-mcp-url-user-focused-final.log 通過 HTTP 與本機 stdio 2025／2026 的隔離交握、同意前零瀏覽器呼叫、明確開啟及手動繼續、拒絕、取消、開啟失敗、連線斷開、不能提供交接權限的傳輸、授權撤銷及舊表單回歸；全程注入假瀏覽器與假 HTTP 載入器，未開啟真實網址。/tmp/filicon-mcp-url-user-retirement-v6.log 另用本機 stdio 子程序在卡片顯示後退出，確認授權撤銷、卡片消失及沒有瀏覽器交接。英文、繁中與深淺色截圖位於 .build/validation/mcp-url-user-final/，已目視確認網域、網址與按鈕。
+
+仍未處理 2025 的 URL_ELICITATION_REQUIRED 錯誤及完成通知；因此不能宣稱所有 URL elicitation 情境完整。舊版 HTTP＋SSE 的互動表單／URL、真實 MCP 服務與實際瀏覽器、真人無障礙、正式簽署、公證及乾淨安裝尚未驗收；整體不可視為已正式上線。
+
+
+最終 /tmp/filicon-mcp-url-user-related-v2.log 通過 436 項 XCTest、151 項 Swift Testing；完整串行回歸 /tmp/filicon-mcp-url-user-full-v2.log exit 0：639 項 XCTest、3,165 項 Swift Testing 無失敗，7 項依條件略過。較早 /tmp/filicon-mcp-url-user-full.log 因發現新版多輪在伺服器斷線後尚未納入傳輸退休圍欄而於等待階段主動中止，不能作為驗證證據；/tmp/filicon-mcp-url-user-http-v2.log 的測試編譯因巢狀 #require 不支援而失敗，拆開後通過。原生未簽署 Debug /tmp/filicon-mcp-url-user-native-v2.log、Release /tmp/filicon-mcp-url-user-release.log、隔離 Debug 套件 /tmp/filicon-mcp-url-user-package.log 均成功；套件驗證四個執行檔、entitlements、離線資源和 deep strict 臨時簽章。七語各 2,045 keys／0 missing，套件字串與來源逐位元一致。測試使用 caffeinate，未啟動使用者 App、提交、push、部署或使用真實帳號／外部服務。上述結果不取代真人無障礙、正式簽署、公證、乾淨安裝或真實服務驗收。
+
+
+## MCP 2025 網址需求錯誤與明確重試（2026-11-16）
+
+[2025 MCP elicitation 規格](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation) 的 URL_ELICITATION_REQUIRED（-32042）表示原請求在完成列出的網址互動前無法處理。標準 HTTP 與 stdio 現在對有原授權及互動處理器的工具、資源讀取與提示取得處理此錯誤：先完整檢查清單、重複識別碼與大小上限，再逐項顯示原伺服器及網址，取得使用者開啟和完成後繼續；畫面明示繼續會重試原請求。全部明確同意後使用新請求 ID 與原始參數最多重試一次。拒絕、取消、逾期、連線退休、原授權或任一回答撤銷時不重試；重試再次收到該錯誤則回傳錯誤，不循環。這依賴伺服器正確表示原請求尚未處理；已發生的外部效果無法撤回。完成通知不自動觸發重試，使用者仍需手動繼續。
+
+/tmp/filicon-url-required-focused-v5.log 的聚焦測試涵蓋多網址、順序、拒絕、取消、撤銷、重複或惡意清單、重複錯誤、忽略取消的處理器，以及實際本機 stdio 與隔離 HTTP 的 App 同意／重試路徑；/tmp/filicon-url-required-resource-v1.log 的 38 項 XCTest 與 8 項 Swift Testing 另驗證資源、提示及原始參數保留。英文與繁中深淺色提示截圖位於 .build/validation/mcp-url-required-v1/，已目視確認重試說明及按鈕。/tmp/filicon-url-required-focused-v2.log 因 Swift actor 隔離編譯失敗，調整純解析函式後重跑通過。
+
+最終產品程式完整串行回歸 /tmp/filicon-url-required-full.log：642 項 XCTest、3,166 項 Swift Testing 無失敗，7 項依條件略過；後續僅新增資源與提示測試。Release /tmp/filicon-url-required-release.log、未簽署原生 Debug /tmp/filicon-url-required-native.log 與隔離 Debug 套件 /tmp/filicon-url-required-package.log 均成功；套件檢查四個執行檔、entitlements、離線資源和 deep strict 臨時簽章，七語各 2,046 keys／0 missing，套件字串與來源逐位元一致。以上均為隔離替身，未啟動使用者 App、提交、push、部署或使用真實服務。
+
+完成通知目前不更新畫面或判定成功；使用者需自行確認外部步驟再繼續。2024 HTTP＋SSE 互動、真實 MCP 服務與瀏覽器、真人無障礙、正式簽署、公證及乾淨安裝仍未驗收，整體尚不可視為可正式上線。
+
+## MCP 2025 網址互動完成通知（2026-11-16）
+
+標準 HTTP 事件流及 stdio 的 `notifications/elicitation/complete` 現依目前連線及已登記的 `elicitationId` 對應至互動畫面；未知、已完成及重複的通知不會觸發回覆。若伺服器重用尚在監聽的識別碼，該識別碼的提示會失效，避免歸屬不明。每條連線最多追蹤 1,024 個不同識別碼，達上限後互動仍能手動完成，但不提供此選用提示。需求清單的識別碼在顯示第一項前全部登記，避免漏掉後續項目的通知。使用者開啟網頁後，畫面只顯示「伺服器回報此步驟已完成」，並要求自行確認；通知不代表獨立驗證成功，也不會開啟網頁、同意或重試。
+
+隔離聚焦驗證 `/tmp/filicon-url-completion-focused-v4.log` 涵蓋 HTTP、本機 stdio、需求錯誤、不同連線、未知及重複識別碼、數量上限、同意前不回覆或重試，以及手動繼續。英文與繁中深淺色截圖位於 `.build/validation/mcp-url-completion-v1/`，已目視檢查提示及按鈕。途中 `/tmp/filicon-url-completion-full.log` 為加入識別碼重用防護而主動中止，不能作為完整回歸證據。七語字串各 2,047 keys、0 missing。真實 MCP 服務與瀏覽器、2024 HTTP＋SSE 互動、真人無障礙、正式簽署、公證及乾淨安裝仍未驗收，整體尚不可視為可正式上線。
+
+最終產品程式的完整串行回歸 `/tmp/filicon-url-completion-full-v2.log` exit 0：646 項 XCTest、3,167 項 Swift Testing 無失敗，7 項依條件略過。未簽署原生 Debug `/tmp/filicon-url-completion-native.log` 成功；隔離 Debug 套件 `/tmp/filicon-url-completion-package.log` 驗證四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章，七語套件字串與來源逐位元一致。測試與建置使用 `caffeinate`，未啟動使用者 App、提交、push、部署或使用真實服務。
+
+Release 建置 `/tmp/filicon-url-completion-release.log` 亦已成功；既有編譯警告仍保留，不以此取代正式簽署、公證與上線驗收。
+
+## 舊設定協商到標準 HTTP 時的 MCP 互動（2026-11-16）
+
+使用舊版 SSE 設定的連線會先嘗試標準 HTTP。先前即使成功選到標準 HTTP，設定工廠及相容傳輸仍未啟用互動，造成標準伺服器提出表單或網址請求時失敗；`/tmp/filicon-mcp-compatible-red.log` 重現該問題。現在相容傳輸支援交互請求，設定工廠允許宣告表單和網址，且只有在實際選中 2024 HTTP＋SSE 後才停用互動並移除舊版初始化宣告。2024 SSE 對未宣告的互動請求仍回覆不支援，不會開啟使用者畫面；標準 HTTP 維持原本的請求、連線與使用者授權圍欄。
+
+`/tmp/filicon-mcp-compatible-focused-v6.log` 驗證相容設定選到標準 HTTP 時的表單、網址、URL_ELICITATION_REQUIRED、工具、資源、提示、原參數保留、未額外指定授權的公開呼叫與撤銷後禁止回覆；另以隔離 App 審核和假瀏覽器驗證直接網址及重試路徑。回退 2024 SSE 的測試驗證初始化不宣告互動、工具仍可呼叫、未宣告請求被拒絕。`/tmp/filicon-mcp-compatible-focused-v1.log` 的 HTTP 測試替身缺少完整事件流回放，因此失敗；修正替身後重跑通過。`/tmp/filicon-mcp-compatible-full.log` 及 `/tmp/filicon-mcp-compatible-full-v2.log` 因補入相關測試而主動中止，均不作為完整回歸證據。
+
+最終完整串行回歸 `/tmp/filicon-mcp-compatible-full-v3.log` exit 0：651 項 XCTest、3,167 項 Swift Testing 無失敗，7 項依條件略過。未簽署原生 Debug `/tmp/filicon-mcp-compatible-native.log`、隔離 Debug 套件 `/tmp/filicon-mcp-compatible-package.log` 成功；套件驗證四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章，七語各 2,047 keys、0 missing，套件字串與來源逐位元一致。未啟動使用者 App、提交、push、部署或使用真實帳號與外部服務。2024 SSE 互動以及真實服務、真人無障礙、正式簽署、公證與乾淨安裝仍未驗收。
+
+Release 建置 `/tmp/filicon-mcp-compatible-release.log` 亦已成功；此結果不取代正式簽署、公證或真實服務驗收。
+
+## MCP 相容設定的新協定探索與監聽（2026-11-16）
+
+先前舊版 SSE 設定的相容包裝器先嘗試 2025 初始化，對只支援新版探索的標準 HTTP 伺服器可能無法建立連線；即使進入新版模式，也沒有走標準 HTTP 的工具參數標頭驗證與新版變更訂閱。`/tmp/filicon-mcp-modern-compatible-red.log` 重現協定選擇與標頭驗證缺口。現在該設定先以新版 HTTP 探索，僅在支援的回退錯誤時嘗試 2025 初始化，再視情況回退 2024 SSE。新版工具的參數標頭映射、目錄重載撤銷圍欄、工具／資源／提示清單與個別資源變更監聽均交給實際的標準 HTTP 傳輸。新版明確版本錯誤、訊息 ID 不符及未授權不觸發降版。
+
+`/tmp/filicon-mcp-modern-compatible-focused-v6.log` 通過協定探索、2025／2024 回退、憑證刷新、禁止不安全降版、標頭映射與競態撤銷、工具及資源／提示監聽、資源取消、未確認或無法建立監聽時拒絕暴露工具、以及實際 App 在新版相容設定下的網址審核。較早 `/tmp/filicon-mcp-modern-compatible-focused-v1.log` 的舊測試未計入新增的探索請求；`/tmp/filicon-mcp-modern-compatible-focused-v2.log` 的測試替身沒有接住工具變更時同步傳出的撤銷錯誤，兩者調整後重跑通過。以上均使用隔離替身，並非真實服務驗收。
+
+最終完整串行回歸 `/tmp/filicon-mcp-modern-compatible-full.log` exit 0：656 項 XCTest、3,167 項 Swift Testing 無失敗，7 項依條件略過。未簽署原生 Debug `/tmp/filicon-mcp-modern-compatible-native.log` 與隔離 Debug 套件 `/tmp/filicon-mcp-modern-compatible-package.log` 成功；套件驗證四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章，七語各 2,047 keys、0 missing，套件字串與來源逐位元一致。未啟動使用者 App、提交、push、部署或使用真實帳號與外部服務。真實 MCP 服務、真人無障礙、正式簽署、公證與乾淨安裝仍未驗收。
+
+Release 建置 `/tmp/filicon-mcp-modern-compatible-release.log` 成功；此結果不取代正式簽署、公證或真實服務驗收。
+
+## MCP 協定版本選擇與 2024 能力範圍（2026-11-16）
+
+更正前述將「2024 SSE 互動」概括列為待實作的說法：[2024 協定](https://modelcontextprotocol.io/specification/2024-11-05/basic/lifecycle) 的可選客戶端能力包括 roots 與 sampling，沒有後續版本的 elicitation 表單／網址能力。Filicon 目前不宣告 roots 或 sampling；未宣告的伺服器請求仍回應不支援，不能宣稱已實作那些可選能力。
+
+[新版相容性規範](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning) 建議客戶端在收到不支援版本錯誤時選擇共同支援的版本。先前 HTTP 探索收到 JSON-RPC 方法不存在時未回退；明確的版本錯誤即使列出 2025，HTTP 與 stdio 也未選用它。現在 HTTP 對方法不存在可嘗試 2025 初始化；相容包裝器在此之前不鎖定傳輸，以便必要時回退 2024 SSE。HTTP 與 stdio 只有在 requested 正確、清單非空且結構完整、無重複或矛盾，並明確包含 2025 時才採用該版本；認證錯誤、其他現代錯誤、錯誤識別碼或不一致清單不據此降版。`/tmp/filicon-mcp-version-offer-red.log` 重現 HTTP 缺口；該輪 stdio 測試清理不存在的臨時檔時失敗，不能作為 stdio 的有效重現證據，已改為清理已建立的隔離目錄。
+
+聚焦驗證 `/tmp/filicon-mcp-version-offer-focused-v4.log` 涵蓋 HTTP 200／400／404 的方法不存在、標準與相容設定的 2025 版本選擇及實際工具呼叫、經相容包裝器回退至 2024 SSE、實際 stdio 子程序的合法與不一致版本回覆、缺漏／重複／過長／非字串／矛盾版本清單、以及回退後 App 網址審核與明確重試。所有連線均為隔離替身，沒有使用真實服務。
+
+完整串行回歸 `/tmp/filicon-mcp-version-offer-full.log` 的 17 個 XCTest bundle 與 17 個 Swift Testing 摘要均已結束：660 項 XCTest、3,167 項 Swift Testing 無失敗，7 項依條件略過。執行控制代碼在回報前已失效，故僅依完整日誌記錄結果，不推定程序退出碼。未簽署原生 Debug `/tmp/filicon-mcp-version-offer-native.log` 成功；隔離 Debug 套件 `/tmp/filicon-mcp-version-offer-package.log` 驗證四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章，七語各 2,047 keys、0 missing，套件字串與來源逐位元一致。未啟動使用者 App、提交、push、部署或使用真實帳號與外部服務。真實 MCP 服務、真人無障礙、正式簽署、公證與乾淨安裝仍未驗收。
+
+Release 建置 `/tmp/filicon-mcp-version-offer-release.log` exit 0；此結果不取代正式簽署、公證或真實服務驗收。
+
+## MCP OAuth 取消與瀏覽器交接（2026-11-16）
+
+`/tmp/filicon-mcp-oauth-task-cancel-red.log` 在隔離設定與本機 loopback 重現：取消 MCP OAuth 工作後，登入回呼仍等待原本最多十分鐘的期限。現在啟動及等待回呼均連結工作取消，取消會關閉監聽器；監聽器建立和啟動亦與取消序列化，避免取消後才留下監聽。準備授權網址後、實際開啟瀏覽器前重新檢查工作取消、授權識別與原帳號／伺服器設定；既有回呼、權杖交換及儲存前的檢查保留。若瀏覽器已開啟，無法撤回已交接的外部導向。
+
+`/tmp/filicon-mcp-oauth-task-cancel-focused-v3.log` 通過 MCP 帳號、共用 loopback 與 Teams 身分相關的 33 項 Swift Testing，包含取消回呼等待後不需其他帳號操作即結束、回呼端點關閉、未保存權杖、瀏覽器交接前的取消／登出／刪除、以及啟動與取消競態。使用隔離設定、假瀏覽器／服務與本機 loopback；未接觸真實服務。
+
+完整串行回歸 `/tmp/filicon-mcp-oauth-task-cancel-full.log` exit 0：660 項 XCTest、3,170 項 Swift Testing 無失敗，7 項依條件略過。未簽署原生 Debug `/tmp/filicon-mcp-oauth-task-cancel-native.log` 與隔離 Debug 套件 `/tmp/filicon-mcp-oauth-task-cancel-package.log` 成功；套件驗證四個執行檔、app／XPC entitlements、離線資源及 deep strict 臨時簽章，七語各 2,047 keys、0 missing，套件字串與來源逐位元一致。未啟動使用者 App、提交、push、部署或使用真實帳號與外部服務。實際 OAuth provider、真人無障礙、正式簽署、公證與乾淨安裝仍未驗收。
+
+Release 建置 `/tmp/filicon-mcp-oauth-task-cancel-release.log` exit 0；此結果不取代正式簽署、公證或真實 OAuth 服務驗收。
+
+## 通道 OAuth 的取消、帳號切換與權杖交換（2026-11-16）
+
+隔離測試 `/tmp/filicon-channel-oauth-interrupt-red.log` 重現通道 OAuth 在取消工作或切換帳號後仍等待回呼，以及已撤銷工作仍可能開啟登入頁面的問題。現在回呼監聽器與工作取消和帳號切換連動；瀏覽器交接在原帳號執行範圍內進行，失效時不開啟。尚未交換的 OAuth state 在失敗或取消時撤銷。權杖交換的 URLSession 工作在原帳號圍欄內啟動，工作取消或帳號切換時取消進行中的交換，並在結果返回後再次檢查；已開始的網路交接不能撤回。
+
+`/tmp/filicon-channel-oauth-interrupt-focused-v4.log` 通過通道核心 40 項、App 與共用 loopback 37 項 Swift Testing，涵蓋交接前取消／帳號切換、回呼等待中取消、交換啟動前撤銷及交換中取消、沒有建立連線，以及隔離 Slack／Discord 假提供者和測試 Keychain 的正常連線。首次完整回歸與原生／套件建置因中斷而未完成，不作為通過證據；使用假服務、本機 loopback，未使用真實帳號。

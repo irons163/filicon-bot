@@ -51,7 +51,7 @@ private struct DirectQuestionProvider: AIProvider {
 @MainActor struct DirectQuestionAppTests {
     @Test(arguments: ["user-after", "user-before", "assistant-after", "answered-after", "dismissed-after"], [false, true])
     func oldPendingFlagsCannotOverrideLaterHumanActivity(activity: String, retire: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-question-history-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "filicon-question-history-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let id = try await prepare(model, retire: retire)
@@ -90,7 +90,7 @@ private struct DirectQuestionProvider: AIProvider {
 
     @Test(arguments: [StorageQuotaFaultPoint.afterTemporaryWriteBeforeRename, .afterReservationPersist, .afterCommitPersist])
     func failedAnswerSaveRestoresPendingQuestion(point: StorageQuotaFaultPoint) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-question-fault-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "filicon-question-fault-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let fault = DirectQuestionSaveFault(point)
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, quotaFaultInjector: { try fault.inject($0) })
@@ -111,7 +111,7 @@ private struct DirectQuestionProvider: AIProvider {
 
     @Test(arguments: ["option", "custom", "dismiss", "invalid", "account"])
     func answersAreDurableAndScoped(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-question-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "filicon-direct-question-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let id = try await prepare(model)
@@ -148,7 +148,7 @@ private struct DirectQuestionProvider: AIProvider {
 
     @Test(arguments: [false, true])
     func movingOnRetiresOnlyOptedInQuestions(retire: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-move-on-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "filicon-direct-move-on-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let id = try await prepare(model, retire: retire)

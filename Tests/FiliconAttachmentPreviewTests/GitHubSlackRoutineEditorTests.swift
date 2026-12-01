@@ -163,7 +163,7 @@ struct GitHubSlackRoutineEditorTests {
 
     @Test(arguments: [AutomationListenerKind.github, .slack, .connector], ["save", "cancel", "stale", "storage"])
     func appEditsPersistOnlyWhenTheSessionAndStorageAreValid(kind: AutomationListenerKind, mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-platform-editor-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-platform-editor-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let agent = try #require(await model.createAgent(name: "Fixture", summary: "", instructions: "No provider calls", providerID: "fixture", modelID: "fixture"))
@@ -229,10 +229,10 @@ struct GitHubSlackRoutineEditorTests {
             (.reviewApproved, "pull_request_review", "submitted", ["pull_request": pr, "review": ["state": "approved"]]),
             (.reviewChangesRequested, "pull_request_review", "submitted", ["pull_request": pr, "review": ["state": "changes_requested"]]),
             (.reviewCommented, "pull_request_review", "submitted", ["pull_request": pr, "review": ["state": "commented"]]),
-            (.prComment, "issue_comment", "created", ["issue": ["user": ["login": "alice"], "pull_request": [:]]]),
-            (.inlineReviewComment, "pull_request_review_comment", "created", ["pull_request": pr]),
-            (.reviewThreadResolved, "pull_request_review_thread", "resolved", ["pull_request": pr]),
-            (.reviewThreadUnresolved, "pull_request_review_thread", "unresolved", ["pull_request": pr]),
+            (.prComment, "issue_comment", "created", ["issue": ["user": ["login": "alice"], "pull_request": [:]], "comment": ["id": 1]]),
+            (.inlineReviewComment, "pull_request_review_comment", "created", ["pull_request": pr, "comment": ["id": 2]]),
+            (.reviewThreadResolved, "pull_request_review_thread", "resolved", ["pull_request": pr, "thread": ["id": 3]]),
+            (.reviewThreadUnresolved, "pull_request_review_thread", "unresolved", ["pull_request": pr, "thread": ["id": 3]]),
             (.issueAssigned, "issues", "assigned", ["issue": [:], "assignee": ["login": "outsider"]]),
             (.ciPassed, "workflow_run", "completed", ["workflow_run": ["event": "push", "status": "completed", "conclusion": "success", "head_branch": "main", "head_repository": ["full_name": "Example/Repo"]]]),
             (.ciFailed, "workflow_run", "completed", ["workflow_run": ["event": "push", "status": "completed", "conclusion": "failure", "head_branch": "main", "head_repository": ["full_name": "Example/Repo"]]])
@@ -275,7 +275,7 @@ struct GitHubSlackRoutineEditorTests {
     }
 
     @Test func mixedORConditionEditPersistsWithoutResettingTimeOrHistoryAndRunsOnce() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-platform-or-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-platform-or-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appending(path: "automations.json"), service = try AutomationService(storeURL: url)
         let time = AutomationTrigger.cron(expression: "@every 1h", timeZoneIdentifier: "UTC")

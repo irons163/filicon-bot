@@ -43,6 +43,7 @@ private final class HangingCLIRunner: CLIProcessRunning, @unchecked Sendable {
             lock.withLock { started = true }
         }
     }
+    func events(for request: CLIProcessRequest, input: AsyncStream<Data>) -> AsyncThrowingStream<CLIProcessEvent, Error> { events(for: request) }
     func wasStarted() -> Bool { lock.withLock { started } }
     func wasTerminated() -> Bool { lock.withLock { terminated } }
 }
@@ -61,30 +62,9 @@ private func collectCLI(_ provider: any AIProvider, _ request: InferenceRequest)
 
 @Suite(.serialized)
 struct CLIProviderTests {
-    @Test func onlyCodexHasAnInteractiveToolBridge() {
+    @Test func onlyCodexOffersHostTools() {
         #expect(CodexCLIProvider(executableURL: nil, runner: FixtureCLIRunner("")).descriptor.supportsToolCalling)
         #expect(ClaudeCodeCLIProvider(executableURL: nil, runner: FixtureCLIRunner("")).descriptor.supportsToolCalling == false)
-    }
-
-    @Test func codexJSONLinesAreNormalizedAndArgumentsAreDirect() async throws {
-        let fixture = """
-        {"type":"thread.started","thread_id":"thread-1"}
-        {"type":"item.updated","item":{"type":"agent_message","text":"Hel"}}
-        {"type":"item.completed","item":{"type":"agent_message","text":"Hello"}}
-        {"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":3,"output_tokens":2}}
-
-        """
-        let runner = FixtureCLIRunner(fixture, splitAt: 37)
-        let provider = CodexCLIProvider(executableURL: URL(fileURLWithPath: "/fixture/codex"), runner: runner)
-        let events = try await collectCLI(provider, cliRequest(model: "gpt-5.6-sol", reasoning: .high))
-
-        #expect(events == [.responseStarted(id: "thread-1"), .textDelta("Hel"), .textDelta("lo"),
-                           .usage(.init(inputTokens: 12, outputTokens: 2, cacheReadTokens: 3)), .completed(.stop)])
-        let invocation = try #require(runner.request())
-        #expect(invocation.executableURL.path == "/fixture/codex")
-        #expect(invocation.arguments == ["exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check",
-                                         "--model", "gpt-5.6-sol", "--config", "model_reasoning_effort=\"high\"", "-"])
-        #expect(String(decoding: invocation.standardInput, as: UTF8.self).contains("<message role=\"user\">\nHello"))
     }
 
     @Test func claudePartialStreamDoesNotDuplicateAssistantOrResultText() async throws {

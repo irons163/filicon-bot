@@ -27,7 +27,7 @@ import FiliconDomain
     }
     @Test func fullReviewRendersInSevenLanguagesAndBothAppearances() async throws {
         let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-workflow-review-ui-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-workflow-review-ui-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let profile = AgentProfile(id: UUID(uuidString: "00000000-0000-0000-0000-000000000094")!, name: "Reviewed agent", instructions: "Fixture persona")

@@ -74,7 +74,7 @@ private struct DirectImageProvider: AIProvider {
     }
 
     private func assertPublication(mode: String, standalone: Bool, gif: Bool, webP: Bool = false) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-image-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "filicon-direct-image-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,

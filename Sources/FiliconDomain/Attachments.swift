@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public enum AttachmentKind: String, Codable, Hashable, Sendable {
     case image
@@ -6,6 +7,65 @@ public enum AttachmentKind: String, Codable, Hashable, Sendable {
     case audio
     case document
     case other
+
+    public var inputModality: AIModelModality? {
+        switch self {
+        case .image: .image
+        case .video: .video
+        case .audio: .audio
+        case .document: .document
+        case .other: nil
+        }
+    }
+
+    public func isSupported(by capabilities: AIModelCapabilities?) -> Bool {
+        guard let capabilities else { return true }
+        return inputModality.map(capabilities.inputModalities.contains) ?? false
+    }
+}
+
+/// Formats this adapter can encode, independently of the model catalog.
+public struct ProviderAttachmentInput: Hashable, Sendable {
+    public let kinds: Set<AttachmentKind>
+    public let documentMIMETypes: Set<String>?
+    public let pdfRequiresImageInput: Bool
+    public let maximumDocumentBytesPerRequest: Int64?
+
+    public init(kinds: Set<AttachmentKind>, documentMIMETypes: Set<String>? = nil,
+                pdfRequiresImageInput: Bool = false, maximumDocumentBytesPerRequest: Int64? = nil) {
+        self.kinds = kinds
+        self.documentMIMETypes = documentMIMETypes
+        self.pdfRequiresImageInput = pdfRequiresImageInput
+        self.maximumDocumentBytesPerRequest = maximumDocumentBytesPerRequest
+    }
+
+    public func accepts(_ attachment: AttachmentMetadata, model capabilities: AIModelCapabilities? = nil) -> Bool {
+        guard kinds.contains(attachment.kind), attachment.kind.isSupported(by: capabilities) else { return false }
+        if attachment.kind == .document {
+            if let documentMIMETypes, !documentMIMETypes.contains(attachment.mimeType) { return false }
+            if pdfRequiresImageInput, attachment.mimeType.lowercased() == "application/pdf", let capabilities {
+                return capabilities.inputModalities.contains(.image)
+            }
+        }
+        return true
+    }
+
+    public func remainingDocumentBytes(_ remaining: Int64, for kind: AttachmentKind, byteCount: Int64) -> Int64? {
+        guard kind == .document else { return remaining }
+        guard let limit = maximumDocumentBytesPerRequest, byteCount > 0, byteCount < limit, byteCount <= remaining
+        else { return nil }
+        return remaining - byteCount
+    }
+
+    public func exceedsDocumentBudget(_ attachments: [AttachmentMetadata]) -> Bool {
+        guard var remaining = maximumDocumentBytesPerRequest else { return false }
+        for attachment in attachments {
+            guard let next = remainingDocumentBytes(remaining, for: attachment.kind, byteCount: attachment.byteCount)
+            else { return true }
+            remaining = next
+        }
+        return false
+    }
 }
 
 public struct AttachmentMetadata: Identifiable, Codable, Hashable, Sendable {
@@ -73,6 +133,74 @@ public struct StagedAttachment: Identifiable, Codable, Hashable, Sendable {
     public init(id: UUID, metadata: AttachmentMetadata) {
         self.id = id
         self.metadata = metadata
+    }
+}
+
+/// The account and conversation that own a staged composer attachment.
+public struct AttachmentDraftOwner: Codable, Hashable, Sendable {
+    public let accountID: String
+    public let conversationID: UUID
+
+    public init(accountID: String, conversationID: UUID) {
+        self.accountID = accountID
+        self.conversationID = conversationID
+    }
+
+    public var isValid: Bool {
+        !accountID.isEmpty && accountID.utf8.count <= 1_024
+            && !accountID.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+    }
+}
+
+public struct AttachmentDraftUpload: Equatable, Sendable {
+    public let upload: StagedAttachment
+    public let owner: AttachmentDraftOwner
+    public let sendingMessageID: UUID?
+    public let sendingProcessID: Int32?
+    public let sendingProcessStartSeconds: Int64?
+    public let sendingProcessStartMicroseconds: Int64?
+
+    public init(upload: StagedAttachment, owner: AttachmentDraftOwner, sendingMessageID: UUID? = nil,
+                sendingProcessID: Int32? = nil, sendingProcessStartSeconds: Int64? = nil,
+                sendingProcessStartMicroseconds: Int64? = nil) {
+        self.upload = upload
+        self.owner = owner
+        self.sendingMessageID = sendingMessageID
+        self.sendingProcessID = sendingProcessID
+        self.sendingProcessStartSeconds = sendingProcessStartSeconds
+        self.sendingProcessStartMicroseconds = sendingProcessStartMicroseconds
+    }
+}
+
+/// A PID can be reused, so a durable send also records the process start time.
+public struct AttachmentSendProcessIdentity: Equatable, Sendable {
+    public let pid: Int32
+    public let startSeconds: Int64
+    public let startMicroseconds: Int64
+
+    public init(pid: Int32, startSeconds: Int64, startMicroseconds: Int64) {
+        self.pid = pid
+        self.startSeconds = startSeconds
+        self.startMicroseconds = startMicroseconds
+    }
+
+    public static func capture(pid: Int32) -> Self? {
+        guard pid > 0 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0,
+              size == MemoryLayout<kinfo_proc>.size, info.kp_proc.p_pid == pid else { return nil }
+        let seconds = Int64(info.kp_proc.p_starttime.tv_sec)
+        let microseconds = Int64(info.kp_proc.p_starttime.tv_usec)
+        guard seconds > 0, (0..<1_000_000).contains(microseconds) else { return nil }
+        return .init(pid: pid, startSeconds: seconds, startMicroseconds: microseconds)
+    }
+
+    public var isAliveOrIndeterminate: Bool {
+        if kill(pid, 0) != 0 { return errno != ESRCH }
+        guard let current = Self.capture(pid: pid) else { return true }
+        return current == self
     }
 }
 

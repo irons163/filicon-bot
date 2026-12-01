@@ -38,13 +38,15 @@ public final class ChannelInboundAdmission: @unchecked Sendable {
     public let receipt: ChannelInboundReceipt
     public let envelope: ChannelEnvelope
     let issuerID: UUID
+    let credentialRevision: UUID?
     private let lock = NSLock()
     private var active = true
     private let invalidate: @Sendable () -> Void
 
-    init(receipt: ChannelInboundReceipt, envelope: ChannelEnvelope, issuerID: UUID,
+    init(receipt: ChannelInboundReceipt, envelope: ChannelEnvelope, issuerID: UUID, credentialRevision: UUID?,
          invalidate: @escaping @Sendable () -> Void) {
-        self.receipt = receipt; self.envelope = envelope; self.issuerID = issuerID; self.invalidate = invalidate
+        self.receipt = receipt; self.envelope = envelope; self.issuerID = issuerID
+        self.credentialRevision = credentialRevision; self.invalidate = invalidate
     }
     public var isActive: Bool { lock.withLock { active } }
     public func check() throws {

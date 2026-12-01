@@ -29,6 +29,19 @@
 "CI passed" = "CI 成功";
 "CI failed" = "CI 失敗";
 "Slack conversation ID or *" = "Slack 会話 ID または *";
+"Slack conversation ID, #channel, or *" = "Slack の会話 ID、#チャンネル名、または *";
+"Look up #channel through an active Slack connection. The routine saves its conversation ID. * covers connected conversations. Mention targets the connected bot. Keywords allow up to 120 characters. Reactions accept up to 8 emoji names or any emoji if left blank." = "有効な Slack 接続から #チャンネル名を検索できます。ルーチンには会話 ID が保存されます。* は接続済みの会話すべてに適用されます。メンションは接続済みのボットが対象です。キーワードは最大120文字です。リアクションは絵文字名を最大8件指定でき、空欄の場合はすべての絵文字が対象です。";
+"Slack connection" = "Slack 接続";
+"Find Slack channel" = "Slack チャンネルを検索";
+"Enter a Slack channel name starting with #." = "# で始まる Slack チャンネル名を入力してください。";
+"Choose an active Slack connection for this routine." = "このルーチンに使用する有効な Slack 接続を選択してください。";
+"The Slack workspace changed. Verify the connection and try again." = "Slack ワークスペースが変更されました。接続を確認してもう一度お試しください。";
+"Slack channel lookup requires channels:read and groups:read permissions." = "Slack チャンネルの検索には channels:read と groups:read の権限が必要です。";
+"This Slack connection could not find that channel." = "この Slack 接続では該当するチャンネルが見つかりませんでした。";
+"More than one Slack channel has that name. Enter the conversation ID." = "同名の Slack チャンネルが複数あります。会話 ID を入力してください。";
+"The Slack channel list is too large to search here. Enter the conversation ID." = "Slack チャンネル一覧が長すぎるため、会話 ID を入力してください。";
+"Slack lookup failed. Try again or enter the conversation ID." = "Slack の検索に失敗しました。もう一度試すか、会話 ID を入力してください。";
+"Find a Slack channel to use its conversation ID." = "Slack チャンネルを検索して会話 ID を取得してください。";
 "Use a conversation ID (C/G/D...), not a channel or user name. * covers connected conversations only. Mention means the connected app or bot. Keyword: up to 120 characters. Reactions: up to 8 emoji names; empty means any. Self-only matching is unavailable. Clear incompatible filters when switching matches." = "チャンネル名やユーザー名ではなく会話 ID（C/G/D…）を使用してください。* は接続済みの会話のみが対象です。メンションは接続済みのアプリやボットへの言及です。キーワードは最大120文字、リアクションは絵文字名8個まで（空欄はすべて）です。自分のみに限定する機能は未対応です。モード変更時は互換性のないフィルターを消去してください。";
 "Select at least one event. CI requires one exact branch and ignores allowed users; each completed push workflow is separate, not an all-checks summary. Optional users: up to 50 logins, comma-separated. They filter PR owners, review actors and PR owners together, or the actor assigning an issue (not the assignee). Empty means any." = "イベントを1つ以上選択してください。CI には正確なブランチ名が1つ必要です。ユーザーフィルターは適用されず、各 push ワークフローの完了を個別に判定します（全チェックの集計ではありません）。任意のユーザー指定はログイン名50件まで、カンマ区切りです。PR 作成者、レビュー実行者と PR 作成者の両方、または Issue の割り当て操作をした人（担当者ではありません）を絞り込みます。空欄はすべてが対象です。";
 "Use 1 to 8 flat cron, GitHub, Slack, Linear, Sentry or PagerDuty conditions. Any one can trigger the same task. Nested groups and other platforms are not supported. No invalid condition is ignored." = "cron、GitHub、Slack、Linear、Sentry、PagerDuty の条件を入れ子にせず 1～8 個指定してください。いずれかの条件で同じタスクが実行されます。入れ子のグループや他のプラットフォームには対応していません。無効な条件は無視されません。";
@@ -242,6 +255,22 @@
 "Character" = "文字";
 "Character (up to 2)" = "文字（最大2文字）";
 "Check Now" = "今すぐチェック";
+"Updating Filicon requires macOS {0} or later." = "Filicon のアップデートには macOS {0} 以降が必要です。";
+"Filicon is on a read-only disk. Copy it to Applications and open that copy." = "Filicon は読み取り専用ディスク上にあります。「アプリケーション」にコピーして、そのコピーを開いてください。";
+"Filicon cannot update in this folder. Move it to a folder you can write to and reopen it." = "このフォルダでは Filicon をアップデートできません。書き込み可能なフォルダに移動してから開き直してください。";
+"Free up space on the disk where Filicon is installed, then retry the installation." = "Filicon のインストール先のディスクに空き容量を確保してから、もう一度インストールしてください。";
+"Filicon's installation location is unavailable. Reopen the installed app and try again." = "Filicon のインストール先を利用できません。インストール済みのアプリを開き直して、もう一度お試しください。";
+"Retry Installation" = "インストールを再試行";
+"Check Model List" = "モデル一覧を確認";
+"Checks the model list with the saved key without sending a chat message." = "保存したキーでモデル一覧を取得します。チャットメッセージは送信されません。";
+"Model list loaded ({0})" = "モデル一覧を読み込みました（{0}）";
+"Could not load the model list. Check the saved key and connection, then retry." = "モデル一覧を読み込めませんでした。保存したキーと接続を確認して、もう一度お試しください。";
+"The saved key changed. Check the model list again." = "保存したキーが変更されました。もう一度モデル一覧を確認してください。";
+"Remove Saved API Key" = "保存した API キーを削除";
+"Remove Saved API Key?" = "保存した API キーを削除しますか？";
+"Enter the key again to use {0} in Filicon." = "Filicon で {0} を使うには、キーを再入力してください。";
+"Saved API key removed." = "保存した API キーを削除しました。";
+"A compatible version that meets the requirement is unavailable." = "必要なバージョンを満たし、このMacに対応するアップデートは現在ありません。";
 "Checking for updates…" = "アップデートをチェックする...";
 "Choose Source…" = "ソースを選択...";
 "Choose a SKILL.md directory or archive" = "SKILL.mdディレクトリまたはアーカイブを選択します。";
@@ -309,7 +338,7 @@
 "Copy SHA-256" = "コピー SHA-256";
 "Copy Version Info" = "コピーバージョン情報";
 "Copy invite" = "リクエストをコピーする";
-"Copy request ID" = "コピー ID リクエスト";
+"Copy request ID" = "リクエスト ID をコピー";
 "Could not open the OAuth authorization page." = "OAuth 認証ページを開くことができません。";
 "Could not start the OAuth callback listener on this Mac." = "このMacでOAuthコールバックリスナーを起動できません。";
 "Create" = "作成";
@@ -373,6 +402,7 @@
 "Downloading" = "ダウンロード";
 "Downloading computer image" = "コンピュータイメージのダウンロード";
 "Downloading update…" = "更新をダウンロード...";
+"Verifying update…" = "アップデートを検証中…";
 "Download…" = "ダウンロード...";
 "Draft" = "ドラフト";
 "Draft · {0}" = "ドラフト・{0}";
@@ -449,8 +479,8 @@
 "Filicon {0}" = "Filicon {0}";
 "Filter" = "フィルター";
 "Finalizing…" = "ファイナライズ...";
-"Find in Chat" = "チャットで見る";
-"Find in Chat (⌘F)" = "チャット (⌘F)";
+"Find in Chat" = "チャット内を検索";
+"Find in Chat (⌘F)" = "チャット内を検索 (⌘F)";
 "Find in this chat" = "このチャットで探す";
 "Finding {0}" = "確認結果 {0}";
 "Finish" = "フィニッシュ";
@@ -462,7 +492,7 @@
 "Forward" = "進む";
 "French" = "フランス語";
 "From" = "送信元";
-"Full conversation" = "完全な会話";
+"Full conversation" = "会話の全体表示";
 "Generic HMAC" = "ジェネリック HMAC";
 "GitHub" = "GitHub";
 "Give Back" = "操作権を返す";
@@ -539,7 +569,7 @@
 "Japanese" = "日本語";
 "Join a room" = "ルームに参加";
 "Join requests" = "参加リクエスト";
-"Jump to replied message" = "返信されたメッセージにジャンプ";
+"Jump to replied message" = "返信元のメッセージに移動";
 "Keep running" = "実行を続ける";
 "Keychain account" = "Keychainアカウント";
 "Keychain error {0}." = "キーホルダーエラー{0}。";
@@ -676,7 +706,8 @@
 "No output." = "出力なし。";
 "No plugins match these filters." = "プラグインはこれらのフィルタにマッチしません。";
 "No provider usage has been recorded on this Mac." = "このMacでプロバイダの使用は記録されていません。";
-"No response was delivered." = "応答が届いたものはありません。";
+"No response was delivered." = "応答が届きませんでした。";
+"The model completed without sending a reply. You can resend this message." = "モデルの処理は完了しましたが、応答が送信されませんでした。このメッセージを再送できます。";
 "No runs yet" = "まだ実行されていない";
 "No scheduled instant exists within 366 days." = "366日以内にスケジュールされた瞬間が存在しません。";
 "No shared rooms" = "共有部屋なし";
@@ -743,7 +774,7 @@
 "Pages: {0}" = "ページ数：{0}";
 "Paste a file or image" = "ファイルやイメージを貼り付ける";
 "Paste a filicon://shared-room/join invite" = "filicon://shared-room/join の招待リンクを貼り付け";
-"Paste files" = "ファイルの貼り付け";
+"Paste files" = "ファイルを貼り付け";
 "Path" = "パス";
 "Pause" = "一時停止";
 "Pending" = "保留中";
@@ -756,6 +787,8 @@
 "Pin" = "ピン留め";
 "Pinned" = "ピン留め";
 "Plugin catalogs must use an HTTPS URL." = "プラグインカタログは、HTTPS URL を使用する必要があります。";
+"Plugin catalogs require an HTTPS URL without embedded credentials or fragments." = "プラグインカタログには、認証情報やフラグメントを含まない HTTPS URL が必要です。";
+"Some previous MCP credentials could not be removed. Cleanup will retry when they are no longer in use." = "以前の MCP 認証情報の一部を削除できませんでした。使用されなくなった時点で再試行します。";
 "Plugin “{0}” is not available in the configured catalogs." = "プラグイン「{0}」は、構成されたカタログでは利用できません。";
 "Plugins" = "プラグイン";
 "Policy v{0} · {1}" = "ポリシー v{0} · {1}";
@@ -823,7 +856,7 @@
 "Reconnecting" = "再接続";
 "Reconnecting workspace…" = "ワークスペースの再接続...";
 "Record again" = "再び記録する";
-"Record voice message" = "音声メッセージの記録";
+"Record voice message" = "音声メッセージを録音";
 "Recorded cost: {0}" = "記録された費用: {0}";
 "Recording" = "レコーディング";
 "Recording failed" = "記録失敗";
@@ -877,7 +910,7 @@
 "Requesting microphone access…" = "マイクアクセスをリクエストする...";
 "Requests" = "リクエスト";
 "Required" = "必須条件";
-"Resend" = "リリース";
+"Resend" = "再送信";
 "Reset" = "リセット";
 "Reset identity" = "リセットID";
 "Reset stored trust" = "保存された信頼をリセットする";
@@ -946,7 +979,7 @@
 "Send Feedback…" = "フィードバックを送信...";
 "Send exact input" = "正確な入力を送信";
 "Send line" = "送信ライン";
-"Send message" = "送信メッセージ";
+"Send message" = "メッセージを送信";
 "Send process input" = "プロセス入力の送信";
 "Send the first message between the selected agents." = "選択したエージェント間で最初のメッセージを送信します。";
 "Sending…" = "送信中…";
@@ -1257,7 +1290,7 @@
 "Try again" = "もう一度お試しください。";
 "Two active agents required" = "2つのアクティブなエージェントが必要です";
 "Type" = "タイプ:";
-"Type / after a space to reference an enabled workflow" = "有効なワークフローを参照するスペースの後にタイプ/";
+"Type / after a space to reference an enabled workflow" = "有効なワークフローを参照するには、スペースの後に / を入力";
 "Typing" = "タイピング";
 "Unavailable" = "ご利用案内";
 "Unavailable: {0}" = "利用不可:{0}";
@@ -1298,6 +1331,9 @@
 "Update extraction failed: {0}" = "更新抽出失敗: {0}";
 "Update failed" = "更新が失敗しました";
 "Update failed — Retry" = "更新失敗 — 再試行";
+"Cannot reach the update server" = "アップデートサーバーに接続できません";
+"Update download interrupted" = "アップデートのダウンロードが中断されました";
+"Retry download" = "ダウンロードを再試行";
 "Update installation failed: {0}" = "インストールが失敗したアップデート: {0}";
 "Update server returned HTTP {0}" = "サーバの更新 HTTP {0}";
 "Update {0}" = "更新 {0}";
@@ -1322,7 +1358,7 @@
 "User control" = "ユーザー制御";
 "User present" = "ユーザ登録";
 "User-owned" = "ユーザー所有";
-"Uses a single-use IPv4 loopback callback. Refresh tokens are not retained." = "シングルユースIPv4ループバックコールバックを使用します。トークンをリフレッシュしません。";
+"Uses a single-use IPv4 loopback callback. Refresh tokens, when provided, are stored in Keychain." = "使い切りの IPv4 ループバックコールバックを使用します。更新トークンが提供された場合はキーチェーンに保存します。";
 "VNC allows only loopback HTTP or the exact HTTPS origin you entered, with a matching session token." = "VNC は、一致するセッショントークンで、入力したHTTP または、正確なHTTPS のオリジンのみをループバックできます。";
 "VNC connection" = "VNC 接続";
 "VNC renderer stopped repeatedly" = "VNC レンダーは繰り返し停止しました";
@@ -1527,7 +1563,7 @@
 "PagerDuty supports incidentTriggered, incidentAcknowledged, incidentResolved, incidentEscalated or incidentAny, with optional serviceIds (up to 50 exact case-sensitive ID strings, 1 to 200 characters each). Empty means any service. No name lookup or wildcard IDs. Whitespace, control characters, unknown fields and invalid filters are rejected." = "PagerDuty は incidentTriggered、incidentAcknowledged、incidentResolved、incidentEscalated、incidentAny に対応し、serviceIds は任意です（大文字と小文字を区別する正確な ID 文字列を最大 50 個、各 1～200 文字）。空のリストはすべてのサービスを意味します。名前の検索やワイルドカード ID は使用できません。空白、制御文字、不明なフィールド、無効なフィルターは拒否されます。";
 "PagerDuty requires existing authenticated ingress; no webhook or connection is installed or started. Supports incident triggering, acknowledgment, resolution and escalation; incidentAny matches these four cases only. Service filters use exact case-sensitive IDs with no name lookup; empty means any service. Replay protection is bounded; occurred_at is event time, not delivery freshness. Queued events may trigger after approval and incur model costs." = "PagerDuty には既存の認証済みイベント受信経路が必要です。webhook や接続のインストール・起動は行いません。インシデントの発生、確認、解決、エスカレーションに対応し、incidentAny はこの 4 種類のみを対象とします。サービスは大文字と小文字を区別する正確な ID で絞り込み、名前の検索は行いません。空のリストはすべてのサービスを意味します。再送防止には期限があります。occurred_at はイベント発生時刻であり、配信が新しいことを証明しません。承認後に待機中のイベントが実行され、モデル料金が発生する場合があります。";
 "Teams outgoing webhook Authorization: HMAC base64(HMAC(rawBody)); signing key is base64 text or decoded bytes. HMAC verifies transport, not Filicon user sign-in. Replay protection is bounded; no signed timestamp proves freshness." = "Teams の送信 webhook は Authorization: HMAC base64(HMAC(rawBody)) を使用します。署名キーは base64 テキストまたはデコード済みバイトです。HMAC は通信元を認証しますが、Filicon へのユーザーログインは証明しません。リプレイ保護には限界があり、鮮度を証明する署名済みタイムスタンプはありません。";
-"Teams native ingress supports only outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Signed-in-user matching and root-post classification are unavailable. This editor keeps blockUnauthenticatedUsers enabled, so Teams event conditions do not run. No account, Graph subscription or webhook is installed." = "Teams のネイティブ受信は、明示的なテキストフィルターを指定したチャネルの送信メッセージのみ対応します。Graph のチーム UUID には aadGroupId が必要で、Bot のチーム ID とは別です。ログイン済みユーザーの照合と親投稿の判定には対応していません。このエディターでは blockUnauthenticatedUsers が有効なままのため、Teams のイベント条件は実行されません。アカウント接続、Graph サブスクリプション、webhook は作成されません。";
+"Teams ingress supports outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Restricted events require a signed Teams route and a Microsoft account linked to the current Filicon account. Only messages from that user can run; root-post classification is unavailable. Saving installs no webhook or login." = "Teams 受信は、明示的なテキストフィルターを指定した送信チャネルメッセージに対応します。Graph チーム UUID には aadGroupId が必要で、Bot チーム ID とは別です。制限付きイベントには署名済み Teams ルートと現在の Filicon アカウントに連携した Microsoft アカウントが必要です。そのユーザーのメッセージのみ実行でき、ルート投稿の判定には対応していません。保存しても webhook やログインは設定されません。";
 "Issue created" = "課題の作成";
 "Issue status changed" = "課題のステータス変更";
 "Cycle completed" = "サイクルの完了";
@@ -1612,11 +1648,11 @@
 "No channel connection owned by this agent is available for that platform." = "このプラットフォームには、このエージェントが所有する利用可能なチャンネル接続がありません。";
 "This agent has multiple connections on that platform. Choose the exact connection in Channels instead." = "このエージェントは同じプラットフォームに複数の接続を持っています。「チャンネル」で対象の接続を選択してください。";
 "Channel data changed while awaiting approval. Request approval again." = "承認待ちの間にチャンネルデータが変更されました。承認を再度リクエストしてください。";
-"Teams event execution unavailable" = "Teams イベントの実行は利用できません";
+"Teams event requirements" = "Teams イベントの要件";
 "Tenant UUID" = "テナント UUID";
 "Graph UUIDs or exact Bot team IDs, comma-separated" = "Graph UUID または正確な Bot チーム ID（カンマ区切り）";
 "Literal message filter (required, up to 120 characters)" = "メッセージの文字列フィルター（必須、最大 120 文字）";
-"Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. Saving does not enable Teams event execution." = "各 ID リストは重複削除前で最大 50 件です。チャネル ID が空の場合、選択したチームの全チャネルが対象です。UUID は大文字と小文字を区別せず、Bot とチャネル ID は完全一致です。テキストは返信も含め、大文字と小文字を区別しない部分一致で、正規表現ではありません。保存しても Teams イベントの実行は有効になりません。";
+"Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. A signed route and linked Microsoft account are required for restricted events." = "各 ID リストは重複削除前に最大 50 件です。チャネル ID が空の場合、選択したチームの全チャネルが対象です。UUID は大文字と小文字を区別せず、Bot とチャネルの ID は完全一致です。テキストは返信を含め大文字小文字を区別しない部分一致で、正規表現ではありません。制限付きイベントには署名済みルートと連携済み Microsoft アカウントが必要です。";
 "Teams needs one tenant UUID and 1 to 50 team IDs. Channel IDs are optional (up to 50). Use Graph team UUIDs or exact Bot team IDs; no name lookup. IDs must be 1 to 200 UTF-8 bytes, without whitespace, control characters, commas or wildcards. Empty comma items are invalid." = "Teams にはテナント UUID 1 件とチーム ID 1〜50 件が必要です。チャネル ID は任意で最大 50 件です。Graph チーム UUID または正確な Bot チーム ID を指定してください。名前検索は行いません。ID は UTF-8 で 1〜200 バイトとし、空白、制御文字、カンマ、ワイルドカードは使用できません。カンマ間の空項目は無効です。";
 "Enter a literal Teams message filter of 1 to 120 characters, without control characters. Empty filters and regular expressions cannot be edited here." = "Teams メッセージの文字列フィルターを 1〜120 文字で入力してください。制御文字は使用できません。空のフィルターや正規表現はここでは編集できません。";
 "This editor preserves the Teams signed-in-user restriction and supports literal text only. Existing conditions with a different policy or regex remain read-only; name and instruction edits preserve them." = "このエディターは Teams のログイン済みユーザー制限を維持し、文字列一致のみ対応します。別のポリシーや正規表現を使う既存条件は読み取り専用です。名前や指示の編集時もそのまま保持されます。";
@@ -1648,10 +1684,10 @@
 
 /* Bounded Teams model proposals: definitions do not enable Teams execution. */
 "Routine create needs name, prompt and either schedule or a supported trigger, never both. Update needs your own id and at least one changed field. Only name, prompt, schedule, trigger and boolean enabled are supported." = "作成には名前、指示、スケジュールまたは対応するトリガーが必要です。両方は指定できません。更新には自分のルーチン ID と、少なくとも一つの変更が必要です。名前、指示、スケジュール、トリガー、真偽値の有効状態のみ対応しています。";
-"Use 1 to 8 flat supported conditions. Executable branches use OR; restricted Teams conditions cannot execute. Nested groups and unsupported platforms are rejected. No invalid condition is ignored." = "対応する条件を入れ子にせず 1～8 個指定してください。実行可能な分岐は OR で結合されますが、制限付き Teams 条件は実行できません。入れ子のグループと未対応のプラットフォームは拒否されます。無効な条件を無視することはありません。";
+"Use 1 to 8 flat supported conditions. Branches use OR; restricted Teams conditions require a signed route and linked Microsoft account. Nested groups and unsupported platforms are rejected. No invalid condition is ignored." = "対応する平坦な条件を 1〜8 件指定してください。分岐は OR で、制限付き Teams 条件には署名済みルートと連携済み Microsoft アカウントが必要です。入れ子のグループや未対応のプラットフォームは拒否され、無効な条件は無視されません。";
 "Routine writes support valid time schedules, supported platform events and restricted Teams definitions. Groups allow up to eight flat conditions. Time zones must be valid, with a next run within 366 days; intervals must be between one minute and 366 days." = "有効なスケジュール、対応するプラットフォームイベント、制限付き Teams 定義を書き込めます。グループは入れ子なしで最大 8 条件です。有効なタイムゾーンと 366 日以内の次回実行が必要です。間隔は 1 分～366 日です。";
 "Teams proposals need a tenant UUID, 1 to 50 exact team IDs, up to 50 channel IDs and literal text of 1 to 120 characters. No regex, wildcards, control characters, guessed IDs or relaxed sign-in policy. Teams events cannot execute until trusted user identity is available." = "Teams の提案にはテナント UUID、1～50 個の正確なチーム ID、最大 50 個のチャネル ID、1～120 文字のリテラルテキストが必要です。正規表現、ワイルドカード、制御文字、推測した ID、サインイン制限の緩和は不可です。信頼できるユーザー識別が利用可能になるまで Teams イベントは実行できません。";
-"Approval saves a Teams definition only. Teams events cannot run because trusted user identity is unavailable; the signed-in-user restriction stays on and regex stays off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. No connection, login or tool permissions are granted." = "承認では Teams 定義のみを保存します。信頼できるユーザー識別がないため Teams イベントは実行できません。サインイン済みユーザーの制限は有効、正規表現は無効のままです。正確な ID とリテラルテキストを使用してください。チャネル ID が空の場合、選択したチームの全チャネルが対象です。他の OR 条件と明示的な「今すぐ実行」は実行され、モデル料金が発生する場合があります。接続、ログイン、ツール権限は付与されません。";
+"Approval saves a Teams definition. Restricted events require an existing signed Teams route and a Microsoft account linked to the current Filicon account; regex remains off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. Approval grants no connection, login or tool permissions." = "承認すると Teams 定義を保存します。制限付きイベントには既存の署名済み Teams ルートと現在の Filicon アカウントに連携した Microsoft アカウントが必要で、正規表現は無効のままです。正確な ID とリテラルテキストを使用してください。チャネル ID を空にすると選択したチームの全チャネルが対象です。他の OR 条件や「今すぐ実行」ではモデル料金が発生する場合があります。承認によって接続、ログイン、ツール権限は付与されません。";
 "Replying to" = "返信先";
 "Original message unavailable" = "元のメッセージを表示できません";
 "View original message" = "元のメッセージを表示";
@@ -1832,3 +1868,304 @@
 "Only the first image is sent to the channel. The remaining images are not sent." = "最初の画像だけがチャンネルに送信されます。残りの画像は送信されません。";
 "Images not sent" = "送信されない画像";
 "External channel message" = "外部チャンネルのメッセージ";
+
+"The saved message is waiting for storage to recover. Try again shortly." = "保存済みのメッセージはストレージの復旧を待っています。しばらくしてからもう一度お試しください。";
+
+"Wait for attachments to finish importing before sending." = "添付ファイルの読み込みが完了してから送信してください。";
+"Could not save the draft. Check storage and try editing again." = "下書きを保存できませんでした。ストレージを確認し、もう一度編集して再試行してください。";
+"Could not restore draft attachments. Check storage and try again." = "下書きの添付ファイルを復元できませんでした。ストレージを確認してからもう一度お試しください。";
+"Some draft attachments could not be read. Remove them or repair the files before sending." = "下書きの一部の添付ファイルを読み取れません。送信前に削除するかファイルを修復してください。";
+"File unavailable. Remove or repair it." = "ファイルを読み取れません。削除するか修復してください。";
+"Choose a model and provider that accept attachments." = "添付ファイルに対応するモデルとプロバイダーを選択してください。";
+"“{0}” cannot be sent by this model or provider. Change the model or remove the file." = "選択したモデルまたはプロバイダーでは「{0}」を送信できません。モデルを変更するか、ファイルを削除してください。";
+"The selected model or provider does not accept audio." = "選択したモデルまたはプロバイダーは音声に対応していません。";
+"Unsupported by this model or provider" = "このモデルまたはプロバイダーでは利用できません";
+"“{0}” is missing or damaged. Attach a working copy to send it." = "「{0}」が見つからないか、破損しています。送信するには、読み取れるファイルを添付してください。";
+"“{0}” cannot be resent by this model or provider. Choose a compatible model." = "選択したモデルまたはプロバイダーでは「{0}」を再送信できません。対応するモデルを選択してください。";
+"Remove attachment" = "添付ファイルを削除";
+
+"An older draft is available. Choose this account to recover it." = "以前の下書きがあります。このアカウントに復元できます。";
+"Recover older draft" = "以前の下書きを復元";
+"Saved draft copy" = "保存された下書きのコピー";
+"Reply target saved" = "返信先を保存済み";
+"Remove saved copy" = "保存したコピーを削除";
+"Remove saved draft copy?" = "保存した下書きのコピーを削除しますか？";
+"The older app may still keep its original draft." = "以前のアプリには元の下書きが残る場合があります。";
+"Earlier draft saved" = "以前の下書きを保存しました";
+"More saved drafts are available." = "ほかにも保存された下書きがあります。";
+"Restoring saves the current draft as another copy." = "復元すると現在の下書きは別のコピーとして保存されます。";
+"Scroll to see all saved drafts." = "スクロールして保存済みの下書きをすべて表示します。";
+
+"Reasoning level: model default" = "モデルのデフォルト";
+"Reasoning level: minimal" = "最小";
+"Reasoning level: low" = "低";
+"Reasoning level: medium" = "中";
+"Reasoning level: high" = "高";
+"Reasoning level: extra high" = "非常に高い";
+"Reasoning level: maximum" = "最大";
+"These draft images are no longer available. Select them again." = "下書きの画像を利用できなくなりました。もう一度選択してください。";
+"Too many draft images are open. Remove some and try again." = "開いている下書き画像が多すぎます。一部を削除してから再試行してください。";
+"Workflow actions awaiting review" = "確認待ちのワークフロー操作";
+"Agent ID" = "エージェント ID";
+"Conversation ID" = "会話 ID";
+"Run ID" = "実行 ID";
+"Step" = "ステップ";
+"Expires" = "有効期限";
+"Draft to save for review" = "確認用に保存する下書き";
+"Approve draft" = "下書きを承認";
+"This saves a separate draft. It does not send a message or replace your current draft." = "別の下書きとして保存します。メッセージを送信したり、現在の下書きを置き換えたりしません。";
+"Without reviewed session consent, prompt steps are text-only. Draft actions require separate approval; other workflow actions remain unavailable." = "セッションへの同意がない場合、プロンプトはテキストのみです。下書き操作には別途承認が必要です。その他の操作は使用できません。";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; draft actions require separate approval." = "質問が投稿されると残りのステップは停止します。会話で回答してください。後続ステップは自動では再開しません。このセッションの承認はワークフロー操作を許可しません。下書き操作には別途承認が必要です。";
+"Draft saved for review." = "確認用の下書きを保存しました。";
+"The workflow action review is no longer available." = "このワークフロー操作の確認は利用できなくなりました。";
+"The workflow action payload is invalid." = "ワークフロー操作の内容が無効です。";
+"Prepare draft for conversation" = "会話の下書きを準備";
+"No matching conversations loaded" = "一致する会話は読み込まれていません";
+"Choosing a conversation replaces this step's action and payload. Enter the draft text in the JSON field named text." = "会話を選ぶと、このステップの操作と内容が置き換わります。JSON の text フィールドに下書きを入力してください。";
+"Enter a valid conversation ID and nonempty draft text before running this action." = "実行する前に、有効な会話 ID と空でない下書きを入力してください。";
+"Notification title" = "通知のタイトル";
+"Notification body" = "通知の本文";
+"Approve notification" = "通知を承認";
+"This submits a local notification; macOS notification settings control its presentation." = "ローカル通知を送信します。表示方法は macOS の通知設定に従います。";
+"Prepare local notification" = "ローカル通知を準備";
+"Enter a nonempty notification title and body before running this action." = "実行前に通知のタイトルと本文を入力してください。";
+"Without reviewed session consent, prompt steps are text-only. Draft and notification actions require separate approval; transcript notes remain unavailable." = "セッションへの同意がない場合、プロンプトはテキストのみです。下書きと通知には別途承認が必要です。会話メモは使用できません。";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; draft and notification actions require separate approval." = "質問が投稿されると残りのステップは停止します。会話で回答してください。後続ステップは自動では再開しません。このセッションの承認はワークフロー操作を許可しません。下書きと通知には別途承認が必要です。";
+"Notification submitted." = "通知をシステムに送信しました。";
+"Local notifications are unavailable for this account." = "このアカウントではローカル通知を使用できません。";
+"Allow notifications in macOS settings before running this action." = "実行する前に macOS の設定で通知を許可してください。";
+"Preparing an action replaces this step's action and payload. Enter the draft text or notification title and body in the JSON fields." = "操作を準備すると、このステップの操作と内容が置き換わります。JSON フィールドに下書き、または通知のタイトルと本文を入力してください。";
+"Workflow note" = "ワークフローメモ";
+"Note to append" = "追加するメモ";
+"Approve note" = "メモを承認";
+"This adds a local note to the conversation. It does not send a message or add model instructions." = "会話にローカルメモを追加します。メッセージの送信やモデル指示の追加は行いません。";
+"Prepare note for conversation" = "会話のメモを準備";
+"Enter a valid conversation ID and nonempty note text before running this action." = "実行前に有効な会話 ID と空でないメモを入力してください。";
+"Preparing an action replaces this step's action and payload. Enter the draft or note text, or the notification title and body, in the JSON fields." = "操作を準備すると、このステップの操作と内容が置き換わります。JSON フィールドに下書きやメモ、または通知のタイトルと本文を入力してください。";
+"Without reviewed session consent, prompt steps are text-only. Each workflow action requires separate approval." = "セッションへの同意がない場合、プロンプトはテキストのみです。各ワークフロー操作には別途承認が必要です。";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; each action requires separate approval." = "質問が投稿されると残りのステップは停止します。会話で回答してください。後続ステップは自動では再開しません。このセッションの承認はワークフロー操作を許可しません。各操作には別途承認が必要です。";
+"Note added to conversation." = "会話にメモを追加しました。";
+"Choose an action" = "アクションを選択";
+"Create draft" = "下書きを作成";
+"Add conversation note" = "会話にメモを追加";
+"Send local notification" = "ローカル通知を送信";
+"Choosing an action replaces this step's current action and content." = "アクションを選択すると、このステップの現在のアクションと内容が置き換わります。";
+"Edit advanced action" = "高度なアクションを編集";
+"Edit action details" = "アクションの詳細を編集";
+"This conversation is not available for the selected agent." = "選択したエージェントではこの会話を使用できません。";
+
+"Pending automation events" = "保留中の自動化イベント";
+"Unavailable connection" = "利用できない接続";
+"Waiting for delivery" = "引き渡し待ち";
+"Source changed" = "ソースが変更されました";
+"pending events" = "件の保留中イベント";
+"Skip pending events" = "保留中のイベントをスキップ";
+"Skip these pending events?" = "これらの保留中イベントをスキップしますか？";
+"Skip events" = "イベントをスキップ";
+"Skipping removes these events from the delivery queue. Work already accepted may still run. This cannot be undone." = "スキップすると、これらのイベントは引き渡しキューから削除されます。受け付け済みの処理は実行される場合があります。この操作は取り消せません。";
+
+"Cloud cancellation could not be confirmed. The remote task may still be running." = "クラウドのキャンセルを確認できませんでした。リモートタスクはまだ実行中の可能性があります。";
+
+"Previous cloud runs need review" = "以前のクラウドタスクを確認";
+"Some saved runs cannot be verified against the current account, service, or credential. They will not resume automatically." = "保存された一部の実行は、現在のアカウント、サービス、認証情報との一致を確認できないため、自動再開されません。";
+"Review previous run" = "以前のタスクを確認";
+"Resume this previous cloud run?" = "この以前のクラウドタスクを再開しますか？";
+"Resume previous run" = "以前のタスクを再開";
+"Only continue if this run belongs to the displayed account and service. It will use the current credential." = "表示されたアカウントとサービスにこのタスクが属することを確認してから続行してください。現在の認証情報が使用されます。";
+"Remote run ID" = "リモートタスク ID";
+"The saved cloud run or service settings changed. Review it again." = "保存されたクラウドタスクまたはサービス設定が変更されました。もう一度確認してください。";
+
+"Credential reference" = "認証情報の参照";
+"Configure an available cloud credential to review saved runs." = "保存された実行を確認するには、利用可能なクラウド認証情報を設定してください。";
+"Cloud recovery could not be saved. The remote task may still be running." = "クラウド復旧情報を保存できませんでした。リモートのタスクは実行中の可能性があります。";
+"The current account is not available for cloud tasks." = "現在のアカウントではクラウドタスクを利用できません。";
+"The cloud start could not be confirmed. A remote task may have started, but its ID is unavailable." = "クラウドタスクの開始を確認できませんでした。リモートタスクが開始された可能性がありますが、ID を取得できません。";
+"Unconfirmed cloud starts" = "未確認のクラウド開始";
+"A cloud start is in progress or its outcome is unknown. If the app stops before a run ID is received, it will not retry the request automatically." = "クラウドタスクの開始処理中か、結果が不明です。実行 ID を受け取る前にアプリが停止した場合、このリクエストは自動的に再試行されません。";
+"Review request" = "リクエストを確認";
+"Cloud request needs review" = "クラウドリクエストの確認が必要です";
+"This request may belong to an earlier credential. Check the correct cloud service using this request ID. Marking it reviewed removes this record but does not stop any remote task." = "このリクエストは以前の認証情報に属する可能性があります。リクエスト ID を使い、正しいクラウドサービスで確認してください。確認済みにすると記録は削除されますが、リモートタスクは停止しません。";
+"Request ID" = "リクエスト ID";
+"Mark reviewed" = "確認済みにする";
+"Review unavailable" = "現在は確認できません";
+"A cloud start for this agent is still in progress or needs review." = "このエージェントのクラウド開始処理は進行中か、確認が必要です。";
+"Task added to history; your input is kept." = "タスクを履歴に追加しました。入力内容は保持されます。";
+
+"Connect Gmail (developer preview)" = "Gmail に接続（開発者プレビュー）";
+"Requires Google Workspace Developer Preview access, a Google Cloud project with Gmail MCP enabled, and a desktop OAuth client marked for an AI agent." = "Google Workspace の開発者プレビューへの参加、Gmail MCP を有効にした Google Cloud プロジェクト、AI エージェント用に指定したデスクトップ OAuth クライアントが必要です。";
+"Google Gmail MCP setup guide" = "Google の Gmail MCP 設定ガイド";
+"Google desktop OAuth client ID" = "Google デスクトップ OAuth クライアント ID";
+"Allow drafts (also grants Gmail send permission)" = "下書きを許可（Gmail の送信権限も付与）";
+"Connecting Gmail…" = "Gmail に接続中…";
+"Connect Gmail" = "Gmail に接続";
+"Read-only access is requested by default. A successful browser sign-in and server connection are still required." = "既定では読み取り専用のアクセスを要求します。ブラウザでのログインとサーバーへの接続が必要です。";
+
+"Some Gmail actions may require server confirmation that Filicon does not yet support." = "Gmail の一部の操作にはサーバー側の確認が必要な場合があります。Filicon はまだこの確認に対応していません。";
+
+"MCP server request" = "MCP サーバーからの要求";
+"This information will be sent to the server. Do not enter passwords, access tokens, or payment credentials." = "この情報はサーバーに送信されます。パスワード、アクセストークン、決済情報は入力しないでください。";
+"The server sent this request while the tool was running. Its connection to this specific call cannot be verified." = "サーバーはツールの実行中にこの要求を送信しました。この呼び出しとの関連は確認できません。";
+"Check the requested fields and try again." = "要求された項目を確認して、もう一度お試しください。";
+"Select an option" = "選択してください";
+"Yes" = "はい";
+"No" = "いいえ";
+
+"Browse resources…" = "リソースを参照…";
+"Server resources" = "サーバーのリソース";
+"Choose a resource to read. Its contents remain in this window and are not sent to a conversation." = "読み込むリソースを選択してください。内容はこのウインドウ内に留まり、会話には送信されません。";
+"This resource session is no longer available. Close and reopen it." = "このリソースセッションは利用できなくなりました。閉じてから開き直してください。";
+"No resources available." = "利用できるリソースはありません。";
+"Select a resource to read." = "読み込むリソースを選択してください。";
+"Binary content (Base64)" = "バイナリ内容（Base64）";
+"Preview limited to the first 100,000 characters. Copy includes the full content." = "プレビューは先頭 100,000 文字に制限されます。コピーには内容全体が含まれます。";
+"The server sent this request while the resource was being read. Its connection to this specific read cannot be verified." = "リソースの読み込み中にサーバーからこのリクエストが送信されました。この読み込みとの関連は確認できません。";
+"This resource returned no content." = "このリソースは内容を返しませんでした。";
+
+/* MCP prompt browser */
+"Browse prompts…" = "プロンプトを参照…";
+"Server prompts" = "サーバープロンプト";
+"Content type" = "コンテンツの種類";
+"Resources" = "リソース";
+"Prompts" = "プロンプト";
+"Choose a prompt and provide its arguments. Review the result before copying it into a conversation." = "プロンプトを選んで引数を入力します。会話にコピーする前に結果を確認してください。";
+"No prompts available." = "利用できるプロンプトはありません。";
+"Required argument" = "必須の引数";
+"Value" = "値";
+"Get prompt" = "プロンプトを取得";
+"Select a prompt to fill in its arguments." = "プロンプトを選んで引数を入力してください。";
+"Copy all as JSON" = "すべてを JSON としてコピー";
+
+/* MCP argument completion */
+"Get suggestions" = "候補を取得";
+"No suggestions available." = "利用できる候補はありません。";
+"More suggestions may be available." = "さらに候補がある場合があります。";
+"Requesting suggestions sends entered argument values to this server." = "候補を取得すると、入力済みの引数の値がこのサーバーに送信されます。";
+
+/* MCP resource templates */
+"Resource templates" = "リソーステンプレート";
+"No resource templates available." = "利用できるリソーステンプレートはありません。";
+"Select a resource template to fill in its variables." = "リソーステンプレートを選んで変数を入力してください。";
+"Include variable" = "変数を含める";
+"Value type" = "値の種類";
+"List (JSON)" = "リスト（JSON）";
+"Object (JSON)" = "オブジェクト（JSON）";
+"Use a JSON list or object containing only string values." = "文字列値のみを含む JSON リストまたはオブジェクトを入力してください。";
+"Resolved URI" = "展開後の URI";
+"Read resource" = "リソースを読み込む";
+"Requesting suggestions sends entered text values to this server." = "候補を取得すると、入力済みのテキスト値がこのサーバーに送信されます。";
+"Text value" = "テキスト値";
+
+/* MCP composer source */
+"Add MCP content" = "MCP コンテンツを追加";
+"Browse MCP resources and prompts" = "MCP リソースとプロンプトを参照";
+"Review the result. Adding it as JSON changes the draft but does not send it." = "結果を確認してください。JSON を追加すると下書きが変更されますが、送信はされません。";
+"Added to draft." = "下書きに追加しました。";
+"The draft or server session changed. Reopen the browser and try again." = "下書きまたはサーバーセッションが変更されました。ブラウザーを開き直してください。";
+"Add prompt JSON to draft" = "プロンプト JSON を下書きに追加";
+"Roles and media remain JSON in one user message; they are not inserted as separate turns." = "役割とメディアは単一のユーザーメッセージ内の JSON として保持され、別々のターンにはなりません。";
+"Add resource JSON to draft" = "リソース JSON を下書きに追加";
+"Binary data is added as Base64 text, not as a file attachment." = "バイナリデータはファイル添付ではなく Base64 テキストとして追加されます。";
+"Add binary as file attachment" = "バイナリをファイル添付として追加";
+"File added to draft." = "ファイルを下書きに追加しました。";
+"Could not add this file. Check the selected model, content type, and session." = "ファイルを追加できませんでした。選択したモデル、コンテンツタイプ、セッションを確認してください。";
+"File support depends on the selected model and provider." = "ファイルの対応状況は選択したモデルとプロバイダーによって異なります。";
+"Adding a file also adds its source and attachment details to the draft. File support depends on the selected model and provider." = "ファイルの追加時に、出典と添付ファイルの詳細も下書きに追加されます。ファイルの対応状況はモデルとプロバイダーによって異なります。";
+
+/* MCP prompt turns */
+"MCP prompt message" = "MCP プロンプトメッセージ";
+"Insert prompt turns into conversation" = "プロンプトの各ターンを会話に挿入";
+"Prompt turns inserted into the conversation." = "プロンプトの各ターンを会話に挿入しました。";
+"The conversation or server session changed. Reopen the browser and try again." = "会話またはサーバーセッションが変更されました。ブラウザーを開き直してください。";
+"This prompt contains content the selected model or attachment store cannot accept." = "選択したモデルまたは添付ファイルストアが受け付けない内容が含まれています。";
+"Could not save the prompt turns. Your conversation was not changed." = "プロンプトの各ターンを保存できませんでした。会話は変更されていません。";
+"Could not verify whether the prompt was saved. Check the conversation before retrying." = "プロンプトが保存されたか確認できません。再試行する前に会話を確認してください。";
+"Prompt turns were saved, but some attachments need storage recovery." = "プロンプトの各ターンは保存されましたが、一部の添付ファイルにはストレージの復旧が必要です。";
+"Inserts all roles as conversation turns without sending. Assistant turns come from the server, not the model." = "すべての役割を会話のターンとして挿入しますが、送信はしません。アシスタントのターンはモデルではなくサーバーから提供されたものです。";
+"Embedded resources become text or attachments; resource links remain JSON text." = "埋め込みリソースはテキストまたは添付ファイルになり、リソースリンクは JSON テキストのままです。";
+"Could not save the prompt turns." = "プロンプトの各ターンを保存できませんでした。";
+"Prompt turns were saved, but storage recovery is needed." = "プロンプトの各ターンは保存されましたが、ストレージの復旧が必要です。";
+"Some providers do not support every role and media combination." = "プロバイダーによっては、一部の役割とメディアの組み合わせに対応していません。";
+"Preview limited to the first 100,000 characters. Copy and insertion include the full content." = "プレビューは先頭の 100,000 文字に制限されます。コピーと挿入には全内容が含まれます。";
+"A newer message uses this address. Reload the conversation and try again." = "新しいメッセージがこの識別子を使用しています。会話を再読み込みしてから再試行してください。";
+"Review the result. Inserting turns saves them to this conversation but does not send them." = "結果を確認してください。ターンを挿入するとこの会話に保存されますが、送信はされません。";
+
+"This conversation's owner or visibility changed. Reload the conversation before sending." = "この会話の所有者または表示状態が変更されました。送信する前に会話を再読み込みしてください。";
+
+"The server list may have changed. Review it before using it." = "サーバーの一覧が変更された可能性があります。使用前に確認してください。";
+
+"This resource may have changed. Read it again to review the latest content." = "このリソースが変更された可能性があります。最新の内容を確認するには、もう一度読み込んでください。";
+
+"Checking returned resources for changes. The server may request input again." = "返されたリソースの変更を確認しています。サーバーから再度入力を求められる場合があります。";
+
+"Some resource changes cannot be monitored. Read again before using the contents." = "一部のリソースの変更を監視できません。内容を使用する前に再度読み込んでください。";
+
+"Live list updates are unavailable. Refresh to check for changes." = "一覧のリアルタイム更新を利用できません。変更を確認するには更新してください。";
+
+"Review all arguments below. Values under sensitive keys are hidden." = "以下の引数をすべて確認してください。機密キーの値は非表示です。";
+
+"Malformed annotations" = "注釈の形式が不正です";
+
+"Unknown annotation fields" = "不明な注釈フィールドがあります";
+
+"Read-only and destructive hints conflict" = "読み取り専用と破壊的操作のヒントが矛盾しています";
+
+"MCP tool arguments are too large or complex to review." = "MCP ツールの引数が大きすぎるか複雑すぎるため、確認できません。";
+"Teams signed-in user" = "Teams のサインインユーザー";
+"Link your current Filicon account to your Microsoft work or school account. Only matching signed Teams messages can start restricted routines." = "現在の Filicon アカウントを Microsoft の職場または学校アカウントにリンクします。一致する署名済み Teams メッセージのみが制限付きルーチンを開始できます。";
+"Restore Microsoft sign-in after restart" = "再起動後に Microsoft サインインを復元";
+"This option saves the short-lived Microsoft access token in Keychain. Restore requires the same Filicon sign-in and an unexpired token." = "この設定は有効期間の短い Microsoft アクセストークンをキーチェーンに保存します。復元には同じ Filicon サインインと有効なトークンが必要です。";
+"Sign in to Filicon again to enable Microsoft sign-in restoration." = "Microsoft サインインの復元を有効にするには、Filicon に再度サインインしてください。";
+"Microsoft tenant ID" = "Microsoft テナント ID";
+"Microsoft application client ID" = "Microsoft アプリケーションのクライアント ID";
+"Registered callback port" = "登録済みコールバックポート";
+"Register this public-client redirect URI in the Microsoft application manifest using the same port." = "Microsoft アプリケーションのマニフェストで、同じポートを使用してこのパブリッククライアントのリダイレクト URI を登録してください。";
+"Microsoft user ID" = "Microsoft ユーザー ID";
+"Microsoft verification expires" = "Microsoft 検証の有効期限";
+"The linked sign-in expired or is unavailable. Reconnect to resume restricted routines." = "連携したサインインが期限切れか利用できません。制限付きルーチンを再開するには再接続してください。";
+"Connect Microsoft account" = "Microsoft アカウントを接続";
+"Sign in to Filicon and enter a tenant ID, client ID, and registered callback port." = "Filicon にサインインし、テナント ID、クライアント ID、登録済みコールバックポートを入力してください。";
+"Microsoft sign-in failed. Check the app registration and try again." = "Microsoft へのサインインに失敗しました。アプリケーションの登録を確認して再試行してください。";
+"Website requested by this server" = "このサーバーが要求したウェブサイト";
+"Review the full address before opening it. The page opens in your browser; Filicon cannot verify whether the interaction succeeds." = "開く前に完全なアドレスを確認してください。ページはブラウザーで開きます。Filicon は操作の成否を確認できません。";
+"This address contains an internationalized domain. Check it carefully." = "このアドレスには国際化ドメインが含まれています。注意して確認してください。";
+"Continue after finishing" = "完了後に続ける";
+"Open in browser" = "ブラウザーで開く";
+"Could not open this MCP request. It may have expired or been cancelled." = "この MCP リクエストを開けませんでした。期限切れまたはキャンセルされた可能性があります。";
+"After the required steps, continuing will retry the original request. Verify the external step before continuing." = "必要な手順を完了して続けると、元のリクエストが再試行されます。続ける前に外部操作を確認してください。";
+
+"The server reports this step is complete. Verify it before continuing." = "サーバーからこの手順の完了が報告されました。続行する前に確認してください。";
+"Filicon Limited Beta" = "Filicon 限定ベータ版";
+"Limited beta: chat and attachments are available. Choose a provider and enter its API key; Demo is offline. Integrations are disabled." = "限定ベータ版ではチャットと添付ファイルを利用できます。プロバイダーを選択し API キーを入力してください。デモはオフラインです。連携機能は無効です。";
+
+"The model catalog did not respond. Check Keychain access and your connection, then retry." = "モデル一覧が応答しません。キーチェーンへのアクセスとネットワーク接続を確認してから、もう一度お試しください。";
+"A remote tool's outcome is unknown. It may still be running; check before retrying." = "リモートツールの実行結果は不明です。まだ実行中の可能性があります。再試行する前に結果を確認してください。";
+"The final conversation state was not saved." = "会話の最終状態は保存されませんでした。";
+"Allow Slack channel lookup" = "Slack チャンネルの検索を許可";
+"Routine run history" = "ルーチンの実行履歴";
+"Deleted routine runs" = "削除済みルーチンの実行履歴";
+"Show more runs" = "さらに表示";
+"Delete this routine?" = "このルーチンを削除しますか？";
+"Deleting the routine removes its future triggers and keeps its recorded runs in history." = "ルーチンを削除すると今後のトリガーが取り除かれ、記録済みの実行結果は履歴に残ります。";
+"Allow Keychain Access" = "キーチェーンへのアクセスを許可";
+"Keychain access confirmed." = "キーチェーンへのアクセスを確認しました。";
+"This API key needs Keychain permission. In Settings, select the provider and choose Allow Keychain Access." = "この API キーにはキーチェーンへのアクセス権が必要です。設定でプロバイダを選択し、「キーチェーンへのアクセスを許可」を選んでください。";
+"Finish the open Keychain prompt, then try again." = "表示中のキーチェーンの確認を完了してから、もう一度お試しください。";
+"Choose Always Allow in the macOS prompt to use this saved key for later requests." = "今後のリクエストで保存済みのキーを使うには、macOS の確認画面で「常に許可」を選んでください。";
+"Active update server" = "使用中のアップデートサーバー";
+"Use Default Update Source" = "既定のアップデート配信元を使用";
+"Add an API key for this provider in Settings." = "設定でこのプロバイダの API キーを追加してください。";
+"Open AI Provider Settings" = "AI プロバイダの設定を開く";
+"The attached documents exceed this provider’s upload limit. Remove some files and try again." = "添付した文書がこのプロバイダーのアップロード上限を超えています。一部のファイルを取り除いて再試行してください。";
+
+// ChatGPT plan accounts
+"ChatGPT plan" = "ChatGPT プラン";
+"Continue with ChatGPT" = "ChatGPT で続行";
+"Add ChatGPT account" = "ChatGPT アカウントを追加";
+"Waiting for ChatGPT sign-in…" = "ChatGPT へのサインインを待機中…";
+"Manage ChatGPT usage" = "ChatGPT の使用量を管理";
+"Remove saved ChatGPT connection?" = "保存済みの ChatGPT 接続を削除しますか？";
+"Filicon will remove this saved registration. Reconnecting will require a new sign-in." = "Filicon から保存済みの接続を削除します。再接続するには、もう一度サインインしてください。";
+"ChatGPT account" = "ChatGPT アカウント";
+"Allow ChatGPT plan usage to send messages." = "メッセージを送信するには、ChatGPT プランの使用を許可してください。";
+"Use this account" = "このアカウントを使用";
+"Signed out on this Mac. ChatGPT did not confirm remote sign-out." = "この Mac でサインアウトしました。ChatGPT 側のサインアウトは確認できませんでした。";

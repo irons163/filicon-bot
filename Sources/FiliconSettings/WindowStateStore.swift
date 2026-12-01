@@ -150,14 +150,24 @@ public actor WindowStateStore {
     }
 
     public func load() -> WindowState? {
-        guard fileManager.fileExists(atPath: fileURL.path) else { return nil }
+        guard let state = try? readSavedState() else { return nil }
+        lastNormalBounds = state.normalBounds
+        return state
+    }
+
+    private func readSavedState() throws -> WindowState? {
+        let data: Data
         do {
-            let state = try JSONDecoder().decode(WindowState.self, from: Data(contentsOf: fileURL))
+            data = try Data(contentsOf: fileURL)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return nil
+        }
+        do {
+            let state = try JSONDecoder().decode(WindowState.self, from: data)
             guard state.version == 1, state.normalBounds.isValid else { throw WindowStateError.invalidState }
-            lastNormalBounds = state.normalBounds
             return state
         } catch {
-            quarantineMalformedFile()
+            try quarantineMalformedFile()
             return nil
         }
     }
@@ -169,15 +179,13 @@ public actor WindowStateStore {
     /// Records normal/maximized state. Full-screen transitions deliberately do not mutate persisted state.
     public func record(_ snapshot: WindowSnapshot) throws {
         guard !snapshot.isFullScreen else { return }
-        let normal: WindowBounds
-        if snapshot.isMaximized {
-            normal = lastNormalBounds ?? snapshot.normalBounds
-        } else {
-            normal = snapshot.currentBounds
-            lastNormalBounds = normal
-        }
+        let savedState = try readSavedState()
+        let normal = snapshot.isMaximized
+            ? (lastNormalBounds ?? savedState?.normalBounds ?? snapshot.normalBounds)
+            : snapshot.currentBounds
         guard normal.isValid else { throw WindowStateError.invalidState }
         try persist(WindowState(normalBounds: normal, isMaximized: snapshot.isMaximized))
+        lastNormalBounds = normal
     }
 
     private func persist(_ state: WindowState) throws {
@@ -199,8 +207,7 @@ public actor WindowStateStore {
         }
     }
 
-    private func quarantineMalformedFile() {
-        guard fileManager.fileExists(atPath: fileURL.path) else { return }
+    private func quarantineMalformedFile() throws {
         let timestamp = Int64((clock().timeIntervalSince1970 * 1_000).rounded(.down))
         var destination = fileURL.appendingPathExtension("corrupt-\(timestamp)")
         var suffix = 1
@@ -208,7 +215,7 @@ public actor WindowStateStore {
             destination = URL(fileURLWithPath: fileURL.appendingPathExtension("corrupt-\(timestamp)").path + "-\(suffix)")
             suffix += 1
         }
-        try? fileManager.moveItem(at: fileURL, to: destination)
+        try fileManager.moveItem(at: fileURL, to: destination)
     }
 }
 

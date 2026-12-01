@@ -32,7 +32,7 @@ private struct WorkflowWritingProvider: InteractiveToolProvider {
 @Suite("Workflow writing app integration", .timeLimit(.minutes(1)))
 @MainActor struct AgentWorkflowWriteAppTests {
     private func fixture() async throws -> (URL, AppModel, UUID, AgentProfile, AgentProfile) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-workflow-write-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-workflow-write-app-\(UUID())")
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let owner = try #require(await model.createAgent(name: "Designer", summary: "", instructions: "OWNER_PRIVATE_PERSONA",
             providerID: "workflow-writing-fixture", modelID: "test"))
@@ -57,6 +57,76 @@ private struct WorkflowWritingProvider: InteractiveToolProvider {
             try await Task.sleep(for: .milliseconds(5))
         }
         throw PendingApprovalError.stale("Mailbox execution did not finish")
+    }
+
+    @Test(arguments: ["write", "delete"])
+    func externalLibraryChangeInvalidatesPendingApproval(action: String) async throws {
+        let (root, model, groupID, owner, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        if action == "delete" {
+            #expect(await model.saveWorkflow(.init(id: "original", agentID: owner.id, name: "Original", steps: [.prompt("Keep")])))
+        }
+        let fields = action == "write" ? ["target": "workflow", "action": "write", "name": "Approved", "description": "Review", "body": "Check"] :
+            ["target": "workflow", "action": "delete", "id": "original"]
+        await model.registry.register(WorkflowWritingProvider { _, execute in
+            let result = try await execute(.init(id: "workflow", name: "update_state", argumentsJSON: JSONEncoder().encode(fields)))
+            #expect(result.isError)
+            return "PASS"
+        })
+        let run = Task { await model.sendGroupMessage(groupID: groupID, text: "Update this workflow") }
+        let approval = try await pending(model)
+        let other = try AgentWorkflowStore(persistenceURL: root.appending(path: "workflows.json"))
+        _ = try await other.create(.init(id: "external", name: "External", steps: [.prompt("Other")]))
+        await model.resolveGroupApproval(approval, groupID: groupID, approve: true)
+        await run.value
+        let reopened = try AgentWorkflowStore(persistenceURL: root.appending(path: "workflows.json"))
+        let expected = action == "write" ? ["external"] : ["external", "original"]
+        #expect(await reopened.list().map(\.id) == expected)
+        #expect(model.workflows.map(\.id) == expected)
+    }
+
+    @Test func staleEditorCannotOverwriteAnExternalChangeAndRestore() async throws {
+        let (root, model, _, owner, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(await model.saveWorkflow(.init(id: "original", agentID: owner.id, name: "Original", steps: [.prompt("Keep")])))
+        let original = try #require(model.workflows.first { $0.id == "original" })
+        let revision = try #require(model.workflowLibraryRevision)
+        var draft = WorkflowEditorDraft(workflow: original, expectedRevision: revision)
+        draft.name = "Stale draft"
+        let file = root.appending(path: "workflows.json")
+        let originalBytes = try Data(contentsOf: file)
+        let other = try AgentWorkflowStore(persistenceURL: file)
+        var changed = try #require(await other.get("original")); changed.name = "External edit"
+        _ = try await other.update("original", with: changed)
+        try await other.replace(with: originalBytes)
+        let proposed = try draft.workflow(at: .now)
+        #expect(!(await model.saveWorkflow(proposed, replacingID: draft.replacingID, expectedRevision: draft.expectedRevision)))
+        #expect(model.workflowError != nil)
+        #expect(model.workflows.first { $0.id == "original" }?.name == "Original")
+        #expect(model.workflowLibraryRevision != revision)
+        let reopened = try AgentWorkflowStore(persistenceURL: file)
+        #expect(await reopened.get("original")?.name == "Original")
+    }
+
+    @Test(arguments: ["disable", "delete"])
+    func staleVisibleWorkflowActionsCannotOverwriteAnExternalChange(action: String) async throws {
+        let (root, model, _, owner, _) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(await model.saveWorkflow(.init(id: "original", agentID: owner.id, name: "Original", steps: [.prompt("Keep")])))
+        let revision = try #require(model.workflowLibraryRevision)
+        let file = root.appending(path: "workflows.json")
+        let originalBytes = try Data(contentsOf: file)
+        let other = try AgentWorkflowStore(persistenceURL: file)
+        var changed = try #require(await other.get("original")); changed.name = "External edit"
+        _ = try await other.update("original", with: changed)
+        try await other.replace(with: originalBytes)
+        if action == "disable" { await model.setWorkflowEnabled(id: "original", enabled: false, expectedRevision: revision) }
+        else { await model.deleteWorkflow(id: "original", expectedRevision: revision) }
+        #expect(model.workflowError != nil)
+        #expect(model.workflowLibraryRevision != revision)
+        let reopened = try AgentWorkflowStore(persistenceURL: file)
+        let saved = try #require(await reopened.get("original"))
+        #expect(saved.name == "Original" && saved.isEnabled)
     }
 
     @Test(arguments: ["approve", "deny", "stop", "account", "stale", "archive"], [false, true])

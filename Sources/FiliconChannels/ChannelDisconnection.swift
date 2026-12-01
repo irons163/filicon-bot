@@ -1,4 +1,5 @@
 import Foundation
+import FiliconDomain
 
 /// Created only by ChannelService from its current store, never from model data.
 /// Public fields are safe approval metadata; credentials and message bodies stay private.
@@ -40,18 +41,38 @@ public final class ChannelDisconnectionLifetime: @unchecked Sendable {
     private let lock = NSLock()
     private var active = true
     private var receipts: [ChannelDisconnection] = []
-    public init() {}
+    private let parent: ChannelDisconnectionLifetime?
+    private let executionFence: (any SynchronousExecutionFence)?
+    public init(parent: ChannelDisconnectionLifetime? = nil, executionFence: (any SynchronousExecutionFence)? = nil) {
+        self.parent = parent; self.executionFence = executionFence
+    }
     public func close() { lock.withLock { active = false } }
     public func check() throws {
-        try lock.withLock { if !active { throw CancellationError() } }
-        try Task.checkCancellation()
+        try combinedExecutionFence()?.check()
+        try withActive { }
     }
     public func committed(_ change: ChannelDisconnection) -> Bool { lock.withLock { receipts.contains(change) } }
+    private func combinedExecutionFence() throws -> (any SynchronousExecutionFence)? {
+        let ancestor = try parent?.combinedExecutionFence()
+        guard let executionFence else { return ancestor }
+        return try ancestor.map { try $0.combining(executionFence) } ?? executionFence
+    }
+    private func withActive<Value>(_ operation: () throws -> Value) throws -> Value {
+        func own() throws -> Value {
+            try lock.withLock {
+                guard active else { throw CancellationError() }
+                try Task.checkCancellation()
+                return try operation()
+            }
+        }
+        if let parent { return try parent.withActive { try own() } }
+        return try own()
+    }
     func commit(_ change: ChannelDisconnection, operation: () throws -> Void) throws {
-        try lock.withLock {
-            guard active else { throw CancellationError() }
-            try Task.checkCancellation()
-            try operation()
+        let executionFence = try combinedExecutionFence()
+        try withActive {
+            if let executionFence { try executionFence.commit(operation) }
+            else { try operation() }
             receipts.append(change)
         }
     }

@@ -68,7 +68,7 @@ struct AgentMessagingAppIntegrationTests {
     }
 
     private static func temporaryRoot(_ suffix: String) -> URL {
-        FileManager.default.temporaryDirectory
+        TestScratch.directory
             .appending(path: "filicon-agent-messaging-\(suffix)-\(UUID().uuidString)", directoryHint: .isDirectory)
     }
 }

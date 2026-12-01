@@ -135,7 +135,7 @@ struct AgentRoutineChangeTests {
         fields["trigger"] = form == "single" ? [alias, teamsFields] : [alias, ["type": "cron", "schedule": "@every 1h"], teamsFields]
         let replay = try await tool.execute(writeCall(fields), context: f.context)
         expectNoDifference(replay, result)
-        #expect(result.content.contains { if case .text(let text) = $0 { text.contains("Teams events CANNOT execute") } else { false } })
+        #expect(result.content.contains { if case .text(let text) = $0 { text.contains("restricted Teams events require a signed route") } else { false } })
         let saved = try #require(await f.automations.list().first { $0.id == id })
         expectNoDifference(saved.trigger, expected); expectNoDifference(saved.lastRunAt, nil)
         expectNoDifference(saved.nextRunAt, enabled && form == "group" ? Date(timeIntervalSince1970: 6_600) : nil)
@@ -143,7 +143,7 @@ struct AgentRoutineChangeTests {
         let durable = await restored.list().first { $0.id == id }, history = await restored.history(automationID: id)
         expectNoDifference(durable, saved); expectNoDifference(history, [])
         let runtime = try await #require(tool as? any ToolRuntimeContextProviding).runtimeContext(for: f.context)
-        #expect(runtime.contains("Teams events CANNOT execute") && tool.descriptor.description?.contains("Teams events CANNOT execute") == true)
+        #expect(runtime.contains("Restricted Teams events require a signed route") && tool.descriptor.description?.contains("Restricted Teams events require a signed route") == true)
     }
 
     @Test func teamsRejectInvalidShapeBoundsAndPolicies() async throws {
@@ -201,7 +201,7 @@ struct AgentRoutineChangeTests {
         let variants = try #require(trigger["anyOf"] as? [[String: Any]])
         let teams = try #require(variants.first { (($0["properties"] as? [String: Any])?["type"] as? [String: Any])?["enum"] as? [String] == ["microsoftTeams"] })
         expectNoDifference(teams["additionalProperties"] as? Bool, false)
-        #expect((teams["description"] as? String)?.contains("CANNOT execute") == true)
+        #expect((teams["description"] as? String)?.contains("require a signed route") == true)
         let members = try #require(teams["properties"] as? [String: Any])
         expectNoDifference((members["blockUnauthenticatedTeamsUsers"] as? [String: Any])?["enum"] as? [Bool], [true])
         expectNoDifference((members["messageContainsIsRegex"] as? [String: Any])?["enum"] as? [Bool], [false])

@@ -10,7 +10,7 @@ import FiliconLocalTools
 struct ProcessResultPresentationTests {
     @Test(arguments: [nil, LocalToolError.ioFailure("Output may be incomplete."), .timedOut, .outputLimitExceeded])
     func processErrorsKeepPartialOutputButDoNotBecomeSuccessfulToolCards(error: LocalToolError?) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-process-result-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-process-result-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let snapshot = LocalProcessSnapshot(sessionID: UUID(), processID: 123,
             output: Data("partial result\n".utf8), nextOffset: 15, isRunning: false,

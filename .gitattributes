@@ -1,3 +1,12 @@
 # Offline vendor resources are hashed byte-for-byte; never normalize them.
 Sources/FiliconRichContent/Resources/KaTeX/** -text -filter -ident
 Sources/FiliconRichContent/Resources/Mermaid/** -text -filter -ident
+
+# The pinned minified distributions must remain byte-for-byte upstream; show
+# them as binary diffs rather than linting their generated whitespace.
+Sources/FiliconRichContent/Resources/KaTeX/katex.min.js -diff
+Sources/FiliconRichContent/Resources/KaTeX/katex.min.css -diff
+Sources/FiliconRichContent/Resources/Mermaid/mermaid.min.js -diff
+
+# Preserve the trailing space in the pinned upstream MPL notice.
+Sources/FiliconRichContent/Resources/Mermaid/notices/dompurify-3.4.17/LICENSE-MPL whitespace=-blank-at-eol

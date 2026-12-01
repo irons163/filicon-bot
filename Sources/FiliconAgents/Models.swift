@@ -327,6 +327,10 @@ public struct AgentMessageDelivery: Codable, Hashable, Sendable {
     /// Durable identity and full text for a tool-less provider's final report.
     /// Separate from explicit SendMessage receipts; absent in older mailboxes.
     public var finalPublication: RoomMessage?
+    /// Trusted host observation, independent of any already published text.
+    /// Optional for mailboxes saved before this field was introduced.
+    public var remoteOutcomeUnknown: Bool?
+    public var remoteOutcomeFinalStateUnsaved: Bool?
 
     public init(chainID: UUID, originConversationID: UUID, state: State = .queued, response: String? = nil,
                 directOriginBinding: DirectConversationAgentBinding? = nil) {
@@ -506,7 +510,7 @@ public enum AgentServiceError: LocalizedError, Equatable, Sendable {
     case unknownGroupMention(String)
     case duplicateMessage(UUID), depthLimit, concurrencyLimit, invalidReaction
     case invalidSubagent, subagentNotRunning(UUID), cycleDetected, scopeEscalation
-    case tokenBudgetExceeded
+    case tokenBudgetExceeded, concurrentUpdate
     public var errorDescription: String? {
         switch self {
         case .limitExceeded(let value): "Agent limit exceeded (maximum \(value))."
@@ -527,6 +531,7 @@ public enum AgentServiceError: LocalizedError, Equatable, Sendable {
         case .cycleDetected: "Subagent lineage contains an agent cycle."
         case .scopeEscalation: "A subagent cannot gain permissions outside its parent scope."
         case .tokenBudgetExceeded: "Subagent token budget was exceeded."
+        case .concurrentUpdate: "Agent data changed in another instance. Review the latest data and try again."
         }
     }
 }

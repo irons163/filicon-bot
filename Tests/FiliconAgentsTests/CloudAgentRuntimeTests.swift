@@ -45,6 +45,35 @@ private struct DelayedCloudSleeper: CloudAgentSleeper {
     func sleep(seconds: TimeInterval) async throws { try await Task.sleep(for: .seconds(seconds)) }
 }
 
+private enum CloudReceiptFixtureError: Error { case writeFailed }
+
+private final class CloudStartReceiptProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+    private var request: UUID?
+    private var cleared: UUID?
+    func record(_ id: String) { lock.withLock { value = id } }
+    func saved() -> String? { lock.withLock { value } }
+    func prepare(_ id: UUID) { lock.withLock { request = id } }
+    func clear(_ id: UUID) { lock.withLock { cleared = id } }
+    func preparedID() -> UUID? { lock.withLock { request } }
+    func clearedID() -> UUID? { lock.withLock { cleared } }
+}
+
+private actor ReceiptOrderedCloudTransport: CloudAgentTransport {
+    let probe: CloudStartReceiptProbe
+    init(probe: CloudStartReceiptProbe) { self.probe = probe }
+    func send(_ request: CloudAgentHTTPRequest, timeout: TimeInterval,
+              maximumResponseBytes: Int) async throws -> CloudAgentHTTPResponse {
+        if request.method == .get {
+            guard probe.saved() == "run-1" else { throw CloudAgentError.invalidSchema }
+            return .init(statusCode: 200, body: Data("{\"id\":\"run-1\",\"agent_id\":\"agent-1\",\"status\":\"succeeded\",\"revision\":2}".utf8))
+        }
+        guard request.idempotencyKey != nil, request.idempotencyKey == probe.preparedID() else { throw CloudAgentError.invalidSchema }
+        return .init(statusCode: 202, body: Data("{\"id\":\"run-1\",\"agent_id\":\"agent-1\",\"status\":\"running\",\"revision\":1}".utf8))
+    }
+}
+
 private actor BlockingStartCloudTransport: CloudAgentTransport {
     private var startContinuation: CheckedContinuation<CloudAgentHTTPResponse, Never>?
     private(set) var requests: [CloudAgentHTTPRequest] = []
@@ -237,6 +266,99 @@ struct CloudAgentRuntimeTests {
         #expect(await sleeper.capturedDelays() == [0.25, 0.5, 0.25])
     }
 
+    @Test func startReceiptIsSavedBeforeTheFirstPoll() async throws {
+        let probe = CloudStartReceiptProbe(), transport = ReceiptOrderedCloudTransport(probe: probe)
+        let coordinator = CloudAgentRunCoordinator(
+            backend: CloudAgentBackend(configuration: .init(endpoint: endpoint), transport: transport),
+            agentID: "agent-1", sleeper: ImmediateCloudSleeper(), onStartPrepared: { probe.prepare($0) },
+            onStarted: { id, _ in probe.record(id) })
+        #expect(try await coordinator.run(prompt: "build", scope: .init()) == .completed(text: "", usage: .init()))
+        #expect(probe.saved() == "run-1")
+    }
+
+    @Test func failedStartReceiptCancelsRemoteBeforeReturningError() async throws {
+        let transport = QueuedCloudTransport([
+            .response(202, Self.run(status: "running", revision: 1)),
+            .response(200, Self.run(status: "cancelled", revision: 2)),
+        ])
+        let coordinator = CloudAgentRunCoordinator(
+            backend: CloudAgentBackend(configuration: .init(endpoint: endpoint), transport: transport),
+            agentID: "agent-1", sleeper: ImmediateCloudSleeper(), onStarted: { _, _ in throw CloudReceiptFixtureError.writeFailed })
+        await #expect(throws: CloudAgentError.recoveryPersistence("run-1")) { try await coordinator.run(prompt: "build", scope: .init()) }
+        let requests = await transport.capturedRequests()
+        #expect(requests.count == 2 && requests.last?.url.path.hasSuffix("/runs/run-1/cancel") == true)
+        #expect(await coordinator.state().remoteRunID == "run-1")
+        #expect(await coordinator.state().status == .cancelled)
+    }
+
+    @Test func failedLateStartReceiptStillAttemptsCancellation() async throws {
+        let transport = BlockingStartCloudTransport()
+        let coordinator = CloudAgentRunCoordinator(
+            backend: CloudAgentBackend(configuration: .init(endpoint: endpoint), transport: transport),
+            agentID: "agent-1", sleeper: ImmediateCloudSleeper(), onStarted: { _, _ in throw CloudReceiptFixtureError.writeFailed })
+        let task = Task { try await coordinator.run(prompt: "build", scope: .init()) }
+        await transport.waitUntilStartIsPending()
+        await coordinator.cancel()
+        await transport.releaseStart()
+        await #expect(throws: CloudAgentError.recoveryPersistence("run-1")) { try await task.value }
+        let requests = await transport.capturedRequests()
+        #expect(requests.count == 2 && requests.last?.url.path.hasSuffix("/runs/run-1/cancel") == true)
+        #expect(await coordinator.state().status == .cancelled)
+    }
+
+    @Test(arguments: [false, true])
+    func priorAmbiguousStartSurvivesALaterLocalCredentialFailure(priorDisconnect: Bool) async throws {
+        let steps: [QueuedCloudTransport.Step] = priorDisconnect
+            ? [.failure(.disconnected), .failure(.invalidCredential)] : [.failure(.invalidCredential)]
+        let probe = CloudStartReceiptProbe()
+        let coordinator = CloudAgentRunCoordinator(
+            backend: CloudAgentBackend(configuration: .init(endpoint: endpoint), transport: QueuedCloudTransport(steps)),
+            agentID: "agent-1", policy: .init(initialDelay: 0, maximumDelay: 0), sleeper: ImmediateCloudSleeper(),
+            onStartPrepared: { probe.prepare($0) }, onStartDefinitelyLocal: { probe.clear($0) })
+        await #expect(throws: CloudAgentError.invalidCredential) { try await coordinator.run(prompt: "build", scope: .init()) }
+        #expect(await coordinator.state().isStartOutcomeUnknown == priorDisconnect)
+        #expect(probe.preparedID() != nil)
+        #expect(probe.clearedID() == (priorDisconnect ? nil : probe.preparedID()))
+    }
+
+    @Test func failedPreparationNeverSendsACloudRequest() async throws {
+        let transport = QueuedCloudTransport([])
+        let coordinator = CloudAgentRunCoordinator(
+            backend: CloudAgentBackend(configuration: .init(endpoint: endpoint), transport: transport),
+            agentID: "agent-1", sleeper: ImmediateCloudSleeper(),
+            onStartPrepared: { _ in throw CloudReceiptFixtureError.writeFailed })
+        await #expect(throws: CloudAgentError.startIntentPersistence) { try await coordinator.run(prompt: "build", scope: .init()) }
+        #expect(await transport.capturedRequests().isEmpty)
+        #expect(await coordinator.state().isStartOutcomeUnknown == false)
+    }
+
+    @Test func pendingStartConflictNeverSendsACloudRequest() async throws {
+        let transport = QueuedCloudTransport([])
+        let coordinator = CloudAgentRunCoordinator(
+            backend: CloudAgentBackend(configuration: .init(endpoint: endpoint), transport: transport),
+            agentID: "agent-1", sleeper: ImmediateCloudSleeper(),
+            onStartPrepared: { _ in throw CloudAgentError.pendingStartExists })
+        await #expect(throws: CloudAgentError.pendingStartExists) { try await coordinator.run(prompt: "build", scope: .init()) }
+        #expect(await transport.capturedRequests().isEmpty)
+        #expect(await coordinator.state().isStartOutcomeUnknown == false)
+    }
+
+    @Test func successfulIdempotentRetryResolvesAnUnknownStart() async throws {
+        let transport = QueuedCloudTransport([
+            .failure(.disconnected),
+            .response(202, Self.run(status: "running", revision: 1)),
+            .response(200, Self.run(status: "succeeded", revision: 2, output: "done")),
+        ])
+        let coordinator = CloudAgentRunCoordinator(
+            backend: CloudAgentBackend(configuration: .init(endpoint: endpoint), transport: transport),
+            agentID: "agent-1", policy: .init(initialDelay: 0, maximumDelay: 0), sleeper: ImmediateCloudSleeper())
+        #expect(try await coordinator.run(prompt: "build", scope: .init()) == .completed(text: "done", usage: .init()))
+        let requests = await transport.capturedRequests()
+        #expect(requests.count == 3 && requests[0].idempotencyKey != nil && requests[0].idempotencyKey == requests[1].idempotencyKey)
+        #expect(await coordinator.state().isStartOutcomeUnknown == false)
+        #expect(await coordinator.state().remoteRunID == "run-1")
+    }
+
     @Test func coordinatorRejectsStaleAndMutatedRevisions() async throws {
         let stale = QueuedCloudTransport([
             .response(202, Self.run(status: "running", revision: 2)),
@@ -295,6 +417,32 @@ struct CloudAgentRuntimeTests {
         #expect(requests.last?.url.path.hasSuffix("/runs/run-1/cancel") == true)
     }
 
+    @Test(arguments: [false, true])
+    func cancellationBeforeFirstCoordinatorCallSendsNoRequest(resume: Bool) async throws {
+        let transport = QueuedCloudTransport([])
+        let coordinator = CloudAgentRunCoordinator(
+            backend: CloudAgentBackend(configuration: .init(endpoint: endpoint), transport: transport),
+            agentID: "agent-1", sleeper: ImmediateCloudSleeper())
+        await coordinator.cancel()
+        let outcome: SubagentTurnOutcome
+        if resume { outcome = try await coordinator.resume(remoteRunID: "run-1") }
+        else { outcome = try await coordinator.run(prompt: "build", scope: .init()) }
+        #expect(outcome == .interrupted)
+        #expect(await transport.capturedRequests().isEmpty)
+        #expect(await coordinator.state().isStartOutcomeUnknown == false)
+    }
+
+    @Test func interruptedCloudRuntimeCannotStartLater() async throws {
+        let transport = QueuedCloudTransport([])
+        let coordinator = CloudAgentRunCoordinator(
+            backend: CloudAgentBackend(configuration: .init(endpoint: endpoint), transport: transport),
+            agentID: "agent-1", sleeper: ImmediateCloudSleeper())
+        let runtime = CloudAgentRuntime(coordinator: coordinator)
+        await runtime.interrupt(reason: "before admission")
+        await #expect(throws: CancellationError.self) { try await runtime.run(prompt: "build", scope: .init()) }
+        #expect(await transport.capturedRequests().isEmpty)
+    }
+
     @Test func resumeRetriesTransientDisconnectWithoutStartingANewRun() async throws {
         let transport = QueuedCloudTransport([
             .timeout,
@@ -310,6 +458,18 @@ struct CloudAgentRuntimeTests {
         let requests = await transport.capturedRequests()
         #expect(requests.count == 2 && requests.allSatisfy { $0.method == .get })
         #expect(requests.allSatisfy { $0.url.path.hasSuffix("/runs/run-1") })
+    }
+
+    @Test func resumeRejectsSnapshotForAnotherAgent() async throws {
+        let transport = QueuedCloudTransport([
+            .response(200, "{\"id\":\"run-1\",\"agent_id\":\"other-agent\",\"status\":\"succeeded\",\"revision\":1}"),
+        ])
+        let coordinator = CloudAgentRunCoordinator(
+            backend: CloudAgentBackend(configuration: .init(endpoint: endpoint), transport: transport),
+            agentID: "agent-1", sleeper: ImmediateCloudSleeper())
+        await #expect(throws: CloudAgentError.invalidSchema) { try await coordinator.resume(remoteRunID: "run-1") }
+        #expect(await coordinator.state().remoteRunID == "run-1")
+        #expect(await coordinator.state().status == nil)
     }
 
     private static func run(status: String, revision: UInt64, output: String? = nil) -> String {

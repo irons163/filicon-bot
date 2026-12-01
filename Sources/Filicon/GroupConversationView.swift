@@ -4,6 +4,7 @@ import FiliconAgents
 import FiliconDomain
 import FiliconAutomations
 import FiliconAutoReview
+import FiliconAppServices
 
 struct GroupWorkspaceView: View {
     @EnvironmentObject private var model: AppModel
@@ -11,13 +12,18 @@ struct GroupWorkspaceView: View {
     @State private var showingNewGroup = false
     @State private var drafts = GroupComposerDrafts()
     @State private var imageDrafts = GroupImageDrafts()
+    @State private var imageDraftIDs: [UUID: UUID] = [:]
+    @State private var imageDraftOwner = AgentImageDraftOwner()
     @State private var replyDrafts: [UUID: UUID] = [:]
 
     var body: some View {
         let _ = locale.identifier
         Group {
             if let group = model.groups.first(where: { $0.id == model.selectedGroupID }) ?? model.groups.first {
-                GroupConversationView(group: group, draft: $drafts[group.id], images: $imageDrafts[group.id], replyTargetID: $replyDrafts[group.id])
+                GroupConversationView(group: group, draft: $drafts[group.id], images: $imageDrafts[group.id],
+                    imageDraftID: Binding(get: { imageDraftIDs[group.id] }, set: { imageDraftIDs[group.id] = $0 }),
+                    imageDraftOwner: imageDraftOwner,
+                    replyTargetID: $replyDrafts[group.id])
                     .id(group.id)
             } else {
                 VStack(spacing: 0) {
@@ -49,7 +55,10 @@ struct GroupWorkspaceView: View {
         .background(FiliconTheme.canvas)
         .sheet(isPresented: $showingNewGroup) { CreateGroupSheet() }
         .onChange(of: model.settings.accountScope) {
+            let ids = Array(imageDraftIDs.values)
             drafts = GroupComposerDrafts(); imageDrafts = GroupImageDrafts(); replyDrafts = [:]
+            imageDraftIDs.removeAll()
+            Task { for id in ids { await model.discardAgentMessageImageDraft(id) } }
         }
     }
 }
@@ -60,6 +69,8 @@ struct GroupConversationView: View {
     let group: AgentGroup
     @Binding var draft: String
     @Binding var images: [AttachmentMetadata]
+    @Binding var imageDraftID: UUID?
+    let imageDraftOwner: AgentImageDraftOwner
     @Binding var replyTargetID: UUID?
     @State private var inspectorVisible = true
     @State private var compactInspectorPresented = false
@@ -72,6 +83,13 @@ struct GroupConversationView: View {
     @State private var importingImages = false
     @State private var posting = false
     @State private var threadPresentation = GroupThreadPresentationState()
+
+    init(group: AgentGroup, draft: Binding<String>, images: Binding<[AttachmentMetadata]>,
+         imageDraftID: Binding<UUID?> = .constant(nil), imageDraftOwner: AgentImageDraftOwner = .init(),
+         replyTargetID: Binding<UUID?>) {
+        self.group = group; self._draft = draft; self._images = images
+        self._imageDraftID = imageDraftID; self.imageDraftOwner = imageDraftOwner; self._replyTargetID = replyTargetID
+    }
 
     private var messages: [RoomMessage] { model.groupMessages[group.id] ?? [] }
     private var isRunning: Bool { model.runningGroups.contains(group.id) || model.runningAgentMessageScopes.contains(group.id) }
@@ -204,6 +222,7 @@ struct GroupConversationView: View {
             .onChange(of: model.thinkingGroupMembers[group.id]) { scrollToBottom(proxy) }
             .onChange(of: model.pendingAutoReviewApprovals) { scrollToBottom(proxy) }
             .onChange(of: model.pendingMCPApprovals.count) { scrollToBottom(proxy) }
+            .onChange(of: model.pendingMCPForms.count) { scrollToBottom(proxy) }
             .task(id: threadPresentation.pendingMessageID) { await revealPendingMessage(proxy, threads: threads) }
         }
     }
@@ -431,22 +450,38 @@ struct GroupConversationView: View {
         }
         let value = draft
         let selectedImages = images
+        let selectedImageDraftID = imageDraftID
+        if let selectedImageDraftID, !model.retainAgentMessageImageDraft(selectedImageDraftID, owner: imageDraftOwner) {
+            model.errorMessage = FiliconLocalization.string(AgentImageDraftError.unavailable.localizedDescription)
+            return
+        }
         let selectedReply = replyTargetID
         posting = true
         Task {
-            defer { posting = false }
-            await model.sendGroupMessage(groupID: group.id, text: value, images: selectedImages, replyToMessageID: selectedReply) {
+            defer {
+                posting = false
+                if let selectedImageDraftID { Task { await model.finishAgentMessageImageDraftUse(selectedImageDraftID) } }
+            }
+            await model.sendGroupMessage(groupID: group.id, text: value, images: selectedImages,
+                                         imageDraftID: selectedImageDraftID, replyToMessageID: selectedReply) {
                 // Preserve the draft if validation/persistence failed, and never
                 // clear text the user started editing while preflight awaited.
                 if draft == value { draft = ""; composerSelection = NSRange(location: 0, length: 0) }
-                if images == selectedImages { images = [] }
+                if images == selectedImages && imageDraftID == selectedImageDraftID {
+                    images = []; imageDraftID = nil
+                    if let selectedImageDraftID { Task { await model.discardAgentMessageImageDraft(selectedImageDraftID) } }
+                }
                 if replyTargetID == selectedReply { replyTargetID = nil }
                 dismissedMention = nil
             }
         }
     }
 
-    private func removeImages() { images = [] }
+    private func removeImages() {
+        let previous = imageDraftID
+        images = []; imageDraftID = nil
+        if let previous { Task { await model.discardAgentMessageImageDraft(previous) } }
+    }
 
     private func attachImages() { Task { await chooseImages() } }
 
@@ -460,9 +495,11 @@ struct GroupConversationView: View {
         panel.canChooseDirectories = false
         guard await panel.begin() == .OK, account == model.settings.accountScope else { return }
         do {
-            let selected = try await model.importAgentMessageImages(panel.urls)
-            guard account == model.settings.accountScope else { return }
-            images = selected
+            let selected = try await model.prepareAgentMessageImageDraft(panel.urls, owner: imageDraftOwner)
+            guard account == model.settings.accountScope else { await model.discardAgentMessageImageDraft(selected.id); return }
+            let previous = imageDraftID
+            images = selected.images; imageDraftID = selected.id
+            if let previous { await model.discardAgentMessageImageDraft(previous) }
         } catch is CancellationError {} catch { model.errorMessage = FiliconLocalization.string(error.localizedDescription) }
     }
 
@@ -1163,8 +1200,8 @@ struct AgentRoutineApprovalDetails: View {
             Text(l10n(title)).font(.headline)
             Text(verbatim: metadata["agentName"] ?? "").font(.callout.weight(.semibold))
             if metadata["agentRoutineTeamsTrigger"] == "true" {
-                Text(l10n("Teams event execution unavailable")).font(.headline)
-                Text(l10n("Approval saves a Teams definition only. Teams events cannot run because trusted user identity is unavailable; the signed-in-user restriction stays on and regex stays off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. No connection, login or tool permissions are granted."))
+                Text(l10n("Teams event requirements")).font(.headline)
+                Text(l10n("Approval saves a Teams definition. Restricted events require an existing signed Teams route and a Microsoft account linked to the current Filicon account; regex remains off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. Approval grants no connection, login or tool permissions."))
                     .font(.caption).foregroundStyle(FiliconTheme.textSecondary)
             }
             Text(l10n("Routine ID")).font(.caption.weight(.semibold))

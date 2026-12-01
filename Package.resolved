@@ -1,5 +1,5 @@
 {
-  "originHash" : "2a90e3a623c14c6af9f213b9bc565c7a9740b560f67899ca95a8282b8e798d9a",
+  "originHash" : "b18d4bbd800cb0a94a190db0898e54fe3aeff434fa0690fc20db2aa41cc91ef9",
   "pins" : [
     {
       "identity" : "swift-custom-dump",
@@ -17,6 +17,15 @@
       "state" : {
         "revision" : "71c7c9a761d1ca6ed4ccb6ced040fe1c1a39e8e7",
         "version" : "2.1.0"
+      }
+    },
+    {
+      "identity" : "xctest-dynamic-overlay",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/pointfreeco/xctest-dynamic-overlay",
+      "state" : {
+        "revision" : "d9308ad679143c26a30dec52daefe82f54af2b82",
+        "version" : "1.13.1"
       }
     }
   ],

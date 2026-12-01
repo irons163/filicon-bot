@@ -48,16 +48,26 @@ enum ConversationRecovery {
         var activityReceipts: [(id: UUID, at: Date)] = []
     }
 
+    private struct OwnerEpoch: Sendable {
+        let accountID: String
+        let agentID: UUID
+        let value: Int
+    }
+
     private final class RecoveryLock {
         private let descriptor: Int32
-        init(url: URL) throws {
+        init(url: URL, shared: Bool = false) throws {
             try rejectSymlink(url)
-            descriptor = Darwin.open(url.path, O_CREAT | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+            descriptor = Darwin.open(url.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, S_IRUSR | S_IWUSR)
             guard descriptor >= 0 else { throw PersistenceError.unsafePath(url.path) }
-            guard fchmod(descriptor, S_IRUSR | S_IWUSR) == 0 else { Darwin.close(descriptor); throw PersistenceError.unsafePath(url.path) }
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+                  fchmod(descriptor, S_IRUSR | S_IWUSR) == 0 else {
+                Darwin.close(descriptor); throw PersistenceError.unsafePath(url.path)
+            }
             var acquired = false
             for _ in 0..<40 {
-                if flock(descriptor, LOCK_EX | LOCK_NB) == 0 { acquired = true; break }
+                if flock(descriptor, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB) == 0 { acquired = true; break }
                 if errno != EWOULDBLOCK { break }
                 usleep(50_000)
             }
@@ -66,14 +76,30 @@ enum ConversationRecovery {
         deinit { flock(descriptor, LOCK_UN); Darwin.close(descriptor) }
     }
 
-    static func prepare(databaseURL rawURL: URL) throws -> PersistenceRecoveryReport? {
+    static func withSharedRecoveryLock<Value>(databaseURL: URL, _ body: () throws -> Value) throws -> Value {
+        let lockURL = databaseURL.deletingLastPathComponent().appending(path: ".\(databaseURL.lastPathComponent).recovery.lock")
+        let lock = try RecoveryLock(url: lockURL, shared: true)
+        return try withExtendedLifetime(lock) { try body() }
+    }
+
+    /// Keep recovery inspection and the caller's database initialization in
+    /// one exclusive lock. Otherwise another opener can inspect an empty or
+    /// partially migrated database and mistake it for damaged user data.
+    static func withPreparedDatabase<Value>(databaseURL rawURL: URL,
+                                            _ initialize: (PersistenceRecoveryReport?) throws -> Value) throws -> Value {
         let databaseURL = try validatedDatabaseURL(rawURL)
         let directory = databaseURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let lockURL = directory.appending(path: ".\(databaseURL.lastPathComponent).recovery.lock")
         let markerURL = directory.appending(path: ".\(databaseURL.lastPathComponent).recovery.json")
         let lock = try RecoveryLock(url: lockURL)
-        _ = lock
+        return try withExtendedLifetime(lock) {
+            let report = try prepareLocked(databaseURL: databaseURL, markerURL: markerURL)
+            return try initialize(report)
+        }
+    }
+
+    private static func prepareLocked(databaseURL: URL, markerURL: URL) throws -> PersistenceRecoveryReport? {
         try resumeInterruptedIfNeeded(databaseURL: databaseURL, markerURL: markerURL)
         guard FileManager.default.fileExists(atPath: databaseURL.path) else { return nil }
         try rejectSymlink(databaseURL)
@@ -213,6 +239,23 @@ enum ConversationRecovery {
     }
 
     private static func quarantineAndSalvage(databaseURL: URL, markerURL: URL, rawSnapshot: URL, sourceSchemaTrusted: Bool) throws -> PersistenceRecoveryReport {
+        // A readable deletion authority is required before replacing a known
+        // current-schema database. Dropping it could resurrect a deleted chat
+        // through a stale process after recovery.
+        let trustedSchema = sourceSchemaTrusted || (try? validateSalvageSchema(databaseURL)) == true
+        let deleted: [UUID]
+        let recreations: [UUID: UUID]
+        let ownerEpochs: [OwnerEpoch]
+        if trustedSchema {
+            let source = try SQLiteDatabase(url: databaseURL, readOnly: true)
+            try source.configureReadOnly()
+            do {
+                deleted = try readDeletedConversations(source)
+                recreations = try readConversationRecreations(source)
+                ownerEpochs = try readOwnerEpochs(source)
+            }
+            catch { throw PersistenceError.recoveryRequired("deleted conversation authority cannot be recovered") }
+        } else { deleted = []; recreations = [:]; ownerEpochs = [] }
         let generation = UUID()
         let directory = databaseURL.deletingLastPathComponent()
         let quarantineRoot = directory.appending(path: "Recovery Quarantine", directoryHint: .isDirectory)
@@ -241,7 +284,7 @@ enum ConversationRecovery {
 
         var rejected: [PersistenceRejectedRow] = []
         var recovered: [SalvageConversation] = []
-        if sourceSchemaTrusted || (try? validateSalvageSchema(databaseURL)) == true {
+        if trustedSchema {
             do {
                 let source = try SQLiteDatabase(url: databaseURL, readOnly: true)
                 try source.configureReadOnly()
@@ -256,7 +299,7 @@ enum ConversationRecovery {
             rejected.append(.init(table: "database", rowIdentifier: "schema", reason: "Schema authority was unavailable; row salvage was not attempted"))
         }
 
-        try writeRecovered(recovered, to: staging)
+        try writeRecovered(recovered, deleted: deleted, recreations: recreations, ownerEpochs: ownerEpochs, to: staging)
         var stagedMarker = marker; stagedMarker.phase = "staged"; try write(stagedMarker, to: markerURL)
         for source in companionURLs(databaseURL) where FileManager.default.fileExists(atPath: source.path) { try FileManager.default.removeItem(at: source) }
         for companion in companionURLs(staging).dropFirst() where FileManager.default.fileExists(atPath: companion.path) { try FileManager.default.removeItem(at: companion) }
@@ -375,12 +418,22 @@ enum ConversationRecovery {
         return (ordered, rejected, completed)
     }
 
-    private static func writeRecovered(_ values: [SalvageConversation], to url: URL) throws {
+    private static func writeRecovered(_ values: [SalvageConversation], deleted: [UUID], recreations: [UUID: UUID], ownerEpochs: [OwnerEpoch], to url: URL) throws {
         guard !FileManager.default.fileExists(atPath: url.path) else { throw PersistenceError.unsafePath(url.path) }
         let database = try SQLiteDatabase(url: url)
         try database.configure()
         try ConversationRepository.migrate(database)
         try database.transaction("write recovered conversations") {
+            let retire = try database.prepare("INSERT INTO deleted_conversations(id) VALUES (?)", operation: "recover deleted conversation")
+            for id in deleted { try retire.bind(id.uuidString, at: 1); _ = try retire.step(); retire.reset() }
+            guard Set(recreations.keys).isSubset(of: Set(deleted)),
+                  Set(deleted).subtracting(recreations.keys).isDisjoint(with: Set(values.map { $0.value.id })) else {
+                throw PersistenceError.recoveryRequired("deleted conversation conflicts with recovered history")
+            }
+            let recreation = try database.prepare("INSERT INTO conversation_recreations(id,token) VALUES (?,?)", operation: "recover conversation incarnation")
+            for (id, token) in recreations {
+                try recreation.bind(id.uuidString, at: 1); try recreation.bind(token.uuidString, at: 2); _ = try recreation.step(); recreation.reset()
+            }
             let conversation = try database.prepare("INSERT INTO conversations(id,title,provider_id,model_id,updated_at,hidden_at,next_message_ordinal,reasoning_effort,message_addresses_json,agent_binding_json) VALUES(?,?,?,?,?,?,?,?,?,?)", operation: "recover conversation")
             let message = try database.prepare("INSERT INTO messages(id,conversation_id,ordinal,role,text,created_at,attachments_json,delivery_status,delivery_error,reasoning_text,tool_activities_json,reply_to_message_id,reactions_json,transcript_cards_json,short_address,agent_message_source_json,remote_attachment_json,remote_images_json,image_gallery_layout_json,external_channel_source_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", operation: "recover message")
             let search = try database.prepare("INSERT INTO conversation_search(conversation_id,content) VALUES(?,?)", operation: "recover search")
@@ -403,6 +456,11 @@ enum ConversationRecovery {
                     try activity.bind(receipt.at.timeIntervalSince1970, at: 3); _ = try activity.step(); activity.reset()
                 }
             }
+            let epoch = try database.prepare("INSERT INTO conversation_owner_epochs(account_id,agent_id,epoch) VALUES(?,?,?) ON CONFLICT(account_id,agent_id) DO UPDATE SET epoch=excluded.epoch", operation: "recover conversation owner epoch")
+            for saved in ownerEpochs {
+                try epoch.bind(saved.accountID, at: 1); try epoch.bind(saved.agentID.uuidString, at: 2)
+                try epoch.bind(saved.value, at: 3); _ = try epoch.step(); epoch.reset()
+            }
             try ConversationRepository.seedUnreadHistory(database)
         }
         try database.execute("PRAGMA wal_checkpoint(TRUNCATE)", operation: "checkpoint recovered database")
@@ -415,6 +473,9 @@ enum ConversationRecovery {
             "messages": ["id", "conversation_id", "ordinal", "role", "text", "created_at", "attachments_json", "delivery_status", "delivery_error", "reasoning_text", "tool_activities_json", "reply_to_message_id", "reactions_json", "transcript_cards_json", "short_address", "agent_message_source_json", "remote_attachment_json", "remote_images_json", "image_gallery_layout_json", "external_channel_source_json"],
             "conversation_read_state": ["conversation_id", "last_activity_at", "last_viewed_at", "manual_unread", "unread_count"],
             "conversation_activity_receipts": ["conversation_id", "message_id", "activity_at"],
+            "deleted_conversations": ["id"],
+            "conversation_recreations": ["id", "token"],
+            "conversation_owner_epochs": ["account_id", "agent_id", "epoch"],
         ]
         for (table, columns) in expected {
             let statement = try database.prepare("PRAGMA table_info(\(table))", operation: "validate \(table) schema")
@@ -422,6 +483,67 @@ enum ConversationRecovery {
             while try statement.step() == SQLITE_ROW { actual.append(statement.text(1)) }
             guard actual == columns else { throw PersistenceError.recoveryRequired("\(table) schema does not match the trusted schema") }
         }
+        let deleted = try readDeletedConversations(database)
+        let recreations = try readConversationRecreations(database)
+        let epochs = try readOwnerEpochs(database)
+        let knownOwners = Set(epochs.map { DirectConversationAgentBinding(accountID: $0.accountID, agentID: $0.agentID) })
+        let bindings = try database.prepare("SELECT agent_binding_json FROM conversations", operation: "validate conversation owner epochs")
+        while try bindings.step() == SQLITE_ROW {
+            if let binding = try? JSONDecoder().decode(DirectConversationAgentBinding?.self, from: Data(bindings.text(0).utf8)),
+               !knownOwners.contains(binding) { throw PersistenceError.recoveryRequired("conversation owner epoch is missing") }
+        }
+        let trigger = try database.prepare("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('conversation_owner_epoch_insert','conversation_owner_epoch_delete','conversation_owner_epoch_update')", operation: "validate conversation owner fences")
+        guard try trigger.step() == SQLITE_ROW, trigger.int(0) == 3 else { throw PersistenceError.recoveryRequired("conversation owner fences are missing") }
+        guard Set(recreations.keys).isSubset(of: Set(deleted)) else {
+            throw PersistenceError.recoveryRequired("conversation incarnation has no deletion authority")
+        }
+        let row = try database.prepare("SELECT 1 FROM conversations WHERE id=?", operation: "validate deleted conversation authority")
+        for id in deleted where recreations[id] == nil {
+            try row.bind(id.uuidString, at: 1)
+            guard try row.step() == SQLITE_DONE else { throw PersistenceError.recoveryRequired("deleted conversation still exists") }
+            row.reset()
+        }
+    }
+
+    private static func readDeletedConversations(_ database: SQLiteDatabase) throws -> [UUID] {
+        let row = try database.prepare("SELECT id FROM deleted_conversations", operation: "read deleted conversation authority")
+        var result: [UUID] = []
+        while try row.step() == SQLITE_ROW {
+            let value = row.text(0)
+            guard let id = UUID(uuidString: value), id.uuidString == value else {
+                throw PersistenceError.recoveryRequired("invalid deleted conversation identifier")
+            }
+            result.append(id)
+        }
+        return result
+    }
+
+    private static func readConversationRecreations(_ database: SQLiteDatabase) throws -> [UUID: UUID] {
+        let row = try database.prepare("SELECT id,token FROM conversation_recreations", operation: "read conversation incarnations")
+        var result: [UUID: UUID] = [:]
+        while try row.step() == SQLITE_ROW {
+            let rawID = row.text(0), rawToken = row.text(1)
+            guard let id = UUID(uuidString: rawID), id.uuidString == rawID,
+                  let token = UUID(uuidString: rawToken), token.uuidString == rawToken, result[id] == nil else {
+                throw PersistenceError.recoveryRequired("invalid conversation incarnation")
+            }
+            result[id] = token
+        }
+        return result
+    }
+
+    private static func readOwnerEpochs(_ database: SQLiteDatabase) throws -> [OwnerEpoch] {
+        let row = try database.prepare("SELECT account_id,agent_id,epoch FROM conversation_owner_epochs", operation: "read conversation owner epochs")
+        var result: [OwnerEpoch] = []
+        while try row.step() == SQLITE_ROW {
+            let account = row.text(0), rawAgent = row.text(1), epoch = row.int(2)
+            guard !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let agent = UUID(uuidString: rawAgent), agent.uuidString == rawAgent, epoch > 0 else {
+                throw PersistenceError.recoveryRequired("invalid conversation owner epoch")
+            }
+            result.append(.init(accountID: account, agentID: agent, value: epoch))
+        }
+        return result
     }
 
     private static func validateSearch(_ database: SQLiteDatabase, expected: [SalvageConversation]) throws -> Bool {
@@ -510,10 +632,14 @@ enum ConversationRecovery {
 
     private static func validatedDatabaseURL(_ url: URL) throws -> URL {
         guard url.isFileURL else { throw PersistenceError.unsafePath(url.absoluteString) }
-        let standardized = url.standardizedFileURL
-        guard url.path == standardized.path, !standardized.lastPathComponent.isEmpty, standardized.lastPathComponent != ".", standardized.lastPathComponent != ".." else { throw PersistenceError.unsafePath(url.path) }
-        try rejectSymlink(standardized.deletingLastPathComponent())
-        return standardized
+        let path = url.path
+        // Foundation can rewrite /private/tmp to /tmp once a file exists.
+        // Validate the spelling without letting the file's presence change it.
+        guard path.hasPrefix("/"), path != "/", !path.contains("//"),
+              !path.utf8.contains(0), !url.pathComponents.contains("."),
+              !url.pathComponents.contains("..") else { throw PersistenceError.unsafePath(path) }
+        try rejectSymlink(url.deletingLastPathComponent())
+        return url
     }
 
     private static func rejectSymlink(_ url: URL) throws {

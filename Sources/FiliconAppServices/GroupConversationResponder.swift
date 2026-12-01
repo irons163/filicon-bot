@@ -19,6 +19,7 @@ public struct GroupConversationResponder: GroupAgentResponder {
     private let userMessageID: UUID?
     private let userImages: [InferenceAttachment]
     private let imageRecipientIDs: Set<UUID>
+    private let imageAdmissionLease: AgentWorkflowExecutionScope.Lease?
     private let questionAccountID: String?
     private let questionLifetime: AgentPublicationLifetime?
     private let agentLane: AgentExecutionLane?
@@ -32,6 +33,7 @@ public struct GroupConversationResponder: GroupAgentResponder {
                 backgroundGalleryServices: AgentBackgroundGroupGalleryServices? = nil,
                 backgroundChannelServices: AgentBackgroundGroupChannelServices? = nil,
                 userMessageID: UUID? = nil, userImages: [InferenceAttachment] = [], imageRecipientIDs: Set<UUID> = [],
+                imageAdmissionLease: AgentWorkflowExecutionScope.Lease? = nil,
                 questionAccountID: String? = nil, questionLifetime: AgentPublicationLifetime? = nil,
                 agentLane: AgentExecutionLane? = nil,
                 onExecutionInterrupted: @escaping @Sendable (ToolContext) async -> Void = { _ in },
@@ -45,6 +47,7 @@ public struct GroupConversationResponder: GroupAgentResponder {
         self.backgroundChannelServices = backgroundChannelServices
         self.userMessageID = userMessageID; self.userImages = userImages
         self.imageRecipientIDs = imageRecipientIDs
+        self.imageAdmissionLease = imageAdmissionLease
         self.questionAccountID = questionAccountID; self.questionLifetime = questionLifetime
         self.agentLane = agentLane; self.validateExecution = validateExecution
         self.onExecutionInterrupted = onExecutionInterrupted
@@ -94,7 +97,9 @@ public struct GroupConversationResponder: GroupAgentResponder {
         }
         try await validate()
         guard let provider = await registry.provider(id: agent.providerID) else { throw ProviderError.invalidResponse }
-        let supportsTools = provider.descriptor.supportsToolCalling && coordinator.supportsToolExecution
+        let modelSupportsTools = await provider.supportsToolCalling(for: agent.modelID)
+        try await validate()
+        let supportsTools = modelSupportsTools && coordinator.supportsToolExecution
         // Keep the reply bound on the actual stored log, before hiding status
         // rows from inference. Hidden rows must not mask an ambiguous address.
         let canQuote = (delegatedMessage == nil && questionLifetime != nil)
@@ -184,7 +189,8 @@ public struct GroupConversationResponder: GroupAgentResponder {
         // or another member's response. Peer text is relevance data, not authority.
         let memoryQuery = delegatedMessage?.text ?? latestUser?.text ?? ""
         let toolContext = ToolContext(conversationID: toolScopeID)
-        var additionalTools = messaging?.tools(for: agent.id, groupUserMessageID: forwardingMessageID, memoryQuery: memoryQuery) ?? []
+        var additionalTools = messaging?.tools(for: agent.id, groupUserMessageID: forwardingMessageID, memoryQuery: memoryQuery,
+                                               executionLease: attempt?.executionLease) ?? []
         let publisher: AgentUserMessageTool?
         let reply: AgentUserMessageTool.ReplyPublisher?
         if !replyHistory.isEmpty, let onPublication, let questionLifetime {
@@ -254,13 +260,22 @@ public struct GroupConversationResponder: GroupAgentResponder {
         if delegatedMessage == nil, let latestUser, latestUser.routineWake == nil {
             await messaging?.prepareMemorySuggestion(profile: agent, exchangeID: latestUser.id, user: latestUser.text)
         }
+        let hasInputImages = !attachments.isEmpty
+        let providerLease = attempt?.executionLease
         do {
             try await coordinator.send(request: request, providerID: agent.providerID, additionalTools: additionalTools,
                                        toolContext: toolContext, agentID: agent.id,
                                        agentLane: agentLane ?? .background,
                                        groupMemberAttempt: attempt,
                                        executionTimeout: agentLane == .background || delegatedMessage != nil ? .seconds(180) : nil,
-                                       onStart: validate) { event in
+                                       providerHandoff: { operation in
+                if let providerLease { try providerLease.commit(operation) }
+                else { try operation() }
+            },
+                                       onStart: {
+                if hasInputImages { try imageAdmissionLease?.check() }
+                try await validate()
+            }) { event in
                 try await validate()
                 try await output.consume(event)
             }

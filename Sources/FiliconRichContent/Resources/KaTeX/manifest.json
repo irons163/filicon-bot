@@ -1,11 +1,11 @@
 {
   "package": "katex",
-  "version": "0.16.45",
-  "source": "https://registry.npmjs.org/katex/-/katex-0.16.45.tgz",
-  "integrity": "sha512-pQpZbdBu7wCTmQUh7ufPmLr0pFoObnGUoL/yhtwJDgmmQpbkg/0HSVti25Fu4rmd1oCR6NGWe9vqTWuWv3GcNA==",
+  "version": "0.19.1",
+  "source": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+  "integrity": "sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==",
   "license": "MIT",
   "referenceCommit": "a9f633e09d49a85829b8236331b9e21f7e612634",
-  "provenance": "Public package pinned by reference package-lock.json; not copied from opaque recovered app assets.",
+  "provenance": "Security-updated public package; not copied from opaque recovered app assets or the historical reference lock.",
   "files": {
     "LICENSE": {
       "sha256": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3",
@@ -92,12 +92,12 @@
       "bytes": 13568
     },
     "katex.min.css": {
-      "sha256": "23aefa0850248a16478b9f55d6b67028f74cc0b46b82b24dc22af068acaa4170",
-      "bytes": 23804
+      "sha256": "00e0b094171b07f58422075f469b4feac2b2f7bce1aeec943c08da4d697f4dcf",
+      "bytes": 24793
     },
     "katex.min.js": {
-      "sha256": "e1c5d9e1b5b906881c40faf67950585a3f5d5adb4636d10e9678b9ba74b57dcc",
-      "bytes": 270325
+      "sha256": "fa140498b8cfc8302cbe5e7cb1bdbc1f952bc38b3fa258ede09e73edbf9a74bc",
+      "bytes": 273081
     }
   }
 }

@@ -107,7 +107,7 @@ private struct DelegatedChannelProvider: InteractiveToolProvider {
 
     private func fixture(direct: Bool = false, attachment: Bool = false, redirect: Bool = false,
                          supportsAttachments: Bool = true, localFile: Bool = false) async throws -> Fixture {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-delegated-channel-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-delegated-channel-\(UUID())")
         let probe = DelegatedChannelProbe(), channels = try ChannelService(storeURL: root.appending(path: "channels.json"))
         let connector = DelegatedChannelConnector(supportsAttachments: supportsAttachments, probe: probe)
         let profiles = try AgentService(storeURL: root.appending(path: "agents.json"))

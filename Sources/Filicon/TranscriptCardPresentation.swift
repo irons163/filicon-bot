@@ -45,6 +45,12 @@ extension TranscriptCard {
 }
 
 extension ChatMessage {
+    var mcpPromptSource: MCPPromptMessageSource? {
+        transcriptCards.compactMap { card -> MCPPromptMessageSource? in
+            guard case .notice(let notice) = card.payload else { return nil }
+            return notice.mcpPromptSource
+        }.first
+    }
     /// Replace only the closed host summary with its localized card body. An
     /// imported metadata field cannot hide unrelated text or a human request.
     var isAutomationActivityCardBody: Bool {
@@ -138,7 +144,9 @@ enum TranscriptCardPresenter {
             if let notice = value.retiredNotice { fields.append((l10n("Notice"), notice)) }
             return .init(kind: .localToolPermission, title: value.retiredNotice == nil ? l10n("Local Tool Permission") : l10n("Retired Permission"), subtitle: l10n("Permission · \(status)"), symbolName: value.retiredNotice == nil ? "hand.raised.square" : "hand.raised.slash", detail: value.reason, fields: fields, longTextTitle: nil, longText: nil)
         case .notice(let value):
-            return .init(kind: .notice, title: value.title, subtitle: "\(humanized(value.severity)) · \(status)", symbolName: noticeSymbol(value.severity), detail: value.message, fields: [], longTextTitle: nil, longText: nil)
+            let title = value.title == "Workflow note" ? l10n("Workflow note")
+                : value.mcpPromptSource != nil ? l10n("MCP prompt message") : value.title
+            return .init(kind: .notice, title: title, subtitle: "\(humanized(value.severity)) · \(status)", symbolName: noticeSymbol(value.severity), detail: value.message, fields: [], longTextTitle: nil, longText: nil)
         case .timeline(let value):
             var fields: [(String, String)] = []
             if let name = value.name { fields.append((l10n("Name"), name)) }

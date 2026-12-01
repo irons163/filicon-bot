@@ -42,6 +42,28 @@ struct SettingsStoreTests {
         }
     }
 
+    @Test func unreadableSettingsArePreservedAndUpdatesWaitForReadableStorage() async throws {
+        try await withTemporaryDirectory { root in
+            let url = root.appending(path: "settings.json")
+            let store = SettingsStore(fileURL: url)
+            let saved = FiliconSettings(theme: .dark)
+            try await store.save(saved)
+            let original = try Data(contentsOf: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+
+            await #expect(throws: CocoaError.self) { try await store.load() }
+            await #expect(throws: CocoaError.self) { try await store.update { $0.theme = .light } }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == [url.lastPathComponent])
+
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            #expect(try Data(contentsOf: url) == original)
+            #expect(try await store.load() == saved)
+            let updated = try await store.update { $0.theme = .light }
+            #expect(updated.theme == .light)
+        }
+    }
+
     @Test func legacyVersionMigratesAndPersistsCurrentSchema() async throws {
         try await withTemporaryDirectory { root in
             let url = root.appending(path: "settings.json")
@@ -295,6 +317,31 @@ struct WindowStateTests {
             #expect(FileManager.default.fileExists(atPath: url.path + ".corrupt-42000"))
         }
     }
+
+    @Test func unreadableWindowStateUsesTemporaryPlacementAndCannotBeReplaced() async throws {
+        try await withTemporaryDirectory { root in
+            let url = root.appending(path: "window-state.json")
+            let store = WindowStateStore(fileURL: url, screenGeometry: { [mainDisplay] })
+            let originalNormal = WindowBounds(x: 100, y: 120, width: 1040, height: 760)
+            let original = WindowState(normalBounds: originalNormal, isMaximized: false)
+            let bytes = try JSONEncoder().encode(original)
+            try bytes.write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+            let changed = WindowBounds(x: 240, y: 190, width: 1140, height: 830)
+            let latest = WindowSnapshot(currentBounds: changed, normalBounds: changed, isMaximized: false, isFullScreen: false)
+
+            #expect(await store.launchPlacement() == WindowGeometry.resolve(state: nil, workAreas: [mainDisplay]))
+            await #expect(throws: CocoaError.self) { try await store.record(latest) }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == [url.lastPathComponent])
+
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            #expect(try Data(contentsOf: url) == bytes)
+            #expect(await store.load() == original)
+            try await store.record(latest)
+            #expect(await store.load() == WindowState(normalBounds: changed, isMaximized: false))
+        }
+    }
 }
 
 @Suite("Workspace navigation state")
@@ -333,17 +380,36 @@ struct WorkspaceNavigationStateTests {
     }
 
     @Test func storeRoundTripsAndQuarantinesMalformedState() async throws {
-        let directory = FileManager.default.temporaryDirectory.appending(path: "navigation-\(UUID().uuidString)")
-        let url = directory.appending(path: "navigation.json")
-        let store = WorkspaceNavigationStore(fileURL: url, clock: { Date(timeIntervalSince1970: 42) })
-        var history = WorkspaceNavigationHistory()
-        history.navigate(to: .automations)
-        try await store.save(history)
-        #expect(await WorkspaceNavigationStore(fileURL: url).load() == history)
+        try await withTemporaryDirectory { directory in
+            let url = directory.appending(path: "navigation.json")
+            let store = WorkspaceNavigationStore(fileURL: url, clock: { Date(timeIntervalSince1970: 42) })
+            var history = WorkspaceNavigationHistory()
+            history.navigate(to: .automations)
+            try await store.save(history)
+            #expect(await WorkspaceNavigationStore(fileURL: url).load() == history)
 
-        try Data("{bad".utf8).write(to: url, options: .atomic)
-        #expect(await store.load().current == .search)
-        #expect(FileManager.default.fileExists(atPath: url.appendingPathExtension("corrupt-42000").path))
+            try Data("{bad".utf8).write(to: url, options: .atomic)
+            #expect(await store.load().current == .search)
+            #expect(FileManager.default.fileExists(atPath: url.appendingPathExtension("corrupt-42000").path))
+        }
+    }
+
+    @Test func unavailableNavigationFileIsRetriedWithoutQuarantiningIt() async throws {
+        try await withTemporaryDirectory { directory in
+            let url = directory.appending(path: "navigation.json")
+            let store = WorkspaceNavigationStore(fileURL: url)
+            #expect(await store.loadIfAvailable() == WorkspaceNavigationHistory())
+            let history = WorkspaceNavigationHistory(entries: [.search, .agents], index: 1)
+            try JSONEncoder().encode(history).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+
+            #expect(await store.loadIfAvailable() == nil)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == [url.lastPathComponent])
+
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            #expect(await store.loadIfAvailable() == history)
+        }
     }
 
     @Test func storeRejectsSymlinkDestinationWithoutTouchingTarget() async throws {
@@ -362,7 +428,11 @@ struct WorkspaceNavigationStateTests {
 }
 
 private func withTemporaryDirectory<T>(_ body: (URL) async throws -> T) async throws -> T {
-    let root = FileManager.default.temporaryDirectory.appending(path: "filicon-settings-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let override = ProcessInfo.processInfo.environment["FILICON_TEST_SCRATCH_DIR"].flatMap { path in
+        path.isEmpty ? nil : URL(filePath: path, directoryHint: .isDirectory)
+    }
+    let root = (override ?? FileManager.default.temporaryDirectory)
+        .appending(path: "filicon-settings-\(UUID().uuidString)", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
     return try await body(root)

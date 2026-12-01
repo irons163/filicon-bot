@@ -4,6 +4,13 @@ import CustomDump
 @testable import FiliconChannels
 
 private func inboundID(_ n: Int) -> UUID { UUID(uuidString: String(format: "43000000-0000-0000-0000-%012d", n))! }
+private func simulateExitedInboundOwner(file: URL, id: UUID) throws {
+    var root = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+    var owners = try #require(root["activityOwners"] as? [String: String])
+    owners["inbound:\(id.uuidString)"] = UUID().uuidString
+    root["activityOwners"] = owners; root["storeRevision"] = UUID().uuidString
+    try JSONSerialization.data(withJSONObject: root).write(to: file, options: .atomic)
+}
 private final class InboundInvalidations: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0
@@ -166,6 +173,7 @@ struct ChannelInboundTests {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         let admission = try await f.service.prepareInbound(f.envelope, accountID: "fixture", invalidate: {})
         var run = try await claim(f, admission)
+        try simulateExitedInboundOwner(file: f.file, id: run.id)
         let finish = date.addingTimeInterval(3)
         run.status = .interrupted; run.finishedAt = finish
         let restored = try ChannelService(storeURL: f.file, now: { finish })
@@ -312,6 +320,7 @@ struct ChannelInboundTests {
         finalChild.status = status == .running ? .interrupted : status
         finalChild.finishedAt = date.addingTimeInterval(status == .running ? 4 : 3)
         if status != .running { try await f.service.finishInbound(child, status: status, at: date.addingTimeInterval(3)) }
+        else { try simulateExitedInboundOwner(file: f.file, id: child.id) }
         let restoredDate = date.addingTimeInterval(4)
         let reopened = try ChannelService(storeURL: f.file, now: { restoredDate })
         await reopened.register(InboundOfflineConnector())
@@ -455,7 +464,7 @@ struct ChannelInboundTests {
         let backup = f.root.appending(path: "original-channels.json")
         try FileManager.default.moveItem(at: f.file, to: backup)
         try FileManager.default.createDirectory(at: f.file, withIntermediateDirectories: false)
-        await #expect(throws: CocoaError.self) {
+        await #expect(throws: ChannelServiceError.invalidEnvelope) {
             try await f.service.claimInboundRedrive(ticket, admission: next, runID: inboundID(6), at: date.addingTimeInterval(2))
         }
         let failed = await f.service.inboundRuns(), deliveries = await f.service.deliveries()

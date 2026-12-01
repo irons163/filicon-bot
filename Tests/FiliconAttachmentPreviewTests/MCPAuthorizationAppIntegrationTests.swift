@@ -4,7 +4,7 @@ import Testing
 import FiliconDomain
 import FiliconMCP
 
-private actor AppApprovalConnection: MCPConnection {
+private actor AppApprovalConnection: MCPGuardedConnection {
     private(set) var calls: [(String, MCPJSONValue)] = []
     let tool: MCPToolDescriptor
     init(tool: MCPToolDescriptor) { self.tool = tool }
@@ -12,6 +12,11 @@ private actor AppApprovalConnection: MCPConnection {
     func listTools() async throws -> [MCPToolDescriptor] { [tool] }
     func callTool(name: String, arguments: MCPJSONValue) async throws -> MCPToolResult {
         calls.append((name, arguments))
+        return .init(content: [.init(type: "text", text: "authorized")])
+    }
+    func callTool(name: String, arguments: MCPJSONValue, authority: MCPReplyAuthority,
+                  serverRequestHandler: MCPServerRequestHandler?) async throws -> MCPToolResult {
+        try authority.commit { calls.append((name, arguments)) }
         return .init(content: [.init(type: "text", text: "authorized")])
     }
     func listResources() async throws -> [MCPResourceDescriptor] { [] }
@@ -29,6 +34,13 @@ private actor ApprovalPresentationBox {
     private var values: [MCPApprovalPresentation] = []
     func set(_ value: [MCPApprovalPresentation]) { values = value }
     func first() -> MCPApprovalPresentation? { values.first }
+}
+
+private final class ApprovalRevisionCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [(UInt64, Int)] = []
+    func append(_ revision: UInt64, count: Int) { lock.lock(); defer { lock.unlock() }; entries.append((revision, count)) }
+    func snapshot() -> [(UInt64, Int)] { lock.lock(); defer { lock.unlock() }; return entries }
 }
 
 private func waitForApproval(_ box: ApprovalPresentationBox, excluding: UUID? = nil) async throws -> MCPApprovalPresentation {
@@ -54,6 +66,8 @@ private func appExecutor(
         identifier: "mail-work", displayName: "Mail",
         transport: .stdio(executable: "/usr/bin/false", arguments: [], environmentReferences: [:], workingDirectory: nil)
     )])
+    let catalog = await service.catalog()
+    let version = try #require(catalog.configurationVersions["mail-work"])
     let authorization = MCPAuthorizationCoordinator()
     let broker = AppMCPApprovalBroker { values in Task { await box.set(values) } }
     return (
@@ -61,7 +75,7 @@ private func appExecutor(
             dispatcher: MCPAuthorizedDispatcher(service: service, authorization: authorization),
             authorization: authorization, approvals: broker, tool: tool,
             accountIdentifier: "work", serverName: "Mail", accountName: "Work",
-            policy: policy
+            policy: policy, expectedConfigurationVersion: version
         ),
         connection, broker, authorization
     )
@@ -69,6 +83,211 @@ private func appExecutor(
 
 @Suite("MCP authorization app integration")
 struct MCPAuthorizationAppIntegrationTests {
+    @Test func approvalReviewAndRiskReasonsAreLocalizedInAllSupportedLanguages() {
+        let keys = ["Review all arguments below. Values under sensitive keys are hidden.",
+                    "Malformed annotations", "Unknown annotation fields", "Read-only and destructive hints conflict",
+                    "MCP tool arguments are too large or complex to review."]
+        for language in ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"] {
+            for key in keys {
+                #expect((FiliconLocalization.string(key, language: language) == key) == (language == "en"), "\(language): \(key)")
+            }
+        }
+    }
+    @Test func approvalShowsAllNonSensitiveArgumentsWithoutTruncation() async throws {
+        let box = ApprovalPresentationBox()
+        let (executor, connection, broker, _) = try await appExecutor(
+            annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: true), box: box)
+        let context = ToolContext(conversationID: UUID())
+        let long = String(repeating: "x", count: 3_000) + "-visible-end"
+        var fields: [String: MCPJSONValue] = [
+            "a_text": .string(long), "items": .array((0..<35).map { .string("item-\($0)") }),
+            "token": .string("fixture-secret-value"), "z_last": .string("last-field-visible")
+        ]
+        for index in 0..<35 { fields[String(format: "field-%02d", index)] = .string("value-\(index)") }
+        let input: MCPJSONValue = .object(fields)
+        let call = try NormalizedToolCall(id: "full-args", name: executor.descriptor.name, argumentsJSON: JSONEncoder().encode(input))
+        let task = Task { try await executor.execute(call, context: context) }
+        defer { task.cancel() }
+        let approval = try await waitForApproval(box)
+        #expect(approval.argumentsSummary.contains("-visible-end"))
+        #expect(approval.argumentsSummary.contains("item-34"))
+        #expect(approval.argumentsSummary.contains("last-field-visible"))
+        #expect(approval.argumentsSummary.contains("<redacted>"))
+        #expect(!approval.argumentsSummary.contains("fixture-secret-value"))
+        #expect(await broker.resolveIfMatches(approval, resolution: .allowOnce))
+        _ = try await task.value
+        #expect(await connection.count() == 1)
+    }
+
+    @Test func fullArgumentReviewPreservesJSONValuesAndBoundsComplexity() throws {
+        let value: MCPJSONValue = .object([
+            "quote\"key": .string("Line one\nLine two \"quoted\" \\ slash 🌏"),
+            "array": .array([.number(2.5), .bool(true), .null]),
+            "direction\u{202E}key": .string("left\u{2066}right\u{2069}"),
+            "nested": .object(["credential": .object(["value": .string("private")])])
+        ])
+        let rendered = try MCPArgumentsSummary.fullReview(value)
+        let decoded = try JSONDecoder().decode(MCPJSONValue.self, from: Data(rendered.utf8))
+        #expect(decoded == .object([
+            "quote\"key": .string("Line one\nLine two \"quoted\" \\ slash 🌏"),
+            "array": .array([.number(2.5), .bool(true), .null]),
+            "direction\u{202E}key": .string("left\u{2066}right\u{2069}"),
+            "nested": .object(["credential": .string("<redacted>")])
+        ]))
+        #expect(!rendered.contains("private"))
+        #expect(!rendered.contains("\u{202E}"))
+        #expect(!rendered.contains("\u{2066}"))
+        #expect(rendered.contains("\\u202E"))
+        var deep: MCPJSONValue = .null
+        for _ in 0..<65 { deep = .array([deep]) }
+        #expect(throws: AppMCPDispatchError.argumentsUnreviewable) { try MCPArgumentsSummary.fullReview(deep) }
+        let many = MCPJSONValue.array(Array(repeating: .null, count: 100_000))
+        #expect(throws: AppMCPDispatchError.argumentsUnreviewable) { try MCPArgumentsSummary.fullReview(many) }
+    }
+
+    @Test func oversizedArgumentsFailBeforeApprovalOrDispatch() async throws {
+        let box = ApprovalPresentationBox()
+        let (executor, connection, _, _) = try await appExecutor(
+            annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: true), box: box)
+        let payload = MCPJSONValue.object(["body": .string(String(repeating: "x", count: MCPStdioTransport.maximumMessageBytes))])
+        let call = try NormalizedToolCall(id: "oversized", name: executor.descriptor.name, argumentsJSON: JSONEncoder().encode(payload))
+        await #expect(throws: AppMCPDispatchError.argumentsUnreviewable) { try await executor.execute(call, context: .init(conversationID: UUID())) }
+        #expect(await box.first() == nil)
+        #expect(await connection.count() == 0)
+    }
+    @Test func retiringCatalogPublishesOrderedApprovalRemoval() async throws {
+        let capture = ApprovalRevisionCapture()
+        let broker = AppMCPApprovalBroker(onFormsChange: { _, _ in }, onRevisionedChange: { revision, values in
+            capture.append(revision, count: values.count)
+        })
+        let authorization = MCPAuthorizationCoordinator()
+        let target = await authorization.makeTarget(serverIdentifier: "mail", accountIdentifier: "work",
+            conversationIdentifier: UUID().uuidString, toolName: "send", arguments: .object([:]), configurationVersion: 5)
+        let descriptor = MCPToolDescriptor(serverIdentifier: "mail", name: "send", description: nil,
+                                           inputSchema: .object([:]), annotations: .init())
+        guard case .approvalRequired(let request) = await authorization.prepare(target: target, descriptor: descriptor, policy: .init())
+        else { Issue.record("Expected an approval request"); return }
+        let ticket = await broker.ticket(serverIdentifier: "mail", accountIdentifier: "work", conversationIdentifier: target.conversationIdentifier)
+        #expect(await broker.register(target, id: UUID(), fence: MCPReplyFence(), ticket: ticket))
+        let presentation = MCPApprovalPresentation(request: request, serverName: "Mail", accountName: "Work", argumentsSummary: "{}", policy: .init())
+        let task = Task { await broker.request(presentation) }
+        defer { task.cancel() }
+        for _ in 0..<300 {
+            if !capture.snapshot().isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await broker.retireCatalog(serverIdentifier: "mail", through: 5)
+        guard case .cancelled = await task.value else { Issue.record("Old approval must be cancelled"); return }
+        let entries = capture.snapshot()
+        #expect(entries.map(\.0) == [1, 2])
+        #expect(entries.map(\.1) == [1, 0])
+    }
+    @Test func rediscoveredCatalogDoesNotReuseOldPersistentApproval() async throws {
+        let box = ApprovalPresentationBox()
+        let tool = MCPToolDescriptor(serverIdentifier: "mail-work", name: "send", description: "Send mail",
+            inputSchema: .object([:]), annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: true))
+        let connection = AppApprovalConnection(tool: tool)
+        let service = MCPService(factory: AppApprovalFactory(connection: connection))
+        try await service.replaceConfigs([try MCPServerConfig(identifier: "mail-work", displayName: "Mail",
+            transport: .stdio(executable: "/usr/bin/false", arguments: [], environmentReferences: [:], workingDirectory: nil))])
+        let authorization = MCPAuthorizationCoordinator()
+        let broker = AppMCPApprovalBroker { values in Task { await box.set(values) } }
+        func executor(_ snapshot: MCPCatalogSnapshot) throws -> AuthorizedMCPToolExecutor {
+            AuthorizedMCPToolExecutor(dispatcher: MCPAuthorizedDispatcher(service: service, authorization: authorization),
+                authorization: authorization, approvals: broker, tool: try #require(snapshot.tools.first), accountIdentifier: "work",
+                serverName: "Mail", accountName: "Work", policy: .init(),
+                expectedConfigurationVersion: try #require(snapshot.configurationVersions["mail-work"]))
+        }
+        let old = try executor(await service.catalog())
+        let call = try NormalizedToolCall(id: "rediscovery", name: old.descriptor.name, argumentsJSON: Data("{}".utf8))
+        let context = ToolContext(conversationID: UUID())
+        let initial = Task { try await old.execute(call, context: context) }
+        defer { initial.cancel() }
+        let firstApproval = try await waitForApproval(box)
+        #expect(await broker.resolveIfMatches(firstApproval, resolution: .allowAlways(scope: .tool)))
+        #expect(try await initial.value.wireText == "authorized")
+        await service.refresh()
+        await #expect(throws: (any Error).self) { _ = try await old.execute(call, context: context) }
+        #expect(await connection.count() == 1)
+        let fresh = try executor(await service.catalog())
+        let next = Task { try await fresh.execute(call, context: context) }
+        defer { next.cancel() }
+        let nextApproval = try await waitForApproval(box, excluding: firstApproval.id)
+        #expect(await broker.resolveIfMatches(nextApproval, resolution: .allowOnce))
+        #expect(try await next.value.wireText == "authorized")
+        #expect(await connection.count() == 2)
+    }
+
+    @Test func configurationChangeWhileApprovalIsVisibleCannotDispatch() async throws {
+        let box = ApprovalPresentationBox()
+        let tool = MCPToolDescriptor(serverIdentifier: "mail-work", name: "send", description: "Send mail",
+            inputSchema: .object([:]), annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: true))
+        let connection = AppApprovalConnection(tool: tool)
+        let service = MCPService(factory: AppApprovalFactory(connection: connection))
+        func config(_ path: String) throws -> MCPServerConfig {
+            try MCPServerConfig(identifier: "mail-work", displayName: "Mail", transport: .streamableHTTP(
+                url: URL(string: "https://example.test/\(path)")!, headerReferences: [:]))
+        }
+        try await service.replaceConfigs([config("old")])
+        let catalog = await service.catalog()
+        let authorization = MCPAuthorizationCoordinator()
+        let broker = AppMCPApprovalBroker { values in Task { await box.set(values) } }
+        let executor = AuthorizedMCPToolExecutor(dispatcher: MCPAuthorizedDispatcher(service: service, authorization: authorization),
+            authorization: authorization, approvals: broker, tool: try #require(catalog.tools.first), accountIdentifier: "work",
+            serverName: "Mail", accountName: "Work", policy: .init(),
+            expectedConfigurationVersion: try #require(catalog.configurationVersions["mail-work"]))
+        let call = try NormalizedToolCall(id: "changed", name: executor.descriptor.name, argumentsJSON: Data("{}".utf8))
+        let context = ToolContext(conversationID: UUID())
+        let task = Task { try await executor.execute(call, context: context) }
+        defer { task.cancel() }
+        let approval = try await waitForApproval(box)
+        try await service.replaceConfigs([config("new")])
+        #expect(await broker.resolveIfMatches(approval, resolution: .allowAlways(scope: .tool)))
+        await #expect(throws: (any Error).self) { _ = try await task.value }
+        #expect(await connection.count() == 0)
+        let newCatalog = await service.catalog()
+        let newExecutor = AuthorizedMCPToolExecutor(dispatcher: MCPAuthorizedDispatcher(service: service, authorization: authorization),
+            authorization: authorization, approvals: broker, tool: try #require(newCatalog.tools.first), accountIdentifier: "work",
+            serverName: "Mail", accountName: "Work", policy: .init(),
+            expectedConfigurationVersion: try #require(newCatalog.configurationVersions["mail-work"]))
+        let freshCall = try NormalizedToolCall(id: "fresh", name: newExecutor.descriptor.name, argumentsJSON: Data("{}".utf8))
+        let fresh = Task { try await newExecutor.execute(freshCall, context: context) }
+        defer { fresh.cancel() }
+        let freshApproval = try await waitForApproval(box, excluding: approval.id)
+        #expect(await broker.resolveIfMatches(freshApproval, resolution: .allowOnce))
+        #expect(try await fresh.value.wireText == "authorized")
+        #expect(await connection.count() == 1)
+    }
+
+    @Test func staleToolCatalogCannotDispatchToReplacedServer() async throws {
+        let box = ApprovalPresentationBox()
+        let tool = MCPToolDescriptor(serverIdentifier: "mail-work", name: "send", description: "Send mail",
+            inputSchema: .object([:]), annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: true))
+        let connection = AppApprovalConnection(tool: tool)
+        let service = MCPService(factory: AppApprovalFactory(connection: connection))
+        func config(_ path: String) throws -> MCPServerConfig {
+            try MCPServerConfig(identifier: "mail-work", displayName: "Mail", transport: .streamableHTTP(
+                url: URL(string: "https://example.test/\(path)")!, headerReferences: [:]))
+        }
+        try await service.replaceConfigs([config("old")])
+        let catalog = await service.catalog()
+        let oldTool = try #require(catalog.tools.first)
+        let authorization = MCPAuthorizationCoordinator()
+        let broker = AppMCPApprovalBroker { values in Task { await box.set(values) } }
+        let executor = AuthorizedMCPToolExecutor(dispatcher: MCPAuthorizedDispatcher(service: service, authorization: authorization),
+            authorization: authorization, approvals: broker, tool: oldTool, accountIdentifier: "work",
+            serverName: "Old Mail", accountName: "Work", policy: .init(),
+            expectedConfigurationVersion: try #require(catalog.configurationVersions["mail-work"]))
+        _ = await broker.cancelAll()
+        try await service.replaceConfigs([config("new")])
+        let call = try NormalizedToolCall(id: "stale", name: executor.descriptor.name, argumentsJSON: Data("{}".utf8))
+        let task = Task { try await executor.execute(call, context: .init(conversationID: UUID())) }
+        defer { task.cancel() }
+        await #expect(throws: (any Error).self) { _ = try await task.value }
+        #expect(await box.first() == nil)
+        #expect(await connection.count() == 0)
+    }
+
     @Test func allowDenyAndAlwaysExactStayBoundToOriginalContinuation() async throws {
         let box = ApprovalPresentationBox()
         let (executor, connection, broker, _) = try await appExecutor(
@@ -184,7 +403,7 @@ struct MCPAuthorizationAppIntegrationTests {
     }
 
     @Test func userPolicyPersistenceContainsOnlyModeAndRawBypassIsAbsent() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "mcp-policy-\(UUID().uuidString)")
+        let root = TestScratch.directory.appending(path: "mcp-policy-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appending(path: "policy.json")
         let store = MCPUserPolicyStore(url: url)

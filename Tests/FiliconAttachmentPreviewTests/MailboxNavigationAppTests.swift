@@ -8,7 +8,7 @@ import FiliconAgents
 @Suite("Mailbox navigation app integration", .timeLimit(.minutes(1)))
 @MainActor struct MailboxNavigationAppTests {
     @Test func oldReferenceRevealsBoundedRowWithoutChangingMailboxOrOpeningExternalURL() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "mailbox-navigation-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "mailbox-navigation-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let scope = UUID(), sender = UUID(), recipient = UUID()

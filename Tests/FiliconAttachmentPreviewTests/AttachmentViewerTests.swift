@@ -15,7 +15,7 @@ import FiliconDomain
 struct AttachmentViewerTests {
     @Test(arguments: ["report.html", "app.js", "script.sh", "note.md", "data.json", "opaque.bin"])
     func capturedOutboundUnknownFormatsUseLiteralTextInsteadOfQuickLook(filename: String) throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "captured-text-viewer-\(UUID())")
+        let root = TestScratch.directory.appending(path: "captured-text-viewer-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let bytes = Data(#"<script>fetch('https://never-fetch.invalid')</script>"#.utf8)
@@ -63,7 +63,7 @@ struct AttachmentViewerTests {
 
     @Test(arguments: ["csv", "tsv"])
     func tableSnapshotDoesNotReopenReplacedOriginal(extension suffix: String) throws {
-        let sandbox = FileManager.default.temporaryDirectory.appending(path: "table-snapshot-\(UUID())", directoryHint: .isDirectory)
+        let sandbox = TestScratch.directory.appending(path: "table-snapshot-\(UUID())", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
         let separator = suffix == "csv" ? "," : "\t"
@@ -83,7 +83,7 @@ struct AttachmentViewerTests {
     }
 
     @Test @MainActor func pdfPreviewAndSearchUseVerifiedSnapshotAfterReplacement() throws {
-        let sandbox = FileManager.default.temporaryDirectory.appending(path: "pdf-snapshot-\(UUID())", directoryHint: .isDirectory)
+        let sandbox = TestScratch.directory.appending(path: "pdf-snapshot-\(UUID())", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
         func pdf(_ text: String) -> Data {
@@ -124,7 +124,7 @@ struct AttachmentViewerTests {
     }
 
     @Test @MainActor func mainImageDecodesVerifiedSnapshotAfterPathReplacement() throws {
-        let sandbox = FileManager.default.temporaryDirectory.appending(path: "image-snapshot-\(UUID())", directoryHint: .isDirectory)
+        let sandbox = TestScratch.directory.appending(path: "image-snapshot-\(UUID())", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
         let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 3,
@@ -183,7 +183,7 @@ struct AttachmentViewerTests {
     }
 
     @Test func thumbnailVerifiesBytesAndRejectsReplacedFiles() throws {
-        let sandbox = FileManager.default.temporaryDirectory.appending(path: "thumbnail-\(UUID())", directoryHint: .isDirectory)
+        let sandbox = TestScratch.directory.appending(path: "thumbnail-\(UUID())", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
         let path = sandbox.appending(path: "image.png")
@@ -248,7 +248,7 @@ struct AttachmentViewerTests {
 
     @Test(arguments: ["external", "script", "stylesheet", "entity", "html", "garbage"], ["png", "gif", "svg"])
     func unsafeImageCandidatesAreRejectedBeforeNativeDecoding(mode: String, suffix: String) throws {
-        let sandbox = FileManager.default.temporaryDirectory.appending(path: "unsafe-image-\(UUID())", directoryHint: .isDirectory)
+        let sandbox = TestScratch.directory.appending(path: "unsafe-image-\(UUID())", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
         let text: String
@@ -276,7 +276,7 @@ struct AttachmentViewerTests {
 
     @Test(arguments: LocalGalleryFormatFixture.publicationFormats)
     @MainActor func nativeImageSnapshotPreservesOriginalAndBoundsThumbnail(type: String) throws {
-        let sandbox = FileManager.default.temporaryDirectory.appending(path: "native-image-\(UUID())", directoryHint: .isDirectory)
+        let sandbox = TestScratch.directory.appending(path: "native-image-\(UUID())", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
         let bytes = try LocalGalleryFormatFixture.bytes(type: type)
@@ -361,7 +361,7 @@ struct AttachmentViewerTests {
 
     @Test(arguments: ["mp4", "mp3", "bin", "pdf", "csv"])
     func onlySnapshotParsersRetainVerifiedBytes(suffix: String) throws {
-        let sandbox = FileManager.default.temporaryDirectory.appending(path: "preview-snapshot-\(UUID())", directoryHint: .isDirectory)
+        let sandbox = TestScratch.directory.appending(path: "preview-snapshot-\(UUID())", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
         let path = sandbox.appending(path: "preview.\(suffix)")
@@ -593,7 +593,7 @@ struct AttachmentViewerTests {
     }
 
     @Test func processRunnerUsesLiteralArgvTimesOutAndCleansTemporaryFiles() throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "FiliconRunnerTests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let root = TestScratch.directory.appending(path: "FiliconRunnerTests-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let marker = root.appending(path: "must-not-exist")
@@ -617,7 +617,7 @@ struct AttachmentViewerTests {
 
     @Test func parsesXLSXValuesAndNeverEvaluatesFormula() throws {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/zip") else { return }
-        let sandbox = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let sandbox = TestScratch.directory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         let source = sandbox.appending(path: "source", directoryHint: .isDirectory)
         let worksheetDirectory = source.appending(path: "xl/worksheets", directoryHint: .isDirectory)
         let relationshipsDirectory = source.appending(path: "xl/_rels", directoryHint: .isDirectory)
@@ -658,12 +658,13 @@ struct AttachmentViewerTests {
         #expect(preview.sheets[0].rows == [["Name", "7"], ["Alice", "4"]])
         let bytes = try Data(contentsOf: archive)
         try Data("replaced".utf8).write(to: archive, options: .atomic)
-        let snapshot = try AttachmentSpreadsheetSnapshotParser().parse(data: bytes, filename: "fixture.xlsx")
+        let parser = AttachmentSpreadsheetSnapshotParser(xlsxParser: XLSXPreviewParser(temporaryRoot: sandbox))
+        let snapshot = try parser.parse(data: bytes, filename: "fixture.xlsx")
         expectNoDifference(snapshot, preview)
     }
 
     @Test func detectsMutationBeforeExportOrExternalOpen() throws {
-        let sandbox = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let sandbox = TestScratch.directory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
         let fileURL = sandbox.appending(path: "note.txt")
@@ -687,7 +688,7 @@ struct AttachmentViewerTests {
     }
 
     @Test func materializerRejectsBytesThatDoNotMatchCASMetadata() throws {
-        let sandbox = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let sandbox = TestScratch.directory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         let expected = Data("expected".utf8)
         let metadata = AttachmentMetadata(
@@ -703,7 +704,7 @@ struct AttachmentViewerTests {
     }
 
     @Test func cleansEveryGalleryMaterializationButNotOutsideFiles() throws {
-        let sandbox = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let sandbox = TestScratch.directory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         let materializer = AttachmentPreviewMaterializer(rootURL: sandbox)
         func metadata(_ suffix: String) -> AttachmentMetadata {
@@ -731,7 +732,7 @@ private struct XLSXFixture {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/zip") else {
             throw SpreadsheetPreviewError.archiveToolUnavailable
         }
-        let root = FileManager.default.temporaryDirectory.appending(path: "XLSXFixture-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let root = TestScratch.directory.appending(path: "XLSXFixture-\(UUID().uuidString)", directoryHint: .isDirectory)
         let source = root.appending(path: "source", directoryHint: .isDirectory)
         let archive = root.appending(path: "fixture.xlsx")
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
@@ -749,7 +750,7 @@ private struct XLSXFixture {
     }
 
     static func makeSymlinkArchive() throws -> Self {
-        let root = FileManager.default.temporaryDirectory.appending(path: "XLSXFixture-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let root = TestScratch.directory.appending(path: "XLSXFixture-\(UUID().uuidString)", directoryHint: .isDirectory)
         let source = root.appending(path: "source", directoryHint: .isDirectory)
         let sheetDirectory = source.appending(path: "xl/worksheets", directoryHint: .isDirectory)
         let archive = root.appending(path: "fixture.xlsx")
@@ -770,7 +771,7 @@ private struct XLSXFixture {
         entries: [(String, Data)],
         declaredUncompressedBytes: UInt32? = nil
     ) throws -> Self {
-        let root = FileManager.default.temporaryDirectory.appending(path: "XLSXFixture-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let root = TestScratch.directory.appending(path: "XLSXFixture-\(UUID().uuidString)", directoryHint: .isDirectory)
         let archive = root.appending(path: "fixture.xlsx")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         var body = Data()

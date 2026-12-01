@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Foundation
+import Security
 import Testing
 import CustomDump
 @testable import Filicon
@@ -13,6 +14,30 @@ import FiliconChannels
 import FiliconAppServices
 import FiliconLocalTools
 import FiliconComputer
+
+private final class ChannelStoreWriteFault: @unchecked Sendable {
+    private let lock = NSLock()
+    private var writes = 0
+    private let failAt: Int
+    init(failAt: Int) { self.failAt = failAt }
+    func inject() throws {
+        let shouldFail = lock.withLock { writes += 1; return writes == failAt }
+        if shouldFail { throw CocoaError(.fileWriteUnknown) }
+    }
+}
+
+private final class ChannelCreationWriteGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let signal = DispatchSemaphore(value: 0)
+    private var armed = true
+    private var waiting = false
+    var isWaiting: Bool { lock.withLock { waiting } }
+    func checkpoint() {
+        let shouldWait = lock.withLock { let value = armed; armed = false; waiting = value; return value }
+        if shouldWait { signal.wait() }
+    }
+    func release() { signal.signal() }
+}
 
 private actor AvatarHTTPFixture: RemoteHTTPTransport {
     private(set) var requests: [URLRequest] = []
@@ -65,7 +90,7 @@ private actor ManagementWakeProbe {
 @Suite("Agent profile tools app integration", .timeLimit(.minutes(1)))
 @MainActor struct AgentManagementAppIntegrationTests {
     private func fixture(runtime: LocalToolRuntime? = nil) async throws -> (URL, AppModel, UUID, AgentProfile, AgentProfile) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-profile-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-profile-app-\(UUID())")
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, localToolRuntime: runtime)
         let sender = try #require(await model.createAgent(name: "Engineer", summary: "", instructions: "ENGINEER_PRIVATE_PERSONA",
                                                           providerID: "management-fixture", modelID: "test"))
@@ -486,6 +511,208 @@ private actor ManagementWakeProbe {
         await restored.reloadWorkspaceData()
         expectNoDifference(restored.channelConnections, expected)
         expectNoDifference(restored.groups.first { $0.id == groupID }?.memberIDs, [owner.id])
+    }
+
+    @Test func savedChannelRetainsItsCredentialWhenListenerCannotStart() async throws {
+        let root = TestScratch.directory.appending(path: "filicon-channel-start-failure-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let credentials = KeychainCredentialStore(service: "com.filicon.test.channel-start.\(UUID().uuidString)")
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, credentialStoreOverride: credentials)
+        await model.createChannelConnection(connectorID: "missing-connector", displayName: "Fixture", channelIDs: "C_TEST",
+            token: "FAKE-CHANNEL-TOKEN", agentID: nil)
+        let reopened = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        let saved = try #require(await reopened.connections().first)
+        let reference = CredentialRef(providerID: .init(rawValue: "channel.\(saved.id.uuidString.lowercased())"))
+        defer { Task { try? await credentials.remove(reference) } }
+        #expect(await credentials.contains(reference))
+        #expect(model.channelConnections.contains { $0.id == saved.id })
+        #expect(model.errorMessage != nil)
+        try await credentials.remove(reference)
+    }
+
+    @Test func ambiguousChannelSaveKeepsThePersistedConnectionCredential() async throws {
+        let root = TestScratch.directory.appending(path: "filicon-channel-uncertain-save-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let credentials = KeychainCredentialStore(service: "com.filicon.test.channel-uncertain.\(UUID().uuidString)")
+        let fault = ChannelStoreWriteFault(failAt: 2)
+        let service = try ChannelService(storeURL: root.appending(path: "channels.json"),
+            afterStoreWrite: { try fault.inject() })
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
+            channelService: service, credentialStoreOverride: credentials)
+        await model.createChannelConnection(connectorID: "slack", displayName: "Fixture", channelIDs: "C_TEST",
+            token: "FAKE-UNCERTAIN-TOKEN", agentID: nil)
+        let reopened = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        let saved = try #require(await reopened.connections().first)
+        let reference = CredentialRef(providerID: .init(rawValue: "channel.\(saved.id.uuidString.lowercased())"))
+        defer { Task { try? await credentials.remove(reference) } }
+        #expect(await credentials.contains(reference))
+        #expect(model.channelConnections.contains { $0.id == saved.id })
+        try? await credentials.remove(reference)
+    }
+
+    @Test func rejectedChannelCreationCleansItsUnusedCredential() async throws {
+        let root = TestScratch.directory.appending(path: "filicon-channel-rejected-save-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let serviceName = "com.filicon.test.channel-rejected.\(UUID().uuidString)"
+        let credentials = KeychainCredentialStore(service: serviceName)
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, credentialStoreOverride: credentials)
+        await model.createChannelConnection(connectorID: "invalid connector!", displayName: "Fixture", channelIDs: "C_TEST",
+            token: "FAKE-REJECTED-TOKEN", agentID: nil)
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: serviceName,
+                                    kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll]
+        var found: CFTypeRef?
+        #expect(SecItemCopyMatching(query as CFDictionary, &found) == errSecItemNotFound)
+        let reopened = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        #expect(await reopened.connections().isEmpty)
+        #expect(try await reopened.pendingCredentialCleanup().isEmpty)
+        #expect(model.errorMessage != nil)
+    }
+
+    @Test func channelCreationCannotPublishAcrossAccountTransition() async throws {
+        let root = TestScratch.directory.appending(path: "filicon-channel-account-race-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let serviceName = "com.filicon.test.channel-account-race.\(UUID().uuidString)"
+        let credentials = KeychainCredentialStore(service: serviceName), gate = ChannelCreationWriteGate()
+        defer {
+            gate.release()
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: serviceName] as CFDictionary)
+        }
+        let channels = try ChannelService(storeURL: root.appending(path: "channels.json"), afterStoreWrite: { gate.checkpoint() })
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, channelService: channels, credentialStoreOverride: credentials)
+        let originalScope = try model.workflowExecutionScope.capture()
+        let creation = Task { await model.createChannelConnection(connectorID: "slack", displayName: "Fixture", channelIDs: "C_TEST",
+                                                                  token: "FAKE-ACCOUNT-TOKEN", agentID: nil) }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !gate.isWaiting && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(gate.isWaiting, "The channel creation did not reach the checkpoint")
+        let transition = Task { await model.cancelAutoReviewApprovals(nextAccountID: "other") }
+        let transitionDeadline = ContinuousClock.now + .seconds(5)
+        while (try? originalScope.check()) != nil && ContinuousClock.now < transitionDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require((try? originalScope.check()) == nil, "The account transition did not invalidate the original scope")
+        gate.release()
+        await transition.value; await creation.value
+        let reopened = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        #expect(await reopened.connections().isEmpty)
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: serviceName,
+                                    kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll]
+        var found: CFTypeRef?
+        #expect(SecItemCopyMatching(query as CFDictionary, &found) == errSecItemNotFound)
+    }
+
+    @Test func channelCreationFinalCommitRejectsInvalidatedAccountScope() async throws {
+        let root = TestScratch.directory.appending(path: "filicon-channel-account-fence-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        let connection = ChannelConnection(connectorID: "slack", displayName: "Fixture",
+            secretReference: "keychain://channels/fixture", enabled: false)
+        let creation = try await service.beginConnectionCreation(connection)
+        let scope = AgentWorkflowExecutionScope(), accountLease = try scope.capture()
+        scope.invalidate()
+        await #expect(throws: CancellationError.self) {
+            try await service.publishCreatedConnection(creation, commit: { operation in try accountLease.commit(operation) })
+        }
+        #expect(await service.connections().isEmpty)
+        try await service.cancelConnectionCreation(creation)
+        #expect(try await service.pendingCredentialCleanup() == [connection.secretReference])
+    }
+
+    @Test(arguments: [false, true]) func removingChannelPreservesSharedCredential(refreshAlias: Bool) async throws {
+        let root = TestScratch.directory.appending(path: "filicon-channel-shared-removal-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let credentials = KeychainCredentialStore(service: "com.filicon.test.channel-shared.\(UUID().uuidString)")
+        let base = "keychain://channels/fixture"
+        let shared = CredentialRef(providerID: .init(rawValue: refreshAlias ? "channel.fixture.refresh" : "channel.fixture"))
+        defer { Task { try? await credentials.remove(shared) } }
+        try await credentials.set("FAKE-SHARED-TOKEN", for: shared)
+        let service = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        let first = ChannelConnection(connectorID: "slack", displayName: "First", secretReference: base,
+            enabled: false, authKind: refreshAlias ? .oauth : .botToken)
+        let second = ChannelConnection(connectorID: "slack", displayName: "Second", secretReference: refreshAlias ? base + ".refresh" : base,
+            enabled: false, authKind: .botToken)
+        try await service.saveConnection(first); try await service.saveConnection(second)
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, credentialStoreOverride: credentials)
+        await model.reloadWorkspaceData()
+        await model.removeChannelConnection(id: first.id)
+        #expect(await credentials.contains(shared))
+        #expect(model.channelConnections.map(\.id) == [second.id])
+        await model.removeChannelConnection(id: second.id)
+        #expect(!(await credentials.contains(shared)))
+        try? await credentials.remove(shared)
+    }
+
+    @Test func pendingChannelCredentialCleanupResumesAfterRestart() async throws {
+        let root = TestScratch.directory.appending(path: "filicon-channel-cleanup-restart-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let credentials = KeychainCredentialStore(service: "com.filicon.test.channel-cleanup.\(UUID().uuidString)")
+        let reference = CredentialRef(providerID: .init(rawValue: "channel.fixture"))
+        defer { Task { try? await credentials.remove(reference) } }
+        try await credentials.set("FAKE-RESTART-TOKEN", for: reference)
+        let service = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        let connection = ChannelConnection(connectorID: "slack", displayName: "Fixture",
+            secretReference: "keychain://channels/fixture", enabled: false)
+        try await service.saveConnection(connection)
+        try await service.removeConnectionAndRetireCredentials(id: connection.id)
+        #expect(await credentials.contains(reference))
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, credentialStoreOverride: credentials)
+        await model.reloadWorkspaceData()
+        #expect(!(await credentials.contains(reference)))
+        let reopened = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        #expect(try await reopened.pendingCredentialCleanup().isEmpty)
+        await #expect(throws: ChannelServiceError.invalidConnection) { try await reopened.saveConnection(connection) }
+    }
+
+    @Test(arguments: [false, true]) func abandonedChannelCreationCleansItsCredentialAfterRestart(oauth: Bool) async throws {
+        let root = TestScratch.directory.appending(path: "filicon-channel-create-crash-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let credentials = KeychainCredentialStore(service: "com.filicon.test.channel-create-crash.\(UUID().uuidString)")
+        let reference = CredentialRef(providerID: .init(rawValue: "channel.fixture"))
+        let refresh = CredentialRef(providerID: .init(rawValue: "channel.fixture.refresh"))
+        defer { Task { try? await credentials.remove(reference); try? await credentials.remove(refresh) } }
+        try await credentials.set("FAKE-ABANDONED-TOKEN", for: reference)
+        if oauth { try await credentials.set("FAKE-ABANDONED-REFRESH", for: refresh) }
+        let owner = UUID()
+        let connection = ChannelConnection(connectorID: "slack", displayName: "Fixture",
+            secretReference: "keychain://channels/fixture", enabled: false, authKind: oauth ? .oauth : .botToken)
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(connection))
+        let state: [String: Any] = ["schemaVersion": 1, "connections": [], "inbound": [], "deliveries": [], "failureWakes": [],
+            "pendingConnectionCreations": [owner.uuidString: ["ownerID": owner.uuidString, "connection": encoded]]]
+        try JSONSerialization.data(withJSONObject: state).write(to: root.appending(path: "channels.json"))
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false, credentialStoreOverride: credentials)
+        await model.reloadWorkspaceData()
+        #expect(!(await credentials.contains(reference)))
+        #expect(!(await credentials.contains(refresh)))
+        let reopened = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        #expect(await reopened.connections().isEmpty)
+        #expect(try await reopened.pendingCredentialCleanup().isEmpty)
+        await #expect(throws: ChannelServiceError.invalidConnection) { try await reopened.saveConnection(connection) }
+        try? await credentials.remove(reference)
+        try? await credentials.remove(refresh)
+    }
+
+    @Test func externalChannelChangeInvalidatesPendingDisconnectAndRefreshesView() async throws {
+        let (root, model, groupID, _, _, own, peer) = try await channelFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await model.registry.register(ManagingAgentProvider { _, execute in
+            let result = try await execute(.init(id: "channel", name: "update_state",
+                argumentsJSON: Data(#"{"target":"channel","action":"disconnect","platform":"slack"}"#.utf8)))
+            #expect(result.isError)
+            return "PASS"
+        })
+        let run = Task { await model.sendGroupMessage(groupID: groupID, text: "Disconnect your Slack connection") }
+        let approval = try await pending(model, tool: "update_state")
+        let external = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        var changed = peer; changed.displayName = "Updated by another instance"
+        try await external.saveConnection(changed)
+        await model.resolveGroupApproval(approval, groupID: groupID, approve: true)
+        await run.value
+        let reopened = try ChannelService(storeURL: root.appending(path: "channels.json"))
+        let connections = await reopened.connections()
+        #expect(connections.contains { $0.id == own.id })
+        #expect(connections.first { $0.id == peer.id }?.displayName == changed.displayName)
+        #expect(model.channelConnections.first { $0.id == peer.id }?.displayName == changed.displayName)
     }
 
     @Test func mailboxDisconnectTargetsRecipientNotSender() async throws {
@@ -1103,7 +1330,7 @@ private actor ManagementWakeProbe {
 
     @Test func teamsApprovalDisclosureRendersInSevenLanguagesAndBothAppearances() async throws {
         let enabledLabels = ["en": "Enabled", "zh-Hant": "已啟用", "zh-Hans": "已启用", "fr": "Activé", "es": "Activado", "ja": "有効", "ko": "활성화됨"]
-        let disclosure = "Approval saves a Teams definition only. Teams events cannot run because trusted user identity is unavailable; the signed-in-user restriction stays on and regex stays off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. No connection, login or tool permissions are granted."
+        let disclosure = "Approval saves a Teams definition. Restricted events require an existing signed Teams route and a Microsoft account linked to the current Filicon account; regex remains off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. Approval grants no connection, login or tool permissions."
         let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
         let trigger = try teamsRoutineTrigger()
         for language in ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"] {
@@ -1255,7 +1482,7 @@ private actor ManagementWakeProbe {
 
     @Test(arguments: ["approve", "approve-read", "deny", "stop", "account", "stale", "replace-source", "never", "deny-read"])
     func modelImageAvatarTraversesReadPreviewAndCommit(mode: String) async throws {
-        let workspace = FileManager.default.temporaryDirectory.appending(path: "avatar-app-source-\(UUID())")
+        let workspace = TestScratch.directory.appending(path: "avatar-app-source-\(UUID())")
         defer { try? FileManager.default.removeItem(at: workspace) }
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         let source = workspace.appending(path: "avatar.svg")
@@ -1318,7 +1545,7 @@ private actor ManagementWakeProbe {
 
     @Test(arguments: ["direct", "mailbox"], ["approve", "deny", "account", "archive"])
     func imageAvatarKeepsExecutingOwnerAcrossConversationRoutes(route: String, mode: String) async throws {
-        let workspace = FileManager.default.temporaryDirectory.appending(path: "avatar-route-\(UUID())")
+        let workspace = TestScratch.directory.appending(path: "avatar-route-\(UUID())")
         defer { try? FileManager.default.removeItem(at: workspace) }
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         let source = workspace.appending(path: "avatar.svg")
@@ -1527,6 +1754,237 @@ private actor ManagementWakeProbe {
         let after = try await model.savedAgentMemories(agentID: owner.id, scope: scope)
         expectNoDifference(after, [])
         #expect(model.pendingAutoReviewApprovals.isEmpty)
+    }
+
+    @Test(arguments: ["group", "mailbox", "direct"], ["persona", "unrelated"])
+    func memoryApprovalRetainsOriginalTurnPersona(route: String, mode: String) async throws {
+        let (root, model, groupID, sender, recipient) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = route == "mailbox" ? recipient : sender
+        await model.registry.register(ManagingAgentProvider { _, execute in
+            _ = try await execute(.init(id: "remember", name: "update_state",
+                argumentsJSON: Data(#"{"target":"memory","action":"write","fact":"EXACT MEMORY APPROVAL"}"#.utf8)))
+            return "PASS"
+        })
+        let run: Task<Void, Never>?
+        var directID: UUID?
+        if route == "group" {
+            run = Task { await model.sendGroupMessage(groupID: groupID, text: "Remember this preference") }
+        } else if route == "direct" {
+            run = nil
+            await model.bootstrap()
+            directID = try #require(await model.addConversation(agentID: owner.id))
+            model.draft = "Remember this preference"
+            model.send()
+        } else {
+            run = nil
+            #expect(await model.sendAgentMessage(senderID: sender.id, recipientID: recipient.id, text: "Remember this preference"))
+        }
+        let approval = try await pending(model, tool: "update_state")
+        if mode == "persona" {
+            let other = try AgentService(storeURL: root.appending(path: "agents.json"))
+            var changed = owner; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(owner)
+        } else {
+            #expect(await model.createAgent(name: "Unrelated", summary: "", instructions: "", providerID: "management-fixture", modelID: "test") != nil)
+        }
+        if let directID {
+            model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+            let deadline = ContinuousClock.now + .seconds(10)
+            while model.running.contains(directID), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(!model.running.contains(directID))
+        } else {
+            await model.resolveGroupApproval(approval, groupID: approval.action.context.conversationID, approve: true)
+            if let run { await run.value } else { try await waitForMailbox(model) }
+        }
+        let saved = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let memories = await saved.memories(accountID: "local", agentID: owner.id)
+        expectNoDifference(memories.map(\.fact), mode == "unrelated" ? ["EXACT MEMORY APPROVAL"] : [])
+    }
+
+    @Test(arguments: ["group", "mailbox", "direct"], ["persona", "unrelated"])
+    func profileApprovalRetainsOriginalTurnPersona(route: String, mode: String) async throws {
+        let (root, model, groupID, sender, recipient) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = route == "mailbox" ? recipient : sender
+        await model.registry.register(ManagingAgentProvider { _, execute in
+            _ = try await execute(.init(id: "create-profile", name: "CreateAgent",
+                argumentsJSON: Data(#"{"name":"APPROVED PROFILE PERSONA TEST"}"#.utf8)))
+            return "PASS"
+        })
+        let run: Task<Void, Never>?
+        var directID: UUID?
+        if route == "group" {
+            run = Task { await model.sendGroupMessage(groupID: groupID, text: "Create a profile") }
+        } else if route == "direct" {
+            run = nil
+            await model.bootstrap()
+            directID = try #require(await model.addConversation(agentID: owner.id))
+            model.draft = "Create a profile"
+            model.send()
+        } else {
+            run = nil
+            #expect(await model.sendAgentMessage(senderID: sender.id, recipientID: recipient.id, text: "Create a profile"))
+        }
+        let approval = try await pending(model, tool: "CreateAgent")
+        if mode == "persona" {
+            let other = try AgentService(storeURL: root.appending(path: "agents.json"))
+            var changed = owner; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(owner)
+        } else {
+            #expect(await model.createAgent(name: "Unrelated", summary: "", instructions: "", providerID: "management-fixture", modelID: "test") != nil)
+        }
+        if let directID {
+            model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+            let deadline = ContinuousClock.now + .seconds(10)
+            while model.running.contains(directID), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(!model.running.contains(directID))
+        } else {
+            await model.resolveGroupApproval(approval, groupID: approval.action.context.conversationID, approve: true)
+            if let run { await run.value } else { try await waitForMailbox(model) }
+        }
+        let saved = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let profiles = await saved.list()
+        #expect(profiles.contains { $0.name == "APPROVED PROFILE PERSONA TEST" } == (mode == "unrelated"))
+    }
+
+    @Test(arguments: ["avatar", "settings", "project"], ["group-persona", "group-unrelated", "mailbox-persona", "mailbox-unrelated", "direct-persona", "direct-unrelated"])
+    func stateApprovalRetainsOriginalTurnPersona(target: String, scenario: String) async throws {
+        let parts = scenario.split(separator: "-")
+        let route = String(parts[0]), mode = String(parts[1])
+        let (root, model, groupID, sender, recipient) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = route == "mailbox" ? recipient : sender
+        let fields: [String: Any]
+        switch target {
+        case "avatar": fields = ["target": "avatar", "action": "set", "pet_id": "hoots"]
+        case "settings": fields = ["target": "settings", "action": "set", "notify_on_updates": !owner.notifyOnAgentUpdates]
+        default: fields = ["target": "project", "action": "create", "project": "persona-test", "name": "Persona test"]
+        }
+        let arguments = try JSONSerialization.data(withJSONObject: fields)
+        await model.registry.register(ManagingAgentProvider { _, execute in
+            _ = try await execute(.init(id: "state-persona", name: "update_state", argumentsJSON: arguments))
+            return "PASS"
+        })
+        let run: Task<Void, Never>?
+        var directID: UUID?
+        if route == "group" {
+            run = Task { await model.sendGroupMessage(groupID: groupID, text: "Change this setting") }
+        } else if route == "direct" {
+            run = nil
+            await model.bootstrap()
+            directID = try #require(await model.addConversation(agentID: owner.id))
+            model.draft = "Change this setting"
+            model.send()
+        } else {
+            run = nil
+            #expect(await model.sendAgentMessage(senderID: sender.id, recipientID: recipient.id, text: "Change this setting"))
+        }
+        let approval = try await pending(model, tool: "update_state")
+        if mode == "persona" {
+            let other = try AgentService(storeURL: root.appending(path: "agents.json"))
+            var changed = owner; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(owner)
+        } else {
+            #expect(await model.createAgent(name: "Unrelated", summary: "", instructions: "", providerID: "management-fixture", modelID: "test") != nil)
+        }
+        if let directID {
+            model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+            let deadline = ContinuousClock.now + .seconds(10)
+            while model.running.contains(directID), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(!model.running.contains(directID))
+        } else {
+            await model.resolveGroupApproval(approval, groupID: approval.action.context.conversationID, approve: true)
+            if let run { await run.value } else { try await waitForMailbox(model) }
+        }
+        let saved = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let profile = try #require(await saved.profile(id: owner.id))
+        switch target {
+        case "avatar": #expect((profile.avatar == .pet(.hoots)) == (mode == "unrelated"))
+        case "settings": #expect((profile.notifyOnAgentUpdates != owner.notifyOnAgentUpdates) == (mode == "unrelated"))
+        default: #expect((await saved.projects(accountID: "local").count == 1) == (mode == "unrelated"))
+        }
+    }
+
+    @Test(arguments: ["workflow-write", "workflow-delete", "routine", "channel"], ["group-persona", "group-unrelated", "mailbox-persona", "mailbox-unrelated", "direct-persona", "direct-unrelated"])
+    func managementCommitRetainsOriginalTurnPersona(target: String, scenario: String) async throws {
+        let parts = scenario.split(separator: "-")
+        let route = String(parts[0]), mode = String(parts[1])
+        let root: URL, model: AppModel, groupID: UUID, sender: AgentProfile, recipient: AgentProfile
+        var connectionID: UUID?
+        if target == "channel" {
+            let fixture = try await channelFixture(mailbox: route == "mailbox")
+            (root, model, groupID, sender, recipient) = (fixture.0, fixture.1, fixture.2, fixture.3, fixture.4)
+            connectionID = fixture.5.id
+        } else {
+            (root, model, groupID, sender, recipient) = try await fixture()
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = route == "mailbox" ? recipient : sender
+        let fields: [String: String]
+        switch target {
+        case "workflow-write":
+            fields = ["target": "workflow", "action": "write", "name": "Persona workflow", "description": "Review", "body": "Check layout"]
+        case "workflow-delete":
+            #expect(await model.saveWorkflow(.init(id: "persona-existing", agentID: owner.id, name: "Existing", steps: [.prompt("Original")])))
+            fields = ["target": "workflow", "action": "delete", "id": "persona-existing"]
+        case "routine":
+            await model.createAutomation(agentID: owner.id, name: "Persona routine", prompt: "Review", schedule: "@daily")
+            let routine = try #require(model.automations.first { $0.agentID == owner.id })
+            fields = ["target": "routine", "action": "pause", "id": routine.id.uuidString]
+        default:
+            fields = ["target": "channel", "action": "disconnect", "platform": "slack"]
+        }
+        let arguments = try JSONEncoder().encode(fields)
+        await model.registry.register(ManagingAgentProvider { _, execute in
+            _ = try await execute(.init(id: "management-persona", name: "update_state", argumentsJSON: arguments))
+            return "PASS"
+        })
+        let run: Task<Void, Never>?
+        var directID: UUID?
+        if route == "group" {
+            run = Task { await model.sendGroupMessage(groupID: groupID, text: "Change this setting") }
+        } else if route == "direct" {
+            run = nil
+            await model.bootstrap()
+            directID = try #require(await model.addConversation(agentID: owner.id))
+            model.draft = "Change this setting"
+            model.send()
+        } else {
+            run = nil
+            #expect(await model.sendAgentMessage(senderID: sender.id, recipientID: recipient.id, text: "Change this setting"))
+        }
+        let approval = try await pending(model, tool: "update_state")
+        if mode == "persona" {
+            let other = try AgentService(storeURL: root.appending(path: "agents.json"))
+            var changed = owner; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(owner)
+        } else {
+            #expect(await model.createAgent(name: "Unrelated", summary: "", instructions: "", providerID: "management-fixture", modelID: "test") != nil)
+        }
+        if let directID {
+            model.handleTranscriptCardIntent(.approveReview(reviewID: approval.id))
+            let deadline = ContinuousClock.now + .seconds(10)
+            while model.running.contains(directID), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(!model.running.contains(directID))
+        } else {
+            await model.resolveGroupApproval(approval, groupID: approval.action.context.conversationID, approve: true)
+            if let run { await run.value } else { try await waitForMailbox(model) }
+        }
+        switch target {
+        case "workflow-write":
+            let saved = try AgentWorkflowStore(persistenceURL: root.appending(path: "workflows.json"))
+            #expect((await saved.list().contains { $0.name == "Persona workflow" }) == (mode == "unrelated"))
+        case "workflow-delete":
+            let saved = try AgentWorkflowStore(persistenceURL: root.appending(path: "workflows.json"))
+            #expect((await saved.get("persona-existing") == nil) == (mode == "unrelated"))
+        case "routine":
+            let saved = try AutomationService(storeURL: root.appending(path: "automations.json"))
+            #expect((await saved.list(agentID: owner.id).first?.enabled == false) == (mode == "unrelated"))
+        default:
+            let saved = try ChannelService(storeURL: root.appending(path: "channels.json"))
+            #expect((await saved.connections().contains { $0.id == connectionID }) == (mode == "persona"))
+        }
     }
 
     @Test func approvedMemoryCrossesOwnGroupAndMailboxButNotAgentOrAccount() async throws {

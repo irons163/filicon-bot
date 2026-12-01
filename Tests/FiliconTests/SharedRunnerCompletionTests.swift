@@ -33,6 +33,20 @@ private actor CompletionEffects: ToolLoopTransactionHook {
     func snapshot() -> [Int] { [executions, records] }
 }
 
+private final class CompletionHandoffGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handoffs = 0
+    let allowed: Int
+    init(allowed: Int) { self.allowed = allowed }
+    func perform(_ operation: () throws -> Void) throws {
+        try lock.withLock {
+            handoffs += 1
+            guard handoffs <= allowed else { throw CancellationError() }
+            try operation()
+        }
+    }
+}
+
 private struct CompletionExecutor: ToolExecutor {
     let descriptor = ToolDescriptor(name: "effect")
     let effects: CompletionEffects
@@ -128,6 +142,43 @@ private let malformedCompletionNames = ["empty-eof", "partial-eof", "length", "c
 
 @Suite("Shared runner completion", .timeLimit(.minutes(1)))
 struct SharedRunnerCompletionTests {
+    @Test(arguments: ["plain", "batched", "interactive"])
+    func revokedHandoffPreventsProviderStream(mode: String) async throws {
+        let fixture = CompletionFixtureProvider(events: [.completed(.stop)])
+        let gate = CompletionHandoffGate(allowed: 0)
+        let outcome = await completionOutcome {
+            if mode == "plain" {
+                let registry = ProviderRegistry()
+                await registry.register(fixture)
+                let coordinator = TurnCoordinator(registry: registry)
+                try await coordinator.send(request: completionRequest, providerID: fixture.descriptor.id,
+                    providerHandoff: { try gate.perform($0) }) { _ in }
+            } else {
+                let provider: any AIProvider = mode == "interactive" ? CompletionInteractiveProvider(fixture: fixture) : fixture
+                let loop = ToolLoop(provider: provider, catalog: ToolCatalog())
+                try await drainCompletionRun(await loop.start(completionRequest, context: .init(conversationID: completionConversationID),
+                    providerHandoff: { try gate.perform($0) }))
+            }
+        }
+        expectNoDifference(outcome, .cancelled)
+        expectNoDifference(fixture.requestCount, 0)
+    }
+
+    @Test func handoffIsRecheckedBeforeEachToolLoopRound() async throws {
+        let call = try completionCall()
+        let fixture = CompletionFixtureProvider(events: completionCallEvents(call) + [.completed(.toolUse)])
+        let effects = CompletionEffects(), gate = CompletionHandoffGate(allowed: 1)
+        let loop = ToolLoop(provider: fixture, catalog: ToolCatalog([CompletionExecutor(effects: effects)]), transactionHook: effects)
+        let outcome = await completionOutcome {
+            try await drainCompletionRun(await loop.start(completionRequest, context: .init(conversationID: completionConversationID),
+                providerHandoff: { try gate.perform($0) }))
+        }
+        expectNoDifference(outcome, .cancelled)
+        expectNoDifference(fixture.requestCount, 1)
+        let snapshot = await effects.snapshot()
+        expectNoDifference(snapshot, [1, 1])
+    }
+
     @Test(arguments: malformedCompletionNames)
     func batchedToolsRequireACompleteToolUseResponseBeforeAnyEffect(fixture name: String) async throws {
         let fixture = try badCompletionFixture(name, calls: completionCallEvents(try completionCall()), toolReason: .toolUse)

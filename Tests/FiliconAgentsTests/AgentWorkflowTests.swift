@@ -19,14 +19,15 @@ struct AgentWorkflowTests {
 
         let legacy = #"{"schemaVersion":1,"workflows":[{"id":"old","name":"Old","description":"","body":"Do it","createdAt":0,"updatedAt":0}]}"#.data(using: .utf8)!
         let migrated = try AgentWorkflowCodec.parse(legacy)
-        #expect(migrated.schemaVersion == 2)
+        #expect(migrated.schemaVersion == AgentWorkflowDocument.currentSchemaVersion)
         #expect(migrated.workflows.first?.steps == [.prompt("Do it")])
         #expect(migrated.workflows.first?.isEnabled == true)
     }
 
     @Test func malformedFutureAuthorityAndBoundsFailClosed() throws {
-        let future = #"{"schemaVersion":3,"workflows":[]}"#.data(using: .utf8)!
-        #expect(throws: AgentWorkflowError.unsupportedSchema(3)) { try AgentWorkflowCodec.parse(future) }
+        let futureVersion = AgentWorkflowDocument.currentSchemaVersion + 1
+        let future = "{\"schemaVersion\":\(futureVersion),\"workflows\":[]}".data(using: .utf8)!
+        #expect(throws: AgentWorkflowError.unsupportedSchema(futureVersion)) { try AgentWorkflowCodec.parse(future) }
         let authority = #"{"schemaVersion":2,"workflows":[{"id":"x","name":"X","description":"","isEnabled":true,"trigger":{"type":"manual","allowShell":true},"steps":[{"type":"prompt","text":"x"}],"createdAt":0,"updatedAt":0}]}"#.data(using: .utf8)!
         #expect(throws: (any Error).self) { try AgentWorkflowCodec.parse(authority) }
         #expect(throws: AgentWorkflowError.boundsExceeded("prompt")) {
@@ -77,6 +78,26 @@ struct AgentWorkflowTests {
         #expect(await reopened.list().count == 1)
         try await reopened.delete(created.id)
         #expect(await reopened.list().isEmpty)
+    }
+
+    @Test func oversizedLibraryCannotReplaceAReadableStore() async throws {
+        let url = temporaryURL(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = try AgentWorkflowStore(persistenceURL: url)
+        let prompt = String(repeating: "x", count: AgentWorkflowLimits.maximumBodyBytes)
+        let largeSteps = Array(repeating: AgentWorkflowStep.prompt(prompt), count: AgentWorkflowLimits.maximumSteps)
+        _ = try await store.create(.init(id: "one", name: "One", steps: largeSteps))
+        _ = try await store.create(.init(id: "two", name: "Two", steps: largeSteps))
+        let before = try Data(contentsOf: url)
+        await #expect(throws: AgentWorkflowError.boundsExceeded("document")) {
+            _ = try await store.create(.init(id: "three", name: "Three", steps: Array(repeating: .prompt(prompt), count: 6)))
+        }
+        #expect(try Data(contentsOf: url) == before)
+        let reopened = try AgentWorkflowStore(persistenceURL: url)
+        #expect(await reopened.list().map(\.id) == ["one", "two"])
+        try await reopened.delete("two")
+        _ = try await reopened.create(.init(id: "three", name: "Three", steps: Array(repeating: .prompt(prompt), count: 6)))
+        let retried = try AgentWorkflowStore(persistenceURL: url)
+        #expect(await retried.list().map(\.id) == ["one", "three"])
     }
 
     @Test func updatePersistsCanonicalizedValues() async throws {

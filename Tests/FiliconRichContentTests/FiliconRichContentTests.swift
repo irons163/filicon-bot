@@ -64,7 +64,7 @@ struct OfflineMathTests {
         let context = try #require(JSContext())
         context.evaluateScript(script)
         #expect(context.exception == nil, "\(context.exception?.toString() ?? "none")")
-        #expect(context.objectForKeyedSubscript("katex")?.objectForKeyedSubscript("version")?.toString() == "0.16.45")
+        #expect(context.objectForKeyedSubscript("katex")?.objectForKeyedSubscript("version")?.toString() == "0.19.1")
         let output = context.evaluateScript("katex.renderToString('x', {output:'htmlAndMathml'})")?.toString()
         #expect(context.exception == nil, "\(context.exception?.toString() ?? "none")")
         #expect(output?.contains("katex-html") == true)

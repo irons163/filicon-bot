@@ -1,4 +1,5 @@
 import Foundation
+import FiliconDomain
 
 /// The host captures the complete definition presented for approval. Runtime
 /// history may advance meanwhile; definition edits invalidate this proposal.
@@ -15,10 +16,11 @@ public struct AutomationStateChange: Equatable, Sendable {
     public func matchesDefinition(_ current: Automation) -> Bool {
         let expected = previous ?? automation
         return current.id == expected.id && current.agentID == expected.agentID
-            && current.createdAt == expected.createdAt
+            && current.hasSameCreationTime(as: expected)
             && current.name == expected.name && current.prompt == expected.prompt
             && current.trigger == expected.trigger && current.revision == expected.revision
             && current.enabled == expected.enabled && current.guardPaused == expected.guardPaused
+            && current.guardGeneration == expected.guardGeneration
     }
     public var triggerJSON: String {
         get throws {
@@ -39,7 +41,7 @@ public enum AutomationStateChangeError: String, LocalizedError, Sendable {
     case invalidLinearTrigger = "Linear supports issueCreated, statusChanged and endOfCycle. Use up to 50 UUIDs per list; empty means any. statusIds is only for statusChanged; cycleIds is only for endOfCycle. Cycles have no project relationship, so projectIds must be omitted or empty. Names, unknown fields and invalid filters are rejected."
     case invalidSentryTrigger = "Sentry supports issueCreated, issueResolved, issueAssigned, issueArchived, issueUnresolved or issueAny, with optional projectIds (up to 50 exact decimal ID strings, 1 to 200 digits each). Empty means any project. Names, unknown fields and invalid filters are rejected."
     case invalidPagerDutyTrigger = "PagerDuty supports incidentTriggered, incidentAcknowledged, incidentResolved, incidentEscalated or incidentAny, with optional serviceIds (up to 50 exact case-sensitive ID strings, 1 to 200 characters each). Empty means any service. No name lookup or wildcard IDs. Whitespace, control characters, unknown fields and invalid filters are rejected."
-    case invalidEventGroup = "Use 1 to 8 flat supported conditions. Executable branches use OR; restricted Teams conditions cannot execute. Nested groups and unsupported platforms are rejected. No invalid condition is ignored."
+    case invalidEventGroup = "Use 1 to 8 flat supported conditions. Branches use OR; restricted Teams conditions require a signed route and linked Microsoft account. Nested groups and unsupported platforms are rejected. No invalid condition is ignored."
     case unsupportedSchedule = "Routine writes support valid time schedules, supported platform events and restricted Teams definitions. Groups allow up to eight flat conditions. Time zones must be valid, with a next run within 366 days; intervals must be between one minute and 366 days."
     case invalidTeamsTrigger = "Teams proposals need a tenant UUID, 1 to 50 exact team IDs, up to 50 channel IDs and literal text of 1 to 120 characters. No regex, wildcards, control characters, guessed IDs or relaxed sign-in policy. Teams events cannot execute until trusted user identity is available."
     case protectedDefinition = "The agent cannot create enabled routines or edit protected routines while spend protection applies. Review Automations first."
@@ -100,20 +102,41 @@ public final class AutomationStateChangeLifetime: @unchecked Sendable {
     private let lock = NSLock()
     private var active = true
     private var receipts: [(AutomationStateChange, Automation)] = []
-    public init() {}
+    private let parent: AutomationStateChangeLifetime?
+    private let executionFence: (any SynchronousExecutionFence)?
+    public init(parent: AutomationStateChangeLifetime? = nil, executionFence: (any SynchronousExecutionFence)? = nil) {
+        self.parent = parent; self.executionFence = executionFence
+    }
     public func close() { lock.withLock { active = false } }
     public func check() throws {
-        try lock.withLock { if !active { throw CancellationError() } }
-        try Task.checkCancellation()
+        try combinedExecutionFence()?.check()
+        try withActive { }
     }
     public func committed(for change: AutomationStateChange) -> Automation? {
         lock.withLock { receipts.last(where: { $0.0 == change })?.1 }
     }
+    private func combinedExecutionFence() throws -> (any SynchronousExecutionFence)? {
+        let ancestor = try parent?.combinedExecutionFence()
+        guard let executionFence else { return ancestor }
+        return try ancestor.map { try $0.combining(executionFence) } ?? executionFence
+    }
+    private func withActive<Value>(_ operation: () throws -> Value) throws -> Value {
+        func own() throws -> Value {
+            try lock.withLock {
+                guard active else { throw CancellationError() }
+                try Task.checkCancellation()
+                return try operation()
+            }
+        }
+        if let parent { return try parent.withActive { try own() } }
+        return try own()
+    }
     func commit(_ change: AutomationStateChange, operation: () throws -> Automation) throws -> Automation {
-        try lock.withLock {
-            guard active else { throw CancellationError() }
-            try Task.checkCancellation()
-            let value = try operation()
+        let executionFence = try combinedExecutionFence()
+        return try withActive {
+            let value: Automation
+            if let executionFence { value = try executionFence.commit(operation) }
+            else { value = try operation() }
             receipts.append((change, value))
             return value
         }

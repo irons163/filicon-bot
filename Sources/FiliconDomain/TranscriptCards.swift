@@ -282,12 +282,31 @@ public struct LocalToolPermissionTranscriptCard: Codable, Hashable, Sendable {
     }
 }
 
+/// Provenance for a human-inserted MCP prompt turn. This metadata never grants
+/// tool, network, or provider authority; the role remains the prompt's role.
+public struct MCPPromptMessageSource: Codable, Hashable, Sendable {
+    public let server: String
+    public let account: String
+    public let prompt: String
+    public let promptDescription: String?
+    public let index: Int
+    public let count: Int
+    public let originalContentJSON: String
+    public init(server: String, account: String, prompt: String, promptDescription: String? = nil,
+                index: Int, count: Int, originalContentJSON: String) {
+        self.server = server; self.account = account; self.prompt = prompt
+        self.promptDescription = promptDescription
+        self.index = index; self.count = count; self.originalContentJSON = originalContentJSON
+    }
+}
+
 public struct NoticeTranscriptCard: Codable, Hashable, Sendable {
     public var title: String
     public var message: String
     public var severity: String
-    public init(title: String, message: String, severity: String = "information") {
-        self.title = title; self.message = message; self.severity = severity
+    public var mcpPromptSource: MCPPromptMessageSource?
+    public init(title: String, message: String, severity: String = "information", mcpPromptSource: MCPPromptMessageSource? = nil) {
+        self.title = title; self.message = message; self.severity = severity; self.mcpPromptSource = mcpPromptSource
     }
 }
 

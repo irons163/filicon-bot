@@ -117,6 +117,11 @@ struct ChannelFailureFollowUpTests {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         let record = try #require(try await claim(f)), finish = date.addingTimeInterval(7)
         var expected = record; expected.status = .interrupted; expected.finishedAt = finish
+        var raw = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: f.file)) as? [String: Any])
+        var owners = try #require(raw["activityOwners"] as? [String: String])
+        owners["followup:\(record.id.uuidString)"] = UUID().uuidString
+        raw["activityOwners"] = owners; raw["storeRevision"] = UUID().uuidString
+        try JSONSerialization.data(withJSONObject: raw).write(to: f.file, options: .atomic)
         let restored = try ChannelService(storeURL: f.file, now: { finish })
         let restoredRecords = await restored.failureFollowUps(); expectNoDifference(restoredRecords, [expected])
         #expect(await restored.isFailureFollowUpCurrent(record) == false)
@@ -128,6 +133,20 @@ struct ChannelFailureFollowUpTests {
         expectNoDifference(duplicate, nil)
         expectNoDifference(restoredDeliveries, originalDeliveries); expectNoDifference(restoredWakes, originalWakes)
         expectNoDifference(sends, [f.queued.outbound])
+    }
+
+    @Test func liveFollowUpSurvivesAnotherInstanceAndUnrelatedWrite() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let record = try #require(try await claim(f))
+        let other = try ChannelService(storeURL: f.file)
+        #expect(await other.failureFollowUps().first?.status == .running)
+        let unrelated = ChannelConnection(connectorID: "slack", displayName: "Unrelated",
+            secretReference: "keychain://channels/test-only", enabled: false)
+        try await other.saveConnection(unrelated)
+        try await f.service.finishFailureFollowUp(record, status: .completed, at: date.addingTimeInterval(3))
+        let reopened = try ChannelService(storeURL: f.file)
+        #expect(await reopened.failureFollowUps().first?.status == .completed)
+        #expect(await reopened.connections().contains { $0.id == unrelated.id })
     }
 
     @Test func humanAcknowledgmentRetiresOnlyItsOriginalRunningWake() async throws {
@@ -227,7 +246,8 @@ struct ChannelFailureFollowUpTests {
         }
         let afterFailure = await State(f); expectNoDifference(afterFailure, before)
         expectNoDifference(try Data(contentsOf: backup), bytes)
-        #expect(await f.service.isFailureFollowUpCurrent(record))
+        // A temporarily unreadable store cannot authorize follow-up work.
+        #expect(!(await f.service.isFailureFollowUpCurrent(record)))
         let restored = try ChannelService(storeURL: backup, now: { Date(timeIntervalSince1970: 2_001) })
         let restoredRecords = await restored.failureFollowUps()
         var interrupted = record; interrupted.status = .interrupted

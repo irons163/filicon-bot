@@ -86,33 +86,133 @@ public struct WorkflowDirectSessionBinding: Codable, Hashable, Sendable, Identif
     }
 }
 
+private struct WorkflowSessionBindingDocument: Decodable {
+    let version: Int
+    var bindings: [WorkflowDirectSessionBinding]
+    var revisions: [String: UUID]
+}
+
+private struct WorkflowSessionRevisionMetadata: Codable {
+    let bindingDigest: Data
+    let revisions: [String: UUID]
+}
+
 public actor WorkflowDirectSessionBindingStore {
+    private static let revisionAttribute = "com.filicon.workflow-session-revisions.v1"
+    private static let maximumBytes = 1_000_000
     private let url: URL
-    public init(url: URL) throws { self.url = url; _ = try Self.read(url) }
-    public func list() throws -> [WorkflowDirectSessionBinding] { try Self.read(url) }
+
+    public init(url: URL) throws {
+        self.url = url
+        try Self.withStoreLock(url) {
+            let stored = try Self.readDocument(url)
+            if stored.needsMigration { try Self.persist(stored.document, at: url) }
+        }
+    }
+    public func list() throws -> [WorkflowDirectSessionBinding] { try Self.withStoreLock(url) { try Self.read(url) } }
     public func binding(workflowID: String) throws -> WorkflowDirectSessionBinding? {
-        try Self.read(url).first { $0.workflowID == workflowID }
+        try Self.withStoreLock(url) { try Self.read(url).first { $0.workflowID == workflowID } }
     }
     public func save(_ value: WorkflowDirectSessionBinding, replacing expected: WorkflowDirectSessionBinding?,
                      lease: AgentWorkflowExecutionScope.Lease) throws {
         try lease.commit {
-            guard expected == nil || expected?.accountID == value.accountID else { throw WorkflowDirectSessionError.anotherAccount }
-            let current = try Self.read(url)
-            guard current.first(where: { $0.workflowID == value.workflowID }) == expected else {
-                throw WorkflowDirectSessionError.reviewRequired
+            try Self.withStoreLock(url) {
+                guard expected == nil || expected?.accountID == value.accountID else { throw WorkflowDirectSessionError.anotherAccount }
+                var document = try Self.readDocument(url).document
+                guard document.bindings.first(where: { $0.workflowID == value.workflowID }) == expected else {
+                    throw WorkflowDirectSessionError.reviewRequired
+                }
+                document.bindings = document.bindings.filter { $0.workflowID != value.workflowID } + [value]
+                document.revisions[value.workflowID] = UUID()
+                try Self.persist(document, at: url)
             }
-            try persist(current.filter { $0.workflowID != value.workflowID } + [value])
         }
     }
     public func revoke(_ expected: WorkflowDirectSessionBinding, lease: AgentWorkflowExecutionScope.Lease) throws {
         try lease.commit {
-            let current = try Self.read(url)
-            guard current.first(where: { $0.workflowID == expected.workflowID }) == expected else {
-                throw WorkflowDirectSessionError.reviewRequired
+            try Self.withStoreLock(url) {
+                var document = try Self.readDocument(url).document
+                guard document.bindings.first(where: { $0.workflowID == expected.workflowID }) == expected else {
+                    throw WorkflowDirectSessionError.reviewRequired
+                }
+                document.bindings.removeAll { $0.workflowID == expected.workflowID }
+                document.revisions.removeValue(forKey: expected.workflowID)
+                try Self.persist(document, at: url)
             }
-            try persist(current.filter { $0.workflowID != expected.workflowID })
         }
     }
+
+    /// Captures the exact current binding and durable per-workflow revision.
+    /// Missing/legacy revisions are written while the caller's lease is held.
+    public func captureRecoveryIdentity(workflowID: String, expected: WorkflowDirectSessionBinding?,
+                                        lease: AgentWorkflowExecutionScope.Lease) throws -> WorkflowSessionRecoveryIdentity {
+        guard AgentWorkflow.isSafeIdentifier(workflowID), expected == nil || expected?.workflowID == workflowID else {
+            throw WorkflowDirectSessionError.unavailable
+        }
+        return try lease.commit {
+            try Self.withStoreLock(url) {
+                let stored = try Self.readDocument(url)
+                var document = stored.document
+                guard document.bindings.first(where: { $0.workflowID == workflowID }) == expected else {
+                    throw WorkflowDirectSessionError.reviewRequired
+                }
+                if stored.needsMigration || document.revisions[workflowID] == nil {
+                    document.revisions[workflowID] = document.revisions[workflowID] ?? UUID()
+                    try Self.persist(document, at: url)
+                }
+                guard let revision = document.revisions[workflowID] else { throw WorkflowDirectSessionError.unavailable }
+                return .init(workflowID: workflowID, bindingID: expected?.id, revision: revision)
+            }
+        }
+    }
+
+    /// The operation is synchronous and runs with the binding store locked;
+    /// callers must also hold account, source, definition and persona fences.
+    public nonisolated func commitRecoveryIdentities(_ identities: [WorkflowSessionRecoveryIdentity],
+                                                      operation: () throws -> Void) throws {
+        guard !identities.isEmpty else { return try operation() }
+        try Self.withStoreLock(url) {
+            let document = try Self.readDocument(url).document
+            let bindings = Dictionary(uniqueKeysWithValues: document.bindings.map { ($0.workflowID, $0.id) })
+            guard identities.allSatisfy({ identity in
+                identity.isSupported && AgentWorkflow.isSafeIdentifier(identity.workflowID)
+                    && document.revisions[identity.workflowID] == identity.revision
+                    && bindings[identity.workflowID] == identity.bindingID
+            }) else { throw WorkflowDirectSessionError.reviewRequired }
+            try operation()
+        }
+    }
+
+    /// All process instances serialize the read/compare/write as one unit.
+    /// The lock is opened relative to the validated directory without following
+    /// a symlink and never unlinked while another process might hold it.
+    private static func withStoreLock<T>(_ url: URL, _ operation: () throws -> T) throws -> T {
+        try checkPath(url)
+        let parent = url.deletingLastPathComponent().standardizedFileURL
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try checkPath(url)
+        let directory = open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(directory) }
+        let descriptor = openat(directory, ".\(url.lastPathComponent).lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+              info.st_uid == geteuid(), fchmod(descriptor, mode_t(0o600)) == 0 else { throw WorkflowDirectSessionError.unavailable }
+        let deadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            if errno == EINTR { continue }
+            guard errno == EWOULDBLOCK || errno == EAGAIN else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            try Task.checkCancellation()
+            guard DispatchTime.now().uptimeNanoseconds < deadline else { throw WorkflowDirectSessionError.busy }
+            usleep(10_000)
+        }
+        defer { _ = flock(descriptor, LOCK_UN) }
+        try Task.checkCancellation()
+        return try operation()
+    }
+
     private static func checkPath(_ url: URL) throws {
         guard url.isFileURL else { throw WorkflowDirectSessionError.unavailable }
         var component = url.standardizedFileURL
@@ -127,15 +227,59 @@ public actor WorkflowDirectSessionBindingStore {
         }
     }
     private static func read(_ url: URL) throws -> [WorkflowDirectSessionBinding] {
+        try readDocument(url).document.bindings
+    }
+
+    private static func readDocument(_ url: URL) throws -> (document: WorkflowSessionBindingDocument, needsMigration: Bool) {
         try checkPath(url)
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard info.isRegularFile == true, (info.fileSize ?? Int.max) <= 1_000_000 else { throw WorkflowDirectSessionError.unavailable }
-        let data = try Data(contentsOf: url)
-        guard data.count <= 1_000_000 else { throw WorkflowDirectSessionError.unavailable }
-        let values = try JSONDecoder().decode([WorkflowDirectSessionBinding].self, from: data)
-        try validate(values)
-        return values
+        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        if descriptor < 0, errno == ENOENT { return (.init(version: 2, bindings: [], revisions: [:]), false) }
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == geteuid(), info.st_nlink == 1, info.st_size >= 0, info.st_size <= maximumBytes,
+              let data = try file.read(upToCount: maximumBytes + 1), data.count <= maximumBytes else {
+            throw WorkflowDirectSessionError.unavailable
+        }
+        let decoder = JSONDecoder()
+        if try JSONSerialization.jsonObject(with: data) is [Any] {
+            let bindings = try decoder.decode([WorkflowDirectSessionBinding].self, from: data)
+            try validate(bindings)
+            let revisions = try readRevisions(descriptor, bindingBytes: data)
+            return (.init(version: 2, bindings: bindings, revisions: revisions), false)
+        }
+        let document = try decoder.decode(WorkflowSessionBindingDocument.self, from: data)
+        guard document.version == 2, validRevisions(document.revisions),
+              document.bindings.allSatisfy({ document.revisions[$0.workflowID] != nil }) else {
+            throw WorkflowDirectSessionError.unavailable
+        }
+        try validate(document.bindings)
+        return (document, true)
+    }
+
+    private static func readRevisions(_ descriptor: Int32, bindingBytes: Data) throws -> [String: UUID] {
+        let size = fgetxattr(descriptor, revisionAttribute, nil, 0, 0, 0)
+        if size < 0, errno == ENOATTR { return [:] }
+        guard size >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard size <= maximumBytes else { throw WorkflowDirectSessionError.unavailable }
+        var bytes = Data(count: size)
+        let read = bytes.withUnsafeMutableBytes {
+            fgetxattr(descriptor, revisionAttribute, $0.baseAddress, size, 0, 0)
+        }
+        if read < 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard read == size else { throw WorkflowDirectSessionError.unavailable }
+        let metadata = try JSONDecoder().decode(WorkflowSessionRevisionMetadata.self, from: bytes)
+        guard validRevisions(metadata.revisions) else { throw WorkflowDirectSessionError.unavailable }
+        // Legacy writers replace the file without the attribute. An in-place
+        // change to the binding bytes also invalidates the attached revisions.
+        guard metadata.bindingDigest == Data(SHA256.hash(data: bindingBytes)) else { return [:] }
+        return metadata.revisions
+    }
+
+    private static func validRevisions(_ revisions: [String: UUID]) -> Bool {
+        revisions.count <= 10_000 && revisions.keys.allSatisfy(AgentWorkflow.isSafeIdentifier)
     }
     private static func validate(_ values: [WorkflowDirectSessionBinding]) throws {
         guard values.count <= AgentWorkflowLimits.maximumWorkflows,
@@ -147,16 +291,32 @@ public actor WorkflowDirectSessionBindingStore {
             throw WorkflowDirectSessionError.unavailable
         }
     }
-    private func persist(_ values: [WorkflowDirectSessionBinding]) throws {
-        try Self.checkPath(url); try Self.validate(values)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    private static func persist(_ document: WorkflowSessionBindingDocument, at url: URL) throws {
+        try checkPath(url)
+        try validate(document.bindings)
+        guard validRevisions(document.revisions) else { throw WorkflowDirectSessionError.unavailable }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-        let bytes = try encoder.encode(values)
-        guard bytes.count <= 1_000_000 else { throw WorkflowDirectSessionError.unavailable }
+        let bytes = try encoder.encode(document.bindings)
+        let metadata = try encoder.encode(WorkflowSessionRevisionMetadata(
+            bindingDigest: Data(SHA256.hash(data: bytes)), revisions: document.revisions
+        ))
+        guard bytes.count <= maximumBytes, metadata.count <= maximumBytes else { throw WorkflowDirectSessionError.unavailable }
         let temporary = url.deletingLastPathComponent().appending(path: ".workflow-consent-\(UUID()).tmp")
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        try bytes.write(to: temporary, options: .withoutOverwriting)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer {
+            try? file.close()
+            try? FileManager.default.removeItem(at: temporary)
+        }
+        guard fchmod(descriptor, mode_t(0o600)) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try file.write(contentsOf: bytes)
+        // The old reader still sees its original JSON array. The new file and
+        // its revisions become visible together through the existing rename.
+        let result = metadata.withUnsafeBytes {
+            fsetxattr(descriptor, revisionAttribute, $0.baseAddress, $0.count, 0, XATTR_CREATE)
+        }
+        guard result == 0, fsync(descriptor) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard rename(temporary.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 }

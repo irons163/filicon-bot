@@ -88,6 +88,10 @@ public actor AutomationEventBatcher {
 
     public func queuedCount(automationID: UUID) -> Int { pending[automationID]?.count ?? 0 }
 
+    func contains(_ event: AutomationEvent, automationID: UUID) -> Bool {
+        (pending[automationID] ?? []).contains { $0.connectorID == event.connectorID && $0.externalEventID == event.externalEventID }
+    }
+
     public func cancel(automationID: UUID) {
         timers.removeValue(forKey: automationID)?.task.cancel()
         pending.removeValue(forKey: automationID)

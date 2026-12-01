@@ -134,18 +134,19 @@ struct SlackRoutineEventTests {
                 return !runs.isEmpty
             }
         let route = try await controller.saveRoute(.init(name: "Fixture", provider: .slack, secretReference: "fixture"))
-        let body = try JSONSerialization.data(withJSONObject: ["event_id": "fixture-1", "event": reaction])
+        let body = try JSONSerialization.data(withJSONObject: ["type": "event_callback", "event_id": "fixture-1", "event": reaction])
         let timestamp = String(Int(Date().timeIntervalSince1970))
         var signed = Data("v0:\(timestamp):".utf8); signed.append(body)
         let signature = HMAC<SHA256>.authenticationCode(for: signed, using: SymmetricKey(data: secret)).map { String(format: "%02x", $0) }.joined()
         var headers = ["content-type": "application/json", "x-slack-request-timestamp": timestamp, "x-slack-signature": "v0=bad"]
         let rejected = await controller.process(.init(method: "POST", path: route.path, headers: headers, body: body))
-        #expect(rejected.status != 202)
+        #expect(rejected.status == 401)
         let before = await service.history(automationID: routine.id); expectNoDifference(before, [])
         headers["x-slack-signature"] = "v0=" + signature
         let accepted = await controller.process(.init(method: "POST", path: route.path, headers: headers, body: body))
-        expectNoDifference(accepted.status, 202)
-        _ = await controller.process(.init(method: "POST", path: route.path, headers: headers, body: body))
+        expectNoDifference(accepted.status, 200)
+        let retry = await controller.process(.init(method: "POST", path: route.path, headers: headers, body: body))
+        expectNoDifference(retry.status, 200)
         let history = await service.history(automationID: routine.id)
         expectNoDifference(history.count, 1); expectNoDifference(history.first?.status, .ok)
     }

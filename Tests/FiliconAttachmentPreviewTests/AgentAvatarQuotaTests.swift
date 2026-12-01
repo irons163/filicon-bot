@@ -16,7 +16,7 @@ struct AgentAvatarQuotaTests {
 
     @Test(arguments: ["save", "profile-failure", "closed", "stale", "account", "archived"])
     func hostCommitChargesBlobBeforeProfileAndPreservesOrphans(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "avatar-quota-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "avatar-quota-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let owner = try #require(await model.createAgent(name: "Owner", summary: "", instructions: "PRIVATE",
@@ -64,7 +64,7 @@ struct AgentAvatarQuotaTests {
 
     @Test(arguments: ["save", "full", "corrupt", "cancel", "invalid"])
     func manualImportReservesBeforeInstalling(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "avatar-manual-quota-\(UUID())")
+        let root = TestScratch.directory.appending(path: "avatar-manual-quota-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let source = root.appending(path: "selected.svg")
@@ -72,9 +72,10 @@ struct AgentAvatarQuotaTests {
         try bytes.write(to: source)
         if mode == "full" {
             let ledger = try StorageQuotaLedger.live(dataRoot: root)
+            let fence = try await ledger.beginReconciliationScan()
             _ = try await ledger.reconcile(authoritativeRecords: (0..<32).map {
                 StorageQuotaRecord(scope: "fixture", key: "\($0)", byteCount: 8 * 1_024 * 1_024, generation: 1)
-            })
+            }, fence: fence)
         }
         if mode == "corrupt" {
             let quota = root.appending(path: "quota")
@@ -107,7 +108,7 @@ struct AgentAvatarQuotaTests {
     }
 
     @Test func quotaDenialDoesNotInstallBytes() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "avatar-quota-denial-\(UUID())")
+        let root = TestScratch.directory.appending(path: "avatar-quota-denial-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AgentAvatarStore(rootURL: root.appending(path: "cas"))
         let prepared = try image(store)
@@ -125,7 +126,7 @@ struct AgentAvatarQuotaTests {
     }
 
     @Test func reconciliationKeepsOrphanChargeAndDoesNotReplaceLedgerOnUnsafeScan() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "avatar-quota-reconcile-\(UUID())")
+        let root = TestScratch.directory.appending(path: "avatar-quota-reconcile-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AgentAvatarStore(rootURL: root.appending(path: "agent-avatars"))
         let prepared = try image(store)
@@ -145,14 +146,15 @@ struct AgentAvatarQuotaTests {
     }
 
     @Test func unavailableQuotaAuthorityCannotInstallImage() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "avatar-quota-corrupt-\(UUID())")
+        let root = TestScratch.directory.appending(path: "avatar-quota-corrupt-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
+        let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let owner = try await agents.create(name: "Owner", summary: "", instructions: "",
+            providerID: "fixture", modelID: "test")
         let quota = root.appending(path: "quota")
         try FileManager.default.createDirectory(at: quota, withIntermediateDirectories: true)
         try Data("invalid ledger".utf8).write(to: quota.appending(path: "storage-quota-v1.json"))
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
-        let owner = try #require(await model.createAgent(name: "Owner", summary: "", instructions: "",
-            providerID: "fixture", modelID: "test"))
         let scope = UUID()
         model.runningGroups.insert(scope)
         let store = AgentAvatarStore(rootURL: root.appending(path: "agent-avatars"))

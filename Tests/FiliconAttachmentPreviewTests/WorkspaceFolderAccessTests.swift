@@ -37,7 +37,7 @@ struct WorkspaceFolderAccessTests {
     private let context = ToolContext(conversationID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
                                       runID: UUID(uuidString: "00000000-0000-0000-0000-000000000002")!)
     private func fixture() throws -> (URL, WorkspaceAuthorizationStore, WorkspaceFolderCoordinator, FolderRequests) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-folder-test-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-folder-test-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = WorkspaceAuthorizationStore(fileURL: root.appending(path: "bookmarks.json"))
         let state = FolderRequests()
@@ -321,7 +321,7 @@ struct WorkspaceFolderAccessTests {
 
     @Test(arguments: [false, true])
     func folderCardRendersAtChatWidths(requiresReauthorization: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-folder-render-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-folder-render-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         model.pendingWorkspaceFolders = [.init(id: UUID(), conversationID: context.conversationID,
@@ -349,7 +349,7 @@ struct WorkspaceFolderAccessTests {
 
     @Test(arguments: [980.0, 620.0], [false, true])
     func folderRequestAppearsInAnAlreadyMountedLongGroupConversation(width: Double, dark: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mounted-folder-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-mounted-folder-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let agent = AgentProfile(name: "Engineer")
@@ -409,7 +409,7 @@ struct WorkspaceFolderAccessTests {
     }
 
     @Test func folderWaitingStatusAppearsInToolAndSidebarInsteadOfGenericPending() throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-folder-status-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-folder-status-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let agent = AgentProfile(name: "Engineer")

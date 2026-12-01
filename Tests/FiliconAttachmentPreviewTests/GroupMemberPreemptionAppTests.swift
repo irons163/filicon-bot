@@ -45,11 +45,13 @@ private struct AppMemberCleanupTool: ToolExecutor {
     let descriptor = ToolDescriptor(name: "app-member-cleanup")
     let gate: AppMemberGate
     let probe: AppMemberProbe
+    var unknownOnCancellation = false
     func execute(_ call: NormalizedToolCall, context: ToolContext) async throws -> NormalizedToolResult {
         await probe.tool(context)
         // Cancellation deliberately cannot release the lane until native tool
         // cleanup finishes. This is not merely a cancelled stream transport.
         await gate.wait(); await probe.cleaned()
+        if unknownOnCancellation && Task.isCancelled { throw ToolRemoteOutcomeUnknown() }
         return .init(callID: call.id, content: [.text("cleaned")])
     }
 }
@@ -93,7 +95,7 @@ private struct AppMemberProvider: InteractiveToolProvider {
     }
 
     private func fixture(mode: String = "cleanup", holdHuman: Bool = true) async throws -> Fixture {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-app-member-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-app-member-\(UUID())")
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         let agent = try await agents.create(name: "Worker", instructions: "CURRENT_MEMBER_PERSONA", providerID: "app-member-fixture", modelID: "test", at: date)
@@ -149,7 +151,7 @@ private struct AppMemberProvider: InteractiveToolProvider {
         await model.bootstrap(); await model.setAutomationRuntimeActive(false); model.setWorkflowRuntimeActive(false)
         // Test-only dependency, installed after bootstrap's real scoped tools.
         // Approval tests below use the real native write/review executors.
-        await model.toolCatalog.register(AppMemberCleanupTool(gate: groupGate, probe: probe))
+        await model.toolCatalog.register(AppMemberCleanupTool(gate: groupGate, probe: probe, unknownOnCancellation: mode == "unknown"))
         await model.setAutoReviewEnabled(true)
         if mode == "approval" {
             _ = try await model.localToolRuntime.workspaceStore.authorize(root)
@@ -171,8 +173,10 @@ private struct AppMemberProvider: InteractiveToolProvider {
     private func eventually(sourceLocation: SourceLocation = #_sourceLocation,
                             _ predicate: () async -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-        while !(await predicate()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        try #require(await predicate(), sourceLocation: sourceLocation)
+        while !(await predicate()) {
+            try #require(ContinuousClock.now < deadline, "Timed out waiting for the expected state", sourceLocation: sourceLocation)
+            try await Task.sleep(for: .milliseconds(5))
+        }
     }
 
     private func sendHuman(_ f: Fixture) async throws {
@@ -252,6 +256,30 @@ private struct AppMemberProvider: InteractiveToolProvider {
             try await assertPrivateBoundary(f)
         } catch {
             await recordFailureState(f)
+            group.cancel(); await f.release(); await f.model.stopGroup(id: f.room.id)
+            f.model.cancel(); await group.value
+            throw error
+        }
+    }
+
+    @Test func priorityInterruptionWarnsInsteadOfReplayingUnknownRemoteWork() async throws {
+        let f = try await fixture(mode: "unknown")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let group = Task { await f.model.sendGroupMessage(groupID: f.room.id, text: "Synthetic group task") }
+        do {
+            try await eventually { await f.groupGate.isWaiting }
+            try await sendHuman(f)
+            await f.groupGate.open()
+            try await eventually { await f.humanGate?.isWaiting == true }
+            await f.humanGate?.open()
+            await group.value
+            try await eventually { !f.model.isConversationWorking(f.chat.id) && !f.model.runningGroups.contains(f.room.id) }
+            let requests = await f.probe.requests
+            expectNoDifference(requests.map(\.conversationID), [f.room.id, f.chat.id])
+            #expect(!f.model.groupMessages[f.room.id, default: []].contains { $0.text == "GROUP_RESULT" })
+            let notice = FiliconLocalization.message(ToolRemoteOutcomeUnknown().localizedDescription)
+            #expect(f.model.errorMessage?.contains(notice) == true)
+        } catch {
             group.cancel(); await f.release(); await f.model.stopGroup(id: f.room.id)
             f.model.cancel(); await group.value
             throw error

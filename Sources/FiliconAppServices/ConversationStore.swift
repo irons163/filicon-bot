@@ -5,6 +5,7 @@ import FiliconPersistence
 public struct ConversationMetadataBatch: Sendable {
     public let items: [Conversation]
     public let continuation: ConversationMetadataContinuation?
+    public let recreationTokens: [UUID: UUID]
 }
 
 public struct ConversationMetadataContinuation: Sendable {
@@ -15,6 +16,7 @@ public struct ConversationMetadataContinuation: Sendable {
 public struct MessageHistoryBatch: Sendable {
     public let items: [ChatMessage]
     public let continuation: MessageHistoryContinuation?
+    public let recreationToken: UUID?
 }
 
 public struct MessageHistoryContinuation: Sendable {
@@ -74,7 +76,8 @@ public actor ConversationStore {
         }
         return ConversationMetadataBatch(
             items: page.items,
-            continuation: page.nextCursor.map { .init(fence: page.fence, cursor: $0) }
+            continuation: page.nextCursor.map { .init(fence: page.fence, cursor: $0) },
+            recreationTokens: page.recreationTokens ?? [:]
         )
     }
 
@@ -136,11 +139,12 @@ public actor ConversationStore {
     @discardableResult
     public func updateReadState(conversationID: UUID, action: ConversationReadAction, at: Date,
                                expectedBinding: DirectConversationAgentBinding?,
+                               recreationToken: UUID? = nil,
                                commit: ConversationCommitGuard = { try $0() }) async throws -> ConversationUnreadState {
         let repository = try resolveRepository()
         try await importLegacyIfNeeded(into: repository)
         return try await repository.updateReadState(conversationID: conversationID, action: action, at: at,
-            expectedBinding: expectedBinding, commit: commit)
+            expectedBinding: expectedBinding, recreationToken: recreationToken, commit: commit)
     }
 
     /// Loads one backwards keyset page, returned in chronological order.
@@ -152,17 +156,19 @@ public actor ConversationStore {
         let repository = try resolveRepository()
         try await importLegacyIfNeeded(into: repository)
         let fence = continuation?.fence ?? PaginationFence()
-        let page = try await repository.messagePage(conversationID: conversationID, request: .init(
+        let snapshot = try await repository.messagePageWithIncarnation(conversationID: conversationID, request: .init(
             fence: fence,
             before: continuation?.cursor,
             limit: limit
         ))
+        let page = snapshot.page
         if let canonical = try await repository.conversation(id: conversationID) {
             try await transcriptService.reconcile(canonical)
         }
         return MessageHistoryBatch(
             items: page.items,
-            continuation: page.nextCursor.map { .init(fence: page.fence, cursor: $0) }
+            continuation: page.nextCursor.map { .init(fence: page.fence, cursor: $0) },
+            recreationToken: snapshot.recreationToken
         )
     }
 
@@ -174,52 +180,81 @@ public actor ConversationStore {
         return value
     }
 
+    public func conversationWithIncarnation(id: UUID) async throws -> (conversation: Conversation, recreationToken: UUID?)? {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        let value = try await repository.conversationWithIncarnation(id: id)
+        if let value { try await transcriptService.reconcile(value.conversation) }
+        return value
+    }
+
+    /// Read the authoritative SQL state even when a derived transcript replica
+    /// is unavailable. Used to resolve an otherwise ambiguous committed write.
+    public func canonicalConversationWithIncarnation(id: UUID) async throws -> (conversation: Conversation, recreationToken: UUID?)? {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        return try await repository.conversationWithIncarnation(id: id)
+    }
+
     /// Persists a possibly paged in-memory conversation without dropping rows
     /// that have not been loaded. `replacingLoadedMessageIDs` is also how a
     /// deletion from the loaded window is distinguished from an unseen row.
     public func upsert(
         _ conversation: Conversation,
         replacingLoadedMessageIDs: Set<UUID>,
-        historyComplete: Bool,
+        historyComplete _: Bool,
         expectedBinding: DirectConversationAgentBinding? = nil,
+        expectedOwnership: ConversationOwnershipExpectation? = nil,
         bindingLease: ConversationBindingLease? = nil,
         activityAt: Date = Date(),
+        recreationToken: UUID? = nil,
         commit: ConversationCommitGuard = { try $0() }
     ) async throws {
         let repository = try resolveRepository()
         try await importLegacyIfNeeded(into: repository)
-        guard !historyComplete, let canonical = try await repository.conversation(id: conversation.id) else {
-            try await repository.upsert(conversation, expectedBinding: expectedBinding, bindingLease: bindingLease, activityAt: activityAt,
-                replacingLoadedMessageIDs: replacingLoadedMessageIDs, commit: commit)
-            if let saved = try await repository.conversation(id: conversation.id) { try await transcriptService.reconcile(saved) }
-            return
-        }
-        var merged = conversation
-        // A paged view must not discard reservations belonging to unseen or
-        // deleted messages; canonical identity wins over stale metadata.
-        merged.messageAddressReservations.merge(canonical.messageAddressReservations) { _, saved in saved }
-        let unseen = canonical.messages.filter { !replacingLoadedMessageIDs.contains($0.id) }
-        merged.messages = Self.mergeChronologically(older: unseen, newer: conversation.messages)
-        try await repository.upsert(merged, expectedBinding: expectedBinding, bindingLease: bindingLease, activityAt: activityAt,
-            replacingLoadedMessageIDs: replacingLoadedMessageIDs, commit: commit)
-        if let saved = try await repository.conversation(id: merged.id) { try await transcriptService.reconcile(saved) }
+        // Preserve rows absent from the captured view inside the write
+        // transaction. Even a complete view may predate a concurrent message.
+        try await repository.upsert(conversation, expectedBinding: expectedBinding, expectedOwnership: expectedOwnership, bindingLease: bindingLease, activityAt: activityAt,
+            replacingLoadedMessageIDs: replacingLoadedMessageIDs, preserveUnloadedMessages: true, recreationToken: recreationToken, commit: commit)
+        if let saved = try await repository.conversation(id: conversation.id) { try await transcriptService.reconcile(saved) }
     }
 
-    public func delete(id: UUID) async throws {
+    public func appendReviewedPrompt(_ messages: [ChatMessage], to expected: Conversation,
+                                     recreationToken: UUID?, at date: Date = Date(),
+                                     commit: @escaping ConversationCommitGuard = { try $0() }) async throws -> Conversation {
         let repository = try resolveRepository()
         try await importLegacyIfNeeded(into: repository)
-        try await repository.delete(id: id)
+        let saved = try await repository.appendReviewedPrompt(messages, to: expected,
+            recreationToken: recreationToken, at: date, commit: commit)
+        try await transcriptService.reconcile(saved)
+        return saved
+    }
+
+    /// Begin an explicit new incarnation of a deleted conversation identity.
+    /// Callers retain the token for subsequent writes to this incarnation.
+    public func recreateDeletedConversation(_ conversation: Conversation, activityAt: Date = Date()) async throws -> UUID {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        let token = try await repository.recreateDeletedConversation(conversation, activityAt: activityAt)
+        if let saved = try await repository.conversation(id: conversation.id) { try await transcriptService.reconcile(saved) }
+        return token
+    }
+
+    public func delete(id: UUID, recreationToken: UUID? = nil) async throws {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        try await repository.delete(id: id, recreationToken: recreationToken)
         try await transcriptService.delete(conversationID: id)
     }
 
     @discardableResult
     public func retireActivityAcknowledgment(conversationID: UUID, runID: UUID,
                                              expectedBinding: DirectConversationAgentBinding,
-                                             reviewIDs: Set<String>) async throws -> Conversation? {
+                                             reviewIDs: Set<String>, recreationToken: UUID? = nil) async throws -> Conversation? {
         let repository = try resolveRepository()
         try await importLegacyIfNeeded(into: repository)
         if let value = try await repository.retireActivityAcknowledgment(conversationID: conversationID,
-            runID: runID, expectedBinding: expectedBinding, reviewIDs: reviewIDs) {
+            runID: runID, expectedBinding: expectedBinding, reviewIDs: reviewIDs, recreationToken: recreationToken) {
             try await transcriptService.reconcile(value)
             return value
         }
@@ -228,22 +263,36 @@ public actor ConversationStore {
 
     public func publishAutomationActivity(_ publication: AutomationActivityTranscriptPublication,
                                           expectedHiddenAt: Date?, activityAt: Date,
+                                          recreationToken: UUID? = nil,
+                                          expectedOwnerVersion: String? = nil,
                                           commit: ConversationCommitGuard = { try $0() }) async throws -> Conversation {
         let repository = try resolveRepository()
         try await importLegacyIfNeeded(into: repository)
         let value = try await repository.publishAutomationActivity(publication, expectedHiddenAt: expectedHiddenAt,
-            activityAt: activityAt, commit: commit)
+            activityAt: activityAt, recreationToken: recreationToken, expectedOwnerVersion: expectedOwnerVersion, commit: commit)
         try await transcriptService.reconcile(value)
         return value
     }
 
     public func publishExternalChannel(_ publication: ExternalChannelTranscriptPublication,
                                        expectedHiddenAt: Date?, activityAt: Date,
+                                       recreationToken: UUID? = nil,
                                        commit: ConversationCommitGuard = { try $0() }) async throws -> Conversation {
         let repository = try resolveRepository()
         try await importLegacyIfNeeded(into: repository)
         let value = try await repository.publishExternalChannel(publication, expectedHiddenAt: expectedHiddenAt,
-            activityAt: activityAt, commit: commit)
+            activityAt: activityAt, recreationToken: recreationToken, commit: commit)
+        try await transcriptService.reconcile(value)
+        return value
+    }
+
+    public func publishWorkflowNote(_ publication: WorkflowTranscriptNotePublication,
+                                    recreationToken: UUID?, expectedOwnerVersion: String,
+                                    commit: @escaping ConversationCommitGuard) async throws -> Conversation {
+        let repository = try resolveRepository()
+        try await importLegacyIfNeeded(into: repository)
+        let value = try await repository.publishWorkflowNote(publication, recreationToken: recreationToken,
+                                                              expectedOwnerVersion: expectedOwnerVersion, commit: commit)
         try await transcriptService.reconcile(value)
         return value
     }
@@ -391,8 +440,4 @@ public actor ConversationStore {
         return try decoder.decode([Conversation].self, from: data)
     }
 
-    private static func mergeChronologically(older: [ChatMessage], newer: [ChatMessage]) -> [ChatMessage] {
-        let newerIDs = Set(newer.map(\.id))
-        return older.filter { !newerIDs.contains($0.id) } + newer
-    }
 }

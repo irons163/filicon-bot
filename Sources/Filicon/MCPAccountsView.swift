@@ -7,6 +7,7 @@ struct MCPAccountsView: View {
 
     var body: some View {
         let _ = uiLocale.identifier
+        GmailMCPConnectView()
         Section(l10n("Server accounts")) {
             if model.mcpAccountDefinitions.isEmpty {
                 Text(l10n("Add an MCP server to create its first account."))
@@ -38,6 +39,43 @@ struct MCPAccountsView: View {
                 }
             }
             Text(l10n("HTTP accounts support OAuth 2.0 with PKCE or a manually supplied bearer token. Secrets are stored only in macOS Keychain."))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct GmailMCPConnectView: View {
+    @Environment(\.locale) private var uiLocale
+    @EnvironmentObject private var model: AppModel
+    @State private var clientID = ""
+    @State private var allowDrafts = false
+    @State private var connecting = false
+
+    var body: some View {
+        let _ = uiLocale.identifier
+        Section(FiliconLocalization.string("Connect Gmail (developer preview)", language: uiLocale.identifier)) {
+            Text(FiliconLocalization.string("Requires Google Workspace Developer Preview access, a Google Cloud project with Gmail MCP enabled, and a desktop OAuth client marked for an AI agent.", language: uiLocale.identifier))
+                .font(.caption).foregroundStyle(.secondary)
+            Link(FiliconLocalization.string("Google Gmail MCP setup guide", language: uiLocale.identifier), destination: GmailMCPSetup.setupGuide)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(FiliconLocalization.string("Google desktop OAuth client ID", language: uiLocale.identifier))
+                TextField("", text: $clientID)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel(FiliconLocalization.string("Google desktop OAuth client ID", language: uiLocale.identifier))
+            }
+            Toggle(FiliconLocalization.string("Allow drafts (also grants Gmail send permission)", language: uiLocale.identifier), isOn: $allowDrafts)
+            Button(connecting ? FiliconLocalization.string("Connecting Gmail…", language: uiLocale.identifier) : FiliconLocalization.string("Connect Gmail", language: uiLocale.identifier)) {
+                let id = clientID, drafts = allowDrafts
+                connecting = true
+                Task {
+                    await model.connectGmailMCP(clientID: id, allowDrafts: drafts)
+                    connecting = false
+                }
+            }
+            .disabled(connecting || clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Text(FiliconLocalization.string("Read-only access is requested by default. A successful browser sign-in and server connection are still required.", language: uiLocale.identifier))
+                .font(.caption).foregroundStyle(.secondary)
+            Text(FiliconLocalization.string("Some Gmail actions may require server confirmation that Filicon does not yet support.", language: uiLocale.identifier))
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -90,6 +128,7 @@ private struct MCPAccountEditor: View {
     @State private var oauthAudience = ""
     @State private var disabledTools = ""
     @State private var customInstructions = ""
+    @State private var resourceBrowser: MCPResourceBrowserSession?
 
     var body: some View {
         let _ = uiLocale.identifier
@@ -157,7 +196,7 @@ private struct MCPAccountEditor: View {
                                     || tokenEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                     || oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 )
-                                Text(l10n("Uses a single-use IPv4 loopback callback. Refresh tokens are not retained."))
+                                Text(l10n("Uses a single-use IPv4 loopback callback. Refresh tokens, when provided, are stored in Keychain."))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
@@ -198,9 +237,22 @@ private struct MCPAccountEditor: View {
                 LabeledContent(l10n("Tool approval"), value: "Managed ceiling: Ask or deny")
                     .font(.caption)
             }
+            Button(FiliconLocalization.string("Browse resources…", language: uiLocale.identifier)) {
+                resourceBrowser = model.makeMCPResourceBrowser(definition: definition, slot: slot)
+            }
+            .disabled(!model.canBrowseMCPResources(definition: definition, slot: slot))
+            Button(FiliconLocalization.string("Browse prompts…", language: uiLocale.identifier)) {
+                let session = model.makeMCPResourceBrowser(definition: definition, slot: slot)
+                session?.section = .prompts
+                resourceBrowser = session
+            }
+            .disabled(!model.canBrowseMCPResources(definition: definition, slot: slot))
         }
         .onAppear { load() }
         .onChange(of: slot) { _, _ in load() }
+        .sheet(item: $resourceBrowser) { session in
+            MCPResourceBrowserView(session: session).environmentObject(model)
+        }
     }
 
     private var authLabel: String {

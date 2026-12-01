@@ -1,12 +1,56 @@
+import CoreFoundation
 import CryptoKit
 import Foundation
+
+enum AutomationIngressDelivery {
+    case event(AutomationEvent, slackCallback: Bool)
+    case slackURLVerification(String)
+    case slackRateLimited
+}
 
 public enum AutomationIngressEventNormalizer {
     public static func event(route: AutomationIngressRoute, request: AutomationHTTPRequest,
                              nonce: String, now: Date = Date()) throws -> AutomationEvent {
+        guard case let .event(event, _) = try delivery(route: route, request: request, nonce: nonce, now: now) else {
+            throw AutomationIngressError.invalidRequest
+        }
+        return event
+    }
+
+    static func delivery(route: AutomationIngressRoute, request: AutomationHTTPRequest,
+                         nonce: String, now: Date) throws -> AutomationIngressDelivery {
         guard let object = try JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
             throw AutomationIngressError.invalidRequest
         }
+        var slackCallback = false
+        if route.provider == .slack {
+            switch object["type"] as? String {
+            case "url_verification":
+                guard object["event"] == nil, let challenge = object["challenge"] as? String,
+                      !challenge.isEmpty, challenge.utf8.count <= 512 else {
+                    throw AutomationIngressError.invalidRequest
+                }
+                return .slackURLVerification(challenge)
+            case "app_rate_limited":
+                guard object["event"] == nil else { throw AutomationIngressError.invalidRequest }
+                return .slackRateLimited
+            case "event_callback":
+                guard object["event"] is [String: Any], let id = object["event_id"] as? String,
+                      !id.isEmpty, id.utf8.count <= 200,
+                      id.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else {
+                    throw AutomationIngressError.invalidRequest
+                }
+                slackCallback = true
+            default:
+                break
+            }
+        }
+        let normalized = try event(route: route, request: request, object: object, nonce: nonce, now: now)
+        return .event(normalized, slackCallback: slackCallback)
+    }
+
+    private static func event(route: AutomationIngressRoute, request: AutomationHTTPRequest, object: [String: Any],
+                              nonce: String, now: Date) throws -> AutomationEvent {
         let normalized: [String: Any]
         let externalID: String
         switch route.provider {
@@ -48,10 +92,11 @@ public enum AutomationIngressEventNormalizer {
                 "branch": githubBranch(object) as Any,
                 "actor": sender?["login"] ?? "",
                 "prOwner": githubPROwner(object) as Any,
-                "subjectPresent": object["pull_request"] != nil || object["issue"] != nil || object["workflow_run"] != nil,
+                "subjectPresent": ["pull_request", "issue", "workflow_run"].contains { object[$0] is [String: Any] },
+                "deliveryId": request.githubDeliveryID as Any,
                 "raw": object,
             ].compactMapValues { Self.nonNil($0) }
-            externalID = request.headers["x-github-delivery"] ?? nonce
+            externalID = nonce
         case .microsoftTeams:
             (normalized, externalID) = try teamsMessage(object, nonce: nonce)
         case .linear:
@@ -172,7 +217,7 @@ public enum AutomationIngressEventNormalizer {
             "channelId": channelID as Any, "conversationId": conversationID as Any,
             "activityId": activityID as Any,
             "replyToId": TeamsAutomationTrigger.identifier(object["replyToId"]) as Any,
-            "text": supported ? text ?? "" : "",
+            "text": supported ? teamsMessageText(text ?? "", activity: object) : "",
             // HMAC authenticates the transport, not a signed-in Filicon user.
             // Neither from.aadObjectId nor a payload flag supplies that proof.
             "authenticated": false, "raw": object,
@@ -185,6 +230,36 @@ public enum AutomationIngressEventNormalizer {
         let scope = try JSONSerialization.data(withJSONObject: [tenantID, botTeamID, channelID, conversationID, activityID])
         let digest = SHA256.hash(data: scope).map { String(format: "%02x", $0) }.joined()
         return (normalized, "teams-message:" + digest)
+    }
+
+    private static func teamsMessageText(_ text: String, activity: [String: Any]) -> String {
+        let recipient = activity["recipient"] as? [String: Any]
+        guard let recipientID = TeamsAutomationTrigger.identifier(recipient?["id"]),
+              let entities = activity["entities"] as? [[String: Any]] else { return text }
+        let markers = text.matches(of: #/<at>[^<>]+</at>/#)
+        let tags = Set(markers.map { String($0.output) })
+        guard !tags.isEmpty else { return text }
+        var recipientMentions = Set<String>()
+        var otherMentions = Set<String>()
+        for entity in entities where (entity["type"] as? String)?.lowercased() == "mention" {
+            guard let mention = entity["text"] as? String, tags.contains(mention),
+                  let mentioned = entity["mentioned"] as? [String: Any],
+                  let id = TeamsAutomationTrigger.identifier(mentioned["id"]) else { continue }
+            if id == recipientID { recipientMentions.insert(mention) }
+            else { otherMentions.insert(mention) }
+        }
+        let exactMentions = recipientMentions.subtracting(otherMentions)
+        guard !exactMentions.isEmpty else { return text }
+        // Keep adjacent words separate and leave mentions of other people intact.
+        var content = ""
+        var start = text.startIndex
+        for marker in markers where exactMentions.contains(String(marker.output)) {
+            content += text[start..<marker.range.lowerBound]
+            content += " "
+            start = marker.range.upperBound
+        }
+        content += text[start...]
+        return content.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func linearEventCase(_ object: [String: Any]) -> String? {
@@ -248,31 +323,40 @@ public enum AutomationIngressEventNormalizer {
     }
 
     private static func githubEvent(_ event: String, action: String?, object: [String: Any]) -> String {
+        let pr = object["pull_request"] as? [String: Any]
+        let issue = object["issue"] as? [String: Any]
+        let comment = object["comment"] as? [String: Any]
+        let merged = pr?["merged"] as? NSNumber
+        let isMerged = merged.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } == true
+        let label = "\(event)-\(action ?? "event")"
+        // Confirm the unsigned event name with the shape and action of the signed body.
         return switch (event, action) {
-        case ("pull_request", "opened"): "pr-opened"
-        case ("pull_request", "synchronize"): "pr-pushed"
-        case ("pull_request", "review_requested"): "review-requested"
-        case ("pull_request", "closed") where (object["pull_request"] as? [String: Any])?["merged"] as? Bool == true: "pr-merged"
-        case ("pull_request_review", "submitted"):
+        case ("pull_request", "opened") where pr != nil: "pr-opened"
+        case ("pull_request", "synchronize") where pr != nil: "pr-pushed"
+        case ("pull_request", "review_requested") where pr != nil: "review-requested"
+        case ("pull_request", "closed") where isMerged: "pr-merged"
+        case ("pull_request_review", "submitted") where pr != nil:
             switch ((object["review"] as? [String: Any])?["state"] as? String)?.lowercased() {
             case "approved": "review-approved"
             case "changes_requested": "review-changes-requested"
             case "commented": "review-commented"
             default: "unknown"
             }
-        case ("issue_comment", "created") where (object["issue"] as? [String: Any])?["pull_request"] != nil: "pr-comment"
-        case ("pull_request_review_comment", "created"): "inline-review-comment"
-        case ("pull_request_review_thread", "resolved"): "review-thread-resolved"
-        case ("pull_request_review_thread", "unresolved"): "review-thread-unresolved"
-        case ("issues", "assigned"): "issue-assigned"
+        case ("issue_comment", "created") where issue?["pull_request"] is [String: Any] && comment != nil: "pr-comment"
+        case ("pull_request_review_comment", "created") where pr != nil && comment != nil: "inline-review-comment"
+        case ("pull_request_review_thread", "resolved") where pr != nil && object["thread"] is [String: Any]: "review-thread-resolved"
+        case ("pull_request_review_thread", "unresolved") where pr != nil && object["thread"] is [String: Any]: "review-thread-unresolved"
+        case ("issues", "assigned") where issue != nil: "issue-assigned"
         case ("workflow_run", "completed"):
             githubWorkflowConclusion(object)
-        default: "\(event)-\(action ?? "event")"
+        default:
+            // Keep legacy labels for other events outside the routine vocabulary.
+            GitHubAutomationTrigger.knownEvents.contains(label) ? "unknown" : label
         }
     }
     private static func githubPROwner(_ object: [String: Any]) -> String? {
         if let pr = object["pull_request"] as? [String: Any] { return (pr["user"] as? [String: Any])?["login"] as? String }
-        if let issue = object["issue"] as? [String: Any], issue["pull_request"] != nil {
+        if let issue = object["issue"] as? [String: Any], issue["pull_request"] is [String: Any] {
             return (issue["user"] as? [String: Any])?["login"] as? String
         }
         return nil

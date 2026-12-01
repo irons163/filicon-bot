@@ -1,5 +1,131 @@
 import Foundation
+import CryptoKit
+import Darwin
 import FiliconDomain
+
+/// A kernel-held lifetime, independent of PID reuse and released on process exit.
+private final class SubagentProcessLease: @unchecked Sendable {
+    let id: UUID
+    private let directory: URL
+    private let descriptor: Int32
+
+    private static func directory(for store: URL) -> URL {
+        store.deletingLastPathComponent().appending(path: ".\(store.lastPathComponent).subagents")
+    }
+
+    private static func openDirectory(_ url: URL, create: Bool) throws -> Int32? {
+        if create { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0, errno == ENOENT, !create { return nil }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return fd
+    }
+
+    init(store: URL) throws {
+        let id = UUID(), directory = Self.directory(for: store)
+        self.id = id; self.directory = directory
+        guard let dir = try Self.openDirectory(directory, create: true) else { throw AgentServiceError.concurrentUpdate }
+        defer { close(dir) }
+        let fd = openat(dir, "\(id.uuidString).lock", O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); throw AgentServiceError.concurrentUpdate }
+        descriptor = fd
+    }
+
+    deinit {
+        _ = flock(descriptor, LOCK_UN); _ = close(descriptor)
+        _ = unlink(directory.appending(path: "\(id.uuidString).lock").path)
+    }
+
+    static func isLive(_ id: UUID, store: URL) throws -> Bool {
+        guard let dir = try openDirectory(directory(for: store), create: false) else { return false }
+        defer { close(dir) }
+        let fd = openat(dir, "\(id.uuidString).lock", O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0, errno == ENOENT { return false }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 else {
+            throw AgentServiceError.concurrentUpdate
+        }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { _ = flock(fd, LOCK_UN); return false }
+        guard errno == EWOULDBLOCK || errno == EAGAIN else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return true
+    }
+}
+
+/// Durable comparison metadata, not an authorization by itself. The host must
+/// obtain it from a verified receipt and revalidate the account, workflow,
+/// source and session separately before allowing a recovered event to run.
+public struct QueuedAgentRecoveryIdentity: Codable, Equatable, Sendable {
+    public let agentID: UUID
+    fileprivate let revision: UUID?
+    fileprivate let digest: String
+    fileprivate init(agentID: UUID, revision: UUID?, digest: String) {
+        self.agentID = agentID; self.revision = revision; self.digest = digest
+    }
+}
+
+/// Host-only fence captured at persona admission. Its store lock is
+/// held until the caller's synchronous publication has completed.
+final class AgentPersonaFence: @unchecked Sendable {
+    enum Kind { case queued, turn }
+    let store: URL
+    let agentID: UUID
+    let kind: Kind
+    let revision: UUID?
+    let identity: DirectAgentExecutionIdentity?
+    let expectsProfile: Bool
+
+    init(store: URL, agentID: UUID, kind: Kind, revision: UUID?, identity: DirectAgentExecutionIdentity?, expectsProfile: Bool = true) {
+        let directory = store.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        self.store = directory.appending(path: store.lastPathComponent)
+        self.agentID = agentID; self.kind = kind; self.revision = revision; self.identity = identity
+        self.expectsProfile = expectsProfile
+    }
+
+    static func withFences<T>(_ fences: [AgentPersonaFence], addingStore: URL? = nil, _ operation: () throws -> T) throws -> T {
+        let groups = Dictionary(grouping: fences, by: \.store)
+        var storeSet = Set(groups.keys)
+        if let addingStore {
+            let directory = addingStore.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+            storeSet.insert(directory.appending(path: addingStore.lastPathComponent))
+        }
+        let stores = storeSet.sorted { $0.path < $1.path }
+        func locked(_ index: Int) throws -> T {
+            guard index < stores.count else { return try operation() }
+            let store = stores[index]
+            return try AgentService.withStoreLock(url: store) {
+                guard let storeFences = groups[store], !storeFences.isEmpty else { return try locked(index + 1) }
+                let state = try AgentService.loadSynchronously(url: store)
+                guard (state.personaRevisions ?? [:]).values.allSatisfy({ $0.queued != nil || $0.turn != nil }) else {
+                    throw CancellationError()
+                }
+                for fence in storeFences {
+                    let profiles = state.agents.filter { $0.id == fence.agentID }
+                    if !fence.expectsProfile {
+                        guard profiles.isEmpty, state.personaRevisions?[fence.agentID]?.queued == fence.revision else { throw CancellationError() }
+                        continue
+                    }
+                    guard profiles.count == 1, let profile = profiles.first else { throw CancellationError() }
+                    let current: DirectAgentExecutionIdentity?
+                    let version: UUID?
+                    switch fence.kind {
+                    case .queued:
+                        current = AgentService.memberExecutionIdentity(profile)
+                        version = state.personaRevisions?[fence.agentID]?.queued
+                    case .turn:
+                        current = AgentService.memberTurnIdentity(profile)
+                        version = state.personaRevisions?[fence.agentID]?.turn
+                    }
+                    guard current == fence.identity, version == fence.revision else { throw CancellationError() }
+                }
+                return try locked(index + 1)
+            }
+        }
+        return try locked(0)
+    }
+}
 
 public struct AgentServiceSnapshot: Sendable {
     public let revision: UInt64
@@ -21,11 +147,13 @@ public actor AgentService {
     private let storeURL: URL
     private var state: AgentPersistentState
     private var persistedState: AgentPersistentState
+    private var persistedBytes: Data?
     private var revision: UInt64 = 0
     private var snapshotListeners: [UUID: AsyncStream<AgentServiceSnapshot>.Continuation] = [:]
     private var memberIdentityScopes: [UUID: AgentWorkflowExecutionScope] = [:]
     private var memberTurnIdentityScopes: [UUID: AgentWorkflowExecutionScope] = [:]
     private var episodeRuns: [UUID: AgentMemoryEpisodeProgress] = [:]
+    private var subagentLeases: [UUID: SubagentProcessLease] = [:]
     private struct EpisodeCleanup: Codable, Equatable {
         let accountID: String
         let originID: UUID?
@@ -36,53 +164,54 @@ public actor AgentService {
     private var pendingEpisodeCleanups: [EpisodeCleanup] = []
 
     public init(storeURL: URL) throws {
-        var loadedState = try Self.loadSynchronously(url: storeURL)
-        let cleanupURL = Self.episodeCleanupURL(storeURL)
-        if FileManager.default.fileExists(atPath: cleanupURL.path) {
-            let data = try Data(contentsOf: cleanupURL)
-            guard data.count <= 131_072 else { throw AgentMemorySuggestionError.invalid }
-            let cleanups = try JSONDecoder().decode([EpisodeCleanup].self, from: data)
-            guard cleanups.count <= 128, cleanups.allSatisfy({ !$0.accountID.isEmpty && $0.accountID.utf8.count <= 512 }) else {
-                throw AgentMemorySuggestionError.invalid
+        let (loadedState, loadedBytes): (AgentPersistentState, Data?) = try Self.withStoreLock(url: storeURL) {
+            var loadedState = try Self.loadSynchronously(url: storeURL)
+            let owners = loadedState.subagentOwners ?? [:]
+            guard Set(loadedState.agents.map(\.id)).count == loadedState.agents.count,
+                  (loadedState.personaRevisions ?? [:]).values.allSatisfy({ $0.queued != nil || $0.turn != nil }),
+                  Set(owners.values).count == owners.count,
+                  Set(loadedState.subagents.map(\.id)).count == loadedState.subagents.count,
+                  owners.allSatisfy({ id, _ in loadedState.subagents.contains { $0.id == id && Self.isLiveSubagentStatus($0.status) } }) else {
+                throw AgentServiceError.invalidSubagent
             }
-            if !cleanups.isEmpty {
-                loadedState.memoryEpisodes.removeAll { progress in cleanups.contains { $0.matches(progress) } }
+            try Self.recoverEpisodeCleanups(in: &loadedState, storeURL: storeURL)
+            let now = Date()
+            var recoveredInterruptedRun = false
+            for index in loadedState.subagents.indices
+                where Self.isLiveSubagentStatus(loadedState.subagents[index].status) {
+                let record = loadedState.subagents[index]
+                if let owner = owners[record.id], try SubagentProcessLease.isLive(owner, store: storeURL) { continue }
+                loadedState.subagents[index].status = .interrupted
+                loadedState.subagents[index].finishedAt = now
+                loadedState.subagentOwners?.removeValue(forKey: record.id)
+                if let wakeIndex = loadedState.wakes.firstIndex(where: { $0.workID == record.id }) {
+                    loadedState.wakes[wakeIndex].state = .ready
+                    loadedState.wakes[wakeIndex].status = .interrupted
+                    loadedState.wakes[wakeIndex].result = "The app restarted before this subagent finished."
+                    loadedState.wakes[wakeIndex].readyAt = now
+                } else {
+                    loadedState.wakes.append(.init(
+                        parentRunID: record.parentRunID,
+                        workID: record.id,
+                        state: .ready,
+                        status: .interrupted,
+                        result: "The app restarted before this subagent finished.",
+                        createdAt: record.startedAt,
+                        readyAt: now
+                    ))
+                }
+                recoveredInterruptedRun = true
+            }
+            if recoveredInterruptedRun {
+                loadedState.storeRevision = UUID()
                 try Self.saveSynchronously(loadedState, url: storeURL)
-                try Self.saveEpisodeCleanups([], storeURL: storeURL)
             }
-        }
-        let now = Date()
-        var recoveredInterruptedRun = false
-        for index in loadedState.subagents.indices
-            where loadedState.subagents[index].status == .running
-                || loadedState.subagents[index].status == .queued {
-            let record = loadedState.subagents[index]
-            loadedState.subagents[index].status = .interrupted
-            loadedState.subagents[index].finishedAt = now
-            if let wakeIndex = loadedState.wakes.firstIndex(where: { $0.workID == record.id }) {
-                loadedState.wakes[wakeIndex].state = .ready
-                loadedState.wakes[wakeIndex].status = .interrupted
-                loadedState.wakes[wakeIndex].result = "The app restarted before this subagent finished."
-                loadedState.wakes[wakeIndex].readyAt = now
-            } else {
-                loadedState.wakes.append(.init(
-                    parentRunID: record.parentRunID,
-                    workID: record.id,
-                    state: .ready,
-                    status: .interrupted,
-                    result: "The app restarted before this subagent finished.",
-                    createdAt: record.startedAt,
-                    readyAt: now
-                ))
-            }
-            recoveredInterruptedRun = true
-        }
-        if recoveredInterruptedRun {
-            try Self.saveSynchronously(loadedState, url: storeURL)
+            return (loadedState, try Self.readBytes(url: storeURL))
         }
         self.storeURL = storeURL
         self.state = loadedState
         self.persistedState = loadedState
+        self.persistedBytes = loadedBytes
     }
 
     public func list(includeArchived: Bool = false) -> [AgentProfile] {
@@ -97,7 +226,65 @@ public actor AgentService {
               Self.memberExecutionIdentity(current) == expected else { throw CancellationError() }
         let scope = memberIdentityScopes[profile.id] ?? AgentWorkflowExecutionScope()
         memberIdentityScopes[profile.id] = scope
-        return try scope.capture()
+        let fence = AgentPersonaFence(store: storeURL, agentID: profile.id, kind: .queued,
+                                      revision: state.personaRevisions?[profile.id]?.queued, identity: expected)
+        return try scope.capture().withPersonaFence(fence)
+    }
+
+    public func captureQueuedTurnIdentity(_ profile: AgentProfile) throws -> AgentWorkflowExecutionScope.Lease {
+        try captureGroupMemberIdentity(profile)
+    }
+
+    /// Captures comparison metadata together with the original lease. Callers
+    /// must persist it in the same transaction as their own event receipt.
+    public func captureQueuedRecoveryIdentity(_ profile: AgentProfile) throws -> (QueuedAgentRecoveryIdentity, AgentWorkflowExecutionScope.Lease) {
+        guard let identity = Self.memberExecutionIdentity(profile) else { throw CancellationError() }
+        let lease = try captureGroupMemberIdentity(profile)
+        let token = QueuedAgentRecoveryIdentity(agentID: profile.id, revision: state.personaRevisions?[profile.id]?.queued,
+                                                digest: try Self.recoveryDigest(identity))
+        return try lease.commit { (token, lease) }
+    }
+
+    /// Rebuilds a persona fence from durable metadata after re-reading this
+    /// service's store. This is only one of the fences required for recovery.
+    public func restoreQueuedRecoveryIdentity(_ token: QueuedAgentRecoveryIdentity) throws -> AgentWorkflowExecutionScope.Lease {
+        let saved = try Self.withStoreLock(url: storeURL) {
+            let current = try Self.loadSynchronously(url: storeURL)
+            let profiles = current.agents.filter { $0.id == token.agentID }
+            guard profiles.count == 1, let identity = profiles.first.flatMap(Self.memberExecutionIdentity),
+                  current.personaRevisions?[token.agentID]?.queued == token.revision,
+                  try Self.recoveryDigest(identity) == token.digest else { throw CancellationError() }
+            return identity
+        }
+        let scope = memberIdentityScopes[token.agentID] ?? AgentWorkflowExecutionScope()
+        memberIdentityScopes[token.agentID] = scope
+        let fence = AgentPersonaFence(store: storeURL, agentID: token.agentID, kind: .queued,
+                                      revision: token.revision, identity: saved)
+        return try scope.capture().withPersonaFence(fence)
+    }
+
+    private static func recoveryDigest(_ identity: DirectAgentExecutionIdentity) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return SHA256.hash(data: try encoder.encode(identity)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Hold the exact visible roster, including absent or archived members,
+    /// while a group image request is preflighted and saved.
+    public func captureGroupRosterIdentity(memberIDs: [UUID], expectedProfiles: [AgentProfile]) throws -> AgentWorkflowExecutionScope.Lease {
+        guard Set(memberIDs).count == memberIDs.count else { throw CancellationError() }
+        var fences: [AgentPersonaFence] = []
+        for id in memberIDs {
+            let expected = expectedProfiles.filter { $0.id == id }
+            let current = state.agents.filter { $0.id == id }
+            guard expected.count <= 1, current.count == expected.count else { throw CancellationError() }
+            let identity = expected.first.flatMap(Self.memberExecutionIdentity)
+            guard current.first.flatMap(Self.memberExecutionIdentity) == identity,
+                  (current.first?.archivedAt == nil) == (expected.first?.archivedAt == nil) else { throw CancellationError() }
+            fences.append(.init(store: storeURL, agentID: id, kind: .queued,
+                revision: state.personaRevisions?[id]?.queued, identity: identity, expectsProfile: !expected.isEmpty))
+        }
+        return try AgentWorkflowExecutionScope().capture().withPersonaFences(fences)
     }
 
     /// A reviewed own public-name/description edit affects future inference,
@@ -109,21 +296,23 @@ public actor AgentService {
               Self.memberTurnIdentity(current) == expected else { throw CancellationError() }
         let scope = memberTurnIdentityScopes[profile.id] ?? AgentWorkflowExecutionScope()
         memberTurnIdentityScopes[profile.id] = scope
-        return try scope.capture()
+        let fence = AgentPersonaFence(store: storeURL, agentID: profile.id, kind: .turn,
+                                      revision: state.personaRevisions?[profile.id]?.turn, identity: expected)
+        return try scope.capture().withPersonaFence(fence)
     }
 
     public func captureDirectTurnIdentity(_ profile: AgentProfile) throws -> AgentWorkflowExecutionScope.Lease {
         try captureGroupMemberTurnIdentity(profile)
     }
 
-    private static func memberTurnIdentity(_ profile: AgentProfile) -> DirectAgentExecutionIdentity? {
+    fileprivate static func memberTurnIdentity(_ profile: AgentProfile) -> DirectAgentExecutionIdentity? {
         var currentPromptIdentity = profile
         currentPromptIdentity.name = "native-group-member"
         currentPromptIdentity.summary = ""
         return memberExecutionIdentity(currentPromptIdentity)
     }
 
-    private static func memberExecutionIdentity(_ profile: AgentProfile) -> DirectAgentExecutionIdentity? {
+    fileprivate static func memberExecutionIdentity(_ profile: AgentProfile) -> DirectAgentExecutionIdentity? {
         try? DirectAgentExecutionIdentity.resolve(
             binding: .init(accountID: "native-group-member", agentID: profile.id), accountID: "native-group-member",
             profile: profile, providerID: profile.providerID, modelID: profile.modelID)
@@ -249,6 +438,7 @@ public actor AgentService {
 
     public func applyProjectChange(_ change: AgentProjectChange, lifetime: AgentProjectChangeLifetime) throws {
         try lifetime.check()
+        let executionLease = try lifetime.combinedExecutionLease()
         try lifetime.commit(change) {
             let project = change.proposed
             guard state.agents.contains(where: { $0.id == change.agentID && $0.archivedAt == nil }) else {
@@ -263,7 +453,7 @@ public actor AgentService {
             }
             // Metadata and membership commit atomically; persist rolls back all
             // in-memory state on failure. Leaving preserves the project itself.
-            try persist()
+            try persist(executionLease: executionLease)
         }
     }
 
@@ -363,6 +553,7 @@ public actor AgentService {
     }
 
     public func memoryEpisodeProgress(settings: AgentMemoryEpisodeSettings, originID: UUID) throws -> AgentMemoryEpisodeProgress? {
+        try refreshEpisodeState()
         try requireEpisodeConsent(settings)
         try requireEpisodeCleanupComplete(accountID: settings.accountID, originID: originID)
         return state.memoryEpisodes.first { $0.accountID == settings.accountID && $0.agentID == settings.agentID &&
@@ -374,6 +565,7 @@ public actor AgentService {
                                     at: Date, user: String, assistant: String,
                                     lifetime: AgentMemorySuggestionLifetime) throws {
         try lifetime.commit {
+            try refreshEpisodeState()
             try requireEpisodeConsent(settings)
             try requireEpisodeCleanupComplete(accountID: settings.accountID, originID: originID)
             guard let revision = settings.revision else { throw AgentMemorySuggestionError.stale }
@@ -403,11 +595,34 @@ public actor AgentService {
             }
             // Revoke in-flight work even when either disk write fails.
             episodeRuns = episodeRuns.filter { _, progress in !pendingEpisodeCleanups.contains { $0.matches(progress) } }
-            try Self.saveEpisodeCleanups(pendingEpisodeCleanups, storeURL: storeURL)
-            state.memoryEpisodes.removeAll { progress in pendingEpisodeCleanups.contains { $0.matches(progress) } }
-            try persist()
-            try Self.saveEpisodeCleanups([], storeURL: storeURL)
-            pendingEpisodeCleanups.removeAll()
+            var latest: (AgentPersistentState, Data?)?
+            do {
+                var next = state
+                let bytes = try Self.withStoreLock(url: storeURL) {
+                    var requests = try Self.loadEpisodeCleanups(storeURL: storeURL)
+                    for request in pendingEpisodeCleanups where !requests.contains(request) { requests.append(request) }
+                    guard requests.count <= 128 else { throw AgentMemorySuggestionError.invalid }
+                    // Persist intent before reading or changing the primary file.
+                    try Self.saveEpisodeCleanups(requests, storeURL: storeURL)
+                    let current = try Self.readBytes(url: storeURL)
+                    guard current == persistedBytes else {
+                        latest = (try Self.loadSynchronously(url: storeURL), current)
+                        throw AgentServiceError.concurrentUpdate
+                    }
+                    next.memoryEpisodes.removeAll { progress in requests.contains { $0.matches(progress) } }
+                    next.storeRevision = UUID()
+                    try Self.saveSynchronously(next, url: storeURL)
+                    let saved = try Self.readBytes(url: storeURL)
+                    try Self.saveEpisodeCleanups([], storeURL: storeURL)
+                    return saved
+                }
+                state = next; persistedBytes = bytes
+                pendingEpisodeCleanups.removeAll()
+                invalidateChangedIdentities(); persistedState = state; publishSnapshot()
+            } catch {
+                if let latest { adoptExternalState(latest) } else { state = persistedState }
+                throw error
+            }
         }
     }
 
@@ -415,6 +630,21 @@ public actor AgentService {
         guard !pendingEpisodeCleanups.contains(where: { $0.accountID == accountID && ($0.originID == nil || $0.originID == originID) }) else {
             throw AgentMemorySuggestionError.stale
         }
+        try Self.withStoreLock(url: storeURL) {
+            guard try Self.readBytes(url: storeURL) == persistedBytes,
+                  try !Self.loadEpisodeCleanups(storeURL: storeURL).contains(where: {
+                      $0.accountID == accountID && ($0.originID == nil || $0.originID == originID)
+                  }) else { throw AgentMemorySuggestionError.stale }
+        }
+    }
+
+    private func refreshEpisodeState() throws {
+        let latest: (AgentPersistentState, Data?)? = try Self.withStoreLock(url: storeURL) {
+            let bytes = try Self.readBytes(url: storeURL)
+            guard bytes != persistedBytes else { return nil }
+            return (try Self.loadSynchronously(url: storeURL), bytes)
+        }
+        if let latest { adoptExternalState(latest) }
     }
 
     private static func episodeCleanupURL(_ storeURL: URL) -> URL {
@@ -424,6 +654,27 @@ public actor AgentService {
     private static func saveEpisodeCleanups(_ requests: [EpisodeCleanup], storeURL: URL) throws {
         try FileManager.default.createDirectory(at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(requests).write(to: episodeCleanupURL(storeURL), options: [.atomic, .completeFileProtectionUnlessOpen])
+    }
+
+    private static func loadEpisodeCleanups(storeURL: URL) throws -> [EpisodeCleanup] {
+        let url = episodeCleanupURL(storeURL)
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let data = try Data(contentsOf: url)
+        guard data.count <= 131_072 else { throw AgentMemorySuggestionError.invalid }
+        let requests = try JSONDecoder().decode([EpisodeCleanup].self, from: data)
+        guard requests.count <= 128, requests.allSatisfy({ !$0.accountID.isEmpty && $0.accountID.utf8.count <= 512 }) else {
+            throw AgentMemorySuggestionError.invalid
+        }
+        return requests
+    }
+
+    private static func recoverEpisodeCleanups(in state: inout AgentPersistentState, storeURL: URL) throws {
+        let requests = try loadEpisodeCleanups(storeURL: storeURL)
+        guard !requests.isEmpty else { return }
+        state.memoryEpisodes.removeAll { progress in requests.contains { $0.matches(progress) } }
+        state.storeRevision = UUID()
+        try saveSynchronously(state, url: storeURL)
+        try saveEpisodeCleanups([], storeURL: storeURL)
     }
 
     /// One attempt per batch: persist consumption before invoking a provider, so
@@ -727,6 +978,7 @@ public actor AgentService {
     }
 
     private func applyMemoryChange(_ change: AgentMemoryChange, lifetime: AgentMemoryChangeLifetime, fromEditor: Bool) throws {
+        let executionLease = try lifetime.combinedExecutionLease()
         try lifetime.commit(change) {
             let memory = change.memory
             guard !memory.accountID.isEmpty, memory.accountID.count <= 512,
@@ -772,7 +1024,7 @@ public actor AgentService {
                 state.memoryTombstones.insert(.init(state.memories[index]))
                 state.memories.remove(at: index)
             }
-            try persist()
+            try persist(executionLease: executionLease)
         }
     }
 
@@ -780,7 +1032,8 @@ public actor AgentService {
     /// same actor turn so failed writes cannot leave a phantom agent in memory.
     public func applyProfileChange(_ change: AgentProfileChange, lifetime: AgentProfileChangeLifetime,
                                    at: Date = Date()) throws -> AgentProfile {
-        try lifetime.commit(change) {
+        let executionLease = try lifetime.combinedExecutionLease()
+        return try lifetime.commit(change) {
             guard !change.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   change.name.count <= 120, change.description.count <= 2_000 else { throw AgentProfileChangeError.invalidFields }
             guard let requester = state.agents.first(where: { $0.id == change.requesterID }), requester.archivedAt == nil else {
@@ -812,27 +1065,29 @@ public actor AgentService {
                 state.agents[index].updatedAt = at
                 result = state.agents[index]
             }
-            try persist()
+            try persist(executionLease: executionLease)
             return result
         }
     }
 
     public func applyAvatarChange(_ change: AgentAvatarChange, lifetime: AgentAvatarChangeLifetime,
                                   at: Date = Date(), imageStore: AgentAvatarStore? = nil) throws -> AgentProfile {
-        try lifetime.commit(change) {
+        let executionLease = try lifetime.combinedExecutionLease()
+        return try lifetime.commit(change) {
             guard change.isValid else { throw AgentAvatarChangeError.invalid }
             guard let index = state.agents.firstIndex(where: { $0.id == change.agentID }),
                   state.agents[index].archivedAt == nil else { throw AgentProfileChangeError.unavailable }
             guard state.agents[index].avatar == change.previousAvatar else { throw AgentProfileChangeError.stale }
-            if let image = change.image {
-                guard let imageStore else { throw AgentAvatarChangeError.invalid }
-                _ = try imageStore.install(image)
-            }
             // Merge only the reviewed avatar; keep current persona/model/profile fields.
             state.agents[index].avatar = change.avatar
             state.agents[index].updatedAt = at
             let result = state.agents[index]
-            try persist()
+            try persist(executionLease: executionLease) {
+                if let image = change.image {
+                    guard let imageStore else { throw AgentAvatarChangeError.invalid }
+                    _ = try imageStore.install(image)
+                }
+            }
             return result
         }
     }
@@ -874,7 +1129,9 @@ public actor AgentService {
 
     private func saveSettingsChange(_ change: AgentSettingsChange, lifetime: AgentSettingsChangeLifetime,
                                     at: Date, allowArchived: Bool) throws -> AgentProfile {
-        try lifetime.commit(change) {
+        try lifetime.check()
+        let executionLease = try lifetime.combinedExecutionLease()
+        return try lifetime.commit(change) {
             guard let index = state.agents.firstIndex(where: { $0.id == change.agentID }),
                   allowArchived || state.agents[index].archivedAt == nil else { throw AgentProfileChangeError.unavailable }
             guard state.agents[index].notifyOnAgentUpdates == change.previousValue,
@@ -908,7 +1165,8 @@ public actor AgentService {
                 state.agents[index].notificationSettingsRevision = UUID()
                 state.agents[index].updatedAt = at
             }
-            if change.notifyOnUpdates != change.previousValue || change.visibility != nil { try persist() }
+            if change.notifyOnUpdates != change.previousValue || change.visibility != nil { try persist(executionLease: executionLease) }
+            else { try executionLease?.check() }
             return state.agents[index]
         }
     }
@@ -936,12 +1194,31 @@ public actor AgentService {
     }
 
     public func registerSubagent(_ record: SubagentRecord) async throws {
-        guard !state.subagents.contains(where: { $0.id == record.id }) else {
-            throw AgentServiceError.invalidSubagent
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            guard Self.isLiveSubagentStatus(record.status),
+                  !state.subagents.contains(where: { $0.id == record.id }) else {
+                throw AgentServiceError.invalidSubagent
+            }
+            guard let agent = state.agents.first(where: { $0.id == record.agentID }), agent.archivedAt == nil else {
+                throw AgentServiceError.unknownAgent(record.agentID)
+            }
+            let active = state.subagents.filter { Self.isLiveSubagentStatus($0.status) }
+            guard active.count < SubagentService.maximumConcurrent,
+                  active.filter({ $0.parentRunID == record.parentRunID }).count < SubagentService.maximumConcurrentPerParent else {
+                throw AgentServiceError.concurrencyLimit
+            }
+            let lease = try SubagentProcessLease(store: storeURL)
+            state.subagents.append(record)
+            state.wakes.append(.init(parentRunID: record.parentRunID, workID: record.id))
+            var owners = state.subagentOwners ?? [:]; owners[record.id] = lease.id; state.subagentOwners = owners
+            do {
+                try persist()
+                subagentLeases[record.id] = lease
+                return
+            } catch AgentServiceError.concurrentUpdate where attempt < 2 { continue }
         }
-        state.subagents.append(record)
-        state.wakes.append(.init(parentRunID: record.parentRunID, workID: record.id))
-        try persist()
+        throw AgentServiceError.concurrentUpdate
     }
 
     public func updateSubagent(
@@ -951,14 +1228,17 @@ public actor AgentService {
         usage: Usage? = nil,
         finishedAt: Date? = nil
     ) async throws {
-        guard let index = state.subagents.firstIndex(where: { $0.id == id }) else {
+        guard let index = state.subagents.firstIndex(where: { $0.id == id }),
+              let lease = subagentLeases[id], state.subagentOwners?[id] == lease.id else {
             throw AgentServiceError.invalidSubagent
         }
         state.subagents[index].status = status
         if let result { state.subagents[index].result = result }
         if let usage { state.subagents[index].usage = usage }
         if let finishedAt { state.subagents[index].finishedAt = finishedAt }
+        if !Self.isLiveSubagentStatus(status) { state.subagentOwners?.removeValue(forKey: id) }
         try persist()
+        if !Self.isLiveSubagentStatus(status) { subagentLeases.removeValue(forKey: id) }
     }
 
     public func settleSubagent(
@@ -968,13 +1248,16 @@ public actor AgentService {
         usage: Usage,
         at: Date = Date()
     ) async throws {
-        guard let index = state.subagents.firstIndex(where: { $0.id == id }) else {
+        guard !Self.isLiveSubagentStatus(status),
+              let index = state.subagents.firstIndex(where: { $0.id == id }),
+              let lease = subagentLeases[id], state.subagentOwners?[id] == lease.id else {
             throw AgentServiceError.invalidSubagent
         }
         state.subagents[index].status = status
         state.subagents[index].result = result
         state.subagents[index].usage = usage
         state.subagents[index].finishedAt = at
+        state.subagentOwners?.removeValue(forKey: id)
         if status == .cancelled {
             state.wakes.removeAll { $0.workID == id }
         } else if let wakeIndex = state.wakes.firstIndex(where: { $0.workID == id }) {
@@ -984,7 +1267,16 @@ public actor AgentService {
             state.wakes[wakeIndex].readyAt = at
         }
         try persist()
+        subagentLeases.removeValue(forKey: id)
     }
+
+    private static func isLiveSubagentStatus(_ status: AgentRunStatus) -> Bool {
+        status == .queued || status == .running || status == .awaitingInput
+    }
+
+    /// The runtime has ended but its terminal record could not be saved.
+    /// Releasing its lease lets a later recovery report interruption.
+    func abandonSubagentLease(id: UUID) { subagentLeases.removeValue(forKey: id) }
 
     public func subagent(id: UUID) -> SubagentRecord? {
         state.subagents.first { $0.id == id }
@@ -1007,9 +1299,72 @@ public actor AgentService {
         try persist()
     }
 
-    private func persist() throws {
-        do { try Self.saveSynchronously(state, url: storeURL) }
-        catch { state = persistedState; throw error }
+    private func persist(executionLease: AgentWorkflowExecutionScope.Lease? = nil, beforeSave: () throws -> Void = {}) throws {
+        var latest: (AgentPersistentState, Data?)?
+        do {
+            var next = state
+            Self.advancePersonaRevisions(in: &next, from: persistedState)
+            next.storeRevision = UUID()
+            let bytes = try Self.withStoreLock(url: storeURL, executionLease: executionLease) {
+                if try !Self.loadEpisodeCleanups(storeURL: storeURL).isEmpty {
+                    var current = try Self.loadSynchronously(url: storeURL)
+                    try Self.recoverEpisodeCleanups(in: &current, storeURL: storeURL)
+                    latest = (current, try Self.readBytes(url: storeURL))
+                    throw AgentServiceError.concurrentUpdate
+                }
+                let currentBytes = try Self.readBytes(url: storeURL)
+                guard currentBytes == persistedBytes else {
+                    latest = (try Self.loadSynchronously(url: storeURL), currentBytes)
+                    throw AgentServiceError.concurrentUpdate
+                }
+                try beforeSave()
+                try Self.saveSynchronously(next, url: storeURL)
+                return try Self.readBytes(url: storeURL)
+            }
+            state = next
+            persistedBytes = bytes
+        } catch {
+            if let latest {
+                adoptExternalState(latest)
+            } else {
+                state = persistedState
+            }
+            throw error
+        }
+        invalidateChangedIdentities()
+        persistedState = state
+        publishSnapshot()
+    }
+
+    private static func advancePersonaRevisions(in next: inout AgentPersistentState, from previous: AgentPersistentState) {
+        var revisions = next.personaRevisions ?? [:]
+        let ids = Set(previous.agents.map(\.id)).union(next.agents.map(\.id))
+        for id in ids {
+            let old = previous.agents.first { $0.id == id }, current = next.agents.first { $0.id == id }
+            let oldQueued = old.flatMap(memberExecutionIdentity), newQueued = current.flatMap(memberExecutionIdentity)
+            let oldTurn = old.flatMap(memberTurnIdentity), newTurn = current.flatMap(memberTurnIdentity)
+            if oldQueued != newQueued || oldTurn != newTurn {
+                var value = revisions[id] ?? .init()
+                if oldQueued != newQueued { value.queued = UUID() }
+                if oldTurn != newTurn { value.turn = UUID() }
+                revisions[id] = value
+            }
+        }
+        if !revisions.isEmpty { next.personaRevisions = revisions }
+    }
+
+    private func adoptExternalState(_ latest: (AgentPersistentState, Data?)) {
+        state = latest.0; persistedBytes = latest.1
+        // A concurrent cleanup can retire a batch while its provider is suspended.
+        episodeRuns.removeAll()
+        // An external edit may have changed an identity and restored identical values (ABA).
+        for scope in memberIdentityScopes.values { scope.invalidate() }
+        for scope in memberTurnIdentityScopes.values { scope.invalidate() }
+        persistedState = state
+        publishSnapshot()
+    }
+
+    private func invalidateChangedIdentities() {
         for (id, scope) in memberIdentityScopes {
             let previous = persistedState.agents.first(where: { $0.id == id }).flatMap(Self.memberExecutionIdentity)
             let current = state.agents.first(where: { $0.id == id }).flatMap(Self.memberExecutionIdentity)
@@ -1020,7 +1375,9 @@ public actor AgentService {
             let current = state.agents.first(where: { $0.id == id }).flatMap(Self.memberTurnIdentity)
             if previous != current { scope.invalidate() }
         }
-        persistedState = state
+    }
+
+    private func publishSnapshot() {
         revision &+= 1
         let value = snapshot()
         for continuation in snapshotListeners.values { continuation.yield(value) }
@@ -1034,10 +1391,36 @@ public actor AgentService {
     private func removeSnapshotListener(_ id: UUID) {
         snapshotListeners.removeValue(forKey: id)
     }
-    private static func loadSynchronously(url: URL) throws -> AgentPersistentState {
+    fileprivate static func loadSynchronously(url: URL) throws -> AgentPersistentState {
         guard FileManager.default.fileExists(atPath: url.path) else { return .init() }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
         return try decoder.decode(AgentPersistentState.self, from: Data(contentsOf: url))
+    }
+    private static func readBytes(url: URL) throws -> Data? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try Data(contentsOf: url)
+    }
+    private static func withStoreLock<Value>(url: URL, executionLease: AgentWorkflowExecutionScope.Lease?, _ body: () throws -> Value) throws -> Value {
+        if let executionLease { return try executionLease.commitHoldingStore(url, body) }
+        return try withStoreLock(url: url, body)
+    }
+
+    fileprivate static func withStoreLock<Value>(url: URL, _ body: () throws -> Value) throws -> Value {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let lockURL = directory.appending(path: ".\(url.lastPathComponent).lock")
+        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 else {
+            throw AgentServiceError.concurrentUpdate
+        }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno != EINTR { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        defer { _ = flock(fd, LOCK_UN) }
+        return try body()
     }
     private static func saveSynchronously(_ state: AgentPersistentState, url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

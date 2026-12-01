@@ -95,7 +95,7 @@ private struct WorkflowDirectProvider: InteractiveToolProvider {
     private func fixture(trigger: AgentWorkflowTrigger = .manual, twoSteps: Bool = false, reference: Bool = false,
                          question: Bool = false, silent: Bool = false, gate: WorkflowDirectGate? = nil,
                          write: Bool = false, peer: Bool = false) async throws -> (URL, AppModel, AgentWorkflow, UUID, WorkflowDirectProbe) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-workflow-direct-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-workflow-direct-\(UUID())")
         let service = try AgentService(storeURL: root.appending(path: "agents.json"))
         let agent = try await service.create(name: "Workflow owner", instructions: "WORKFLOW_PERSONA",
             providerID: "workflow-direct-fixture", modelID: "fixture", at: base)
@@ -184,7 +184,9 @@ private struct WorkflowDirectProvider: InteractiveToolProvider {
         defer { try? FileManager.default.removeItem(at: root) }
         try await approve(model, workflow: workflow, id: id)
         if entry == "event" {
-            await model.dispatchWorkflowAuthenticatedEvent(.init(connectorID: connector, kind: "fixture", externalEventID: "fixture-1", payloadJSON: Data("{}".utf8), occurredAt: base))
+            #expect(await model.dispatchWorkflowAuthenticatedEvent(.init(connectorID: connector, kind: "fixture", externalEventID: "fixture-1", payloadJSON: Data("{}".utf8), occurredAt: base)))
+            try await eventually { await model.workflowService?.runs(workflowID: workflow.id).contains(where: { $0.status == .succeeded }) == true }
+            await model.reloadWorkflows()
         } else if entry == "schedule" {
             let due = try #require(model.workflowNextRuns["@hourly"])
             await model.runWorkflowScheduleTick(now: due)
@@ -198,6 +200,31 @@ private struct WorkflowDirectProvider: InteractiveToolProvider {
         expectNoDifference(requests.count, entry == "replay" ? 2 : 1); expectNoDifference(plain.count, 0)
         #expect(model.workflowRuns.allSatisfy { $0.status == .succeeded })
         #expect(requests.allSatisfy { $0.conversationID == id })
+    }
+
+    @Test func queuedEventCannotAcquireASessionApprovedAfterItsAdmission() async throws {
+        let trigger = AgentWorkflowTrigger.event("connector:\(connector.uuidString.lowercased()):fixture")
+        let (root, model, workflow, id, probe) = try await fixture(trigger: trigger)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let agentID = try #require(workflow.agentID), gate = WorkflowDirectGate()
+        let lane = Task { try await model.agentExecutionScheduler.withExclusiveAccess(agentID: agentID) { await gate.wait() } }
+        defer { lane.cancel(); Task { await gate.release() } }
+        try await eventually { await gate.started }
+        let manual = Task { await model.runWorkflowNow(id: workflow.id) }
+        try await eventually { await model.workflowService?.runs(workflowID: workflow.id).contains(where: { $0.status == .running }) == true }
+        #expect(await model.dispatchWorkflowAuthenticatedEvent(.init(connectorID: connector, kind: "fixture",
+            externalEventID: "queued-before-review", payloadJSON: Data("{}".utf8), occurredAt: base)))
+        try await approve(model, workflow: workflow, id: id)
+        await gate.release(); _ = await lane.result; await manual.value
+        try await eventually {
+            await model.workflowService?.runs(workflowID: workflow.id).contains(where: {
+                if case .trigger = $0.origin { return $0.status == .failed }
+                return false
+            }) == true
+        }
+        let plain = await probe.plain, shared = await probe.shared
+        expectNoDifference(plain.count, 1)
+        expectNoDifference(shared.count, 0)
     }
     @Test func unreviewedWorkflowDoesNotReadConversationAndRevocationRestoresTextOnly() async throws {
         let (root, model, workflow, id, probe) = try await fixture()

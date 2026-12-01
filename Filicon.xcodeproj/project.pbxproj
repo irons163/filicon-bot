@@ -56,6 +56,8 @@
 		88499787D4AFDB2F06F7715A62CB5316 /* FiliconAutomations in Frameworks */ = {isa = PBXBuildFile; productRef = 35E3D28E6539EB7128A7F1AE2C3CDF8F /* FiliconAutomations */; };
 		8ABAE6570AA0EEAA8D1C1FDB06774DCD /* UpdateIdleMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 078C177EB3448DB5B70C38FB31426054 /* UpdateIdleMonitor.swift */; };
 		8E79FCFFFDB909105E2810D10BA56691 /* MCPApprovalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAA72EBDB2BCF5DC313E10BF1756D95F /* MCPApprovalView.swift */; };
+		A8EF00000000000000000001 /* MCPFormView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8EF00000000000000000002 /* MCPFormView.swift */; };
+		A8EF00000000000000000003 /* MCPResourceBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8EF00000000000000000004 /* MCPResourceBrowser.swift */; };
 		8E98191431CD0F8A1474415DD401679E /* FiliconPlugins in Frameworks */ = {isa = PBXBuildFile; productRef = D6A836E7AAF7F02C0FCC4F6AA9D7E465 /* FiliconPlugins */; };
 		8F7DA4A1DC699D28F054E221A8A20763 /* WorkflowComposerReferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = 226C6CBD25A91E88C35B7CF37EA1D853 /* WorkflowComposerReferences.swift */; };
 		9394242EFE6943ECC5015485CE2552E0 /* WorkspaceNavigationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 342F439F73F5BE0522CC4F8321E96C08 /* WorkspaceNavigationBridge.swift */; };
@@ -239,6 +241,8 @@
 		AFC1EC4CCC436B1232B48B752FB3CC8D /* WorkflowWorkspaceView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkflowWorkspaceView.swift; sourceTree = "<group>"; };
 		B837E17F1F3B6F651448A1E4930B6EDA /* AutoReviewSettingsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AutoReviewSettingsView.swift; sourceTree = "<group>"; };
 		BAA72EBDB2BCF5DC313E10BF1756D95F /* MCPApprovalView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MCPApprovalView.swift; sourceTree = "<group>"; };
+		A8EF00000000000000000002 /* MCPFormView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MCPFormView.swift; sourceTree = "<group>"; };
+		A8EF00000000000000000004 /* MCPResourceBrowser.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MCPResourceBrowser.swift; sourceTree = "<group>"; };
 		BD3A6E4EE05C34C8E0E5AF9A47AEEAD4 /* es */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.strings; name = es; path = es.lproj/Localizable.strings; sourceTree = "<group>"; };
 		C5F2B8935D1846BA29CA5800CCCF1CD6 /* AgentWorkflowApprovalDetails.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AgentWorkflowApprovalDetails.swift; sourceTree = "<group>"; };
 		C6EEDE36A0752435764B0A2437282789 /* FiliconTheme.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = FiliconTheme.swift; sourceTree = "<group>"; };
@@ -430,6 +434,8 @@
 				28DDFEFF42E37748B2BF816DA8D55040 /* InAppNotificationView.swift */,
 				7F1C70F528B6D3A0C988B899E902B5AE /* MCPAccountsView.swift */,
 				BAA72EBDB2BCF5DC313E10BF1756D95F /* MCPApprovalView.swift */,
+				A8EF00000000000000000002 /* MCPFormView.swift */,
+				A8EF00000000000000000004 /* MCPResourceBrowser.swift */,
 				A21053C7501BA1D717F127F4A724A1E7 /* PersistenceRecoveryView.swift */,
 				869C2CF2D5DA9D071069ECEA564D57BB /* PetAvatarImage.swift */,
 				0578528F9374AE3D4F122F6EF7873AF1 /* PrivateSkillsView.swift */,
@@ -769,6 +775,8 @@
 				DE39492AFBD4144A6320C8A7E2448B16 /* InAppNotificationView.swift in Sources */,
 				EBFF146CD54FA1B0C31BD8FCB034A9C7 /* MCPAccountsView.swift in Sources */,
 				8E79FCFFFDB909105E2810D10BA56691 /* MCPApprovalView.swift in Sources */,
+				A8EF00000000000000000001 /* MCPFormView.swift in Sources */,
+				A8EF00000000000000000003 /* MCPResourceBrowser.swift in Sources */,
 				83637B0388DB1DAB6DFF09972CB6BAC6 /* PersistenceRecoveryView.swift in Sources */,
 				1CD68EC97ED94DF5833AFC3797DAB0E4 /* PetAvatarImage.swift in Sources */,
 				EC609FB3F016B797CFC240A4ADC07766 /* PrivateSkillsView.swift in Sources */,

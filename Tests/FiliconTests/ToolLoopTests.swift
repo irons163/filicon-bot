@@ -33,6 +33,99 @@ private actor ToolExecutionProbe {
     func end(cancelled wasCancelled: Bool = false) { active -= 1; if wasCancelled { cancelled += 1 } }
 }
 
+private struct InterruptedInteractiveProvider: InteractiveToolProvider {
+    let descriptor = ProviderDescriptor(id: "scripted-tools", displayName: "Interactive fixture", requiresAPIKey: false)
+    let call: NormalizedToolCall
+    func models() async throws -> [AIModel] { [.init(id: "scripted")] }
+    func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, any Error> {
+        AsyncThrowingStream { $0.finish(throwing: CancellationError()) }
+    }
+    func stream(_ request: InferenceRequest,
+                executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, any Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do { _ = try await executeTool(call); continuation.finish() }
+                catch { continuation.finish(throwing: CancellationError()) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (false, false, false), (true, false, false), (false, true, false),
+    (true, true, false), (false, true, true), (true, true, true),
+], [false, true])
+func cancelledTurnPreservesRemoteOutcomeErrorAfterToolCleanup(scenario: (Bool, Bool, Bool), timeout: Bool) async throws {
+    let (interactive, unknown, unsaved) = scenario
+    let call = try toolCall("remote-task", "remote")
+    let provider: any AIProvider = interactive ? InterruptedInteractiveProvider(call: call) : ScriptedToolProvider { _, _ in toolEvents(call) }
+    let probe = ToolExecutionProbe()
+    let executor = ClosureToolExecutor(descriptor: .init(name: "remote", inputSchema: Data(#"{"type":"object"}"#.utf8))) { _, _ in
+        await probe.begin()
+        do { try await Task.sleep(for: .seconds(60)) }
+        catch {
+            await probe.end(cancelled: true)
+            if unknown { throw ToolRemoteOutcomeUnknown(finalStateUnsaved: unsaved) }
+            throw CancellationError()
+        }
+        throw CancellationError()
+    }
+    let registry = ProviderRegistry()
+    await registry.register(provider)
+    let coordinator = TurnCoordinator(registry: registry, toolCatalog: ToolCatalog([executor]))
+    let conversation = UUID()
+    let operation = Task { () -> Bool in
+        do {
+            try await coordinator.send(request: .init(conversationID: conversation, modelID: "scripted", messages: []),
+                providerID: "scripted-tools", executionTimeout: timeout ? .seconds(10) : nil) { _ in }
+            return false
+        } catch let outcome as ToolRemoteOutcomeUnknown {
+            return unknown && outcome.finalStateUnsaved == unsaved
+        } catch { return !unknown && error is CancellationError }
+    }
+    defer { operation.cancel() }
+    var started = false
+    for _ in 0..<500 {
+        if await probe.active == 1 { started = true; break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    try #require(started)
+    await coordinator.cancel(conversationID: conversation)
+    #expect(await operation.value)
+    #expect(await probe.cancelled == 1)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+func timedOutTurnPreservesUnknownRemoteOutcome(interactive: Bool, unknown: Bool) async throws {
+    let call = try toolCall("remote-task", "remote")
+    let provider: any AIProvider = interactive ? InterruptedInteractiveProvider(call: call) : ScriptedToolProvider { _, _ in toolEvents(call) }
+    let probe = ToolExecutionProbe()
+    let executor = ClosureToolExecutor(descriptor: .init(name: "remote", inputSchema: Data(#"{"type":"object"}"#.utf8))) { _, _ in
+        await probe.begin()
+        do { try await Task.sleep(for: .seconds(60)) }
+        catch {
+            await probe.end(cancelled: true)
+            if unknown { throw ToolRemoteOutcomeUnknown(finalStateUnsaved: true) }
+            throw CancellationError()
+        }
+        throw CancellationError()
+    }
+    let registry = ProviderRegistry()
+    await registry.register(provider)
+    let coordinator = TurnCoordinator(registry: registry, toolCatalog: ToolCatalog([executor]))
+    do {
+        try await coordinator.send(request: .init(conversationID: UUID(), modelID: "scripted", messages: []),
+            providerID: "scripted-tools", executionTimeout: .milliseconds(300)) { _ in }
+        Issue.record("Timed out operation succeeded")
+    } catch let outcome as ToolRemoteOutcomeUnknown {
+        #expect(unknown && outcome.finalStateUnsaved)
+    } catch {
+        #expect(!unknown && error.localizedDescription == "The delegated agent response timed out.")
+    }
+    #expect(await probe.cancelled == 1)
+}
+
 private actor ToolAuditProbe: ToolLoopTransactionHook {
     private(set) var records: [([NormalizedToolCall], [NormalizedToolResult])] = []
     func persist(step: Int, calls: [NormalizedToolCall], results: [NormalizedToolResult], context: ToolContext) async throws { records.append((calls, results)) }
@@ -144,6 +237,40 @@ private struct PolicyContextExecutor: ToolExecutor, ToolRuntimeContextProviding 
     #expect(events.contains(.toolResult(.init(callID: "c1", content: [.text("result-hi")]))))
     #expect(events.contains(.textDelta("after tool")))
     #expect(await audit.records.count == 1)
+}
+
+@Test(arguments: ["valid", "silent", "different", "multiple"])
+func terminalToolExecutesOnlyTheSelectedSingleCall(mode: String) async throws {
+    let reply = try toolCall("reply", "echo", "{\"value\":\"reply\"}")
+    let other = try toolCall("other", "different", "{\"value\":\"unrequested\"}")
+    let provider = ScriptedToolProvider { step, request in
+        #expect(step == 0)
+        #expect(request.terminalTool == "echo")
+        #expect(request.tools.map(\.name) == ["echo"])
+        switch mode {
+        case "valid": return toolEvents(reply)
+        case "silent": return [.textDelta("private"), .completed(.stop)]
+        case "different": return toolEvents(other)
+        default: return Array(toolEvents(reply).dropLast()) + toolEvents(other)
+        }
+    }
+    let publisher = ClosureToolExecutor(descriptor: .init(name: "echo", inputSchema: objectSchema)) { call, _ in
+        .init(callID: call.id, content: [.text("delivered")])
+    }
+    let unrelated = ClosureToolExecutor(descriptor: .init(name: "different", inputSchema: objectSchema)) { call, _ in
+        Issue.record("The unrelated tool must not run")
+        return .init(callID: call.id, content: [])
+    }
+    let audit = ToolAuditProbe()
+    let loop = ToolLoop(provider: provider, catalog: ToolCatalog([publisher, unrelated]), transactionHook: audit)
+    let request = InferenceRequest(conversationID: UUID(), modelID: "scripted", messages: [], terminalTool: "echo")
+    if mode == "valid" {
+        let events = try await collectToolLoop(loop, request: request)
+        #expect(events.contains(.toolResult(.init(callID: "reply", content: [.text("delivered")]))))
+    } else {
+        await #expect(throws: ProviderError.invalidResponse) { _ = try await collectToolLoop(loop, request: request) }
+    }
+    #expect(await audit.records.count == (mode == "valid" ? 1 : 0))
 }
 
 @Test func parallelSafeCallsRunTogetherButResultsKeepCallOrder() async throws {

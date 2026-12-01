@@ -42,7 +42,7 @@ private struct SuccessfulTurnMemoryProvider: AIProvider {
 @Suite("Turn memory app integration")
 struct TurnMemoryAppIntegrationTests {
     @Test @MainActor func successfulPersistedTurnsCommitMemoryWithoutDuplicatingHydratedInference() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = TestScratch.directory
             .appending(path: "filicon-turn-memory-app-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
@@ -78,6 +78,8 @@ struct TurnMemoryAppIntegrationTests {
         expectNoDifference(hostContext.count, 2)
         expectNoDifference(hostContext.filter { $0.text.hasPrefix("Current Filicon host-tool permissions") }.count, 1)
         expectNoDifference(hostContext.filter { $0.text.contains("SendMessage publishes text") }.count, 1)
+        expectNoDifference(hostContext.filter { $0.text.contains("SendMessage publishes text")
+            && $0.text.contains("Deliver your answer to the current user with SendMessage.") }.count, 1)
         let transcript = requests[1].messages.filter { $0.role != .system }
         expectNoDifference(transcript.map(\.role), [.user, .assistant, .user])
         expectNoDifference(transcript.map(\.text), ["first question", "durable answer", "second question"])

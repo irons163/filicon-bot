@@ -44,18 +44,21 @@ private struct StoredTokens: Codable, Sendable {
     var refreshToken: String
     var expiresAt: Date?
     var revoked: Bool
+    var sessionRevision: UUID?
 
-    init(accessToken: String, refreshToken: String, expiresAt: Date?, revoked: Bool = false) {
+    init(accessToken: String, refreshToken: String, expiresAt: Date?, revoked: Bool = false, sessionRevision: UUID? = nil) {
         self.accessToken = accessToken; self.refreshToken = refreshToken; self.expiresAt = expiresAt; self.revoked = revoked
+        self.sessionRevision = sessionRevision
     }
 
-    private enum CodingKeys: String, CodingKey { case accessToken, refreshToken, expiresAt, revoked }
+    private enum CodingKeys: String, CodingKey { case accessToken, refreshToken, expiresAt, revoked, sessionRevision }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         accessToken = try c.decode(String.self, forKey: .accessToken)
         refreshToken = try c.decode(String.self, forKey: .refreshToken)
         expiresAt = try c.decodeIfPresent(Date.self, forKey: .expiresAt)
         revoked = try c.decodeIfPresent(Bool.self, forKey: .revoked) ?? false
+        sessionRevision = try c.decodeIfPresent(UUID.self, forKey: .sessionRevision)
     }
 }
 
@@ -81,7 +84,13 @@ public actor AccountController {
     private var generation: UInt64 = 0
     private var credentialMutationActive = false
     private var credentialMutationWaiters: [CheckedContinuation<Void, Never>] = []
-    public private(set) var state: AccountState = .loggedOut(retainedButRevoked: false)
+    private var authenticatedSessionRevision: UUID?
+    public private(set) var state: AccountState = .loggedOut(retainedButRevoked: false) {
+        didSet {
+            if case .signedIn = state { return }
+            authenticatedSessionRevision = nil
+        }
+    }
 
     public init(provider: any AccountProvider, secrets: any AccountSecretStore, authorizationEndpoint: URL, clientID: String, callbackURL: URL, now: @escaping @Sendable () -> Date = Date.init) {
         self.provider = provider; self.secrets = secrets; self.authorizationEndpoint = authorizationEndpoint
@@ -136,8 +145,11 @@ public actor AccountController {
         let operation = generation
         do {
             let tokens = try await provider.exchange(code: codes[0], redirectURI: callbackURL, verifier: pending.verifier)
-            try check(operation); try await persist(tokens, operation: operation, fallbackRefreshToken: nil)
+            let revision = UUID()
+            try check(operation)
+            try await persist(tokens, operation: operation, fallbackRefreshToken: nil, sessionRevision: revision)
             let profile = try await provider.profile(accessToken: tokens.accessToken); try check(operation)
+            authenticatedSessionRevision = revision
             state = .signedIn(.init(profile: profile, expiresAt: tokens.expiresAt)); return state
         } catch let error as AuthenticationError { throw error }
         catch {
@@ -162,6 +174,7 @@ public actor AccountController {
         if let expiry = stored.expiresAt, expiry <= now() { state = .expired(nil); return state }
         do {
             let profile = try await provider.profile(accessToken: stored.accessToken); try check(operation)
+            authenticatedSessionRevision = stored.sessionRevision
             state = .signedIn(.init(profile: profile, expiresAt: stored.expiresAt))
         } catch let error as AuthenticationError where error == .superseded { return state }
         catch { if operation == generation { state = .error(Self.failure(for: error, refreshing: false), previous: nil) } }
@@ -175,15 +188,21 @@ public actor AccountController {
         let stored: StoredTokens
         do {
             guard let value = try await readCredential(), !value.revoked, Self.valid(value) else { throw AuthenticationError.notSignedIn }
-            try check(operation); stored = value
+            try check(operation)
+            if let authenticatedSessionRevision, value.sessionRevision != authenticatedSessionRevision {
+                throw AuthenticationError.superseded
+            }
+            stored = value
         } catch let error as AuthenticationError { throw error }
         catch { if operation == generation { state = .error(.secureStorage, previous: previous) }; throw error }
 
         state = .refreshing(previous)
         do {
             let tokens = try await provider.refresh(refreshToken: stored.refreshToken); try check(operation)
-            try await persist(tokens, operation: operation, fallbackRefreshToken: stored.refreshToken)
+            let revision = stored.sessionRevision ?? UUID()
+            try await persist(tokens, operation: operation, fallbackRefreshToken: stored.refreshToken, sessionRevision: revision)
             let profile = try await provider.profile(accessToken: tokens.accessToken); try check(operation)
+            authenticatedSessionRevision = revision
             state = .signedIn(.init(profile: profile, expiresAt: tokens.expiresAt)); return state
         } catch let error as AuthenticationError { throw error }
         catch {
@@ -233,15 +252,32 @@ public actor AccountController {
         return stored.accessToken
     }
 
+    /// Returns comparison metadata for the exact authenticated login. A
+    /// re-login generates a new revision even for the same account. A
+    /// credential read failure is distinct from revoked or absent authority.
+    public func currentRecoveryRevision(accountID: String) async throws -> UUID? {
+        let operation = generation
+        guard let revision = authenticatedSessionRevision,
+              case .signedIn(let session) = state, session.profile.id == accountID,
+              session.expiresAt.map({ $0 > now() }) ?? true else { return nil }
+        let stored = try await readCredential()
+        guard operation == generation, authenticatedSessionRevision == revision,
+              case .signedIn(let current) = state, current == session,
+              let stored, Self.valid(stored), stored.sessionRevision == revision,
+              stored.expiresAt.map({ $0 > now() }) ?? true else { return nil }
+        return revision
+    }
+
     private func readCredential() async throws -> StoredTokens? {
         guard let data = try await secrets.read(Self.tokenKey) else { return nil }
         guard data.count <= Self.maximumStoredCredentialByteCount else { throw AuthenticationError.invalidCredential }
         return try JSONDecoder().decode(StoredTokens.self, from: data)
     }
 
-    private func persist(_ tokens: OAuthTokens, operation: UInt64, fallbackRefreshToken: String?) async throws {
+    private func persist(_ tokens: OAuthTokens, operation: UInt64, fallbackRefreshToken: String?, sessionRevision: UUID) async throws {
         let refresh = tokens.refreshToken.isEmpty ? (fallbackRefreshToken ?? "") : tokens.refreshToken
-        let stored = StoredTokens(accessToken: tokens.accessToken, refreshToken: refresh, expiresAt: tokens.expiresAt)
+        let stored = StoredTokens(accessToken: tokens.accessToken, refreshToken: refresh, expiresAt: tokens.expiresAt,
+                                  sessionRevision: sessionRevision)
         guard Self.valid(stored) else { throw AuthenticationError.invalidCredential }
         let data = try JSONEncoder().encode(stored)
         guard data.count <= Self.maximumStoredCredentialByteCount else { throw AuthenticationError.invalidCredential }

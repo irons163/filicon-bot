@@ -16,10 +16,10 @@ The reference is `grok-bot-0.18-reconstructed` at
 fallback content. Its root `package-lock.json` pins public KaTeX **0.16.45**.
 
 The opaque recovered `katex-DHMw6HUq.js` asset is unavailable in this checkout.
-Filicon imports the exact public package version and verifies the archive's
-SHA-512 against that lockfile. This is not a claim of byte equivalence with the
-original shipped asset, or support for optional KaTeX extensions not imported by
-the reference. The package MIT license is included unchanged.
+Filicon now imports public KaTeX **0.19.1** to address the advisory affecting
+the historical reference version, and verifies the archive's pinned SHA-512.
+This is not a claim of byte equivalence with the original shipped asset or
+support for optional extensions. The package MIT license is included unchanged.
 
 `Sources/FiliconRichContent/Resources/KaTeX` contains the engine, stylesheet,
 20 WOFF2 fonts and license. Its manifest records every file's bytes and SHA-256;
@@ -28,9 +28,9 @@ does not install dependencies or execute package scripts. To reproduce an import
 from the already-downloaded, pinned archive:
 
 ```sh
-ruby scripts/import-katex.rb /explicit/path/katex-0.16.45.tgz
+ruby scripts/import-katex.rb /explicit/path/katex-0.19.1.tgz
 ruby scripts/verify-katex.rb Sources/FiliconRichContent/Resources/KaTeX
-FILICON_KATEX_IMPORT_ARCHIVE=/explicit/path/katex-0.16.45.tgz ruby scripts/test-katex.rb
+FILICON_KATEX_IMPORT_ARCHIVE=/explicit/path/katex-0.19.1.tgz ruby scripts/test-katex.rb
 ```
 
 Importer tests use a temporary repository fixture, not the actual vendor files.

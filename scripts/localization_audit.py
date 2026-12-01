@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check UI localization coverage, duplicate keys, and interpolation integrity."""
+"""Check UI localization coverage, duplicate keys, interpolation, and shortcuts."""
 import argparse
 import json
 import re
@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RESOURCES = ROOT / 'Sources/Filicon/Resources'
 LANGUAGES = ('en', 'zh-Hant', 'zh-Hans', 'fr', 'es', 'ja', 'ko')
+KEYBOARD_SHORTCUT = re.compile(r'[⌃⌥⇧⌘]+[A-Z0-9]')
 UI_CALL = re.compile(r'\b(?:Text|Button|Label|Section|Picker|TextField|SecureField|Toggle|ContentUnavailableView|LabeledContent|Window|CommandMenu|Link|GroupBox|DisclosureGroup|Menu)\s*\(|\.(?:help|navigationTitle|alert|confirmationDialog|accessibilityLabel|accessibilityHint)\s*\(')
 
 def string_end(source, start):
@@ -90,6 +91,8 @@ def main():
                 failures.append(f'{language}: altered internal link: {key}')
             if sorted(re.findall(r'\{\d+\}', key)) != sorted(re.findall(r'\{\d+\}', value)):
                 failures.append(f'{language}: placeholders differ: {key}')
+            if sorted(KEYBOARD_SHORTCUT.findall(key)) != sorted(KEYBOARD_SHORTCUT.findall(value)):
+                failures.append(f'{language}: keyboard shortcuts differ: {key}')
     bare = []
     for path in (ROOT / 'Sources/Filicon').glob('*.swift'):
         source = path.read_text()

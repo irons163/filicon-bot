@@ -1,16 +1,17 @@
 {
   "package": "mermaid",
-  "version": "11.16.0",
-  "source": "https://registry.npmjs.org/mermaid/-/mermaid-11.16.0.tgz",
-  "integrity": "sha512-Zvm3kbstgdpvIJPPItlL7fppIZ3kibvc1oZIGxdvk9t6UFz6flv+Jw7FtRGKwfcI8OckmH04LqG6LlS6X4B1pA==",
+  "version": "12.3.0",
+  "source": "https://registry.npmjs.org/mermaid/-/mermaid-12.3.0.tgz",
+  "integrity": "sha512-4113TdXeLAsMruJ79OpFL5O8+LTFXhQqZ260rF3tgUmiNAtRm4Uume04I+65PRN6yZ69J4f8rVYWW8zRk65UYw==",
   "referenceCommit": "a9f633e09d49a85829b8236331b9e21f7e612634",
-  "provenance": "Clean public package within the recovered declared range; no opaque shipped-byte equivalence or shipped dependency lock is claimed.",
-  "sourceMapSHA256": "1b1d76aab2a471a2b6387daa008323004e15d85719a08d587c3a3947a67ec841",
-  "embeddedParserMatches": 32,
+  "provenance": "Security-updated public archive, not recovered reference bytes. Parser chunks are from the upstream monorepo build and are not byte-identical to the separately published parser archive.",
+  "sourceMapSHA256": "f6b1ad03024f1433e068c54e79c6e0cfb3e8a6ec7fa6113e130462f8752ee2a9",
+  "embeddedParserChunks": 32,
+  "embeddedParserArchiveMatches": 0,
   "files": {
     "package/dist/mermaid.min.js": {
-      "bytes": 3565102,
-      "sha256": "74d7c46dabca328c2294733910a8aa1ed0c37451776e8d5295da38a2b758fb9b"
+      "bytes": 5537838,
+      "sha256": "336df803d87a38b70a01e736e666c8f7601d2ce42f5e47c8fafe5d721074b9a3"
     },
     "package/LICENSE": {
       "bytes": 1089,
@@ -36,13 +37,13 @@
       "cacheFile": "braintree+sanitize-url-7.1.2.tgz"
     },
     {
-      "name": "@chevrotain/gast",
-      "version": "11.1.2",
-      "sourceIdentity": "@chevrotain+gast@11.1.2",
-      "source": "https://registry.npmjs.org/@chevrotain/gast/-/gast-11.1.2.tgz",
-      "integrity": "sha512-Z9zfXR5jNZb1Hlsd/p+4XWeUFugrHirq36bKzPWDSIacV+GPSVXdk+ahVWZTwjhNwofAWg/sZg58fyucKSQx5g==",
-      "archiveBytes": 11987,
-      "archiveSHA256": "10d6ea7e6884108dd7167c0aed54c300b525683574e9336ff1507a472414df1e",
+      "name": "@chevrotain/cst-dts-gen",
+      "version": "13.2.0",
+      "sourceIdentity": "@chevrotain+cst-dts-gen@13.2.0",
+      "source": "https://registry.npmjs.org/@chevrotain/cst-dts-gen/-/cst-dts-gen-13.2.0.tgz",
+      "integrity": "sha512-bA9dvWlhAUcHkNwU+8w9yiUxJPlj/Lm3VqS7MD+NbIR/7LmpNLuK/AWNFdCo/T3SK5ND0/UHf3IJvl/Jn/i6yg==",
+      "archiveBytes": 8977,
+      "archiveSHA256": "c157cd28cf92702c3af7a2634dfb12524cdc38b91243fe1ddcc0b2c09a53c32b",
       "license": "Apache-2.0",
       "notices": {
         "package/LICENSE.txt": {
@@ -50,16 +51,33 @@
           "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
         }
       },
-      "cacheFile": "chevrotain+gast-11.1.2.tgz"
+      "cacheFile": "chevrotain+cst-dts-gen-13.2.0.tgz"
+    },
+    {
+      "name": "@chevrotain/gast",
+      "version": "13.2.0",
+      "sourceIdentity": "@chevrotain+gast@13.2.0",
+      "source": "https://registry.npmjs.org/@chevrotain/gast/-/gast-13.2.0.tgz",
+      "integrity": "sha512-bCARdAsG+eEbOveSXcOAC7pVxA04I1ionzeMOwIYf5NX7SaS7zgn4Dgug2BSqoL+iyKeMNSorQjsFSHJHsCNwg==",
+      "archiveBytes": 11724,
+      "archiveSHA256": "9e30e0bc48ef56a23b8c2138587b39a0805ae9a4679e56f9d8855d95875805eb",
+      "license": "Apache-2.0",
+      "notices": {
+        "package/LICENSE.txt": {
+          "bytes": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        }
+      },
+      "cacheFile": "chevrotain+gast-13.2.0.tgz"
     },
     {
       "name": "@chevrotain/regexp-to-ast",
-      "version": "11.1.2",
-      "sourceIdentity": "@chevrotain+regexp-to-ast@11.1.2",
-      "source": "https://registry.npmjs.org/@chevrotain/regexp-to-ast/-/regexp-to-ast-11.1.2.tgz",
-      "integrity": "sha512-nMU3Uj8naWer7xpZTYJdxbAs6RIv/dxYzkYU8GSwgUtcAAlzjcPfX1w+RKRcYG8POlzMeayOQ/znfwxEGo5ulw==",
-      "archiveBytes": 19979,
-      "archiveSHA256": "bda3be7ab6ad851d5bc723af365c547e630ddb3f065c2b0513c1a9ac69757294",
+      "version": "13.2.0",
+      "sourceIdentity": "@chevrotain+regexp-to-ast@13.2.0",
+      "source": "https://registry.npmjs.org/@chevrotain/regexp-to-ast/-/regexp-to-ast-13.2.0.tgz",
+      "integrity": "sha512-kxpUkLtiaK09ph+dib+Yvm+3sWSnuwlo25gqfKRgTPNmF6H7uW4gVkMjaRdtnN783S9sM6vUNWh9CsxYX4QwKw==",
+      "archiveBytes": 19972,
+      "archiveSHA256": "7ad58991f3bb9da70513559746faf373103bae4857c4e77fbf4efa1d3bd9ef0b",
       "license": "Apache-2.0",
       "notices": {
         "package/LICENSE.txt": {
@@ -67,16 +85,16 @@
           "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
         }
       },
-      "cacheFile": "chevrotain+regexp-to-ast-11.1.2.tgz"
+      "cacheFile": "chevrotain+regexp-to-ast-13.2.0.tgz"
     },
     {
       "name": "@chevrotain/utils",
-      "version": "11.1.2",
-      "sourceIdentity": "@chevrotain+utils@11.1.2",
-      "source": "https://registry.npmjs.org/@chevrotain/utils/-/utils-11.1.2.tgz",
-      "integrity": "sha512-4mudFAQ6H+MqBTfqLmU7G1ZwRzCLfJEooL/fsF6rCX5eePMbGhoy5n4g+G4vlh2muDcsCTJtL+uKbOzWxs5LHA==",
-      "archiveBytes": 6532,
-      "archiveSHA256": "be2de827ae6eaa5cbd1fa1e912302139992da39e483970cf20556de5cba0194a",
+      "version": "13.2.0",
+      "sourceIdentity": "@chevrotain+utils@13.2.0",
+      "source": "https://registry.npmjs.org/@chevrotain/utils/-/utils-13.2.0.tgz",
+      "integrity": "sha512-SzKYY68rseOrb9KILVzPsl6SjkQtdWw01SRGB5aCVI5kFcHltQsOYV3JB0Ffst72DgkvHCyDQ0NLwxtmCCf97Q==",
+      "archiveBytes": 6528,
+      "archiveSHA256": "f80040e4e1e6880a9c404e2ee33cff3329ae455efb3505bd9693cfe5bb5c93b9",
       "license": "Apache-2.0",
       "notices": {
         "package/LICENSE.txt": {
@@ -84,7 +102,7 @@
           "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
         }
       },
-      "cacheFile": "chevrotain+utils-11.1.2.tgz"
+      "cacheFile": "chevrotain+utils-13.2.0.tgz"
     },
     {
       "name": "@iconify/utils",
@@ -122,12 +140,12 @@
     },
     {
       "name": "chevrotain-allstar",
-      "version": "0.3.1",
-      "sourceIdentity": "chevrotain-allstar@0.3.1_chevrotain@11.1.2",
-      "source": "https://registry.npmjs.org/chevrotain-allstar/-/chevrotain-allstar-0.3.1.tgz",
-      "integrity": "sha512-b7g+y9A0v4mxCW1qUhf3BSVPg+/NvGErk/dOkrDaHA0nQIQGAtrOjlX//9OQtRlSCy+x9rfB5N8yC71lH1nvMw==",
-      "archiveBytes": 28317,
-      "archiveSHA256": "51027c5355c69e6404bb6415e2cd27594569616f97daf613535b662cc5cf0763",
+      "version": "0.5.0",
+      "sourceIdentity": "chevrotain-allstar@0.5.0_chevrotain@13.2.0",
+      "source": "https://registry.npmjs.org/chevrotain-allstar/-/chevrotain-allstar-0.5.0.tgz",
+      "integrity": "sha512-KV7jVd28Qp4Kg9Ovhwlx5vyucoQxqxB22DLpxqRR2YDsHUHirr/NHAHx5bYk+bhJCD88xrLvOrfjlrrZRVa2Mg==",
+      "archiveBytes": 32565,
+      "archiveSHA256": "86e2f455a782a9fcfaa0e7a3e4f06acad6cf2126becfe6d5d17ff7bc8b3dd17b",
       "license": "MIT",
       "notices": {
         "package/LICENSE": {
@@ -135,16 +153,16 @@
           "sha256": "1db2cfbc7ce5fa3b82699b4ac4badce8984084d25b5308ece00f5c9b1381a0a5"
         }
       },
-      "cacheFile": "chevrotain-allstar-0.3.1.tgz"
+      "cacheFile": "chevrotain-allstar-0.5.0.tgz"
     },
     {
       "name": "chevrotain",
-      "version": "11.1.2",
-      "sourceIdentity": "chevrotain@11.1.2",
-      "source": "https://registry.npmjs.org/chevrotain/-/chevrotain-11.1.2.tgz",
-      "integrity": "sha512-opLQzEVriiH1uUQ4Kctsd49bRoFDXGGSC4GUqj7pGyxM3RehRhvTlZJc1FL/Flew2p5uwxa1tUDWKzI4wNM8pg==",
-      "archiveBytes": 298709,
-      "archiveSHA256": "bf2d28019e3a6b2d5f0980440c8467721e6e0a12cdce8b778a32034f3c516297",
+      "version": "13.2.0",
+      "sourceIdentity": "chevrotain@13.2.0",
+      "source": "https://registry.npmjs.org/chevrotain/-/chevrotain-13.2.0.tgz",
+      "integrity": "sha512-GTouk5YzgBxlTPCaDn5q0q2EJKkrYmnPF+HmF8v0Qo4r3iyPG7HJivkN1wthCXZcm3sIcZFpGTRovLPNdJNRCA==",
+      "archiveBytes": 272820,
+      "archiveSHA256": "ce84df5e0b1e990a5f5f5b2e1b719ac63391489ad28ef6b9ae2703dde1c42233",
       "license": "Apache-2.0",
       "notices": {
         "package/LICENSE.txt": {
@@ -152,7 +170,7 @@
           "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
         }
       },
-      "cacheFile": "chevrotain-11.1.2.tgz"
+      "cacheFile": "chevrotain-13.2.0.tgz"
     },
     {
       "name": "cose-base",
@@ -191,7 +209,7 @@
     {
       "name": "cytoscape-cose-bilkent",
       "version": "4.1.0",
-      "sourceIdentity": "cytoscape-cose-bilkent@4.1.0_cytoscape@3.33.3",
+      "sourceIdentity": "cytoscape-cose-bilkent@4.1.0_cytoscape@3.34.0",
       "source": "https://registry.npmjs.org/cytoscape-cose-bilkent/-/cytoscape-cose-bilkent-4.1.0.tgz",
       "integrity": "sha512-wgQlVIUJF13Quxiv5e1gstZ08rnZj2XaLHGoFMYXz7SkNfCDOOteKBE6SYRfA9WxxI/iBc3ajfDoc6hb/MRAHQ==",
       "archiveBytes": 17457,
@@ -208,7 +226,7 @@
     {
       "name": "cytoscape-fcose",
       "version": "2.2.0",
-      "sourceIdentity": "cytoscape-fcose@2.2.0_cytoscape@3.33.3",
+      "sourceIdentity": "cytoscape-fcose@2.2.0_cytoscape@3.34.0",
       "source": "https://registry.npmjs.org/cytoscape-fcose/-/cytoscape-fcose-2.2.0.tgz",
       "integrity": "sha512-ki1/VuRIHFCzxWNrsshHYPs6L7TvLu3DL+TyIGEsRcvVERmxokbf5Gdk7mFxZnTdiGtnA4cfSmjZJMviqSuZrQ==",
       "archiveBytes": 7604808,
@@ -224,12 +242,12 @@
     },
     {
       "name": "cytoscape",
-      "version": "3.33.3",
-      "sourceIdentity": "cytoscape@3.33.3",
-      "source": "https://registry.npmjs.org/cytoscape/-/cytoscape-3.33.3.tgz",
-      "integrity": "sha512-Gej7U+OKR+LZ8kvX7rb2HhCYJ0IhvEFsnkud4SB1PR+BUY/TsSO0dmOW59WEVLu51b1Rm+gQRKoz4bLYxGSZ2g==",
-      "archiveBytes": 1370642,
-      "archiveSHA256": "a8ef58fb60637d5a5ef326fc68fde12e387784b6258b4a2226b926c3621e6b7e",
+      "version": "3.34.0",
+      "sourceIdentity": "cytoscape@3.34.0",
+      "source": "https://registry.npmjs.org/cytoscape/-/cytoscape-3.34.0.tgz",
+      "integrity": "sha512-62rNSrioXw93uliKFBwjukeQyeWwH2PqDrTac31r2P6464u3AUvTk0xS4LVvT251g7IgkFunrI48ZEZGjywSOg==",
+      "archiveBytes": 1376375,
+      "archiveSHA256": "4155f863f4408d18bb637afb5808dff7840ca7361437067faf45bbe8c970e768",
       "license": "MIT",
       "notices": {
         "package/LICENSE": {
@@ -237,7 +255,7 @@
           "sha256": "eb319c6e6f233607f71e8e2f450391751883cfc0eeb3ca7ef574c13d1d9c2203"
         }
       },
-      "cacheFile": "cytoscape-3.33.3.tgz"
+      "cacheFile": "cytoscape-3.34.0.tgz"
     },
     {
       "name": "d3-array",
@@ -853,12 +871,12 @@
     },
     {
       "name": "dayjs",
-      "version": "1.11.20",
-      "sourceIdentity": "dayjs@1.11.20",
-      "source": "https://registry.npmjs.org/dayjs/-/dayjs-1.11.20.tgz",
-      "integrity": "sha512-YbwwqR/uYpeoP4pu043q+LTDLFBLApUP6VxRihdfNTqu4ubqMlGDLd6ErXhEgsyvY0K6nCs7nggYumAN+9uEuQ==",
-      "archiveBytes": 147730,
-      "archiveSHA256": "e0a739b8406c01dcb28595caed88ed01e33f74bb48ce6416bafa7fa8d9d81326",
+      "version": "1.11.21",
+      "sourceIdentity": "dayjs@1.11.21",
+      "source": "https://registry.npmjs.org/dayjs/-/dayjs-1.11.21.tgz",
+      "integrity": "sha512-98IT+HOahAisibz/yjKbzuOBwYcjJ7BCLPzARyHiyEBmRz4fatF+KPJszEHXsGYjUG234aH/cOjW1wwTbKUZlA==",
+      "archiveBytes": 147879,
+      "archiveSHA256": "290ec8bf81878ae4927581d9be74125f07722ea8bbea2ff77a2226dce12df876",
       "license": "MIT",
       "notices": {
         "package/LICENSE": {
@@ -866,24 +884,45 @@
           "sha256": "5faab7526d055651be3aab769d58897be6bd91f3d39d137f25f12dba1b31d5dc"
         }
       },
-      "cacheFile": "dayjs-1.11.20.tgz"
+      "cacheFile": "dayjs-1.11.21.tgz"
     },
     {
       "name": "dompurify",
-      "version": "3.4.0",
-      "sourceIdentity": "dompurify@3.4.0",
-      "source": "https://registry.npmjs.org/dompurify/-/dompurify-3.4.0.tgz",
-      "integrity": "sha512-nolgK9JcaUXMSmW+j1yaSvaEaoXYHwWyGJlkoCTghc97KgGDDSnpoU/PlEnw63Ah+TGKFOyY+X5LnxaWbCSfXg==",
-      "archiveBytes": 215056,
-      "archiveSHA256": "f80229eb7e0aa0943356b82f9884b2493a190febc3d65ac5e1717f96a6a7a7ba",
+      "version": "3.4.17",
+      "sourceIdentity": "dompurify@3.4.17",
+      "source": "https://registry.npmjs.org/dompurify/-/dompurify-3.4.17.tgz",
+      "integrity": "sha512-B/pSlYVHQ58kqISD/yDjuJ1yfzI34m1gF4lAod2bwSRhiN4K5Cl3H8Af7hqB2PmTL911tdEudnnXn5FnhRoz0w==",
+      "archiveBytes": 335573,
+      "archiveSHA256": "056cbdae276897208b88c21d1d779adfa09ad7be488a2f510a28e900d3bbffe7",
       "license": "(MPL-2.0 OR Apache-2.0)",
       "notices": {
         "package/LICENSE": {
-          "bytes": 27729,
-          "sha256": "1b02e03c3fb4f87d476c128f0eb9def1f5a1709d28b180465228bd41574623b7"
+          "bytes": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        "package/LICENSE-MPL": {
+          "bytes": 16726,
+          "sha256": "fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85"
         }
       },
-      "cacheFile": "dompurify-3.4.0.tgz"
+      "cacheFile": "dompurify-3.4.17.tgz"
+    },
+    {
+      "name": "elkjs",
+      "version": "0.12.0",
+      "sourceIdentity": "elkjs@0.12.0",
+      "source": "https://registry.npmjs.org/elkjs/-/elkjs-0.12.0.tgz",
+      "integrity": "sha512-YZcKynxVxYoKIOEpywEPwCFdg+BTbxQRNf3pbwdDCvc8O3kQD8bmIwSxKU1eOTVc4Xo+VG9Te+575mlfvOrhEQ==",
+      "archiveBytes": 1685655,
+      "archiveSHA256": "c1d7719723e020b10724e3ccbc935696a2884f1e78d361cdd03766309e8e8e2a",
+      "license": "EPL-2.0 OR GPL-3.0-or-later",
+      "notices": {
+        "package/LICENSE.md": {
+          "bytes": 14443,
+          "sha256": "637e81f4a1b6b4079535c499fca05e238cf7605c1ff5b76d60d7da7ce96700c9"
+        }
+      },
+      "cacheFile": "elkjs-0.12.0.tgz"
     },
     {
       "name": "es-toolkit",
@@ -901,6 +940,23 @@
         }
       },
       "cacheFile": "es-toolkit-1.45.1.tgz"
+    },
+    {
+      "name": "fastdom",
+      "version": "1.0.12",
+      "sourceIdentity": "fastdom@1.0.12_patch_hash=10bad52c2ff6c742f43492850f2a5a74e9d70a33f42a442cdbda4e174356aa87",
+      "source": "https://registry.npmjs.org/fastdom/-/fastdom-1.0.12.tgz",
+      "integrity": "sha512-LB+xjSTEbjHE1cWsxu+tN2Xqr1kpi+V9aADI7sVM5ZMaXyYGPHULQMzpJMYqOTULK/73pUkWVzzObFRBkPr+hg==",
+      "archiveBytes": 13150,
+      "archiveSHA256": "15e452be64ae3661c3cc9d736524ebb689c23f162765d60741dcc518ec182265",
+      "license": "MIT",
+      "notices": {
+        "package/README.md": {
+          "bytes": 7525,
+          "sha256": "cc5669ab6f7741bb061c8a7244addc8e3af1f84ec7d2445744b59d0169a87d11"
+        }
+      },
+      "cacheFile": "fastdom-1.0.12.tgz"
     },
     {
       "name": "internmap",
@@ -921,12 +977,12 @@
     },
     {
       "name": "js-yaml",
-      "version": "4.1.1",
-      "sourceIdentity": "js-yaml@4.1.1",
-      "source": "https://registry.npmjs.org/js-yaml/-/js-yaml-4.1.1.tgz",
-      "integrity": "sha512-qQKT4zQxXl8lLwBtHMWwaTcGfFOZviOJet3Oy/xmGk2gZH677CJM9EvtfdSkgWcATZhj/55JZ0rmy3myCT5lsA==",
-      "archiveBytes": 95174,
-      "archiveSHA256": "948181607d4fb62dde7b9e04a62d89b20e62cd0c5659ceb711bc31768d00436f",
+      "version": "4.3.2",
+      "sourceIdentity": "js-yaml@4.3.2",
+      "source": "https://registry.npmjs.org/js-yaml/-/js-yaml-4.3.2.tgz",
+      "integrity": "sha512-SFNOvSJ+Dgf/9An904Yx+CgSlIPCkIpao4qo51lpee25TIRejdH3rhR4EZMGoNx3/TP3O+wzWuiTFl4sqbltzA==",
+      "archiveBytes": 227545,
+      "archiveSHA256": "c7b241d2224cf9253ff53854aa4cee87da91bd889c4d0fa3a3ffd1041ecee5b1",
       "license": "MIT",
       "notices": {
         "package/LICENSE": {
@@ -934,16 +990,16 @@
           "sha256": "a07bc24468b9654ce76a547d47a2db282d07733b715db4c73a98bd63961f9550"
         }
       },
-      "cacheFile": "js-yaml-4.1.1.tgz"
+      "cacheFile": "js-yaml-4.3.2.tgz"
     },
     {
       "name": "katex",
-      "version": "0.16.45",
-      "sourceIdentity": "katex@0.16.45",
-      "source": "https://registry.npmjs.org/katex/-/katex-0.16.45.tgz",
-      "integrity": "sha512-pQpZbdBu7wCTmQUh7ufPmLr0pFoObnGUoL/yhtwJDgmmQpbkg/0HSVti25Fu4rmd1oCR6NGWe9vqTWuWv3GcNA==",
-      "archiveBytes": 1489056,
-      "archiveSHA256": "cbd8ffa29008d7a4de4bb2c198716f284677f962967df6e70a69dffdc14001ae",
+      "version": "0.18.11",
+      "sourceIdentity": "katex@0.18.11",
+      "source": "https://registry.npmjs.org/katex/-/katex-0.18.11.tgz",
+      "integrity": "sha512-yvyz/2VMKqoho/35Hat5w37wIEdWJ5ElVMidTAlWrxr5uW4aBGsEpveTmKh18/zw08v/7lGswCPon4OhqmqrTA==",
+      "archiveBytes": 1499755,
+      "archiveSHA256": "a11d6ab44180c6e25a09108c6c391866d0600b49a61ef725368d567f4918ffc3",
       "license": "MIT",
       "notices": {
         "package/LICENSE": {
@@ -951,7 +1007,7 @@
           "sha256": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3"
         }
       },
-      "cacheFile": "katex-0.16.45.tgz"
+      "cacheFile": "katex-0.18.11.tgz"
     },
     {
       "name": "khroma",
@@ -972,12 +1028,12 @@
     },
     {
       "name": "langium",
-      "version": "4.2.0",
-      "sourceIdentity": "langium@4.2.0",
-      "source": "https://registry.npmjs.org/langium/-/langium-4.2.0.tgz",
-      "integrity": "sha512-SoXTYrTyA9x0CjVoguZfB9NIbj2RwQ7KpltHyJwB7jyzbnfHkqw5Alf9A1JtIqouT7fZv4xMCCy+7CoIYGV65w==",
-      "archiveBytes": 640246,
-      "archiveSHA256": "528b7072eade3798a8a19abe16a6f496322ea38a3adefaa9c923263951383592",
+      "version": "4.4.0",
+      "sourceIdentity": "langium@4.4.0",
+      "source": "https://registry.npmjs.org/langium/-/langium-4.4.0.tgz",
+      "integrity": "sha512-VFIFtohpsmJeQ+LkaeuUNtyvkklecklI0FSLxFS8JfiGABE9XCpUJwYUNnLk6C2aOyk0w99tNlvd0pmbJ2AW/w==",
+      "archiveBytes": 652547,
+      "archiveSHA256": "d3bfb230ec50ed70632f9f8aeb90ba6b5c570a580211df38fb193f9c937dc6d3",
       "license": "MIT",
       "notices": {
         "package/LICENSE": {
@@ -985,7 +1041,7 @@
           "sha256": "599bf70b4e55f06250571d103dbd8441e0c47cb7f858c0147ca312ce38e9ef2a"
         }
       },
-      "cacheFile": "langium-4.2.0.tgz"
+      "cacheFile": "langium-4.4.0.tgz"
     },
     {
       "name": "layout-base",
@@ -1020,23 +1076,6 @@
         }
       },
       "cacheFile": "layout-base-2.0.1.tgz"
-    },
-    {
-      "name": "lodash-es",
-      "version": "4.17.23",
-      "sourceIdentity": "lodash-es@4.17.23",
-      "source": "https://registry.npmjs.org/lodash-es/-/lodash-es-4.17.23.tgz",
-      "integrity": "sha512-kVI48u3PZr38HdYz98UmfPnXl2DXrpdctLrFLCd3kOx1xUkOmpFPx7gCWWM5MPkL/fD8zb+Ph0QzjGFs4+hHWg==",
-      "archiveBytes": 149733,
-      "archiveSHA256": "2dbc40d4f256e6c2eccc6c355e5e068acf78b3117a8b0c458be004319a3108ff",
-      "license": "MIT",
-      "notices": {
-        "package/LICENSE": {
-          "bytes": 1952,
-          "sha256": "f71e8ed126b46346494aad5486874cd8f0aafe95092ed67d2e3cb6110f939abc"
-        }
-      },
-      "cacheFile": "lodash-es-4.17.23.tgz"
     },
     {
       "name": "lodash-es",
@@ -1124,30 +1163,13 @@
       "cacheFile": "ts-dedent-2.2.0.tgz"
     },
     {
-      "name": "uuid",
-      "version": "14.0.0",
-      "sourceIdentity": "uuid@14.0.0",
-      "source": "https://registry.npmjs.org/uuid/-/uuid-14.0.0.tgz",
-      "integrity": "sha512-Qo+uWgilfSmAhXCMav1uYFynlQO7fMFiMVZsQqZRMIXp0O7rR7qjkj+cPvBHLgBqi960QCoo/PH2/6ZtVqKvrg==",
-      "archiveBytes": 15346,
-      "archiveSHA256": "ca468c168ec7f2021f6a98041e943443b29e67e0e0ff5b4c1caca17c6efa9870",
-      "license": "MIT",
-      "notices": {
-        "package/LICENSE.md": {
-          "bytes": 1109,
-          "sha256": "beaa6b04fb82e41dd2ad679e19e27953afb5999b1abbb455b6564e78ebfeb332"
-        }
-      },
-      "cacheFile": "uuid-14.0.0.tgz"
-    },
-    {
       "name": "vscode-jsonrpc",
-      "version": "8.2.0",
-      "sourceIdentity": "vscode-jsonrpc@8.2.0",
-      "source": "https://registry.npmjs.org/vscode-jsonrpc/-/vscode-jsonrpc-8.2.0.tgz",
-      "integrity": "sha512-C+r0eKJUIfiDIfwJhria30+TYWPtuHJXHtI7J0YlOmKAo7ogxP20T0zxB7HZQIFhIyvoBPwWskjxrvAtfjyZfA==",
-      "archiveBytes": 35427,
-      "archiveSHA256": "3da44531c398f1545074cb728e359a822f35b9f8ac7171c847f42f0728b9c7cb",
+      "version": "9.0.3",
+      "sourceIdentity": "vscode-jsonrpc@9.0.3",
+      "source": "https://registry.npmjs.org/vscode-jsonrpc/-/vscode-jsonrpc-9.0.3.tgz",
+      "integrity": "sha512-qETYf9PCl1lVfwR+oBmMfc4vP2nqLNA35ABxorw3j06+xlKRgDVxbLgKm4Y/xPL0YWdeDjLoI4ImICIT3nB0zQ==",
+      "archiveBytes": 37477,
+      "archiveSHA256": "282d3d574a565ab9bea0af6518eadac91221dfd0cd55cfd308662b816a7920a7",
       "license": "MIT",
       "notices": {
         "package/License.txt": {
@@ -1155,16 +1177,16 @@
           "sha256": "ec9ee83580841e8eb687aca9867f221503809ba6426c7f876ede17d91b9fcfd0"
         }
       },
-      "cacheFile": "vscode-jsonrpc-8.2.0.tgz"
+      "cacheFile": "vscode-jsonrpc-9.0.3.tgz"
     },
     {
       "name": "vscode-languageserver-protocol",
-      "version": "3.17.5",
-      "sourceIdentity": "vscode-languageserver-protocol@3.17.5",
-      "source": "https://registry.npmjs.org/vscode-languageserver-protocol/-/vscode-languageserver-protocol-3.17.5.tgz",
-      "integrity": "sha512-mb1bvRJN8SVznADSGWM9u/b07H7Ecg0I3OgXDuLdn307rl/J3A9YD6/eYOssqhecL27hK1IPZAsaqh00i/Jljg==",
-      "archiveBytes": 59008,
-      "archiveSHA256": "7473eb2d2163f3f8bea09644f9d803789a195e596b65d3946c4157e583e3ccc8",
+      "version": "3.18.4",
+      "sourceIdentity": "vscode-languageserver-protocol@3.18.4",
+      "source": "https://registry.npmjs.org/vscode-languageserver-protocol/-/vscode-languageserver-protocol-3.18.4.tgz",
+      "integrity": "sha512-CCXbyr99dafRJzJH/0Ryk7ly5T8XPmSR0//OuF2w4m+9JiOin7zcAT5iET8GRE7Z9taFBejb3GbM0a0mbjdbrg==",
+      "archiveBytes": 64345,
+      "archiveSHA256": "76ff8f83f7f1bac53e351cd30740ff75610277b65b4043141d359660d88f0dcd",
       "license": "MIT",
       "notices": {
         "package/License.txt": {
@@ -1172,16 +1194,16 @@
           "sha256": "ec9ee83580841e8eb687aca9867f221503809ba6426c7f876ede17d91b9fcfd0"
         }
       },
-      "cacheFile": "vscode-languageserver-protocol-3.17.5.tgz"
+      "cacheFile": "vscode-languageserver-protocol-3.18.4.tgz"
     },
     {
       "name": "vscode-languageserver-textdocument",
-      "version": "1.0.12",
-      "sourceIdentity": "vscode-languageserver-textdocument@1.0.12",
-      "source": "https://registry.npmjs.org/vscode-languageserver-textdocument/-/vscode-languageserver-textdocument-1.0.12.tgz",
-      "integrity": "sha512-cxWNPesCnQCcMPeenjKKsOCKQZ/L6Tv19DTRIGuLWe32lyzWhihGVJ/rcckZXJxfdKCFvRLS3fpBIsV/ZGX4zA==",
-      "archiveBytes": 7800,
-      "archiveSHA256": "9f1d28814d6ee81267f52f5bc8c920bb6a0a23eb6de48960345a0a25fbf3b0db",
+      "version": "1.0.15",
+      "sourceIdentity": "vscode-languageserver-textdocument@1.0.15",
+      "source": "https://registry.npmjs.org/vscode-languageserver-textdocument/-/vscode-languageserver-textdocument-1.0.15.tgz",
+      "integrity": "sha512-Gsfr9S8LU3S6885cS+NaleasJ0n3V5y/SOTqHCifQiXWFw3G9w9/YItDfwHrlCz+dSZWWZ8ilYVMcJe7Sz7Sxw==",
+      "archiveBytes": 8372,
+      "archiveSHA256": "2a133b20d5c5b1ff6d8627c628807c28d771b8741c8c6fca2aef3dd77cac669c",
       "license": "MIT",
       "notices": {
         "package/License.txt": {
@@ -1189,16 +1211,16 @@
           "sha256": "ec9ee83580841e8eb687aca9867f221503809ba6426c7f876ede17d91b9fcfd0"
         }
       },
-      "cacheFile": "vscode-languageserver-textdocument-1.0.12.tgz"
+      "cacheFile": "vscode-languageserver-textdocument-1.0.15.tgz"
     },
     {
       "name": "vscode-languageserver-types",
-      "version": "3.17.5",
-      "sourceIdentity": "vscode-languageserver-types@3.17.5",
-      "source": "https://registry.npmjs.org/vscode-languageserver-types/-/vscode-languageserver-types-3.17.5.tgz",
-      "integrity": "sha512-Ld1VelNuX9pdF39h2Hgaeb5hEZM2Z3jUrrMgWQAu82jMtZp7p3vJT3BzToKtZI7NgQssZje5o0zryOrhQvzQAg==",
-      "archiveBytes": 71382,
-      "archiveSHA256": "d673f9e7f8bbe51351be51c58f32d4dcfa97a670ebb86bc633368394c609cac0",
+      "version": "3.18.4",
+      "sourceIdentity": "vscode-languageserver-types@3.18.4",
+      "source": "https://registry.npmjs.org/vscode-languageserver-types/-/vscode-languageserver-types-3.18.4.tgz",
+      "integrity": "sha512-nQsacoiijvl0fRf2q28uFDrAVwRhdCa3QveiF7/CX0r18mLR5FU/1WskSsCKOjmEbtteKUnY8x8Yzxop+k0zwg==",
+      "archiveBytes": 79419,
+      "archiveSHA256": "83c119b73d1895194087e9376d0916161b5550c210e9e892b65a3e04a43ea68e",
       "license": "MIT",
       "notices": {
         "package/License.txt": {
@@ -1206,7 +1228,7 @@
           "sha256": "ec9ee83580841e8eb687aca9867f221503809ba6426c7f876ede17d91b9fcfd0"
         }
       },
-      "cacheFile": "vscode-languageserver-types-3.17.5.tgz"
+      "cacheFile": "vscode-languageserver-types-3.18.4.tgz"
     },
     {
       "name": "vscode-uri",
@@ -1227,12 +1249,12 @@
     },
     {
       "name": "@mermaid-js/parser",
-      "version": "1.2.0",
-      "sourceIdentity": "workspace parser source in Mermaid archive; package identity checked separately",
-      "source": "https://registry.npmjs.org/@mermaid-js/parser/-/parser-1.2.0.tgz",
-      "integrity": "sha512-oYPyv8A4As1yH5Bx+04iQEQxXuIQDe0GKCNSRgao6z8AM9jixXIfP0vsppRLvGf+nKIOb9/LdpWA4YuJiVvESA==",
-      "archiveBytes": 2228338,
-      "archiveSHA256": "4e8953897241b22b078412c3e66ea9dfcf3c5a8011c4114f9f7eeae349e27e9d",
+      "version": "2.0.1",
+      "sourceIdentity": "@mermaid-js+parser@2.0.1",
+      "source": "https://registry.npmjs.org/@mermaid-js/parser/-/parser-2.0.1.tgz",
+      "integrity": "sha512-j37dj/h6p6pots1L7pLPPNuABEEu9WP4OYg9pW1g+nYG331j0+3canE9OagtYdytYvdSAMG+2fKU5cxep6LgjA==",
+      "archiveBytes": 2019910,
+      "archiveSHA256": "52a8dd04e0aae47dd2f17989f14cd60301abe81f5d7096305c6fd05fc7d83cc5",
       "license": "MIT",
       "notices": {
         "package/LICENSE": {
@@ -1240,7 +1262,7 @@
           "sha256": "d374061c40bfb6f99c5033290caefda97a9b3e7e477e5ee02f487143ef2177e8"
         }
       },
-      "cacheFile": "mermaid-js+parser-1.2.0.tgz"
+      "cacheFile": "mermaid-js+parser-2.0.1.tgz"
     }
   ]
 }

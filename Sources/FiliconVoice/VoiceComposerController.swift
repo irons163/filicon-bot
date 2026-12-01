@@ -9,6 +9,7 @@ public final class VoiceComposerController: ObservableObject {
     @Published public private(set) var phase: VoiceComposerPhase = .idle
     @Published public private(set) var waveformSamples: [Float] = []
     @Published public private(set) var result: VoiceComposerResult?
+    @Published public private(set) var resultID: UUID?
 
     private let recorder: any VoiceRecordingDriver
     private let transcriber: any VoiceTranscribing
@@ -17,6 +18,7 @@ public final class VoiceComposerController: ObservableObject {
     private let tickNanoseconds: UInt64
     private var ticker: Task<Void, Never>?
     private var operation: Task<Void, Never>?
+    private var operationID: UUID?
     private var pendingRecording: VoiceRecording?
 
     public init(
@@ -46,14 +48,16 @@ public final class VoiceComposerController: ObservableObject {
         guard !isRecording, phase != .transcribing else { return }
         cancelOperations(removeResultFile: true)
         phase = .requestingMicrophonePermission
+        let id = UUID()
+        operationID = id
         operation = Task { [weak self] in
             guard let self else { return }
             guard await recorder.requestPermission() else {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, operationID == id else { return }
                 phase = .permissionDenied
                 return
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, operationID == id else { return }
             do {
                 try recorder.start(maximumDuration: maximum)
                 waveformSamples = []
@@ -78,10 +82,12 @@ public final class VoiceComposerController: ObservableObject {
             }
             pendingRecording = recording
             phase = .transcribing
+            let id = UUID()
+            operationID = id
             operation = Task { [weak self] in
                 guard let self else { return }
                 guard await transcriber.requestPermission() else {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, operationID == id else { return }
                     try? FileManager.default.removeItem(at: recording.fileURL)
                     pendingRecording = nil
                     phase = .failed(VoiceComposerError.speechPermissionDenied.localizedDescription)
@@ -89,15 +95,18 @@ public final class VoiceComposerController: ObservableObject {
                 }
                 do {
                     let transcript = try await transcriber.transcribe(fileURL: recording.fileURL)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, operationID == id else { return }
+                    resultID = UUID()
                     result = VoiceComposerResult(recording: recording, transcript: transcript, waveformSamples: waveformSamples)
                     pendingRecording = nil
                     phase = .ready
                 } catch is CancellationError {
+                    guard operationID == id else { return }
                     try? FileManager.default.removeItem(at: recording.fileURL)
                     pendingRecording = nil
                     if phase == .transcribing { phase = .idle }
                 } catch {
+                    guard operationID == id else { return }
                     try? FileManager.default.removeItem(at: recording.fileURL)
                     pendingRecording = nil
                     phase = .failed(error.localizedDescription)
@@ -129,6 +138,7 @@ public final class VoiceComposerController: ObservableObject {
         phase = .idle
         waveformSamples = []
         result = nil
+        resultID = nil
     }
 
     public func retry() { startRecording() }
@@ -136,9 +146,16 @@ public final class VoiceComposerController: ObservableObject {
     public func takeResult() -> VoiceComposerResult? {
         guard let result else { return nil }
         self.result = nil
+        resultID = nil
         waveformSamples = []
         phase = .idle
         return result
+    }
+
+    /// Consumes only the exact result an asynchronous caller captured.
+    public func takeResult(ifID expected: UUID) -> VoiceComposerResult? {
+        guard resultID == expected else { return nil }
+        return takeResult()
     }
 
     private func beginTicker() {
@@ -154,6 +171,7 @@ public final class VoiceComposerController: ObservableObject {
     }
 
     private func cancelOperations(removeResultFile: Bool) {
+        operationID = nil
         ticker?.cancel()
         operation?.cancel()
         ticker = nil
@@ -161,6 +179,7 @@ public final class VoiceComposerController: ObservableObject {
         if removeResultFile, let result {
             try? FileManager.default.removeItem(at: result.recording.fileURL)
             self.result = nil
+            resultID = nil
         }
     }
 }

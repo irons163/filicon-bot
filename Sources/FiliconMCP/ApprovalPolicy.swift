@@ -64,14 +64,16 @@ public struct MCPCallTarget: Codable, Hashable, Sendable {
     public let toolName: String
     public let argumentsHash: String
     public let generation: UInt64
+    public let configurationVersion: UInt64?
 
-    public init(serverIdentifier: String, accountIdentifier: String, conversationIdentifier: String, toolName: String, arguments: MCPJSONValue, generation: UInt64) {
+    public init(serverIdentifier: String, accountIdentifier: String, conversationIdentifier: String, toolName: String, arguments: MCPJSONValue, generation: UInt64, configurationVersion: UInt64? = nil) {
         self.serverIdentifier = serverIdentifier
         self.accountIdentifier = accountIdentifier
         self.conversationIdentifier = conversationIdentifier
         self.toolName = toolName
         self.argumentsHash = Self.hash(arguments)
         self.generation = generation
+        self.configurationVersion = configurationVersion
     }
 
     public static func hash(_ arguments: MCPJSONValue) -> String {
@@ -190,6 +192,7 @@ public actor MCPAuthorizationCoordinator {
     private var receipts: [UUID: StoredReceipt] = [:]
     private var grants: Set<Grant> = []
     private var generations: [GenerationKey: UInt64] = [:]
+    private var replyFences: [GenerationKey: MCPReplyFence] = [:]
 
     public init(now: @escaping @Sendable () -> Date = Date.init) { self.now = now }
 
@@ -197,9 +200,9 @@ public actor MCPAuthorizationCoordinator {
         generations[.init(server: serverIdentifier, account: accountIdentifier, conversation: conversationIdentifier), default: 0]
     }
 
-    public func makeTarget(serverIdentifier: String, accountIdentifier: String, conversationIdentifier: String, toolName: String, arguments: MCPJSONValue) -> MCPCallTarget {
+    public func makeTarget(serverIdentifier: String, accountIdentifier: String, conversationIdentifier: String, toolName: String, arguments: MCPJSONValue, configurationVersion: UInt64? = nil) -> MCPCallTarget {
         let generation = currentGeneration(serverIdentifier: serverIdentifier, accountIdentifier: accountIdentifier, conversationIdentifier: conversationIdentifier)
-        return .init(serverIdentifier: serverIdentifier, accountIdentifier: accountIdentifier, conversationIdentifier: conversationIdentifier, toolName: toolName, arguments: arguments, generation: generation)
+        return .init(serverIdentifier: serverIdentifier, accountIdentifier: accountIdentifier, conversationIdentifier: conversationIdentifier, toolName: toolName, arguments: arguments, generation: generation, configurationVersion: configurationVersion)
     }
 
     public func prepare(
@@ -253,6 +256,7 @@ public actor MCPAuthorizationCoordinator {
 
     public func advanceGeneration(serverIdentifier: String, accountIdentifier: String, conversationIdentifier: String) {
         let key = GenerationKey(server: serverIdentifier, account: accountIdentifier, conversation: conversationIdentifier)
+        replyFences.removeValue(forKey: key)?.invalidate()
         generations[key, default: 0] &+= 1
         requests = requests.filter { !matches($0.value.value.target, key) }
         receipts = receipts.filter { !matches($0.value.value.target, key) }
@@ -271,6 +275,20 @@ public actor MCPAuthorizationCoordinator {
         receipts[receipt.id] = stored
     }
 
+    public func requireCurrent(_ target: MCPCallTarget) throws {
+        guard !Task.isCancelled else { throw MCPAuthorizationError.requestCancelled }
+        guard generationIsCurrent(target) else { throw MCPAuthorizationError.staleGeneration }
+    }
+
+    public func replyFence(for target: MCPCallTarget) throws -> MCPReplyFence {
+        try requireCurrent(target)
+        let key = GenerationKey(server: target.serverIdentifier, account: target.accountIdentifier, conversation: target.conversationIdentifier)
+        if let fence = replyFences[key] { return fence }
+        let fence = MCPReplyFence()
+        replyFences[key] = fence
+        return fence
+    }
+
     private func issueReceipt(for target: MCPCallTarget) -> MCPAuthorizationReceipt {
         let issued = now()
         let value = MCPAuthorizationReceipt(id: UUID(), target: target, issuedAt: issued, expiresAt: issued.addingTimeInterval(Self.receiptTTL))
@@ -285,6 +303,7 @@ public actor MCPAuthorizationCoordinator {
                 && grant.target.conversationIdentifier == target.conversationIdentifier
                 && grant.target.toolName == target.toolName
                 && grant.target.generation == target.generation
+                && grant.target.configurationVersion == target.configurationVersion
             return base && (grant.scope == .tool || grant.target.argumentsHash == target.argumentsHash)
         }
     }
@@ -300,7 +319,8 @@ public actor MCPAuthorizationCoordinator {
 }
 
 /// App integration boundary: no MCP call reaches the service without atomically
-/// consuming a receipt bound to the account, conversation, generation, tool and arguments.
+/// consuming a receipt bound to the account, conversation, generation, tool,
+/// arguments and, when supplied, the server configuration and discovery version.
 public actor MCPAuthorizedDispatcher {
     private let service: MCPService
     private let authorization: MCPAuthorizationCoordinator
@@ -310,9 +330,47 @@ public actor MCPAuthorizedDispatcher {
         self.authorization = authorization
     }
 
-    public func dispatch(target: MCPCallTarget, arguments: MCPJSONValue, receipt: MCPAuthorizationReceipt, policy: MCPDispatchPolicy = .init()) async throws -> MCPToolResult {
-        guard target.argumentsHash == MCPCallTarget.hash(arguments) else { throw MCPAuthorizationError.targetMismatch }
+    public func requireConfigurationVersion(serverIdentifier: String, expected: UInt64) async throws {
+        try await service.requireConfigurationVersion(expected, serverIdentifier: serverIdentifier)
+    }
+
+    public func dispatch(target: MCPCallTarget, arguments: MCPJSONValue, receipt: MCPAuthorizationReceipt, policy: MCPDispatchPolicy = .init(),
+                         expectedConfigurationVersion: UInt64? = nil,
+                         authority: MCPReplyAuthority = .init()) async throws -> MCPToolResult {
+        guard target.argumentsHash == MCPCallTarget.hash(arguments),
+              target.configurationVersion == expectedConfigurationVersion else { throw MCPAuthorizationError.targetMismatch }
         try await authorization.consume(receipt, for: target, policy: policy)
-        return try await service.callTool(server: target.serverIdentifier, name: target.toolName, arguments: arguments)
+        let fence = try await authorization.replyFence(for: target)
+        let result = try await service.callTool(server: target.serverIdentifier, name: target.toolName, arguments: arguments,
+                                                expectedConfigurationVersion: expectedConfigurationVersion, authority: authority.adding(fence))
+        try await requireCurrentAfterDispatch(target)
+        return result
+    }
+
+    public func dispatch(target: MCPCallTarget, arguments: MCPJSONValue, receipt: MCPAuthorizationReceipt,
+                         policy: MCPDispatchPolicy = .init(),
+                         expectedConfigurationVersion: UInt64? = nil,
+                         authority: MCPReplyAuthority = .init(),
+                         serverRequestHandler: @escaping MCPServerRequestHandler) async throws -> MCPToolResult {
+        guard target.argumentsHash == MCPCallTarget.hash(arguments),
+              target.configurationVersion == expectedConfigurationVersion else { throw MCPAuthorizationError.targetMismatch }
+        try await authorization.consume(receipt, for: target, policy: policy)
+        let fence = try await authorization.replyFence(for: target)
+        let result = try await service.callTool(server: target.serverIdentifier, name: target.toolName, arguments: arguments,
+                                                expectedConfigurationVersion: expectedConfigurationVersion, authority: authority.adding(fence)) { request in
+            try await self.authorization.requireCurrent(target)
+            let reply = try await serverRequestHandler(request)
+            try await self.authorization.requireCurrent(target)
+            return reply.guarded(by: fence)
+        }
+        try await requireCurrentAfterDispatch(target)
+        return result
+    }
+
+    private func requireCurrentAfterDispatch(_ target: MCPCallTarget) async throws {
+        do { try await authorization.requireCurrent(target) }
+        catch MCPAuthorizationError.staleGeneration {
+            throw MCPError.unavailable("MCP authorization changed during the tool call. Its remote outcome may be unknown; check before retrying.")
+        }
     }
 }

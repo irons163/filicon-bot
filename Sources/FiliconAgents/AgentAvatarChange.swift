@@ -37,19 +37,37 @@ public final class AgentAvatarChangeLifetime: @unchecked Sendable {
     private let lock = NSLock()
     private var active = true
     private var committed: [(AgentAvatarChange, AgentProfile)] = []
-    public init() {}
+    private let parent: AgentAvatarChangeLifetime?
+    private let executionLease: AgentWorkflowExecutionScope.Lease?
+    public init(parent: AgentAvatarChangeLifetime? = nil, executionLease: AgentWorkflowExecutionScope.Lease? = nil) {
+        self.parent = parent; self.executionLease = executionLease
+    }
     public func close() { lock.withLock { active = false } }
     public func check() throws {
-        try lock.withLock { if !active { throw CancellationError() } }
-        try Task.checkCancellation()
+        try combinedExecutionLease()?.check()
+        try withActive { }
     }
     public func committedProfile(for change: AgentAvatarChange) -> AgentProfile? {
         lock.withLock { committed.last(where: { $0.0 == change })?.1 }
     }
+    func combinedExecutionLease() throws -> AgentWorkflowExecutionScope.Lease? {
+        let ancestor = try parent?.combinedExecutionLease()
+        guard let executionLease else { return ancestor }
+        return try ancestor.map { try $0.inheriting(executionLease) } ?? executionLease
+    }
+    private func withActive<Value>(_ operation: () throws -> Value) throws -> Value {
+        func own() throws -> Value {
+            try lock.withLock {
+                guard active else { throw CancellationError() }
+                try Task.checkCancellation()
+                return try operation()
+            }
+        }
+        if let parent { return try parent.withActive { try own() } }
+        return try own()
+    }
     func commit(_ change: AgentAvatarChange, operation: () throws -> AgentProfile) throws -> AgentProfile {
-        try lock.withLock {
-            guard active else { throw CancellationError() }
-            try Task.checkCancellation()
+        try withActive {
             let profile = try operation()
             committed.append((change, profile))
             return profile

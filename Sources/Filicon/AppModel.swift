@@ -1,6 +1,9 @@
 import Foundation
+import CryptoKit
+import Darwin
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import FiliconDomain
 import FiliconProviderKit
 import FiliconAppServices
@@ -20,6 +23,28 @@ import FiliconAutoReview
 import FiliconSecurityKey
 import FiliconPersistence
 
+private final class ActiveComposerSends: @unchecked Sendable {
+    static let shared = ActiveComposerSends()
+    private let lock = NSLock()
+    private var ids: Set<UUID> = []
+    func insert(_ id: UUID) { lock.lock(); defer { lock.unlock() }; ids.insert(id) }
+    func remove(_ id: UUID) { lock.lock(); defer { lock.unlock() }; ids.remove(id) }
+    func contains(_ id: UUID) -> Bool { lock.lock(); defer { lock.unlock() }; return ids.contains(id) }
+}
+
+private func composerSenderIsActive(_ pending: PendingComposerSend) -> Bool {
+    let current = AttachmentSendProcessIdentity.capture(pid: getpid())
+    let isCurrent = pending.processID == getpid() && (pending.processStartSeconds == nil
+        || (pending.processStartSeconds == current?.startSeconds && pending.processStartMicroseconds == current?.startMicroseconds))
+    if isCurrent { return ActiveComposerSends.shared.contains(pending.messageID) }
+    if let seconds = pending.processStartSeconds, let microseconds = pending.processStartMicroseconds {
+        return AttachmentSendProcessIdentity(pid: pending.processID, startSeconds: seconds,
+            startMicroseconds: microseconds).isAliveOrIndeterminate
+    }
+    if kill(pending.processID, 0) == 0 { return true }
+    return errno != ESRCH
+}
+
 enum WorkspaceRoute: Hashable {
     case conversation(UUID)
     case search
@@ -33,6 +58,54 @@ enum WorkspaceRoute: Hashable {
     case hiddenChats
     case sharedRooms
     case account
+}
+
+enum FiliconReleaseProfile {
+    #if FILICON_LIMITED_BETA
+    static let limitedBeta = true
+    #else
+    static let limitedBeta = false
+    #endif
+
+    static func permits(_ route: WorkspaceRoute?) -> Bool {
+        guard limitedBeta else { return true }
+        switch route {
+        case .none, .some(.conversation), .some(.search), .some(.hiddenChats): return true
+        default: return false
+        }
+    }
+}
+
+struct ChannelHandoffDiscardRequest {
+    let group: ChannelAutomationHandoffGroup
+    let accountGeneration: UInt64
+}
+
+struct LegacyCloudRunCandidate: Identifiable, Equatable {
+    let agentID: UUID
+    let sourceKey: String
+    let remoteRunID: String
+    var id: String { sourceKey }
+}
+
+struct LegacyCloudRunReview {
+    let candidate: LegacyCloudRunCandidate
+    let scope: AppCloudRecoveryScope
+    let accountGeneration: UInt64
+}
+
+struct UnconfirmedCloudStartCandidate: Identifiable, Equatable {
+    let agentID: UUID
+    let sourceKey: String
+    let requestID: UUID
+    var id: String { sourceKey }
+}
+
+struct UnconfirmedCloudStartReview {
+    let candidate: UnconfirmedCloudStartCandidate
+    let scope: AppCloudRecoveryScope
+    let accountGeneration: UInt64
+    let accountEpoch: UInt64
 }
 
 enum GlobalSearchTab: String, CaseIterable, Identifiable {
@@ -94,6 +167,7 @@ struct ConversationReadContext: Sendable {
     let id: UUID
     let conversationID: UUID
     let binding: DirectConversationAgentBinding?
+    let recreationToken: UUID?
     let accountID: String
     let generation: UInt64
     let action: ConversationReadAction
@@ -115,10 +189,67 @@ struct GroupReadContext: Sendable {
     let lease: GroupReadStateLease
 }
 
+private final class AppCompletionBarrier: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+
+    func finish() {
+        lock.lock(); finished = true; let pending = Array(waiters.values); waiters.removeAll(); lock.unlock()
+        for continuation in pending { continuation.resume() }
+    }
+
+    func wait() async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if finished || Task.isCancelled { lock.unlock(); continuation.resume(); return }
+                waiters[id] = continuation
+                lock.unlock()
+            }
+        } onCancel: {
+            self.lock.lock(); let continuation = self.waiters.removeValue(forKey: id); self.lock.unlock()
+            continuation?.resume()
+        }
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var conversations: [Conversation] = [] {
         didSet {
+            for (id, preparation) in directSendPreparations {
+                let before = oldValue.first { $0.id == id }, after = conversations.first { $0.id == id }
+                let unique = after?.agentBinding.map { binding in
+                    conversations.filter { $0.agentBinding == binding }.count == 1
+                } ?? true
+                if before == nil || after == nil || before?.agentBinding != after?.agentBinding
+                    || before?.hiddenAt != after?.hiddenAt || before?.providerID != after?.providerID
+                    || before?.modelID != after?.modelID || before?.reasoningEffort != after?.reasoningEffort || !unique {
+                    preparation.fence.invalidate()
+                }
+            }
+            for scope in mcpPromptInsertionFences.values {
+                let before = oldValue.first { $0.id == scope.conversationID }
+                let after = conversations.first { $0.id == scope.conversationID }
+                if before != after { scope.fence.invalidate() }
+            }
+            // A browser opened for a composer cannot revive after its chat is
+            // removed, rebound, hidden, or reconfigured and later restored.
+            for browser in mcpResourceBrowsers.values {
+                guard let target = browser.destination, !browser.closed else { continue }
+                let before = oldValue.first { $0.id == target.conversationID }
+                let after = conversations.first { $0.id == target.conversationID }
+                let uniqueOwner = after?.agentBinding.map { binding in
+                    conversations.filter { $0.agentBinding == binding }.count == 1
+                } ?? true
+                if before == nil || after == nil || before?.agentBinding != after?.agentBinding
+                    || before?.providerID != after?.providerID || before?.modelID != after?.modelID
+                    || before?.hiddenAt != after?.hiddenAt || !uniqueOwner {
+                    browser.close()
+                }
+            }
             for (id, scope) in directReactionScopes {
                 let before = oldValue.first { $0.id == id }, after = conversations.first { $0.id == id }
                 if after == nil || before?.agentBinding != after?.agentBinding
@@ -201,22 +332,99 @@ final class AppModel: ObservableObject {
     @Published var selection: UUID? {
         didSet {
             if selection != oldValue {
+                pendingModelProviderChange = nil
+                for browser in mcpResourceBrowsers.values where browser.destination != nil { browser.close() }
+                composerScopeEpoch &+= 1
+                isSwitchingDraftSelection = true
+                defer { isSwitchingDraftSelection = false }
+                if let oldValue, !deletedConversationIDs.contains(oldValue) {
+                    attachmentDraftCache[oldValue] = pendingAttachments
+                    stagedDraftCache[oldValue] = stagedAttachments
+                    if presentedComposerConversationID == oldValue { replyDraftCache[oldValue] = replyingToMessageID }
+                }
+                presentedComposerConversationID = nil
+                isRestoringDraft = true
+                draft = ""
+                replyingToMessageID = nil
+                isRestoringDraft = false
+                pendingAttachments = selection.flatMap { attachmentDraftCache[$0] } ?? []
+                stagedAttachments = selection.flatMap { stagedDraftCache[$0] } ?? [:]
+                let attachmentKey = selection.map {
+                    AttachmentDraftLoadKey(owner: .init(accountID: settings.accountScope ?? "local", conversationID: $0),
+                        generation: autoReviewAccountGeneration)
+                }
+                invalidDraftAttachmentIDs = attachmentKey.flatMap { invalidAttachmentDrafts[$0] } ?? []
+                restoredReplyPreview = nil
+                hasUnassignedComposerDraft = false
+                stagedLegacyComposerDraft = nil
+                preservedComposerDrafts = []
+                if let selection, let cached = draftCache[selection] {
+                    isRestoringDraft = true
+                    draft = cached
+                    replyingToMessageID = replyDraftCache[selection]
+                    isRestoringDraft = false
+                    presentedComposerConversationID = selection
+                }
                 draftLoadGeneration += 1
                 cancelVisibleConversationRead(); cancelExternalAttachmentPreview()
+                if let selection {
+                    scheduleAttachmentDraftRestore(for: selection)
+                    if isBootstrapped, !agentMessagingAccountTransition { scheduleComposerLegacyStatus(for: selection) }
+                }
             }
         }
     }
     @Published var descriptors: [ProviderDescriptor] = []
-    @Published var availableModels: [AIModel] = []
+    @Published var availableModels: [AIModel] = [] {
+        didSet {
+            if availableModels != oldValue {
+                for scope in mcpPromptInsertionFences.values { scope.fence.invalidate() }
+                if let id = modelCatalogConversationID, selection == id, let provider = modelCatalogProviderID {
+                    invalidateDirectSendsForModelCatalog(availableModels, providerID: provider)
+                }
+            }
+        }
+    }
     @Published private(set) var isLoadingModels = false
+    private struct ModelProviderChange {
+        let id = UUID()
+        let conversationID: UUID
+        let providerID: ProviderID
+        let accountGeneration: UInt64
+    }
+    @Published private var pendingModelProviderChange: ModelProviderChange?
+    var pendingModelProviderID: ProviderID? { pendingModelProviderChange?.providerID }
+    var isLoadingModelSelection: Bool { isLoadingModels || pendingModelProviderChange != nil }
     @Published private(set) var modelCatalogSource: ProviderCatalogSource?
     @Published private(set) var isModelCatalogStale = false
     @Published private(set) var modelCatalogError: String?
     @Published private(set) var modelCatalogLastUpdated: Date?
     @Published private(set) var modelCatalogProviderID: ProviderID?
+    @Published private var modelCatalogCredentialIssue: ProviderCredentialIssue?
+    @Published private var directProviderCredentialIssues: [ProviderID: ProviderCredentialIssue] = [:]
+    @Published var requestedAIProviderSettings: ProviderID?
+    @Published private(set) var chatGPTPlanStatus: ChatGPTPlanAccountStatus?
+    @Published private(set) var chatGPTPlanBusy = false
+    @Published private(set) var chatGPTPlanWaitingForBrowser = false
+    @Published private(set) var chatGPTPlanMessage: String?
+    private var chatGPTPlanStores: [String: ChatGPTPlanAccounts] = [:]
+    private var chatGPTPlanListener: ChannelOAuthLoopbackServer?
+    private var chatGPTPlanPresentationRevision: UInt64 = 0
+    private var activeChatGPTPlanProvider: ProviderID?
+    private var activeChatGPTPlanProviderRevision: UInt64?
     @Published private(set) var modelCatalogConversationID: UUID?
     @Published var draft = "" {
         didSet { scheduleDraftPersistence() }
+    }
+    @Published private(set) var hasUnassignedComposerDraft = false
+    @Published private(set) var stagedLegacyComposerDraft: StagedLegacyComposerDraft?
+    @Published private(set) var preservedComposerDrafts: [PreservedComposerDraft] = []
+    @Published private(set) var composerScopeEpoch: UInt64 = 0
+    var isComposerAvailable: Bool {
+        isBootstrapped && !agentMessagingAccountTransition && activeComposerCacheAccount == (settings.accountScope ?? "local")
+    }
+    var isCurrentComposerDraftReady: Bool {
+        isComposerAvailable && selection != nil && presentedComposerConversationID == selection
     }
     @Published var errorMessage: String? {
         didSet {
@@ -231,7 +439,15 @@ final class AppModel: ObservableObject {
     @Published private(set) var rootConnection = WorkspaceRootConnection()
     @Published private(set) var quotaUsage: StorageQuotaUsage?
     @Published var running: Set<UUID> = [] {
-        didSet { if !oldValue.subtracting(running).isEmpty { drainActivityAcknowledgments() } }
+        didSet {
+            let started = running.subtracting(oldValue)
+            if !started.isEmpty {
+                for scope in mcpPromptInsertionFences.values where started.contains(scope.conversationID) {
+                    scope.fence.invalidate()
+                }
+            }
+            if !oldValue.subtracting(running).isEmpty { drainActivityAcknowledgments() }
+        }
     }
     @Published var route: WorkspaceRoute? = .search {
         didSet {
@@ -298,6 +514,16 @@ final class AppModel: ObservableObject {
     @Published var requestedAgentInspectionID: UUID?
     @Published var pinnedAgentIDs: Set<UUID> = []
     @Published var agentAsyncTasks: [AgentAsyncTask] = []
+    @Published private(set) var legacyCloudRunCandidates: [LegacyCloudRunCandidate] = []
+    @Published private(set) var unconfirmedCloudStartCandidates: [UnconfirmedCloudStartCandidate] = []
+    private var cloudCredentialBinding: (reference: String, value: String)?
+    private var cloudRunRecoveryStore: CloudRunRecoveryStore?
+    private var cloudRecoveryMigrationFailed = false
+    private var cloudRecoveryRetries: [String: Task<Void, Never>] = [:]
+    private var cloudPendingRefreshTask: Task<Void, Never>?
+    var pendingCloudRecoveryRetryCount: Int { cloudRecoveryRetries.count }
+    private var cloudAccountRestored = false
+    private var cloudRecoveryAccountEpoch: UInt64 = 0
     @Published private(set) var agentMessages: [AgentMessage] = []
     @Published private(set) var mailboxMessageReferences = MailboxMessageReferences()
     private var revealedMailboxIncomingID: UUID?
@@ -337,6 +563,7 @@ final class AppModel: ObservableObject {
     @Published var reviewingMemoryGroups: Set<UUID> = []
     @Published var automations: [Automation] = []
     @Published var automationHistory: [UUID: [AutomationRun]] = [:]
+    @Published var archivedAutomationRuns: [ArchivedAutomationRun] = []
     @Published var automationWakes: [AutomationWake] = []
     @Published private(set) var automationSpendGuardPrompts: [AutomationSpendGuardPrompt] = []
     @Published private(set) var conversationSpendGuardPresentations: [UUID: ConversationAutomationSpendGuardPresentation] = [:]
@@ -353,26 +580,45 @@ final class AppModel: ObservableObject {
     private var automationSpendGuardContextLifetimes: [UUID: AutomationSpendGuardLifetime] = [:]
     private var automationSpendGuardContextOwners: [UUID: UUID] = [:]
     @Published var automationIngressRoutes: [AutomationIngressRoute] = []
+    var automationIngressRouteSnapshots: [UUID: AutomationIngressRouteSnapshot] = [:]
     @Published var automationIngressAudit: [AutomationIngressAuditEntry] = []
     @Published var automationIngressStatus = AutomationIngressStatus()
     @Published var workflows: [AgentWorkflow] = []
+    var workflowLibraryRevision: UUID?
     @Published var workflowRuns: [AgentWorkflowRun] = []
     @Published var workflowIsLoading = false
     @Published var workflowError: String?
+    @Published var workflowActionReviews: [WorkflowActionPendingReview] = []
+    @Published var resolvingWorkflowActionReviewIDs: Set<String> = []
     @Published var channelConnections: [ChannelConnection] = []
     @Published var channelDescriptors: [ChannelConnectorDescriptor] = []
     @Published var channelInboundEvents: [ChannelEnvelope] = []
     @Published var channelDeliveries: [ChannelDelivery] = []
     @Published var channelFailureWakes: [ChannelFailureWake] = []
+    @Published private(set) var channelPendingAutomationGroups: [ChannelAutomationHandoffGroup] = []
     @Published var channelOAuthInProgress = false
     @Published var mcpConfigs: [MCPServerConfig] = []
     @Published var mcpCatalog = MCPCatalogSnapshot(revision: 0, tools: [], statuses: [:])
     @Published var mcpAccountDefinitions: [MCPServerDefinition] = []
     @Published private(set) var mcpOAuthInProgressSlotIDs: Set<UUID> = []
     @Published var pendingMCPApprovals: [MCPApprovalPresentation] = []
+    @Published var pendingMCPForms: [MCPFormPresentation] = []
+    private var mcpFormRevision: UInt64 = 0
+    private var mcpApprovalRevision: UInt64 = 0
     @Published var mcpPermissionModes: [String: MCPPermissionMode] = [:]
-    @Published var pendingAttachments: [AttachmentMetadata] = []
-    @Published var isImportingAttachments = false
+    @Published var pendingAttachments: [AttachmentMetadata] = [] {
+        didSet {
+            if let selection {
+                attachmentDraftCache[selection] = pendingAttachments
+                if !isSwitchingDraftSelection, !isRestoringAttachmentDrafts, pendingAttachments != oldValue {
+                    attachmentDraftUserRevisions[selection, default: 0] &+= 1
+                }
+            }
+        }
+    }
+    @Published private(set) var invalidDraftAttachmentIDs: Set<String> = []
+    @Published private(set) var isImportingAttachments = false
+    @Published private(set) var attachmentImportsByConversation: [UUID: Int] = [:]
     @Published private(set) var attachmentPreview: AttachmentPreviewItem?
     @Published private(set) var externalAttachmentPreviewContexts: [UUID: ExternalChannelAttachmentPreviewContext] = [:]
     private var activeExternalAttachmentPreview: ExternalChannelAttachmentPreviewContext?
@@ -380,12 +626,50 @@ final class AppModel: ObservableObject {
     /// Host-injected reader for isolated drivers. No source URL is passed;
     /// canonical ownership and materialized digest checks remain mandatory.
     var channelAttachmentPreviewReader: (@Sendable (AttachmentMetadata) async throws -> Data)?
-    @Published var replyingToMessageID: UUID?
+    @Published var replyingToMessageID: UUID? {
+        didSet {
+            let cachedBefore: ComposerDraft?
+            if !isRestoringDraft, !isSwitchingDraftSelection, let selection,
+               presentedComposerConversationID != selection, let cached = draftCache[selection] {
+                cachedBefore = ComposerDraft(text: cached, replyToMessageID: replyDraftCache[selection])
+            } else { cachedBefore = nil }
+            if !isRestoringDraft, let selection { replyDraftCache[selection] = replyingToMessageID }
+            if restoredReplyPreview?.id != replyingToMessageID { restoredReplyPreview = nil }
+            if oldValue != replyingToMessageID, !isSwitchingDraftSelection { scheduleDraftPersistence(cachedBeforeEdit: cachedBefore) }
+        }
+    }
+    @Published private(set) var restoredReplyPreview: ChatMessage?
     @Published var localToolPermissions: [LocalToolAction: LocalToolPermission] = [:]
     @Published var workspaceAuthorizations: [WorkspaceAuthorization] = []
     @Published var pendingToolApprovals: [ToolApprovalRequest] = []
     @Published var pendingWorkspaceFolders: [WorkspaceFolderRequest] = []
-    @Published var settings = FiliconSettings()
+    @Published var settings = FiliconSettings() {
+        didSet {
+            if oldValue.defaultModel != settings.defaultModel
+                || oldValue.unavailableModelFallback != settings.unavailableModelFallback
+                || oldValue.accountScope != settings.accountScope {
+                newConversationModelDefaults.removeAll()
+            }
+            if (oldValue.accountScope ?? "local") != (settings.accountScope ?? "local") {
+                if isBootstrapped { scheduleChatGPTPlanAccountReload() }
+                cloudRecoveryAccountEpoch &+= 1
+                for retry in cloudRecoveryRetries.values { retry.cancel() }
+                cloudRecoveryRetries.removeAll()
+                cloudPendingRefreshTask?.cancel(); cloudPendingRefreshTask = nil
+                for id in Array(deferredDirectSendIDs.keys) { cancelDeferredDirectSend(conversationID: id) }
+                for preparation in directSendPreparations.values { preparation.task.cancel() }
+                switchComposerDraftPresentation(to: agentMessagingAccountTransition ? nil : (settings.accountScope ?? "local"))
+                resetAttachmentDraftPresentation()
+                legacyCloudRunCandidates = []
+                unconfirmedCloudStartCandidates = []
+                if let selection, !agentMessagingAccountTransition {
+                    scheduleAttachmentDraftRestore(for: selection)
+                    scheduleComposerDraftRestore(for: selection)
+                }
+                if isBootstrapped, !agentMessagingAccountTransition { refreshLegacyCloudRunCandidates() }
+            }
+        }
+    }
     @Published private(set) var autoReviewInstructions = AutoReviewInstructions()
     @Published private(set) var pendingAutoReviewApprovals: [PendingApproval] = []
     @Published private var avatarApprovalPreviews: [String: AgentAvatarApprovalPreview] = [:]
@@ -451,7 +735,33 @@ final class AppModel: ObservableObject {
     @Published var remoteFileTransferStatus: String?
     @Published var securityKeyEnabled = UserDefaults.standard.bool(forKey: "FiliconSecurityKeyEnabled")
     @Published var securityKeyStatus: SecurityKeyStatus = .disabled
-    @Published var accountState: AccountState = .loggedOut(retainedButRevoked: false)
+    @Published var accountState: AccountState = .loggedOut(retainedButRevoked: false) {
+        didSet {
+            if let account = teamsIdentity?.accountID ?? teamsIdentityAttemptAccount,
+               !isTeamsHostAccountCurrent(account) { clearTeamsIdentity() }
+            if teamsIdentity != nil, case .signedIn(let session) = accountState {
+                teamsIdentityLease?.restrictToHostExpiry(session.expiresAt)
+            }
+        }
+    }
+    @Published private(set) var teamsIdentity: MicrosoftTeamsVerifiedIdentity?
+    @Published private(set) var teamsIdentityConnecting = false
+    @Published private(set) var teamsHasRecoverySession = false
+    var teamsIdentityCoordinator = MicrosoftTeamsIdentityCoordinator(
+        sessionCache: KeychainAccountSecretStore(service: "com.filicon.app.teams-session"))
+    var accountRecoveryLoginRevisionOverride: (@Sendable (String) async throws -> UUID?)?
+    var teamsOAuthBrowserOpener: @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    private var teamsIdentityLease: MicrosoftTeamsIdentityLease?
+    private var teamsIdentityListener: ChannelOAuthLoopbackServer?
+    private var teamsIdentityAttemptAccount: String?
+    private var teamsIdentityEpoch: UInt64 = 0
+    private let teamsRecoveryAuthority: WorkflowRecoveryAccountAuthority
+    private var teamsRecoveryRevision: UUID?
+    private var teamsRestoreInProgress = false
+    private var teamsHostRestorePending = false
+    private var teamsIngressRestorePending = false
+    private var teamsIngressUnavailableRevision: UUID?
+    private var teamsIngressRetryAfter: ContinuousClock.Instant?
     @Published var accountEntitlement: Entitlement?
     @Published var accountUsage: UsageProjection?
     @Published var accountConnection = ConnectionSnapshot()
@@ -466,12 +776,12 @@ final class AppModel: ObservableObject {
     @Published var accountFeedbackURL = UserDefaults.standard.string(forKey: "FiliconAccountFeedbackURL") ?? ""
     @Published var accountClientID = UserDefaults.standard.string(forKey: "FiliconAccountClientID") ?? ""
 
-    let credentials = KeychainCredentialStore()
+    let credentials: KeychainCredentialStore
     let systemNotifications = SystemNotificationService()
     let inAppNotifications = InAppNotificationCenter()
     let registry = ProviderRegistry()
     let toolCatalog = ToolCatalog()
-    let voiceComposer = VoiceComposerController()
+    let voiceComposer: VoiceComposerController
     let localToolRuntime: LocalToolRuntime
     let localToolPermissionPolicy: ToolPermissionPolicy
     let computerController: ComputerSessionController
@@ -484,6 +794,8 @@ final class AppModel: ObservableObject {
     let privateSkillLibrary: PrivateSkillLibrary
     let skillPublicationStore: SkillPublicationStore
     let updateManager: UpdateManager
+    private var scheduledUpdateConfiguration: UpdateConfiguration?
+    private var updateConfigurationGeneration = UUID()
     private let backendUpdatePolicyStore: BackendUpdatePolicyStore
     private lazy var backendUpdateRequirementCoordinator = BackendUpdateRequirementCoordinator(
         store: backendUpdatePolicyStore,
@@ -497,15 +809,43 @@ final class AppModel: ObservableObject {
     let dataRoot: URL
     private let store: ConversationStore
     private let attachmentStore: AttachmentStore
+    private let attachmentDraftIndex: AttachmentReferenceRepository?
+    private let attachmentDraftLoadCheckpoint: @Sendable (UUID) async -> Void
+    private let attachmentImportCheckpoint: @Sendable (URL) async -> Void
+    private let directSendPreparationCheckpoint: @Sendable (UUID) async -> Void
     private let channelAttachmentStore: AttachmentStore
     private let channelInboundImageReader: ChannelInboundImageInput.Read
+    private let cloudAgentTransportOverride: (any CloudAgentTransport)?
     private let agentImageStore: AgentImageStore
+    private let agentImageDraftStore = AgentImageDraftStore()
+    private var agentImageDraftPins: [UUID: Int] = [:]
+    private var agentImageDraftPinnedOwners: [UUID: AgentImageDraftOwner] = [:]
+    private var agentImageDraftPendingDiscards: Set<UUID> = []
+    private var agentImageDraftDiscarding: Set<UUID> = []
     private let attachmentLifecycle: AttachmentLifecycle?
     private let attachmentPreviewMaterializer = AttachmentPreviewMaterializer()
     var remoteAttachmentDownloader: any RemoteAttachmentDownloading = RemoteAttachmentDownloader()
     private let draftStore: ComposerDraftStore
-    private let quotaLedger: StorageQuotaLedger?
-    private let quotaWriter: AppQuotaWriter?
+    private var quotaLedger: StorageQuotaLedger?
+    private var quotaWriter: AppQuotaWriter?
+    private let quotaFaultInjector: StorageQuotaLedger.FaultInjector
+    private let quotaReconciliationTick: @Sendable () async throws -> Void
+    private let quotaScanCheckpoint: @Sendable () async -> Void
+    private var quotaReconciliationRetryTask: Task<Void, Never>?
+    private var quotaReconciliationRetryID: UUID?
+    private struct PendingDirectFailureSave {
+        let id: UUID
+        let messageID: UUID
+        let userMessageID: UUID
+        let attachments: [AttachmentMetadata]
+        let stagedAttachments: [String: StagedAttachment]
+        let account: String
+        let generation: UInt64
+        let scope: AgentWorkflowExecutionScope
+        let task: Task<Void, Never>
+    }
+    private var pendingDirectFailureSaves: [UUID: PendingDirectFailureSave] = [:]
+    @Published private var recoveringDirectFailureConversationIDs: Set<UUID> = []
     private let rootResilience = WorkspaceRootResilience()
     private let agentService: AgentService?
     private let agentMessenger: AgentMessenger?
@@ -638,6 +978,7 @@ final class AppModel: ObservableObject {
     var secretCredentialWriter: AgentSecretSubmission.Writer?
     private var delegatedGroupOrigins: [UUID: UUID] = [:]
     private var delegatedGroupPosts: [UUID: AgentGroupDispatch] = [:]
+    private var delegatedGroupNoticeLeases: [UUID: GroupReadStateLease] = [:]
     @Published private(set) var runningAgentMessageScopes: Set<UUID> = []
     private var agentMessageTasks: [UUID: Task<Void, Never>] = [:]
     private var agentMessagingAccountTransition = false
@@ -666,6 +1007,11 @@ final class AppModel: ObservableObject {
     private let automationDirectBindingStore: AutomationDirectSessionBindingStore?
     @Published private(set) var automationDirectBindings: [AutomationDirectSessionBinding] = []
     private let workflowDirectBindingStore: WorkflowDirectSessionBindingStore?
+    private let workflowRecoveryAccountAuthority: WorkflowRecoveryAccountAuthority
+    private let workflowRecoveryAccountScope = AgentWorkflowExecutionScope()
+    private var workflowRecoveryAccountCanCapture = true
+    private var workflowRecoveryAccountTransitions = 0
+    private var workflowEventRecoveryInProgress = false
     @Published private(set) var workflowDirectBindings: [WorkflowDirectSessionBinding] = []
     private var savingWorkflowSessionConsent: Set<String> = []
     private var workflowDefinitionReviewScopes: [String: AgentWorkflowExecutionScope] = [:]
@@ -838,6 +1184,7 @@ final class AppModel: ObservableObject {
         let conversation: Conversation
         let draft: String
         let attachments: [AttachmentMetadata]
+        let stagedAttachments: [String: StagedAttachment]
         let replyToMessageID: UUID?
         let model: AIModel?
         let configurationError: String?
@@ -845,6 +1192,7 @@ final class AppModel: ObservableObject {
     @MainActor private final class ChannelInboundHumanTurn {
         let context: ChannelInboundContext
         let input: DirectSendInput
+        let proposedUserMessageID = UUID()
         let scope: AgentWorkflowExecutionScope
         let lease: AgentWorkflowExecutionScope.Lease
         var redrive: ChannelInboundRedrive?
@@ -1072,20 +1420,31 @@ final class AppModel: ObservableObject {
     private var routineGroupExecutions: [UUID: RoutineGroupExecution] = [:]
     private var routineEditSessions: [UUID: RoutineEditSession] = [:]
     var workflowService: WorkflowService? = nil
+    var workflowActionDispatcher: WorkflowActionDispatcher? = nil
     let workflowExecutionScope = AgentWorkflowExecutionScope()
+    private let workflowActionReviewsCoordinator = WorkflowActionReviewCoordinator()
+    private var workflowActionReviewRefreshGeneration: UInt64 = 0
     private var automationScheduler: AutomationScheduler?
     private var automationTriggerHub: AutomationTriggerHub?
-    private var automationIngress: AutomationIngressController?
+    private(set) var automationIngress: AutomationIngressController?
     private let channelService: ChannelService?
     private let configuredChannelConnectors: [any ChannelConnector]?
-    private let channelOAuthCoordinator = ChannelOAuthCoordinator()
+    private let channelOAuthCoordinator: ChannelOAuthCoordinator
+    private let channelOAuthBrowserOpener: @MainActor @Sendable (URL) -> Bool
+    private let channelOAuthBeforeBrowserHandoff: (@Sendable () async -> Void)?
+    private var channelOAuthListener: ChannelOAuthLoopbackServer?
+    private var channelOAuthExchangeTask: Task<ChannelOAuthToken, Error>?
     private let mcpConfigStore: MCPConfigurationStore
     private let mcpAccountLibrary: MCPAccountLibrary
     private let mcpPolicyStore: MCPUserPolicyStore
     private let mcpOAuthCoordinator: MCPOAuthPendingCoordinator
     private let mcpOAuthFlowCoordinator: MCPOAuthFlowCoordinator
+    private let mcpConnectionFactoryOverride: (any MCPConnectionFactory)?
+    let mcpCredentialStore: MCPOAuthCredentialStore
     private let mcpOAuthBrowserOpener: @MainActor @Sendable (URL) -> Bool
-    private var mcpOAuthAttemptIDs: [UUID: UUID] = [:]
+    private let mcpOAuthBeforeBrowserHandoff: (@Sendable () async -> Void)?
+    private(set) var mcpOAuthAttemptIDs: [UUID: UUID] = [:]
+    private var mcpCredentialWriteIDs: [UUID: UUID] = [:]
     private var mcpOAuthListeners: [UUID: ChannelOAuthLoopbackServer] = [:]
     private let settingsStore: SettingsStore
     private let navigationStore: WorkspaceNavigationStore
@@ -1097,19 +1456,90 @@ final class AppModel: ObservableObject {
     // Keep delayed registration callbacks from restoring an interrupted card.
     private var interruptedGroupApprovalContexts: [ToolContext] = []
     private var autoReviewAccountGeneration: UInt64 = 1
-    private lazy var mcpService = MCPService(factory: DefaultMCPConnectionFactory { [credentials] reference in
-        try await credentials.value(for: CredentialRef(providerID: ProviderID(rawValue: "mcp.\(reference)")))
+    private var mcpAcceptedServiceRevision: UInt64 = 0
+    private var mcpCatalogTransitionDepth = 0
+    private var mcpDeferredBackgroundEvent: MCPBackgroundCatalogEvent?
+    private lazy var mcpService = MCPService(factory: mcpConnectionFactoryOverride ?? DefaultMCPConnectionFactory(
+        secretResolver: { [mcpCredentialStore] reference in
+            try await mcpCredentialStore.authorization(reference: reference)
+        },
+        authorizationResolver: { [mcpCredentialStore] reference, endpoint in
+            try await mcpCredentialStore.authorization(reference: reference, resourceEndpoint: endpoint)
+        },
+        authorizationRefresher: { [mcpCredentialStore] reference, endpoint, rejected in
+            try await mcpCredentialStore.refresh(reference: reference, resourceEndpoint: endpoint, rejectedAuthorization: rejected)
+        }
+    ), onBackgroundCatalogChange: { [weak self] event in
+        Task { @MainActor [weak self] in await self?.handleBackgroundMCPCatalogEvent(event) }
     })
     private let mcpAuthorization = MCPAuthorizationCoordinator()
     private lazy var mcpDispatcher = MCPAuthorizedDispatcher(service: mcpService, authorization: mcpAuthorization)
-    private lazy var mcpApprovalBroker = AppMCPApprovalBroker { [weak self] requests in
-        Task { @MainActor in self?.pendingMCPApprovals = requests }
+    private struct MCPPromptInsertionFence {
+        let conversationID: UUID
+        let fence: MCPReplyFence
     }
+    private var mcpResourceBrowsers: [UUID: MCPResourceBrowserSession] = [:]
+    private var mcpPromptInsertionFences: [UUID: MCPPromptInsertionFence] = [:]
+    private lazy var mcpApprovalBroker = AppMCPApprovalBroker(onFormsChange: { [weak self] revision, forms in
+        Task { @MainActor in
+            guard let self, revision > self.mcpFormRevision else { return }
+            self.mcpFormRevision = revision
+            self.pendingMCPForms = forms
+        }
+    }, onRevisionedChange: { [weak self] revision, requests in
+        Task { @MainActor in
+            guard let self, revision > self.mcpApprovalRevision else { return }
+            self.mcpApprovalRevision = revision
+            self.pendingMCPApprovals = requests
+        }
+    })
     let agentExecutionScheduler = AgentExecutionScheduler()
     private lazy var coordinator = TurnCoordinator(registry: registry, toolCatalog: toolCatalog, agentScheduler: agentExecutionScheduler)
     private var modelRefreshGuard = ModelRefreshGuard()
+    private struct NewConversationModelDefault: Equatable {
+        let preferred: ProviderModelDefault
+        let policy: UnavailableModelFallbackPolicy
+    }
+    private var newConversationModelDefaults: [UUID: NewConversationModelDefault] = [:]
+    private final class ModelCatalogFlight {
+        let forceRefresh: Bool
+        let credentialRevision: UInt64
+        let completion = AppCompletionBarrier()
+        var snapshot: ProviderModelCatalogSnapshot?
+        var didTimeOut = false
+
+        init(forceRefresh: Bool, credentialRevision: UInt64) {
+            self.forceRefresh = forceRefresh
+            self.credentialRevision = credentialRevision
+        }
+    }
+    private var providerCredentialRevisions: [ProviderID: UInt64] = [:]
+    private var providersNeedingCatalogRefresh: Set<ProviderID> = []
+    private var modelCatalogFlights: [ProviderID: ModelCatalogFlight] = [:]
+    var modelCatalogRefreshTimeout: Duration = .seconds(30)
     private var turnTasks: [UUID: Task<Void, Never>] = [:]
+    private struct DirectSendPreparation {
+        let id: UUID
+        let task: Task<Bool, Never>
+        let fence: MCPReplyFence
+        let completion: AppCompletionBarrier
+        let providerID: ProviderID
+        let modelID: ModelID
+        let capabilities: AIModelCapabilities?
+    }
+    private var directSendPreparations: [UUID: DirectSendPreparation] = [:]
+
+    private func invalidateDirectSendsForModelCatalog(_ models: [AIModel], providerID: ProviderID) {
+        for preparation in directSendPreparations.values where preparation.providerID == providerID {
+            let capabilities = models.first(where: { $0.id == preparation.modelID })?.capabilities
+            if let previous = preparation.capabilities {
+                if capabilities != previous { preparation.fence.invalidate() }
+            }
+        }
+    }
     private var directPublicationIDs: [UUID: [UUID]] = [:]
+    private var directTurnPersonaLeases: [UUID: AgentWorkflowExecutionScope.Lease] = [:]
+    private var directTurnPersonaReviewIDs: [UUID: Set<String>] = [:]
     private var directChannelLifetimes: [UUID: ChannelPublicationLifetime] = [:]
     private var directReactionScopes: [UUID: AgentWorkflowExecutionScope] = [:]
     private struct DelegatedChannelScope {
@@ -1207,14 +1637,53 @@ final class AppModel: ObservableObject {
     }
     private var channelReviewScopes: [String: ChannelReviewScope] = [:]
     private var draftSaveTask: Task<Void, Never>?
+    private var draftSaveFailureReported = false
+    private var failedComposerDraftSaves: [String: Set<UUID>] = [:]
+    private struct ComposerDraftScope: Hashable {
+        let account: String
+        let conversationID: UUID
+    }
+    private struct UnloadedDraftProtection {
+        var token: UUID
+        var cachedDrafts: [ComposerDraft]
+    }
+    private var unloadedDraftProtections: [ComposerDraftScope: UnloadedDraftProtection] = [:]
+    private var composerInputRevisions: [ComposerDraftScope: UInt64] = [:]
+    private var composerKnownSnapshots: [ComposerDraftScope: ComposerDraft] = [:]
     private var navigationSaveTask: Task<Void, Never>?
+    private var navigationHistoryRestored = false
+    private var isRestoringWorkspaceNavigation = false
     private var draftLoadGeneration = 0
+    private var composerLegacyStatusRevision: UInt64 = 0
     private var globalSearchGeneration = 0
     private var globalSearchTask: Task<Void, Never>?
     private var attachmentPreviewGeneration = 0
-    private var stagedAttachments: [String: StagedAttachment] = [:]
+    private var stagedAttachments: [String: StagedAttachment] = [:] {
+        didSet { if let selection { stagedDraftCache[selection] = stagedAttachments } }
+    }
+    private var attachmentDraftCache: [UUID: [AttachmentMetadata]] = [:]
+    private var stagedDraftCache: [UUID: [String: StagedAttachment]] = [:]
+    private struct AttachmentDraftLoadKey: Hashable {
+        let owner: AttachmentDraftOwner
+        let generation: UInt64
+    }
+    private var loadedAttachmentDrafts = Set<AttachmentDraftLoadKey>()
+    private var attachmentDraftLoadTasks: [AttachmentDraftLoadKey: Task<Void, Never>] = [:]
+    private var failedAttachmentDraftLoads = Set<AttachmentDraftLoadKey>()
+    private var unresolvedAttachmentDraftLoads = Set<AttachmentDraftLoadKey>()
+    private var pendingAttachmentDraftHandoffs = Set<AttachmentDraftLoadKey>()
+    private var invalidAttachmentDrafts: [AttachmentDraftLoadKey: Set<String>] = [:]
+    private var attachmentDraftUserRevisions: [UUID: UInt64] = [:]
+    private var isRestoringAttachmentDrafts = false
+    private var deferredDirectSendIDs: [UUID: UUID] = [:]
+    private var replyDraftCache: [UUID: UUID] = [:]
+    private var isSwitchingDraftSelection = false
     private var isRestoringDraft = false
+    private var presentedComposerConversationID: UUID?
     private var draftCache: [UUID: String] = [:]
+    private var activeComposerCacheAccount: String? = "local"
+    private var composerDraftCachesByAccount: [String: [UUID: String]] = [:]
+    private var composerReplyCachesByAccount: [String: [UUID: UUID]] = [:]
     private var pendingTurnUsage: [UUID: Usage] = [:]
     private var computerStatusTask: Task<Void, Never>?
     private var inAppNotificationTask: Task<Void, Never>?
@@ -1225,13 +1694,32 @@ final class AppModel: ObservableObject {
     private var agentNotificationBaselineSeeded = false
     private var automationRefreshTask: Task<Void, Never>?
     var workflowScheduleTask: Task<Void, Never>?
+    var workflowScheduleSequence: UInt64 = 0
+    var workflowScheduleAppliedSequence: UInt64 = 0
     var workflowNextRuns: [String: Date] = [:]
     private var pluginCatalogCache: PluginCatalogCache?
     private var channelFlushTask: Task<Void, Never>?
+    private var channelAutomationReconciling = false
+    private var channelAutomationRescanRequested = false
+    private var channelAutomationScanAccount: String?
+    private var channelAutomationScanAnchors: [String] = []
     private let channelDeliveryTick: @Sendable () async throws -> Void
+    private let channelHandoffScanCheckpoint: @Sendable () async -> Void
     private var conversationContinuation: ConversationMetadataContinuation?
     private var messageContinuations: [UUID: MessageHistoryContinuation] = [:]
     private var loadedMessageIDs: [UUID: Set<UUID>] = [:]
+    // Captured with each conversation snapshot, never refreshed from a newer
+    // incarnation while retaining the old view's contents.
+    private var conversationRecreationTokens: [UUID: UUID] = [:]
+    private struct ConversationOwnershipSnapshot: Equatable {
+        let binding: DirectConversationAgentBinding?
+        let hiddenAt: Date?
+        init(_ conversation: Conversation) {
+            binding = conversation.agentBinding
+            hiddenAt = conversation.hiddenAt
+        }
+    }
+    private var conversationOwnershipSnapshots: [UUID: ConversationOwnershipSnapshot] = [:]
     private var completeMessageHistories: Set<UUID> = []
     private var conversationLoadFence = ConversationLoadFence()
     private var messageLoadGenerationByID: [UUID: Int] = [:]
@@ -1270,44 +1758,94 @@ final class AppModel: ObservableObject {
     convenience init(
         applicationSupportRoot: URL,
         bootstrapImmediately: Bool = true,
+        voiceComposer: VoiceComposerController? = nil,
         localToolRuntime: LocalToolRuntime? = nil,
         mcpOAuthTransport: any MCPOAuthTokenTransport = URLSessionMCPOAuthTokenTransport(),
         mcpOAuthBrowserOpener: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        mcpOAuthBeforeBrowserHandoff: (@Sendable () async -> Void)? = nil,
+        channelOAuthBrowserOpener: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        channelOAuthBeforeBrowserHandoff: (@Sendable () async -> Void)? = nil,
+        channelOAuthCoordinatorOverride: ChannelOAuthCoordinator? = nil,
         quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in },
+        attachmentFaultInjector: @escaping AttachmentLifecycle.FaultInjector = { _ in },
+        attachmentDraftLoadCheckpoint: @escaping @Sendable (UUID) async -> Void = { _ in },
+        attachmentImportCheckpoint: @escaping @Sendable (URL) async -> Void = { _ in },
+        directSendPreparationCheckpoint: @escaping @Sendable (UUID) async -> Void = { _ in },
+        quotaReconciliationTick: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(5)) },
+        quotaScanCheckpoint: @escaping @Sendable () async -> Void = {},
         channelService: ChannelService? = nil,
         channelConnectors: [any ChannelConnector]? = nil,
         channelInboundImageReader: ChannelInboundImageInput.Read? = nil,
-        channelDeliveryTick: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }
+        channelDeliveryTick: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) },
+        channelHandoffScanCheckpoint: @escaping @Sendable () async -> Void = {},
+        cloudAgentTransportOverride: (any CloudAgentTransport)? = nil,
+        credentialStoreOverride: KeychainCredentialStore? = nil,
+        workflowNotificationOverride: WorkflowActionDispatcher.Notify? = nil,
+        mcpConnectionFactoryOverride: (any MCPConnectionFactory)? = nil
     ) {
         let context: AppStartupContext = (try? .isolated(root: applicationSupportRoot, reason: .isolatedUserData))
             ?? .init(root: applicationSupportRoot, settlement: .init(route: .unchanged, reason: .isolatedUserData, root: applicationSupportRoot), warning: "The isolated data root could not be fully verified.")
         self.init(
             startupContext: context,
             bootstrapImmediately: bootstrapImmediately,
+            voiceComposer: voiceComposer,
             localToolRuntime: localToolRuntime,
             mcpOAuthTransport: mcpOAuthTransport,
             mcpOAuthBrowserOpener: mcpOAuthBrowserOpener,
+            mcpOAuthBeforeBrowserHandoff: mcpOAuthBeforeBrowserHandoff,
+            channelOAuthBrowserOpener: channelOAuthBrowserOpener,
+            channelOAuthBeforeBrowserHandoff: channelOAuthBeforeBrowserHandoff,
+            channelOAuthCoordinatorOverride: channelOAuthCoordinatorOverride,
             quotaFaultInjector: quotaFaultInjector,
+            attachmentFaultInjector: attachmentFaultInjector,
+            attachmentDraftLoadCheckpoint: attachmentDraftLoadCheckpoint,
+            attachmentImportCheckpoint: attachmentImportCheckpoint,
+            directSendPreparationCheckpoint: directSendPreparationCheckpoint,
+            quotaReconciliationTick: quotaReconciliationTick,
+            quotaScanCheckpoint: quotaScanCheckpoint,
             channelService: channelService,
             channelConnectors: channelConnectors,
             channelInboundImageReader: channelInboundImageReader,
-            channelDeliveryTick: channelDeliveryTick
+            channelDeliveryTick: channelDeliveryTick,
+            channelHandoffScanCheckpoint: channelHandoffScanCheckpoint,
+            cloudAgentTransportOverride: cloudAgentTransportOverride,
+            credentialStoreOverride: credentialStoreOverride,
+            workflowNotificationOverride: workflowNotificationOverride,
+            mcpConnectionFactoryOverride: mcpConnectionFactoryOverride
         )
     }
 
     init(
         startupContext: AppStartupContext,
         bootstrapImmediately: Bool = true,
+        voiceComposer: VoiceComposerController? = nil,
         localToolRuntime: LocalToolRuntime? = nil,
         mcpOAuthTransport: any MCPOAuthTokenTransport = URLSessionMCPOAuthTokenTransport(),
         mcpOAuthBrowserOpener: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        mcpOAuthBeforeBrowserHandoff: (@Sendable () async -> Void)? = nil,
+        channelOAuthBrowserOpener: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        channelOAuthBeforeBrowserHandoff: (@Sendable () async -> Void)? = nil,
+        channelOAuthCoordinatorOverride: ChannelOAuthCoordinator? = nil,
         quotaFaultInjector: @escaping StorageQuotaLedger.FaultInjector = { _ in },
+        attachmentFaultInjector: @escaping AttachmentLifecycle.FaultInjector = { _ in },
+        attachmentDraftLoadCheckpoint: @escaping @Sendable (UUID) async -> Void = { _ in },
+        attachmentImportCheckpoint: @escaping @Sendable (URL) async -> Void = { _ in },
+        directSendPreparationCheckpoint: @escaping @Sendable (UUID) async -> Void = { _ in },
+        quotaReconciliationTick: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(5)) },
+        quotaScanCheckpoint: @escaping @Sendable () async -> Void = {},
         channelService: ChannelService? = nil,
         channelConnectors: [any ChannelConnector]? = nil,
         channelInboundImageReader: ChannelInboundImageInput.Read? = nil,
-        channelDeliveryTick: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }
+        channelDeliveryTick: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) },
+        channelHandoffScanCheckpoint: @escaping @Sendable () async -> Void = {},
+        cloudAgentTransportOverride: (any CloudAgentTransport)? = nil,
+        credentialStoreOverride: KeychainCredentialStore? = nil,
+        workflowNotificationOverride: WorkflowActionDispatcher.Notify? = nil,
+        mcpConnectionFactoryOverride: (any MCPConnectionFactory)? = nil
     ) {
         let root = startupContext.root
+        self.credentials = credentialStoreOverride ?? KeychainCredentialStore(service: FiliconReleaseProfile.limitedBeta ? "com.filicon.limited-beta.provider" : "com.filicon.app.provider")
+        self.voiceComposer = voiceComposer ?? VoiceComposerController()
         dataRoot = root
         startupSettlement = startupContext.settlement
         startupBanner = startupContext.warning
@@ -1315,8 +1853,15 @@ final class AppModel: ObservableObject {
         draftStore = ComposerDraftStore(url: root.appending(path: "composer-drafts.json"))
         let liveQuota = try? StorageQuotaLedger.live(dataRoot: root, faultInjector: quotaFaultInjector)
         quotaLedger = liveQuota
-        quotaWriter = liveQuota.map(AppQuotaWriter.init)
+        quotaWriter = liveQuota.map { AppQuotaWriter(ledger: $0, retryTick: quotaReconciliationTick) }
+        self.quotaFaultInjector = quotaFaultInjector
+        self.quotaReconciliationTick = quotaReconciliationTick
+        self.quotaScanCheckpoint = quotaScanCheckpoint
         attachmentStore = AttachmentStore(rootURL: root.appending(path: "attachments", directoryHint: .isDirectory))
+        attachmentDraftIndex = try? AttachmentReferenceRepository(databaseURL: root.appending(path: "attachment-index.sqlite"))
+        self.attachmentDraftLoadCheckpoint = attachmentDraftLoadCheckpoint
+        self.attachmentImportCheckpoint = attachmentImportCheckpoint
+        self.directSendPreparationCheckpoint = directSendPreparationCheckpoint
         channelAttachmentStore = AttachmentStore(rootURL: root.appending(path: "channel-attachments", directoryHint: .isDirectory))
         self.channelInboundImageReader = channelInboundImageReader ?? { [channelAttachmentStore] metadata in
             try await channelAttachmentStore.channelPublicationData(for: metadata)
@@ -1326,7 +1871,7 @@ final class AppModel: ObservableObject {
             applicationSupportDirectory: root,
             configuration: .init(quotaCheck: { usage, requested in
                 try AppModel.checkAttachmentQuota(usage: usage, requested: requested)
-            })
+            }), faultInjector: attachmentFaultInjector
         )
         let workspaceStore = WorkspaceAuthorizationStore(fileURL: root.appending(path: "workspace-bookmarks.json"))
         self.localToolRuntime = localToolRuntime ?? LocalToolRuntime(workspaceStore: workspaceStore)
@@ -1375,20 +1920,38 @@ final class AppModel: ObservableObject {
         automationGroupBindingStore = try? AutomationGroupSessionBindingStore(url: root.appending(path: "automation-group-sessions.json"))
         automationDirectBindingStore = try? AutomationDirectSessionBindingStore(url: root.appending(path: "automation-direct-sessions.json"))
         workflowDirectBindingStore = try? WorkflowDirectSessionBindingStore(url: root.appending(path: "workflow-direct-sessions.json"))
-        self.channelService = channelService ?? (try? ChannelService(storeURL: root.appending(path: "channels.json")))
+        workflowRecoveryAccountAuthority = WorkflowRecoveryAccountAuthority(url: root.appending(path: "workflow-recovery-account.json"))
+        teamsRecoveryAuthority = WorkflowRecoveryAccountAuthority(url: root.appending(path: "teams-recovery-session.json"))
+        self.channelService = FiliconReleaseProfile.limitedBeta ? nil : (channelService ?? (try? ChannelService(storeURL: root.appending(path: "channels.json"))))
         configuredChannelConnectors = channelConnectors
         self.channelDeliveryTick = channelDeliveryTick
-        mcpConfigStore = MCPConfigurationStore(url: root.appending(path: "mcp-servers.json"))
+        self.channelHandoffScanCheckpoint = channelHandoffScanCheckpoint
+        self.cloudAgentTransportOverride = cloudAgentTransportOverride
+        self.mcpConnectionFactoryOverride = mcpConnectionFactoryOverride
+        let mcpConfigStore = MCPConfigurationStore(url: root.appending(path: "mcp-servers.json"))
+        self.mcpConfigStore = mcpConfigStore
         let mcpOAuthCoordinator = MCPOAuthPendingCoordinator()
         self.mcpOAuthCoordinator = mcpOAuthCoordinator
-        mcpOAuthFlowCoordinator = MCPOAuthFlowCoordinator(
+        let mcpOAuthFlowCoordinator = MCPOAuthFlowCoordinator(
             pendingCoordinator: mcpOAuthCoordinator,
             transport: mcpOAuthTransport
         )
+        self.mcpOAuthFlowCoordinator = mcpOAuthFlowCoordinator
+        let mcpCredentialStore = MCPOAuthCredentialStore(
+            read: { [credentials] reference in try await credentials.value(for: Self.mcpCredentialRef(reference: reference)) },
+            write: { [credentials] reference, value in try await credentials.set(value, for: Self.mcpCredentialRef(reference: reference)) },
+            remove: { [credentials] reference in try await credentials.remove(Self.mcpCredentialRef(reference: reference)) },
+            flow: mcpOAuthFlowCoordinator
+        )
+        self.mcpCredentialStore = mcpCredentialStore
         self.mcpOAuthBrowserOpener = mcpOAuthBrowserOpener
+        self.mcpOAuthBeforeBrowserHandoff = mcpOAuthBeforeBrowserHandoff
+        self.channelOAuthBrowserOpener = channelOAuthBrowserOpener
+        self.channelOAuthBeforeBrowserHandoff = channelOAuthBeforeBrowserHandoff
+        self.channelOAuthCoordinator = channelOAuthCoordinatorOverride ?? ChannelOAuthCoordinator()
         mcpAccountLibrary = MCPAccountLibrary(
             fileURL: root.appending(path: "mcp-accounts.json"),
-            tokenStore: MCPKeychainTokenReferenceStore(credentials: credentials)
+            tokenStore: MCPKeychainTokenReferenceStore(credentials: mcpCredentialStore, configs: mcpConfigStore)
         )
         mcpPolicyStore = MCPUserPolicyStore(url: root.appending(path: "mcp-approval-policies.json"))
         settingsStore = SettingsStore(fileURL: root.appending(path: "settings.json"))
@@ -1400,6 +1963,21 @@ final class AppModel: ObservableObject {
         sharedRoomLocalStateURL = root.appending(path: "shared-rooms/state.json")
         persistSharedRoomIdentity()
         if let agentService {
+            let actions = WorkflowActionDispatcher(coordinator: workflowActionReviewsCoordinator, drafts: draftStore,
+                prepare: { [weak self] request in
+                    guard let self else { throw CancellationError() }
+                    return try await self.prepareWorkflowAction(request)
+                }, onChange: { [weak self] in await self?.refreshWorkflowActionReviews() },
+                onDraftSaved: { [weak self] id, account in await self?.workflowDraftSaved(id: id, account: account) },
+                notify: { [weak self] plan in
+                    if let workflowNotificationOverride { try await workflowNotificationOverride(plan); return }
+                    guard let self else { throw CancellationError() }
+                    try await self.deliverWorkflowNotification(plan)
+                }, appendNote: { [weak self] review in
+                    guard let self else { throw CancellationError() }
+                    try await self.publishWorkflowTranscriptNote(review)
+                })
+            workflowActionDispatcher = actions
             workflowService = try? WorkflowService.persistent(
                 workflowsURL: root.appending(path: "workflows.json"),
                 runHistoryURL: root.appending(path: "runs.json"),
@@ -1408,8 +1986,10 @@ final class AppModel: ObservableObject {
                         guard let self else { throw CancellationError() }
                         return try await self.executeWorkflowDirectSessionIfBound(request)
                     }),
-                actionHandler: AppWorkflowNoAuthorityActionHandler(),
-                executionScope: workflowExecutionScope
+                actionAuthorizer: actions,
+                actionHandler: actions,
+                executionScope: workflowExecutionScope,
+                recoverWebhookEvents: true
             )
         }
         if let automationService, let agentService {
@@ -1418,16 +1998,48 @@ final class AppModel: ObservableObject {
             let hub = AutomationTriggerHub(service: automationService, executor: executor)
             automationTriggerHub = hub
             let ingressSecrets = ClosureAutomationIngressSecretProvider { [credentials] reference in
-                let value = try await credentials.value(for: CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(reference)")))
+                let credential = CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(reference)"))
+                let value = try await credentials.value(for: credential, allowingInteraction: false)
                 return Data(value.utf8)
             }
             automationIngress = try? AutomationIngressController(
                 stateURL: root.appending(path: "automation-ingress.json"),
                 auditURL: root.appending(path: "automation-ingress-audit.json"),
-                secrets: ingressSecrets
-            ) { event in await hub.ingest(event) }
+                secrets: ingressSecrets, idempotentDurableSink: true,
+                verifiedSink: { [weak self] event, admission in
+                guard let self else { return false }
+                guard let authority = await self.automationIngress?.admissionAuthority else { return false }
+                guard let routeLease = try? authority.retainRoute(admission, event: event) else { return false }
+                let teams: (identity: MicrosoftTeamsVerifiedIdentity, lease: MicrosoftTeamsIdentityLease, expiry: Date?)?
+                do { teams = routeLease.isTeamsRoute ? try await self.teamsIdentityForIngress() : nil }
+                catch { return false }
+                let teamsAuthorization: AutomationTeamsEventAuthorization?
+                if let teams {
+                    do {
+                        teamsAuthorization = try authority.authorizeTeamsEvent(admission, event: event, accountID: teams.identity.accountID,
+                                                                               identity: teams.identity, identityLease: teams.lease)
+                    } catch MicrosoftTeamsIdentityError.authorizationRejected {
+                        teamsAuthorization = nil
+                    } catch {
+                        return false
+                    }
+                } else {
+                    teamsAuthorization = nil
+                }
+                let sourceFence = AgentWorkflowEventCommitFence { operation in
+                    try authority.commit(admission, event: event, operation: operation)
+                }
+                let executionFence = AgentWorkflowEventCommitFence { operation in
+                    do { try routeLease.commit(event: event, operation: operation) }
+                    catch AutomationIngressError.invalidRoute { throw CancellationError() }
+                }
+                return await self.ingestAutomationEvent(event, sourceFence: sourceFence,
+                    executionFence: executionFence, ingressLease: routeLease,
+                    teamsAuthorization: teamsAuthorization, teamsLease: teamsAuthorization == nil ? nil : teams?.lease,
+                    teamsAccountExpiry: teams?.expiry)
+            })
         }
-        if let url = URL(string: pluginCatalogURLString), url.scheme?.lowercased() == "https" {
+        if let url = URL(string: pluginCatalogURLString), URLPluginCatalogClient.isValidCatalogURL(url) {
             pluginCatalogCache = PluginCatalogCache(client: URLPluginCatalogClient(url: url))
         }
         rebuildRemoteComputerClient()
@@ -1449,23 +2061,62 @@ final class AppModel: ObservableObject {
         return availableModels.first { $0.id == modelID }
     }
     var selectedModelSupportsAttachments: Bool {
-        guard let model = selectedModel else { return true }
-        return !model.capabilities.inputModalities.isDisjoint(with: [.image, .audio, .video, .document])
+        !selectedAttachmentKinds.isEmpty
     }
     var selectedModelSupportsAudio: Bool {
-        guard let model = selectedModel else { return true }
-        return model.capabilities.inputModalities.contains(.audio)
+        selectedAttachmentKinds.contains(.audio)
     }
     var selectedModelAttachmentError: String? {
-        attachmentSupportError(for: selectedModel)
+        selectedModelSupportsAttachments ? nil : l10n("Choose a model and provider that accept attachments.")
     }
-    private func attachmentSupportError(for model: AIModel?) -> String? {
-        guard let model, model.capabilities.inputModalities.isDisjoint(with: [.image, .audio, .video, .document]) else { return nil }
-        return "\(model.displayName) does not accept attachments. Choose a model with image, audio, video, or document input."
+    private var selectedAttachmentKinds: Set<AttachmentKind> {
+        let kinds = attachmentInput(for: selectedConversation?.providerID)?.kinds ?? [.image, .audio, .video, .document]
+        let capabilities = selectedModel?.capabilities
+        return kinds.filter { $0.isSupported(by: capabilities) }
+    }
+    var incompatibleDraftAttachments: [AttachmentMetadata] {
+        incompatibleAttachments(pendingAttachments, providerID: selectedConversation?.providerID, model: selectedModel)
+    }
+    var pendingAttachmentSupportError: String? {
+        attachmentSendError(pendingAttachments, providerID: selectedConversation?.providerID, model: selectedModel)
+    }
+    private func attachmentInput(for providerID: ProviderID?) -> ProviderAttachmentInput? {
+        guard let providerID else { return nil }
+        return descriptors.first { $0.id == providerID }?.attachmentInput
+    }
+    private func incompatibleAttachments(_ attachments: [AttachmentMetadata], providerID: ProviderID?, model: AIModel?) -> [AttachmentMetadata] {
+        let transport = attachmentInput(for: providerID)
+        let capabilities = model?.capabilities
+        return attachments.filter { !Self.acceptsAttachment($0, transport: transport, capabilities: capabilities) }
+    }
+    func selectedModelAcceptsAttachment(_ attachment: AttachmentMetadata) -> Bool {
+        Self.acceptsAttachment(attachment, transport: attachmentInput(for: selectedConversation?.providerID),
+            capabilities: selectedModel?.capabilities)
+    }
+    private static func acceptsAttachment(_ attachment: AttachmentMetadata, transport: ProviderAttachmentInput?,
+                                          capabilities: AIModelCapabilities?) -> Bool {
+        transport?.accepts(attachment, model: capabilities) ?? attachment.kind.isSupported(by: capabilities)
+    }
+    private static func unsupportedAttachmentMessage(_ attachment: AttachmentMetadata) -> String {
+        l10n("“\(attachment.filename)” cannot be sent by this model or provider. Change the model or remove the file.")
+    }
+
+    private func attachmentSendError(_ attachments: [AttachmentMetadata], providerID: ProviderID?, model: AIModel?) -> String? {
+        if let unsupported = incompatibleAttachments(attachments, providerID: providerID, model: model).first {
+            return Self.unsupportedAttachmentMessage(unsupported)
+        }
+        if attachmentInput(for: providerID)?.exceedsDocumentBudget(attachments) == true {
+            return FiliconLocalization.message(ProviderError.documentInputLimit.localizedDescription)
+        }
+        return nil
+    }
+
+    private struct UnreadableDirectAttachment: LocalizedError {
+        let filename: String
+        var errorDescription: String? { l10n("“\(filename)” is missing or damaged. Attach a working copy to send it.") }
     }
     var selectedModelAudioError: String? {
-        guard let model = selectedModel, !selectedModelSupportsAudio else { return nil }
-        return "\(model.displayName) does not accept audio. Choose a model with audio input to use voice messages."
+        selectedModelSupportsAudio ? nil : l10n("The selected model or provider does not accept audio.")
     }
     var supportedReasoningEfforts: [ReasoningEffort] {
         ProviderCatalogPresentation.reasoningEfforts(for: selectedModel)
@@ -1474,8 +2125,19 @@ final class AppModel: ObservableObject {
         ProviderCatalogPresentation.statusLabel(
             source: modelCatalogSource,
             isStale: isModelCatalogStale,
-            error: modelCatalogError
+            error: modelCatalogCredentialIssue.map { FiliconLocalization.message($0.message) } ?? modelCatalogError
         )
+    }
+
+    var selectedProviderCredentialIssue: ProviderCredentialIssue? {
+        guard let conversation = selectedConversation else { return nil }
+        return credentialIssue(for: conversation)
+    }
+
+    private func credentialIssue(for conversation: Conversation) -> ProviderCredentialIssue? {
+        if let runtimeIssue = directProviderCredentialIssues[conversation.providerID] { return runtimeIssue }
+        guard modelCatalogProviderID == conversation.providerID, modelCatalogConversationID == conversation.id else { return nil }
+        return modelCatalogCredentialIssue
     }
     var selectedConversationConfigurationError: String? {
         guard let conversation = selectedConversation else { return "No conversation is selected." }
@@ -1484,7 +2146,7 @@ final class AppModel: ObservableObject {
             models: availableModels,
             catalogProviderID: modelCatalogProviderID,
             catalogConversationID: modelCatalogConversationID,
-            loading: isLoadingModels
+            loading: isLoadingModelSelection
         )
     }
     var conversationVisibilityOverrides: [ConversationVisibilityOverride] {
@@ -1508,16 +2170,22 @@ final class AppModel: ObservableObject {
     }
     var startupStorePaths: [URL] {
         [
-            "conversations.json", "composer-drafts.json", "attachments", "channel-attachments", "attachment-index.sqlite",
+            "conversations.json", "composer-drafts.json", "composer-drafts-v2.json", "attachments", "channel-attachments", "attachment-index.sqlite",
             "workspace-bookmarks.json", "local-tool-permissions.json", "teach-recordings", "plugins-installed.json",
             "plugin-setup.json", "plugins", "plugin-skills-cache.json", "private-skills", "skill-publications.json", "updates",
-            "agent-avatars", "agents.json", "agent-messages.json", "groups.json", "automations.json", "automation-group-sessions.json", "workflows.json", "runs.json", "channels.json", "mcp-servers.json",
+            "agent-avatars", "agents.json", "agent-messages.json", "groups.json", "automations.json", "automation-group-sessions.json", "workflows.json", "runs.json", "workflow-recovery-account.json", "channels.json", "mcp-servers.json",
             "mcp-accounts.json", "mcp-approval-policies.json", "settings.json", "workspace-navigation.json", "auto-review-instructions.json", "onboarding.json",
-            "shared-rooms/state.json", "automation-ingress.json", "automation-ingress-audit.json", "quota",
+            "shared-rooms/state.json", "automation-ingress.json", "automation-ingress-audit.json", "quota", ".cloud-run-recovery",
         ].map { dataRoot.appending(path: $0) }
     }
 
     func bootstrap() async {
+        teamsHostRestorePending = true
+        defer { teamsHostRestorePending = false }
+        cloudAccountRestored = false
+        for retry in cloudRecoveryRetries.values { retry.cancel() }
+        cloudRecoveryRetries.removeAll()
+        cloudPendingRefreshTask?.cancel(); cloudPendingRefreshTask = nil
         channelFailureRecoveryReady = false
         let rootTicket = rootResilience.begin(accountGeneration: sharedRoomIdentity.accountGeneration)
         rootConnection = rootResilience.connection
@@ -1528,10 +2196,10 @@ final class AppModel: ObservableObject {
         catch { errorMessage = error.localizedDescription }
         let credentials = self.credentials
         await registry.register(FakeProvider())
-        await registry.register(OpenAIProvider { try await credentials.value(for: CredentialRef(providerID: "openai")) })
-        await registry.register(OpenRouterProvider { try await credentials.value(for: CredentialRef(providerID: "openrouter")) })
-        await registry.register(AnthropicProvider { try await credentials.value(for: CredentialRef(providerID: "anthropic")) })
-        await registry.register(GeminiProvider { try await credentials.value(for: CredentialRef(providerID: "gemini")) })
+        await registry.register(OpenAIProvider { try await credentials.providerAPIKey(for: CredentialRef(providerID: "openai")) })
+        await registry.register(OpenRouterProvider { try await credentials.providerAPIKey(for: CredentialRef(providerID: "openrouter")) })
+        await registry.register(AnthropicProvider { try await credentials.providerAPIKey(for: CredentialRef(providerID: "anthropic")) })
+        await registry.register(GeminiProvider { try await credentials.providerAPIKey(for: CredentialRef(providerID: "gemini")) })
         await registry.register(OllamaProvider())
         await registry.register(CodexCLIProvider())
         await registry.register(ClaudeCodeCLIProvider())
@@ -1539,6 +2207,7 @@ final class AppModel: ObservableObject {
         descriptors = await registry.descriptors()
         if let attachmentLifecycle {
             do {
+                var attachmentIntegrityError: AttachmentStoreError?
                 // Adopt references from transcripts created before the lifecycle index existed,
                 // before reconciliation can quarantine otherwise-unindexed CAS files.
                 for conversation in try await store.load() {
@@ -1547,17 +2216,35 @@ final class AppModel: ObservableObject {
                         for metadata in message.attachments {
                             do { try await attachmentLifecycle.addReference(metadata, owner: owner) }
                             catch AttachmentStoreError.missing { /* reconcile removes stale records */ }
+                            catch let error as AttachmentStoreError {
+                                if attachmentIntegrityError == nil { attachmentIntegrityError = error }
+                            }
                         }
                     }
                 }
-                _ = try await attachmentLifecycle.reconcile()
-                _ = try await attachmentLifecycle.collectGarbage()
+                do {
+                    _ = try await attachmentLifecycle.recoverDraftSends { [store] id in
+                        try await store.conversation(id: id)
+                    }
+                } catch let error as AttachmentStoreError {
+                    if attachmentIntegrityError == nil { attachmentIntegrityError = error }
+                }
+                if let attachmentIntegrityError {
+                    // Do not move or delete questionable blobs during this
+                    // pass, but allow unrelated reference and send recovery.
+                    errorMessage = attachmentIntegrityError.localizedDescription
+                } else {
+                    _ = try await attachmentLifecycle.reconcile()
+                    _ = try await attachmentLifecycle.collectGarbage()
+                }
             } catch { errorMessage = error.localizedDescription }
         }
         await refreshPersistenceRecoveryStatus()
         do {
             let page = try await store.conversationPage()
             conversations = page.items
+            conversationRecreationTokens = page.recreationTokens
+            conversationOwnershipSnapshots = Dictionary(uniqueKeysWithValues: page.items.map { ($0.id, ConversationOwnershipSnapshot($0)) })
             conversationContinuation = page.continuation
             hasMoreConversations = page.continuation != nil
             await reloadConversationUnreadStates()
@@ -1576,18 +2263,31 @@ final class AppModel: ObservableObject {
             route = selection.map(WorkspaceRoute.conversation)
             if selection == nil { route = .search }
         }
-        await restoreWorkspaceNavigation()
+        if !FiliconReleaseProfile.limitedBeta { await restoreWorkspaceNavigation() }
         if let selection {
             let generation = draftLoadGeneration
             await loadLatestMessages(for: selection)
             await restoreDraft(for: selection, generation: generation)
         }
         isBootstrapped = true
-        await refreshModels()
+        scheduleChatGPTPlanAccountReload()
+        if let selection { scheduleComposerLegacyStatus(for: selection) }
+        // A protected Keychain item may wait indefinitely for the system's
+        // authentication service. Do not hold the rest of workspace startup
+        // behind model discovery; sending remains gated until it completes.
+        isLoadingModels = true
+        Task { await refreshModels() }
+        if FiliconReleaseProfile.limitedBeta {
+            if rootConnection.phase != .unreachable {
+                _ = rootResilience.succeed(ticket: rootTicket)
+                rootConnection = rootResilience.connection
+            }
+            for link in deepLinkCoordinator.markReady() { dispatchDeepLink(link) }
+            return
+        }
         await reloadWorkspaceData()
         observeInAppNotifications()
         observeAgentState()
-        await resumePersistedCloudRuns()
         await startEnabledChannelConnections()
         observeChannelDeliveries()
         await reloadLocalToolSettings()
@@ -1609,6 +2309,21 @@ final class AppModel: ObservableObject {
         await rebuildSharedRoomClient()
         await refreshSharedRooms()
         await restoreAccountAndOnboarding()
+        // Account restoration can reset the composer and schedule a fresh
+        // asynchronous load even when it resolves back to the local account.
+        // Finish the current scoped load before reporting bootstrap complete;
+        // restoreDraft's generation checks still protect edits and navigation.
+        if let selection, !agentMessagingAccountTransition {
+            let generation = draftLoadGeneration
+            await restoreDraft(for: selection, generation: generation)
+        }
+        cloudAccountRestored = true
+        teamsHostRestorePending = false
+        Task { [weak self] in
+            _ = try? await self?.restoreTeamsRecoveryLease()
+            await self?.reconcileAbandonedWorkflowEvents()
+        }
+        await resumePersistedCloudRuns()
         startMemoryTemporalReviews()
         for link in deepLinkCoordinator.markReady() { dispatchDeepLink(link) }
         if rootConnection.phase != .unreachable {
@@ -1622,9 +2337,13 @@ final class AppModel: ObservableObject {
     }
 
     func addConversation() {
-        guard isBootstrapped else { return }
+        guard isBootstrapped, !agentMessagingAccountTransition else { return }
         addConversationUnchecked()
-        Task { await persist(conversationID: selection) }
+        let created = selection
+        Task {
+            await persist(conversationID: created)
+            if selection == created { await refreshModels() }
+        }
     }
 
     @Published private(set) var isCreatingAgentConversation = false
@@ -1712,6 +2431,7 @@ final class AppModel: ObservableObject {
                 throw CancellationError()
             }
             conversations.insert(conversation, at: 0)
+            conversationOwnershipSnapshots[id] = ConversationOwnershipSnapshot(conversation)
             deletedConversationIDs.remove(id)
             loadedMessageIDs[id] = []
             completeMessageHistories.insert(id)
@@ -1723,6 +2443,7 @@ final class AppModel: ObservableObject {
                 isRestoringDraft = true
                 draft = ""
                 isRestoringDraft = false
+                presentedComposerConversationID = id
                 await refreshModels()
             }
             return id
@@ -1739,10 +2460,14 @@ final class AppModel: ObservableObject {
         let conversation: Conversation
         if let preferred = settings.defaultModel {
             conversation = Conversation(providerID: ProviderID(rawValue: preferred.providerID), modelID: ModelID(rawValue: preferred.modelID))
+            if settings.unavailableModelFallback != .none {
+                newConversationModelDefaults[conversation.id] = .init(preferred: preferred, policy: settings.unavailableModelFallback)
+            }
         } else {
             conversation = Conversation()
         }
         conversations.insert(conversation, at: 0)
+        conversationOwnershipSnapshots[conversation.id] = ConversationOwnershipSnapshot(conversation)
         deletedConversationIDs.remove(conversation.id)
         loadedMessageIDs[conversation.id] = []
         completeMessageHistories.insert(conversation.id)
@@ -1753,9 +2478,11 @@ final class AppModel: ObservableObject {
         draft = ""
         isRestoringDraft = false
         draftCache[conversation.id] = ""
+        presentedComposerConversationID = conversation.id
     }
 
     func selectRoute(_ value: WorkspaceRoute?) {
+        guard FiliconReleaseProfile.permits(value) else { return }
         setRoute(value, recordingHistory: true)
         if value == .agents { Task { await markAgentsViewed() } }
         if value == .sharedRooms { Task { await refreshSharedRooms() } }
@@ -1795,11 +2522,24 @@ final class AppModel: ObservableObject {
         selectHistoricalRoute(WorkspaceRoute(destination))
     }
 
+    func retryWorkspaceNavigationIfNeeded() async {
+        guard isBootstrapped, !FiliconReleaseProfile.limitedBeta else { return }
+        await restoreWorkspaceNavigation()
+    }
+
     private func restoreWorkspaceNavigation() async {
-        navigationHistory = await navigationStore.load()
-        let canonical = (try? await store.load()) ?? conversations
+        guard !navigationHistoryRestored, !isRestoringWorkspaceNavigation else { return }
+        isRestoringWorkspaceNavigation = true
+        defer { isRestoringWorkspaceNavigation = false }
+        guard var restored = await navigationStore.loadIfAvailable(),
+              let canonical = try? await store.load() else { return }
+        if isBootstrapped, navigationHistory != WorkspaceNavigationHistory() {
+            restored.navigate(to: navigationHistory.current)
+        }
         let validIDs = Set(canonical.map(\.id))
-        navigationHistory.reconcile(validConversationIDs: validIDs)
+        restored.reconcile(validConversationIDs: validIDs)
+        navigationHistory = restored
+        navigationHistoryRestored = true
         if case .conversation(let id) = navigationHistory.current,
            !conversations.contains(where: { $0.id == id }),
            var conversation = canonical.first(where: { $0.id == id }) {
@@ -1818,6 +2558,7 @@ final class AppModel: ObservableObject {
     }
 
     private func selectHistoricalRoute(_ value: WorkspaceRoute) {
+        guard FiliconReleaseProfile.permits(value) else { return }
         setRoute(value, recordingHistory: false)
         if case .conversation(let id) = value, id != selection {
             persistCurrentDraftImmediately()
@@ -1836,6 +2577,7 @@ final class AppModel: ObservableObject {
     }
 
     private func scheduleNavigationPersistence() {
+        guard navigationHistoryRestored else { return }
         let snapshot = navigationHistory
         let previous = navigationSaveTask
         navigationSaveTask = Task { [navigationStore] in
@@ -1848,17 +2590,69 @@ final class AppModel: ObservableObject {
         guard isBootstrapped else { return }
         guard let selection, let index = conversations.firstIndex(where: { $0.id == selection }) else { return }
         guard conversations[index].agentBinding == nil else { return }
-        conversations[index].providerID = providerID
+        newConversationModelDefaults.removeValue(forKey: selection)
+        if modelID == nil && providerID != conversations[index].providerID {
+            directSendPreparations[selection]?.fence.invalidate()
+            cancelDeferredDirectSend(conversationID: selection)
+            let change = ModelProviderChange(conversationID: selection, providerID: providerID,
+                                             accountGeneration: autoReviewAccountGeneration)
+            pendingModelProviderChange = change
+            Task { await changeModelProvider(change) }
+            return
+        }
+        pendingModelProviderChange = nil
+        var conversation = conversations[index]
+        conversation.providerID = providerID
         if let modelID {
-            conversations[index].modelID = modelID
+            conversation.modelID = modelID
             if modelCatalogProviderID == providerID,
                let selectedModel = availableModels.first(where: { $0.id == modelID }),
-               !selectedModel.capabilities.supports(conversations[index].reasoningEffort) {
-                conversations[index].reasoningEffort = .disabled
+               !selectedModel.capabilities.supports(conversation.reasoningEffort) {
+                conversation.reasoningEffort = .disabled
                 errorMessage = l10n("Reasoning was reset to disabled because \(selectedModel.displayName) does not support the previous effort.")
             }
         }
+        conversations[index] = conversation
         Task { await refreshModels(); await persist(conversationID: selection) }
+    }
+
+    private func changeModelProvider(_ change: ModelProviderChange) async {
+        guard pendingModelProviderChange?.id == change.id else { return }
+        guard change.accountGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition else {
+            pendingModelProviderChange = nil
+            return
+        }
+        let revision = providerCredentialRevisions[change.providerID, default: 0]
+        let forceRefresh = providersNeedingCatalogRefresh.contains(change.providerID)
+        let flight = modelCatalogFlight(providerID: change.providerID, forceRefresh: forceRefresh, credentialRevision: revision)
+        await flight.completion.wait()
+        guard pendingModelProviderChange?.id == change.id else { return }
+        pendingModelProviderChange = nil
+        guard !Task.isCancelled, change.accountGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+              revision == providerCredentialRevisions[change.providerID, default: 0],
+              selection == change.conversationID,
+              let index = conversations.firstIndex(where: { $0.id == change.conversationID && $0.agentBinding == nil }) else { return }
+        if flight.didTimeOut {
+            errorMessage = l10n("The model catalog did not respond. Check Keychain access and your connection, then retry.")
+            return
+        }
+        let models = flight.snapshot?.models ?? []
+        let preferred = settings.defaultModel.flatMap { value in
+            value.providerID == change.providerID.rawValue ? models.first { $0.id.rawValue == value.modelID } : nil
+        }
+        guard let snapshot = flight.snapshot,
+              let candidate = preferred ?? models.first(where: { !$0.isDeprecated }) ?? models.first else {
+            errorMessage = flight.snapshot?.errorDescription ?? "The selected provider is unavailable."
+            return
+        }
+        if let previousCatalogError = modelCatalogError, errorMessage == previousCatalogError { errorMessage = nil }
+        var conversation = conversations[index]
+        conversation.providerID = change.providerID
+        conversation.modelID = candidate.id
+        conversations[index] = conversation
+        let ticket = modelRefreshGuard.begin(accountGeneration: change.accountGeneration,
+                                             conversationID: conversation.id, providerID: change.providerID)
+        await applyModelCatalog(snapshot, to: ticket, forced: flight.forceRefresh, persistRouteChange: true)
     }
 
     func setReasoningEffort(_ effort: ReasoningEffort) {
@@ -1968,6 +2762,12 @@ final class AppModel: ObservableObject {
     }
 
     func deleteConversation(id: UUID) {
+        newConversationModelDefaults.removeValue(forKey: id)
+        let draftOwner = AttachmentDraftOwner(accountID: settings.accountScope ?? "local", conversationID: id)
+        let recreationToken = conversationRecreationTokens.removeValue(forKey: id)
+        directSendPreparations[id]?.task.cancel()
+        cancelDeferredDirectSend(conversationID: id)
+        cancelPendingDirectFailureSave(conversationID: id)
         backgroundDirectExecutions[id]?.scope.invalidate()
         for lease in sidebarSettingsLeases.values where lease.conversationID == id { lease.close() }
         manualSidebarChanges[id]?.close()
@@ -1984,10 +2784,14 @@ final class AppModel: ObservableObject {
         conversations.removeAll { $0.id == id }
         deletedConversationIDs.insert(id)
         loadedMessageIDs.removeValue(forKey: id)
+        conversationOwnershipSnapshots.removeValue(forKey: id)
         messageContinuations.removeValue(forKey: id)
         completeMessageHistories.remove(id)
         draftCache.removeValue(forKey: id)
-        Task { try? await draftStore.remove(for: id) }
+        attachmentDraftCache.removeValue(forKey: id)
+        stagedDraftCache.removeValue(forKey: id)
+        replyDraftCache.removeValue(forKey: id)
+        enqueueDraftSave("", for: id)
         if selection == id {
             selection = visibleConversations.first?.id
             setRoute(selection.map(WorkspaceRoute.conversation) ?? .search, recordingHistory: true)
@@ -2006,8 +2810,13 @@ final class AppModel: ObservableObject {
                     guard let agentConversations else { throw AgentMessagingError.scopeMismatch }
                     try await agentConversations.retireProjection(conversationID: id)
                 }
-                try await store.delete(id: id)
+                try await store.delete(id: id, recreationToken: recreationToken)
                 try await attachmentLifecycle?.removeReferences(conversationID: id)
+                if let attachmentLifecycle {
+                    for claim in try await attachmentLifecycle.draftUploads(owner: draftOwner) where claim.sendingMessageID == nil {
+                        try await attachmentLifecycle.abortDraft(claim.upload, owner: draftOwner)
+                    }
+                }
             }
             catch { errorMessage = error.localizedDescription }
             if let selection = draftSelection {
@@ -2027,6 +2836,8 @@ final class AppModel: ObservableObject {
             let page = try await store.conversationPage(after: continuation)
             let existingIDs = Set(conversations.map(\.id))
             conversations.append(contentsOf: page.items.filter { !existingIDs.contains($0.id) })
+            for item in page.items where !existingIDs.contains(item.id) { conversationOwnershipSnapshots[item.id] = ConversationOwnershipSnapshot(item) }
+            for (id, token) in page.recreationTokens where !existingIDs.contains(id) { conversationRecreationTokens[id] = token }
             conversationContinuation = page.continuation
             hasMoreConversations = page.continuation != nil
             await reloadConversationUnreadStates()
@@ -2049,6 +2860,9 @@ final class AppModel: ObservableObject {
             let page = try await store.messagePage(conversationID: conversationID)
             guard conversationLoadFence.accepts(ticket, selectedConversationID: selection),
                   let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+            guard page.recreationToken == conversationRecreationTokens[conversationID] else {
+                throw PersistenceError.conversationDeleted(conversationID)
+            }
             let messages = ConversationPageMerge.latest(page.items)
             conversations[index].messages = messages
             loadedMessageIDs[conversationID] = Set(messages.map(\.id))
@@ -2076,6 +2890,9 @@ final class AppModel: ObservableObject {
         }
         do {
             let page = try await store.messagePage(conversationID: conversationID, before: continuation)
+            guard page.recreationToken == conversationRecreationTokens[conversationID] else {
+                throw PersistenceError.conversationDeleted(conversationID)
+            }
             guard conversationLoadFence.accepts(ticket, selectedConversationID: selection),
                   let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
             conversations[index].messages = ConversationPageMerge.older(page.items, into: conversations[index].messages)
@@ -2090,10 +2907,11 @@ final class AppModel: ObservableObject {
 
     /// Explicitly used by operations whose semantics require the whole thread
     /// (provider context, resend before an old turn, and find-in-chat).
-    func loadAllMessages(for conversationID: UUID) async throws {
+    @discardableResult
+    func loadAllMessages(for conversationID: UUID) async throws -> ConversationOwnershipExpectation {
         let accountGeneration = autoReviewAccountGeneration
         guard !agentMessagingAccountTransition else { throw CancellationError() }
-        if completeMessageHistories.contains(conversationID) { return }
+        let initialOwnership = conversations.first(where: { $0.id == conversationID }).map(ConversationOwnershipSnapshot.init)
         let ticket: ConversationLoadTicket? = if selection == conversationID {
             conversationLoadFence.begin(conversationID: conversationID)
         } else { nil }
@@ -2106,20 +2924,41 @@ final class AppModel: ObservableObject {
                 loadingMessageHistory.remove(conversationID)
             }
         }
-        let canonical = try await store.conversation(id: conversationID)
+        let snapshot = try await store.conversationWithIncarnation(id: conversationID)
         try Task.checkCancellation()
         guard accountGeneration == autoReviewAccountGeneration, !agentMessagingAccountTransition else {
             throw CancellationError()
         }
-        guard let canonical,
-              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
+              initialOwnership == ConversationOwnershipSnapshot(conversations[index]) else { throw CancellationError() }
+        guard let snapshot else { return .absent }
+        guard snapshot.recreationToken == conversationRecreationTokens[conversationID] else {
+            throw PersistenceError.conversationDeleted(conversationID)
+        }
+        let canonical = snapshot.conversation
         let loaded = loadedMessageIDs[conversationID] ?? []
-        let locallyCurrent = conversations[index].messages
-        let unseen = canonical.messages.filter { !loaded.contains($0.id) }
-        conversations[index].messages = ConversationPageMerge.older(unseen, into: locallyCurrent)
+        var current = conversations[index]
+        let canonicalOwnership = ConversationOwnershipSnapshot(canonical)
+        guard initialOwnership == ConversationOwnershipSnapshot(current) else { throw CancellationError() }
+        guard canonicalOwnership == ConversationOwnershipSnapshot(current) || canonicalOwnership == conversationOwnershipSnapshots[conversationID],
+              canonical.agentBinding.map({ $0.accountID == (settings.accountScope ?? "local") }) ?? true,
+              current.agentBinding.map({ $0.accountID == (settings.accountScope ?? "local") }) ?? true else {
+            throw PersistenceError.conversationOwnershipChanged
+        }
+        conversationOwnershipSnapshots[conversationID] = canonicalOwnership
+        let addresses = Dictionary(canonical.messages.compactMap { message in
+            message.shortAddress.map { (message.id, $0) }
+        }, uniquingKeysWith: { first, _ in first })
+        for position in current.messages.indices {
+            if let address = addresses[current.messages[position].id] { current.messages[position].shortAddress = address }
+        }
+        current.messageAddressReservations.merge(canonical.messageAddressReservations) { _, saved in saved }
+        current.messages = ConversationPageMerge.canonical(canonical.messages, into: current.messages, loadedIDs: loaded)
+        conversations[index] = current
         loadedMessageIDs[conversationID] = Set(conversations[index].messages.map(\.id))
         messageContinuations[conversationID] = nil
         completeMessageHistories.insert(conversationID)
+        return .present(binding: canonical.agentBinding, hiddenAt: canonical.hiddenAt)
     }
 
     var directReferenceGeneration: UInt64 { autoReviewAccountGeneration }
@@ -2143,9 +2982,11 @@ final class AppModel: ObservableObject {
 
     func refreshModels(forceRefresh: Bool = false) async {
         guard let conversation = selectedConversation else {
+            isLoadingModels = false
             availableModels = []
             modelCatalogProviderID = nil
             modelCatalogConversationID = nil
+            modelCatalogCredentialIssue = nil
             return
         }
         let accountGeneration = autoReviewAccountGeneration
@@ -2155,18 +2996,31 @@ final class AppModel: ObservableObject {
             providerID: conversation.providerID
         )
         isLoadingModels = true
+        if let previousCatalogError = modelCatalogError, errorMessage == previousCatalogError {
+            errorMessage = nil
+        }
         modelCatalogError = nil
-        guard let snapshot = await registry.modelCatalog(
-            providerID: conversation.providerID,
-            forceRefresh: forceRefresh
-        ) else {
-            guard modelRefreshGuard.accepts(
-                ticket,
-                accountGeneration: autoReviewAccountGeneration,
-                selectedConversationID: selection,
-                selectedProviderID: selectedConversation?.providerID
-            ) else { return }
+        modelCatalogCredentialIssue = nil
+        let credentialRevision = providerCredentialRevisions[ticket.providerID, default: 0]
+        let requiresFreshCatalog = forceRefresh || providersNeedingCatalogRefresh.contains(ticket.providerID)
+        let flight = modelCatalogFlight(providerID: ticket.providerID, forceRefresh: requiresFreshCatalog, credentialRevision: credentialRevision)
+        await flight.completion.wait()
+        guard modelRefreshIsCurrent(ticket, credentialRevision: credentialRevision) else { return }
+        if flight.didTimeOut {
+            showModelCatalogTimeout(ticket)
+            return
+        }
+        if requiresFreshCatalog && !flight.forceRefresh {
+            await refreshModels(forceRefresh: true)
+            return
+        }
+        if newConversationModelDefaults[ticket.conversationID] != nil {
+            if await applyNewConversationModelDefault(ticket, preferredFlight: flight) { return }
+            guard modelRefreshIsCurrent(ticket, credentialRevision: credentialRevision) else { return }
+        }
+        guard let snapshot = flight.snapshot else {
             isLoadingModels = false
+            invalidateDirectSendsForModelCatalog([], providerID: ticket.providerID)
             availableModels = []
             modelCatalogSource = nil
             isModelCatalogStale = false
@@ -2174,33 +3028,156 @@ final class AppModel: ObservableObject {
             modelCatalogLastUpdated = nil
             modelCatalogProviderID = ticket.providerID
             modelCatalogConversationID = ticket.conversationID
-            errorMessage = modelCatalogError
+            if errorMessage == nil { errorMessage = modelCatalogError }
             return
         }
-        guard modelRefreshGuard.accepts(
-            ticket,
-            accountGeneration: autoReviewAccountGeneration,
-            selectedConversationID: selection,
-            selectedProviderID: selectedConversation?.providerID
-        ) else { return }
+        await applyModelCatalog(snapshot, to: ticket, forced: flight.forceRefresh)
+    }
+
+    private func modelRefreshIsCurrent(_ ticket: ModelRefreshTicket, credentialRevision: UInt64) -> Bool {
+        !Task.isCancelled && credentialRevision == providerCredentialRevisions[ticket.providerID, default: 0]
+            && modelRefreshGuard.accepts(ticket, accountGeneration: autoReviewAccountGeneration,
+                selectedConversationID: selection, selectedProviderID: selectedConversation?.providerID)
+    }
+
+    private func applyNewConversationModelDefault(_ ticket: ModelRefreshTicket, preferredFlight: ModelCatalogFlight) async -> Bool {
+        guard !agentMessagingAccountTransition, let request = newConversationModelDefaults[ticket.conversationID],
+              let conversation = selectedConversation else { return false }
+        guard conversation.agentBinding == nil, conversation.messages.isEmpty,
+              conversation.providerID.rawValue == request.preferred.providerID,
+              conversation.modelID.rawValue == request.preferred.modelID else {
+            newConversationModelDefaults.removeValue(forKey: ticket.conversationID)
+            return false
+        }
+        // A catalog error or missing credential does not prove that a model was removed.
+        if let snapshot = preferredFlight.snapshot, !Self.hasConfirmedModelAvailability(snapshot) { return false }
+
+        var providerID = ticket.providerID
+        var chosenFlight = preferredFlight
+        if request.policy == .firstAvailable, preferredFlight.snapshot?.models.isEmpty != false {
+            for descriptor in descriptors where descriptor.id != ticket.providerID {
+                let revision = providerCredentialRevisions[descriptor.id, default: 0]
+                let alternative = modelCatalogFlight(providerID: descriptor.id,
+                    forceRefresh: providersNeedingCatalogRefresh.contains(descriptor.id), credentialRevision: revision)
+                await alternative.completion.wait()
+                guard modelRefreshIsCurrent(ticket, credentialRevision: preferredFlight.credentialRevision),
+                      newConversationModelDefaults[ticket.conversationID] == request,
+                      !agentMessagingAccountTransition else { return false }
+                if !alternative.didTimeOut, revision == providerCredentialRevisions[descriptor.id, default: 0],
+                   let snapshot = alternative.snapshot, Self.hasConfirmedModelAvailability(snapshot), !snapshot.models.isEmpty {
+                    providerID = descriptor.id
+                    chosenFlight = alternative
+                    break
+                }
+            }
+        }
+        guard let snapshot = chosenFlight.snapshot else { return false }
+        let availability = ProviderModelAvailability(providerID: providerID.rawValue,
+            modelIDs: snapshot.models.map { $0.id.rawValue },
+            defaultModelID: snapshot.models.first(where: { !$0.isDeprecated })?.id.rawValue)
+        let resolution = ModelSelectionResolver.resolve(preferred: request.preferred, policy: request.policy,
+                                                        availability: [availability])
+        if case .preferred = resolution { newConversationModelDefaults.removeValue(forKey: ticket.conversationID) }
+        guard case .fallback(let fallback) = resolution,
+              pendingModelProviderChange == nil,
+              let index = conversations.firstIndex(where: { $0.id == ticket.conversationID }),
+              conversations[index].messages.isEmpty, conversations[index].agentBinding == nil,
+              conversations[index].modelID.rawValue == request.preferred.modelID else { return false }
+        newConversationModelDefaults.removeValue(forKey: ticket.conversationID)
+        var updated = conversations[index]
+        updated.providerID = ProviderID(rawValue: fallback.providerID)
+        updated.modelID = ModelID(rawValue: fallback.modelID)
+        conversations[index] = updated
+        let resolvedTicket = modelRefreshGuard.begin(accountGeneration: autoReviewAccountGeneration,
+            conversationID: updated.id, providerID: updated.providerID)
+        await applyModelCatalog(snapshot, to: resolvedTicket, forced: chosenFlight.forceRefresh, persistRouteChange: true)
+        return true
+    }
+
+    private static func hasConfirmedModelAvailability(_ snapshot: ProviderModelCatalogSnapshot) -> Bool {
+        !snapshot.isStale && snapshot.credentialIssue == nil && snapshot.errorDescription == nil
+    }
+
+    private func applyModelCatalog(_ snapshot: ProviderModelCatalogSnapshot, to ticket: ModelRefreshTicket,
+                                   forced: Bool, persistRouteChange: Bool = false) async {
         isLoadingModels = false
+        modelCatalogProviderID = ticket.providerID
+        modelCatalogConversationID = ticket.conversationID
+        invalidateDirectSendsForModelCatalog(snapshot.models, providerID: ticket.providerID)
         availableModels = snapshot.models
         modelCatalogSource = snapshot.source
         isModelCatalogStale = snapshot.isStale
         modelCatalogError = snapshot.errorDescription
+        modelCatalogCredentialIssue = snapshot.credentialIssue
+        if forced {
+            if snapshot.credentialIssue != .keychainAuthorizationInProgress {
+                providersNeedingCatalogRefresh.remove(ticket.providerID)
+            }
+            if snapshot.credentialIssue == nil {
+                directProviderCredentialIssues.removeValue(forKey: ticket.providerID)
+            }
+        }
         modelCatalogLastUpdated = snapshot.fetchedAt
-        modelCatalogProviderID = ticket.providerID
-        modelCatalogConversationID = ticket.conversationID
+        var shouldPersist = persistRouteChange
         if let index = conversations.firstIndex(where: {
             $0.id == ticket.conversationID && $0.providerID == ticket.providerID
         }), let currentModel = snapshot.models.first(where: { $0.id == conversations[index].modelID }),
            !currentModel.capabilities.supports(conversations[index].reasoningEffort) {
             conversations[index].reasoningEffort = .disabled
-            errorMessage = l10n("Reasoning was reset to disabled because \(currentModel.displayName) does not support the previous effort.")
-            await persist(conversationID: ticket.conversationID)
-        } else if let catalogError = snapshot.errorDescription {
+            if errorMessage == nil {
+                errorMessage = l10n("Reasoning was reset to disabled because \(currentModel.displayName) does not support the previous effort.")
+            }
+            shouldPersist = true
+        } else if let catalogError = snapshot.errorDescription, errorMessage == nil, snapshot.credentialIssue == nil {
             errorMessage = catalogError
         }
+        if shouldPersist { await persist(conversationID: ticket.conversationID) }
+    }
+
+    private func modelCatalogFlight(providerID: ProviderID, forceRefresh: Bool, credentialRevision: UInt64) -> ModelCatalogFlight {
+        if let flight = modelCatalogFlights[providerID], flight.credentialRevision == credentialRevision { return flight }
+        return startModelCatalogFlight(providerID: providerID, forceRefresh: forceRefresh, credentialRevision: credentialRevision)
+    }
+
+    private func startModelCatalogFlight(providerID: ProviderID, forceRefresh: Bool, credentialRevision: UInt64) -> ModelCatalogFlight {
+        let flight = ModelCatalogFlight(forceRefresh: forceRefresh, credentialRevision: credentialRevision)
+        modelCatalogFlights[providerID] = flight
+        let registry = self.registry
+        let request = Task { await registry.modelCatalog(providerID: providerID, forceRefresh: forceRefresh) }
+        let timeout = modelCatalogRefreshTimeout
+        let timeoutTask = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard !Task.isCancelled else { return }
+            flight.didTimeOut = true
+            request.cancel()
+            flight.completion.finish()
+        }
+        Task { [weak self] in
+            let snapshot = await request.value
+            timeoutTask.cancel()
+            // Keychain may ignore cancellation. Keep one request per provider
+            // until it actually returns, and discard results after the deadline.
+            if self?.modelCatalogFlights[providerID] === flight {
+                self?.modelCatalogFlights[providerID] = nil
+            }
+            guard !flight.didTimeOut else { return }
+            flight.snapshot = snapshot
+            flight.completion.finish()
+        }
+        return flight
+    }
+
+    private func showModelCatalogTimeout(_ ticket: ModelRefreshTicket) {
+        isLoadingModels = false
+        invalidateDirectSendsForModelCatalog([], providerID: ticket.providerID)
+        availableModels = []
+        modelCatalogSource = nil
+        isModelCatalogStale = false
+        modelCatalogLastUpdated = nil
+        modelCatalogProviderID = ticket.providerID
+        modelCatalogConversationID = ticket.conversationID
+        modelCatalogError = ProviderCatalogPresentation.timeoutMessage
+        if errorMessage == nil { errorMessage = modelCatalogError }
     }
 
     func directQuestionForDisplay(conversationID: UUID, messageID: UUID, cardID: UUID) -> GroupQuestion? {
@@ -2268,7 +3245,7 @@ final class AppModel: ObservableObject {
         guard let runID = value.runID, let binding = value.bindingLease?.binding else { return }
         do {
             if let retired = try await store.retireActivityAcknowledgment(conversationID: value.conversationID,
-                runID: runID, expectedBinding: binding, reviewIDs: []),
+                runID: runID, expectedBinding: binding, reviewIDs: [], recreationToken: value.bindingLease?.recreationToken),
                value.generation == autoReviewAccountGeneration, binding.accountID == (settings.accountScope ?? "local"),
                directChannelCardScopes[value.conversationID] === value,
                let ci = conversations.firstIndex(where: { $0.id == value.conversationID }), conversations[ci].agentBinding == binding,
@@ -2436,22 +3413,141 @@ final class AppModel: ObservableObject {
     }
 
     func send() {
+        guard pendingModelProviderChange == nil, selectedProviderCredentialIssue == nil else { return }
+        if let id = selection {
+            let account = settings.accountScope ?? "local", generation = autoReviewAccountGeneration
+            let key = AttachmentDraftLoadKey(owner: .init(accountID: account, conversationID: id), generation: generation)
+            if let load = attachmentDraftLoadTasks[key], attachmentImportsByConversation[id] == 1,
+               !isConversationWorking(id), deferredDirectSendIDs[id] == nil {
+                let requestID = UUID(), draftGeneration = draftLoadGeneration
+                let attachmentRevision = attachmentDraftUserRevisions[id, default: 0]
+                let providerID = selectedConversation?.providerID, modelID = selectedConversation?.modelID
+                let reasoning = selectedConversation?.reasoningEffort, binding = selectedConversation?.agentBinding
+                deferredDirectSendIDs[id] = requestID
+                running.insert(id)
+                Task {
+                    await load.value
+                    guard deferredDirectSendIDs[id] == requestID else { return }
+                    await waitForCurrentModelCatalog()
+                    guard deferredDirectSendIDs[id] == requestID else { return }
+                    deferredDirectSendIDs.removeValue(forKey: id)
+                    running.remove(id)
+                    guard selection == id, generation == autoReviewAccountGeneration,
+                          account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition,
+                          !deletedConversationIDs.contains(id), draftGeneration == draftLoadGeneration,
+                          attachmentRevision == attachmentDraftUserRevisions[id, default: 0],
+                          selectedConversation?.providerID == providerID, selectedConversation?.modelID == modelID,
+                          selectedConversation?.reasoningEffort == reasoning, selectedConversation?.agentBinding == binding else { return }
+                    _ = beginDirectSend()
+                }
+                return
+            }
+        }
         _ = beginDirectSend()
+    }
+
+    private func cancelDeferredDirectSend(conversationID: UUID) {
+        if deferredDirectSendIDs.removeValue(forKey: conversationID) != nil { running.remove(conversationID) }
+    }
+
+    private func waitForCurrentModelCatalog() async {
+        for _ in 0..<500 {
+            guard isLoadingModels, !Task.isCancelled else { return }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    private func enqueueComposerSend(_ input: DirectSendInput, account: String, messageID: UUID) -> Task<Void, Error>? {
+        let snapshot = ComposerDraft(text: input.draft, replyToMessageID: input.replyToMessageID)
+        guard snapshot != ComposerDraft() else { return nil }
+        let identity = AttachmentSendProcessIdentity.capture(pid: getpid())
+        let pending = PendingComposerSend(conversationID: input.conversation.id, messageID: messageID,
+            accountID: account, draft: snapshot, processID: getpid(),
+            processStartSeconds: identity?.startSeconds, processStartMicroseconds: identity?.startMicroseconds)
+        ActiveComposerSends.shared.insert(messageID)
+        let previous = draftSaveTask
+        let scope = ComposerDraftScope(account: account, conversationID: input.conversation.id)
+        let journal = Task { [draftStore] in
+            await previous?.value
+            try await draftStore.beginSend(pending)
+            composerKnownSnapshots[scope] = ComposerDraft()
+        }
+        draftSaveTask = Task { _ = await journal.result }
+        return journal
+    }
+
+    private func clearSentComposerInput(_ input: DirectSendInput, account: String,
+                                        textRevision: UInt64, attachmentRevision: UInt64) {
+        let id = input.conversation.id
+        let scope = ComposerDraftScope(account: account, conversationID: id)
+        if composerInputRevisions[scope, default: 0] == textRevision,
+           draftCache[id] == input.draft, replyDraftCache[id] == input.replyToMessageID {
+            composerInputRevisions[scope, default: 0] &+= 1
+            draftCache[id] = ""
+            replyDraftCache.removeValue(forKey: id)
+            if selection == id {
+                draftLoadGeneration += 1
+                isRestoringDraft = true
+                draft = ""
+                replyingToMessageID = nil
+                isRestoringDraft = false
+            }
+        }
+        if attachmentDraftUserRevisions[id, default: 0] == attachmentRevision {
+            if selection == id {
+                pendingAttachments = []
+            } else {
+                if !(attachmentDraftCache[id] ?? []).isEmpty { attachmentDraftUserRevisions[id, default: 0] &+= 1 }
+                attachmentDraftCache[id] = []
+            }
+        }
+    }
+
+    private func scheduleComposerSendRecovery(account: String) {
+        let previous = draftSaveTask
+        Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            do {
+                _ = try await self.recoverComposerSends(account: account)
+                if account == (self.settings.accountScope ?? "local"), !self.agentMessagingAccountTransition,
+                   let selection = self.selection { self.scheduleComposerLegacyStatus(for: selection) }
+            } catch {
+                if account == (self.settings.accountScope ?? "local"), !self.agentMessagingAccountTransition {
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
     }
 
     @discardableResult private func beginDirectSend(input supplied: DirectSendInput? = nil,
                                                   humanTurn: ChannelInboundHumanTurn? = nil) -> Task<Bool, Never>? {
         guard let input = supplied ?? selectedConversation.map({
-            DirectSendInput(conversation: $0, draft: draft, attachments: pendingAttachments, replyToMessageID: replyingToMessageID,
+            DirectSendInput(conversation: $0, draft: draft, attachments: pendingAttachments, stagedAttachments: stagedAttachments,
+                replyToMessageID: replyingToMessageID,
                 model: selectedModel, configurationError: selectedConversationConfigurationError)
         }) else { return nil }
         let text = input.draft.trimmingCharacters(in: .whitespacesAndNewlines), id = input.conversation.id
-        guard isBootstrapped, (!text.isEmpty || !input.attachments.isEmpty),
+        guard credentialIssue(for: input.conversation) == nil else { return nil }
+        guard !isImportingAttachments(in: id) else {
+            errorMessage = l10n("Wait for attachments to finish importing before sending.")
+            return nil
+        }
+        let draftKey = AttachmentDraftLoadKey(owner: .init(accountID: settings.accountScope ?? "local", conversationID: id),
+            generation: autoReviewAccountGeneration)
+        if failedAttachmentDraftLoads.contains(draftKey) {
+            scheduleAttachmentDraftRestore(for: id)
+            errorMessage = l10n("Could not restore draft attachments. Check storage and try again.")
+            return nil
+        }
+        guard isComposerAvailable, (!text.isEmpty || !input.attachments.isEmpty),
               !isConversationWorking(id, excludingInboundPreparation: nil, excludingHumanTurn: humanTurn),
-              conversations.contains(where: { $0.id == id }),
+              conversations.contains(where: { $0.id == id && $0.agentBinding == input.conversation.agentBinding
+                  && $0.hiddenAt == input.conversation.hiddenAt && $0.providerID == input.conversation.providerID
+                  && $0.modelID == input.conversation.modelID && $0.reasoningEffort == input.conversation.reasoningEffort }),
               !synchronizingAgentConversations.contains(id) else { return nil }
         if let humanTurn, !acceptsChannelInboundHumanTurn(humanTurn) { return nil }
-        if !input.attachments.isEmpty, let attachmentError = attachmentSupportError(for: input.model) {
+        if let attachmentError = attachmentSendError(input.attachments, providerID: input.conversation.providerID, model: input.model) {
             errorMessage = attachmentError
             return nil
         }
@@ -2459,29 +3555,85 @@ final class AppModel: ObservableObject {
             errorMessage = validationError
             return nil
         }
+        guard pendingDirectFailureSaves[id] == nil else {
+            errorMessage = l10n("The saved message is waiting for storage to recover. Try again shortly.")
+            return nil
+        }
         invalidateDirectSecrets(conversationID: id)
+        let sendAccount = settings.accountScope ?? "local"
+        let sendGeneration = autoReviewAccountGeneration
         let attachments = input.attachments
         let replyToMessageID = input.replyToMessageID
         let originalDraft = input.draft
-        if supplied == nil {
-            draft = ""
-            pendingAttachments = []
-            replyingToMessageID = nil
-        }
+        let userMessageID = humanTurn?.proposedUserMessageID ?? UUID()
+        let inputScope = ComposerDraftScope(account: sendAccount, conversationID: id)
+        let textRevision = composerInputRevisions[inputScope, default: 0]
+        let attachmentRevision = attachmentDraftUserRevisions[id, default: 0]
+        let journal = supplied == nil ? enqueueComposerSend(input, account: sendAccount, messageID: userMessageID) : nil
         running.insert(id)
-        return Task {
+        let preparationID = UUID()
+        let preparationFence = MCPReplyFence()
+        let preparationCompletion = AppCompletionBarrier()
+        let sendCommit: ConversationCommitGuard = { write in
+            do { try MCPReplyAuthority().adding(preparationFence).commit(write) }
+            catch MCPError.cancelled { throw CancellationError() }
+        }
+        let task = Task {
+          await withTaskCancellationHandler {
             var retiredQuestions: [UUID: [TranscriptCard]] = [:]
+            var initialSave: (userID: UUID, assistantID: UUID, oldTitle: String, assignedTitle: String?)?
+            var draftSendMarker: (owner: AttachmentDraftOwner, messageID: UUID)?
+            var preserveHumanDurableInput = false
+            defer {
+                preparationCompletion.finish()
+                if journal != nil {
+                    ActiveComposerSends.shared.remove(userMessageID)
+                    scheduleComposerSendRecovery(account: sendAccount)
+                }
+                if directSendPreparations[id]?.id == preparationID {
+                    directSendPreparations.removeValue(forKey: id)
+                }
+                if let marker = draftSendMarker {
+                    AttachmentLifecycle.finishDraftSend(messageID: marker.messageID)
+                    refreshAttachmentDraftAfterSend(owner: marker.owner, generation: sendGeneration)
+                }
+            }
             do {
-                try await loadAllMessages(for: id)
+                if let journal { try await journal.value }
                 try Task.checkCancellation()
+                try sendCommit {}
+                guard sendGeneration == autoReviewAccountGeneration, sendAccount == (settings.accountScope ?? "local"),
+                      !agentMessagingAccountTransition, !deletedConversationIDs.contains(id) else { throw CancellationError() }
+                if supplied == nil {
+                    clearSentComposerInput(input, account: sendAccount, textRevision: textRevision,
+                        attachmentRevision: attachmentRevision)
+                }
+                await directSendPreparationCheckpoint(id)
+                try Task.checkCancellation()
+                guard sendGeneration == autoReviewAccountGeneration, sendAccount == (settings.accountScope ?? "local"),
+                      !agentMessagingAccountTransition, !deletedConversationIDs.contains(id) else { throw CancellationError() }
+                let expectedOwnership = try await loadAllMessages(for: id)
+                try Task.checkCancellation()
+                try sendCommit {}
+                guard sendGeneration == autoReviewAccountGeneration, sendAccount == (settings.accountScope ?? "local"),
+                      !agentMessagingAccountTransition, !deletedConversationIDs.contains(id) else { throw CancellationError() }
                 if let humanTurn {
                     try humanTurn.lease.check()
                     guard acceptsChannelInboundHumanTurn(humanTurn) else { throw CancellationError() }
                 }
-                guard let hydratedIndex = conversations.firstIndex(where: { $0.id == id }) else {
-                    throw CancellationError()
+                let userMessage = ChatMessage(id: userMessageID, role: .user, text: text, attachments: attachments, replyToMessageID: replyToMessageID)
+                let stagedForSend = attachments.compactMap { input.stagedAttachments[$0.id] }
+                if !stagedForSend.isEmpty {
+                    guard let attachmentLifecycle else { throw CocoaError(.fileWriteUnknown) }
+                    let owner = AttachmentDraftOwner(accountID: sendAccount, conversationID: id)
+                    try await attachmentLifecycle.prepareDraftSend(stagedForSend, owner: owner, messageID: userMessage.id)
+                    draftSendMarker = (owner, userMessage.id)
+                    guard sendGeneration == autoReviewAccountGeneration, sendAccount == (settings.accountScope ?? "local"),
+                          !agentMessagingAccountTransition, !deletedConversationIDs.contains(id) else { throw CancellationError() }
                 }
-                let userMessage = ChatMessage(role: .user, text: text, attachments: attachments, replyToMessageID: replyToMessageID)
+                if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
+                try sendCommit {}
+                guard let hydratedIndex = conversations.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
                 for index in conversations[hydratedIndex].messages.indices {
                     let previous = conversations[hydratedIndex].messages[index].transcriptCards
                     var cards = previous
@@ -2505,55 +3657,89 @@ final class AppModel: ObservableObject {
                 humanTurn?.userMessageID = userMessage.id
                 humanTurn?.runID = assistantMessage.id
                 loadedMessageIDs[id, default: []].formUnion([userMessage.id, assistantMessage.id])
-                if conversations[hydratedIndex].title == "New conversation" { conversations[hydratedIndex].title = String(text.prefix(40)) }
+                let oldTitle = conversations[hydratedIndex].title
+                let assignedTitle: String? = oldTitle == "New conversation" ? String(text.prefix(40)) : nil
+                if let assignedTitle { conversations[hydratedIndex].title = assignedTitle }
+                initialSave = (userMessage.id, assistantMessage.id, oldTitle, assignedTitle)
                 // The transcript must be durable before its CAS reachability records are added.
-                try await persistOrThrow(conversationID: id)
+                try await persistOrThrow(conversationID: id, returnAfterRecoveredQuotaCommit: humanTurn == nil,
+                                         expectedOwnership: expectedOwnership, provisionalSendID: preparationID, commit: sendCommit)
                 humanTurn?.inputIsDurable = true
+                try Task.checkCancellation()
+                try sendCommit {}
+                guard sendGeneration == autoReviewAccountGeneration, sendAccount == (settings.accountScope ?? "local"),
+                      !agentMessagingAccountTransition, !deletedConversationIDs.contains(id) else { throw CancellationError() }
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                 if let attachmentLifecycle {
-                    var committed: [AttachmentMetadata] = []
                     do {
                         for metadata in attachments {
                             try Task.checkCancellation()
                             if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                         let owner = AttachmentReferenceOwner(conversationID: id, messageID: userMessage.id)
-                            if let staged = stagedAttachments[metadata.id] {
-                                committed.append(try await attachmentLifecycle.commit(staged, to: owner))
-                                stagedAttachments.removeValue(forKey: metadata.id)
+                            if let staged = input.stagedAttachments[metadata.id] {
+                                _ = try await attachmentLifecycle.commit(staged, to: owner)
+                                removeStagedAttachment(staged, conversationID: id)
                             } else {
                                 try await attachmentLifecycle.addReference(metadata, owner: owner)
-                                committed.append(metadata)
                             }
                         }
                     } catch {
                         let commitError = error
-                        // First remove the durable transcript references. Until that succeeds,
-                        // retain every CAS reachability/upload record so a crash cannot dangle it.
+                        if humanTurn == nil {
+                            // The transcript is already durable. Keep its user
+                            // message and staged bytes, and let the same
+                            // recovery path repair references before retry.
+                            initialSave = (userMessage.id, assistantMessage.id, oldTitle, assignedTitle)
+                            throw commitError
+                        }
+                        // Preserve every already-committed reference as a
+                        // marked draft before rolling back the transcript. If
+                        // interrupted, recovery decides from the durable message.
+                        preserveHumanDurableInput = true
+                        try Task.checkCancellation()
+                        if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
+                        let messageOwner = AttachmentReferenceOwner(conversationID: id, messageID: userMessage.id)
+                        let draftOwner = AttachmentDraftOwner(accountID: sendAccount, conversationID: id)
+                        for metadata in attachments {
+                            if let replacement = try await attachmentLifecycle.preserveReferenceAsDraft(
+                                metadata, messageOwner: messageOwner, draftOwner: draftOwner
+                            ) {
+                                draftSendMarker = (draftOwner, userMessage.id)
+                                if sendGeneration == autoReviewAccountGeneration,
+                                   sendAccount == (settings.accountScope ?? "local"), !agentMessagingAccountTransition,
+                                   !deletedConversationIDs.contains(id) {
+                                    if selection == id { stagedAttachments[metadata.id] = replacement }
+                                    else { stagedDraftCache[id, default: [:]][metadata.id] = replacement }
+                                }
+                            }
+                        }
                         try Task.checkCancellation()
                         if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                         guard let currentIndex = conversations.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
                         conversations[currentIndex].messages.removeAll { $0.id == userMessage.id || $0.id == assistantMessage.id }
+                        try await persistOrThrow(conversationID: id, provisionalSendID: preparationID)
                         loadedMessageIDs[id]?.subtract([userMessage.id, assistantMessage.id])
-                        try await persistOrThrow(conversationID: id)
-                        for metadata in committed {
+                        preserveHumanDurableInput = false
+                        for metadata in attachments {
                             try? await attachmentLifecycle.removeReference(
                                 blobID: metadata.id,
-                                owner: .init(conversationID: id, messageID: userMessage.id)
+                                owner: messageOwner
                             )
-                        }
-                        for metadata in attachments {
-                            if let staged = stagedAttachments.removeValue(forKey: metadata.id) {
-                                try? await attachmentLifecycle.abort(staged)
-                            }
                         }
                         throw commitError
                     }
                 }
                 try Task.checkCancellation()
+                try sendCommit {}
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                 guard let current = conversations.first(where: { $0.id == id }) else { throw CancellationError() }
                 let requestMessages = current.messages.filter { $0.id != assistantMessage.id }
                 let inputScope = humanTurn?.scope
+                initialSave = nil
+                if directSendPreparations[id]?.id == preparationID {
+                    directSendPreparations.removeValue(forKey: id)
+                }
+                preparationCompletion.finish()
                 let turn = startTurn(
                     conversationID: id,
                     assistantID: assistantMessage.id,
@@ -2561,54 +3747,146 @@ final class AppModel: ObservableObject {
                     modelID: current.modelID,
                     providerID: current.providerID,
                     reasoningEffort: current.reasoningEffort,
+                    modelCapabilities: input.model?.capabilities,
                     humanTurn: humanTurn,
-                    humanInitiatedSend: true
+                    humanInitiatedSend: true,
+                    requiresVisibleAnswer: humanTurn == nil
                 )
                 await withTaskCancellationHandler { await turn.value } onCancel: { inputScope?.invalidate(); turn.cancel() }
                 return true
             } catch {
+                var restoreInput = true
+                var restoreQuestions = true
+                if humanTurn == nil, let initialSave {
+                    // A quota commit can fail after the conversation itself was saved.
+                    // Only undo the optimistic UI and restore the draft when a fresh
+                    // read proves neither message reached durable storage.
+                    do {
+                        let canonical = try await store.conversation(id: id)
+                        let persisted = canonical?.messages.contains {
+                            $0.id == initialSave.userID || $0.id == initialSave.assistantID
+                        } ?? false
+                        if persisted {
+                            restoreInput = false
+                            restoreQuestions = false
+                            if canonical?.messages.contains(where: { $0.id == initialSave.userID }) == true,
+                               canonical?.messages.contains(where: { $0.id == initialSave.assistantID }) == true,
+                               sendGeneration == autoReviewAccountGeneration,
+                               sendAccount == (settings.accountScope ?? "local"),
+                               !deletedConversationIDs.contains(id),
+                               conversations.first(where: { $0.id == id })?.messages.contains(where: { $0.id == initialSave.assistantID }) == true {
+                                // The saved transcript owns these bytes even when
+                                // its quota receipt was unavailable. Preserve and
+                                // index them before allowing a user-initiated retry.
+                                do {
+                                    try await ensureDirectFailureAttachments(conversationID: id, userMessageID: initialSave.userID,
+                                        attachments: attachments, staged: input.stagedAttachments,
+                                        account: sendAccount, generation: sendGeneration)
+                                } catch { errorMessage = error.localizedDescription }
+                                if sendGeneration == autoReviewAccountGeneration,
+                                   sendAccount == (settings.accountScope ?? "local"),
+                                   !deletedConversationIDs.contains(id) {
+                                    setDeliveryStatus(.failed, error: error.localizedDescription,
+                                        conversationID: id, assistantID: initialSave.assistantID)
+                                    schedulePendingDirectFailureSave(conversationID: id, messageID: initialSave.assistantID,
+                                        userMessageID: initialSave.userID, attachments: attachments,
+                                        staged: input.stagedAttachments,
+                                        account: sendAccount, generation: sendGeneration)
+                                }
+                            }
+                        } else if let ci = conversations.firstIndex(where: { $0.id == id }) {
+                            conversations[ci].messages.removeAll { $0.id == initialSave.userID || $0.id == initialSave.assistantID }
+                            loadedMessageIDs[id]?.subtract([initialSave.userID, initialSave.assistantID])
+                            if let assignedTitle = initialSave.assignedTitle, conversations[ci].title == assignedTitle {
+                                conversations[ci].title = initialSave.oldTitle
+                            }
+                        }
+                    } catch {
+                        // Durability is unknown; keep the visible messages so a retry
+                        // cannot silently duplicate a possibly committed send.
+                        restoreInput = false
+                        restoreQuestions = false
+                    }
+                }
                 if let humanTurn {
-                    await retireInitialHumanSend(humanTurn, retiredQuestions: retiredQuestions)
-                } else if let ci = conversations.firstIndex(where: { $0.id == id }) {
+                    if preserveHumanDurableInput {
+                        // A rollback receipt can fail after the transcript
+                        // changed. Read the canonical state before deciding
+                        // whether the human input may be restored as a draft.
+                        if let marker = initialSave {
+                            do {
+                                let canonical = try await store.conversation(id: id)
+                                humanTurn.inputIsDurable = canonical?.messages.contains(where: { $0.id == marker.userID }) ?? false
+                            } catch { humanTurn.inputIsDurable = true }
+                            if humanTurn.inputIsDurable, sendGeneration == autoReviewAccountGeneration,
+                               sendAccount == (settings.accountScope ?? "local"), !deletedConversationIDs.contains(id) {
+                                setDeliveryStatus(.failed, error: error.localizedDescription, conversationID: id, assistantID: marker.assistantID)
+                            }
+                        }
+                    } else {
+                        await retireInitialHumanSend(humanTurn, retiredQuestions: retiredQuestions, preparationID: preparationID)
+                    }
+                } else if restoreQuestions, let ci = conversations.firstIndex(where: { $0.id == id }) {
                     for mi in conversations[ci].messages.indices {
                         if let cards = retiredQuestions[conversations[ci].messages[mi].id] {
                             conversations[ci].messages[mi].transcriptCards = cards
                         }
                     }
                 }
+                if let marker = draftSendMarker,
+                   (humanTurn.map { !$0.inputIsDurable } ?? restoreInput), let attachmentLifecycle {
+                    do {
+                        let remaining = try await attachmentLifecycle.draftUploads(owner: marker.owner)
+                            .filter { $0.sendingMessageID == marker.messageID && $0.sendingProcessID == getpid() }
+                            .map(\.upload)
+                        if !remaining.isEmpty {
+                            try await attachmentLifecycle.clearDraftSend(remaining, owner: marker.owner, messageID: marker.messageID)
+                        }
+                    } catch { errorMessage = error.localizedDescription }
+                }
                 if humanTurn == nil || (channelInboundHumanTurns[id] === humanTurn && turnTasks[id] == nil) { running.remove(id) }
-                if humanTurn == nil, selection == id, draft.isEmpty, pendingAttachments.isEmpty {
-                    draft = originalDraft
-                    pendingAttachments = attachments
-                    replyingToMessageID = replyToMessageID
+                if humanTurn == nil, restoreInput, sendGeneration == autoReviewAccountGeneration,
+                   sendAccount == (settings.accountScope ?? "local"), !agentMessagingAccountTransition,
+                   !deletedConversationIDs.contains(id) {
+                    restoreUnsentDraft(conversationID: id, text: originalDraft, attachments: attachments,
+                        replyToMessageID: replyToMessageID)
                 }
                 if !(error is CancellationError), humanTurn == nil || humanTurn?.context.generation == autoReviewAccountGeneration {
-                    errorMessage = error.localizedDescription
+                    if error as? PersistenceError == .conversationOwnershipChanged {
+                        errorMessage = l10n("This conversation's owner or visibility changed. Reload the conversation before sending.")
+                    } else { errorMessage = error.localizedDescription }
                 }
                 return false
             }
+          } onCancel: { preparationFence.invalidate() }
         }
+        directSendPreparations[id] = DirectSendPreparation(id: preparationID, task: task, fence: preparationFence,
+            completion: preparationCompletion, providerID: input.conversation.providerID, modelID: input.conversation.modelID,
+            capabilities: input.model?.capabilities)
+        return task
     }
 
     private func retireInitialHumanSend(_ value: ChannelInboundHumanTurn,
-                                       retiredQuestions: [UUID: [TranscriptCard]]) async {
+                                       retiredQuestions: [UUID: [TranscriptCard]], preparationID: UUID) async {
         let id = value.input.conversation.id
         guard let binding = value.bindingLease, let runID = value.runID, let userID = value.userMessageID else { return }
         if (try? checkChannelInboundHumanTurn(value)) != nil,
            let ci = conversations.firstIndex(where: { $0.id == id }) {
             conversations[ci].messages.removeAll { $0.id == userID || $0.id == runID }
-            loadedMessageIDs[id]?.subtract([userID, runID])
             for mi in conversations[ci].messages.indices {
                 if let cards = retiredQuestions[conversations[ci].messages[mi].id] {
                     conversations[ci].messages[mi].transcriptCards = cards
                 }
             }
-            do { try await persistOrThrow(conversationID: id) }
+            do {
+                try await persistOrThrow(conversationID: id, provisionalSendID: preparationID)
+                loadedMessageIDs[id]?.subtract([userID, runID])
+            }
             catch { errorMessage = error.localizedDescription }
         }
         do {
             let canonical = try await store.retireActivityAcknowledgment(conversationID: id, runID: runID,
-                expectedBinding: binding.binding, reviewIDs: value.registeredReviewIDs)
+                expectedBinding: binding.binding, reviewIDs: value.registeredReviewIDs, recreationToken: binding.recreationToken)
             guard let canonical else { return }
             value.inputIsDurable = canonical.messages.contains { $0.id == userID }
             if value.context.generation == autoReviewAccountGeneration,
@@ -2639,29 +3917,74 @@ final class AppModel: ObservableObject {
     }
 
     func sendButtonTapped() async {
-        guard let id = selection, isConversationWorking(id) else { send(); return }
+        guard pendingModelProviderChange == nil, selectedProviderCredentialIssue == nil else { return }
+        guard let id = selection else { send(); return }
+        let account = settings.accountScope ?? "local", generation = autoReviewAccountGeneration
+        let key = AttachmentDraftLoadKey(owner: .init(accountID: account, conversationID: id), generation: generation)
+        if let task = attachmentDraftLoadTasks[key] {
+            let draftGeneration = draftLoadGeneration, attachmentRevision = attachmentDraftUserRevisions[id, default: 0]
+            let providerID = selectedConversation?.providerID, modelID = selectedConversation?.modelID
+            let reasoning = selectedConversation?.reasoningEffort, binding = selectedConversation?.agentBinding
+            await task.value
+            await waitForCurrentModelCatalog()
+            guard selection == id, generation == autoReviewAccountGeneration,
+                  account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition,
+                  draftGeneration == draftLoadGeneration,
+                  attachmentRevision == attachmentDraftUserRevisions[id, default: 0],
+                  selectedConversation?.providerID == providerID, selectedConversation?.modelID == modelID,
+                  selectedConversation?.reasoningEffort == reasoning, selectedConversation?.agentBinding == binding else { return }
+        }
+        guard pendingModelProviderChange == nil, selectedProviderCredentialIssue == nil else { return }
+        if failedAttachmentDraftLoads.contains(key) {
+            scheduleAttachmentDraftRestore(for: id)
+            errorMessage = l10n("Could not restore draft attachments. Check storage and try again.")
+            return
+        }
+        guard !isImportingAttachments(in: id) else {
+            errorMessage = l10n("Wait for attachments to finish importing before sending.")
+            return
+        }
+        if let attachmentError = pendingAttachmentSupportError {
+            errorMessage = attachmentError
+            return
+        }
+        guard isConversationWorking(id) else { send(); return }
         guard canPrioritizeIncomingWithHumanMessage(id), let channelService,
               let original = channelInboundTasks.values.first(where: { $0.context.run.conversationID == id }),
               let conversation = conversations.first(where: { $0.id == id }),
               !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty,
-              selectedConversationConfigurationError == nil,
-              pendingAttachments.isEmpty || selectedModelAttachmentError == nil else { return }
+              selectedConversationConfigurationError == nil else { return }
         let input = DirectSendInput(conversation: conversation, draft: draft, attachments: pendingAttachments,
+            stagedAttachments: stagedAttachments,
             replyToMessageID: replyingToMessageID, model: selectedModel, configurationError: selectedConversationConfigurationError)
         let scope = AgentWorkflowExecutionScope()
         guard let humanTurn = try? ChannelInboundHumanTurn(context: original.context, input: input, scope: scope) else { return }
         channelInboundHumanTurns[id] = humanTurn
-        draft = ""; pendingAttachments = []; replyingToMessageID = nil
+        let inputScope = ComposerDraftScope(account: account, conversationID: id)
+        let textRevision = composerInputRevisions[inputScope, default: 0]
+        let attachmentRevision = attachmentDraftUserRevisions[id, default: 0]
+        let journal = enqueueComposerSend(input, account: account, messageID: humanTurn.proposedUserMessageID)
         var queuedRedrive = false, submitted = false
         defer {
             if channelInboundHumanTurns[id] === humanTurn { channelInboundHumanTurns.removeValue(forKey: id) }
             if !queuedRedrive { humanTurn.close() }
-            if !submitted, selection == id, draft.isEmpty, pendingAttachments.isEmpty,
-               humanTurn.context.generation == autoReviewAccountGeneration {
-                draft = input.draft; pendingAttachments = input.attachments; replyingToMessageID = input.replyToMessageID
+            if !submitted, humanTurn.context.generation == autoReviewAccountGeneration,
+               original.context.run.receipt.accountID == (settings.accountScope ?? "local"),
+               !agentMessagingAccountTransition, !deletedConversationIDs.contains(id) {
+                restoreUnsentDraft(conversationID: id, text: input.draft, attachments: input.attachments,
+                    replyToMessageID: input.replyToMessageID)
+            }
+            if journal != nil {
+                ActiveComposerSends.shared.remove(humanTurn.proposedUserMessageID)
+                scheduleComposerSendRecovery(account: account)
             }
         }
         do {
+            if let journal { try await journal.value }
+            try humanTurn.lease.check(); try Task.checkCancellation()
+            guard generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+                  !agentMessagingAccountTransition, !deletedConversationIDs.contains(id) else { throw CancellationError() }
+            clearSentComposerInput(input, account: account, textRevision: textRevision, attachmentRevision: attachmentRevision)
             try humanTurn.lease.check()
             humanTurn.bindingLease = try await store.leaseUniqueBinding(accountID: original.context.run.receipt.accountID,
                 agentID: original.context.run.receipt.agentID, conversationID: id)
@@ -2731,35 +4054,50 @@ final class AppModel: ObservableObject {
     }
 
     func acceptVoiceResult() {
-        guard let result = voiceComposer.result else { return }
+        guard let result = voiceComposer.result, let resultID = voiceComposer.resultID, let conversationID = selection,
+              let admission = currentAttachmentDraftAdmission() else { return }
         guard selectedModelAudioError == nil else {
             errorMessage = selectedModelAudioError
             return
         }
-        isImportingAttachments = true
+        beginAttachmentImport(conversationID: conversationID)
         Task {
-            defer { isImportingAttachments = false }
+            defer { endAttachmentImport(conversationID: conversationID) }
             do {
                 let staged = try await stageAttachment(
                     fileURL: result.recording.fileURL,
                     declaredMIMEType: "audio/mp4"
                 )
-                let metadata = staged.metadata
-                if !pendingAttachments.contains(where: { $0.id == metadata.id }) {
-                    stagedAttachments[metadata.id] = staged
-                    pendingAttachments.append(metadata)
-                } else { try? await attachmentLifecycle?.abort(staged) }
-                let transcript = result.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !transcript.isEmpty {
-                    draft = draft.isEmpty ? transcript : "\(draft)\n\(transcript)"
+                var claimed = false
+                _ = await addStagedAttachment(staged, conversationID: conversationID, admission: admission, claim: { [self] in
+                    guard let accepted = voiceComposer.takeResult(ifID: resultID) else { return false }
+                    claimed = true
+                    let transcript = accepted.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !transcript.isEmpty {
+                        if selection == conversationID {
+                            draft = draft.isEmpty ? transcript : "\(draft)\n\(transcript)"
+                        } else {
+                            let previousText = draftCache[conversationID] ?? ""
+                            let value = previousText.isEmpty ? transcript : "\(previousText)\n\(transcript)"
+                            let scope = ComposerDraftScope(account: settings.accountScope ?? "local", conversationID: conversationID)
+                            composerInputRevisions[scope, default: 0] &+= 1
+                            draftCache[conversationID] = value
+                            enqueueDraftSave(value, for: conversationID)
+                        }
+                    }
+                    return true
+                })
+                if claimed { try? FileManager.default.removeItem(at: result.recording.fileURL) }
+            } catch {
+                if voiceComposer.resultID == resultID, acceptsAttachmentDraftAdmission(admission) {
+                    errorMessage = error.localizedDescription
                 }
-                _ = voiceComposer.takeResult()
-                try? FileManager.default.removeItem(at: result.recording.fileURL)
-            } catch { errorMessage = error.localizedDescription }
+            }
         }
     }
 
     func pasteAttachments() {
+        guard let conversationID = selection, let admission = currentAttachmentDraftAdmission() else { return }
         guard selectedModelAttachmentError == nil else {
             errorMessage = selectedModelAttachmentError
             return
@@ -2781,68 +4119,91 @@ final class AppModel: ObservableObject {
             errorMessage = l10n("The clipboard does not contain a file or image.")
             return
         }
-        isImportingAttachments = true
+        beginAttachmentImport(conversationID: conversationID)
         Task {
-            defer { isImportingAttachments = false }
-            let temporary = FileManager.default.temporaryDirectory
-                .appending(path: "FiliconClipboard", directoryHint: .isDirectory)
-                .appending(path: "pasted-\(UUID().uuidString).\(extensionName)")
+            defer { endAttachmentImport(conversationID: conversationID) }
+            let filename = "pasted-\(UUID().uuidString).\(extensionName)"
             do {
-                try FileManager.default.createDirectory(at: temporary.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try data.write(to: temporary, options: .atomic)
-                defer { try? FileManager.default.removeItem(at: temporary) }
-                guard let attachmentLifecycle else { throw AttachmentStoreError.missing("lifecycle") }
-                let staged = try await attachmentLifecycle.stage(
-                    data: data, filename: temporary.lastPathComponent, declaredMIMEType: mimeType
+                let staged = try await stageCapturedAttachment(
+                    data: data, filename: filename, declaredMIMEType: mimeType
                 )
-                let metadata = staged.metadata
-                if !pendingAttachments.contains(where: { $0.id == metadata.id }) {
-                    stagedAttachments[metadata.id] = staged
-                    pendingAttachments.append(metadata)
-                } else { try? await attachmentLifecycle.abort(staged) }
+                await addStagedAttachment(staged, conversationID: conversationID, admission: admission)
             } catch { errorMessage = error.localizedDescription }
         }
     }
 
     func resend(messageID: UUID) {
         guard isBootstrapped,
+              selectedProviderCredentialIssue == nil,
               let conversationID = selection,
               !isConversationWorking(conversationID),
               conversations.first(where: { $0.id == conversationID })?.messages.contains(where: {
                   $0.id == messageID && $0.role == .assistant && $0.agentMessageSource == nil && [.failed, .cancelled].contains($0.deliveryStatus)
               }) == true else { return }
+        guard pendingDirectFailureSaves[conversationID] == nil else {
+            errorMessage = l10n("The saved message is waiting for storage to recover. Try again shortly.")
+            return
+        }
         guard let conversation = selectedConversation else { return }
-        if let validationError = ProviderCatalogPresentation.validationError(
-            conversation: conversation,
-            models: availableModels,
-            catalogProviderID: modelCatalogProviderID,
-            catalogConversationID: modelCatalogConversationID,
-            loading: isLoadingModels
-        ) {
+        if let validationError = selectedConversationConfigurationError {
             errorMessage = validationError
             return
         }
+        cancelPendingDirectFailureSave(conversationID: conversationID)
+        let requestID = UUID()
+        let capturedCapabilities = selectedModel?.capabilities
+        deferredDirectSendIDs[conversationID] = requestID
         running.insert(conversationID)
         Task {
-            do {
-                try await loadAllMessages(for: conversationID)
-                guard let conversationIndex = conversations.firstIndex(where: { $0.id == conversationID }),
-                      let messageIndex = conversations[conversationIndex].messages.firstIndex(where: { $0.id == messageID }) else {
-                    throw CancellationError()
+            defer {
+                if deferredDirectSendIDs[conversationID] == requestID {
+                    cancelDeferredDirectSend(conversationID: conversationID)
                 }
-                conversations[conversationIndex].messages[messageIndex].prepareForResend()
+            }
+            do {
+                let provider = await registry.provider(id: conversation.providerID)
+                guard deferredDirectSendIDs[conversationID] == requestID else { return }
+                try await loadAllMessages(for: conversationID)
+                guard deferredDirectSendIDs[conversationID] == requestID,
+                      let conversationIndex = conversations.firstIndex(where: {
+                          $0.id == conversationID && $0.providerID == conversation.providerID
+                              && $0.modelID == conversation.modelID && $0.reasoningEffort == conversation.reasoningEffort
+                              && $0.agentBinding == conversation.agentBinding && $0.hiddenAt == conversation.hiddenAt
+                      }),
+                      let messageIndex = conversations[conversationIndex].messages.firstIndex(where: {
+                          $0.id == messageID && $0.role == .assistant && $0.agentMessageSource == nil
+                              && [.failed, .cancelled].contains($0.deliveryStatus)
+                      }) else { return }
                 let requestMessages = Array(conversations[conversationIndex].messages[..<messageIndex])
+                let capabilities = (selection == conversationID ? selectedModel?.capabilities : nil) ?? capturedCapabilities
+                let attachments = requestMessages.last(where: { $0.role == .user })?.attachments ?? []
+                let transport = provider?.descriptor.attachmentInput
+                if let unsupported = attachments.first(where: {
+                    !Self.acceptsAttachment($0, transport: transport, capabilities: capabilities)
+                }) {
+                    errorMessage = l10n("“\(unsupported.filename)” cannot be resent by this model or provider. Choose a compatible model.")
+                    return
+                }
+                if transport?.exceedsDocumentBudget(attachments) == true {
+                    errorMessage = FiliconLocalization.message(ProviderError.documentInputLimit.localizedDescription)
+                    return
+                }
+                deferredDirectSendIDs.removeValue(forKey: conversationID)
+                conversations[conversationIndex].messages[messageIndex].prepareForResend()
                 startTurn(
                     conversationID: conversationID,
                     assistantID: messageID,
                     requestMessages: requestMessages,
-                    modelID: conversations[conversationIndex].modelID,
-                    providerID: conversations[conversationIndex].providerID,
-                    reasoningEffort: conversations[conversationIndex].reasoningEffort
+                    modelID: conversation.modelID,
+                    providerID: conversation.providerID,
+                    reasoningEffort: conversation.reasoningEffort,
+                    modelCapabilities: capabilities,
+                    requiresVisibleAnswer: true
                 )
             } catch {
-                running.remove(conversationID)
-                if !(error is CancellationError) { errorMessage = error.localizedDescription }
+                if deferredDirectSendIDs[conversationID] == requestID, !(error is CancellationError) {
+                    errorMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -2850,11 +4211,16 @@ final class AppModel: ObservableObject {
     func deleteMessage(id messageID: UUID) {
         guard let conversationID = selection,
               let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        guard pendingDirectFailureSaves[conversationID] == nil else {
+            errorMessage = l10n("The saved message is waiting for storage to recover. Try again shortly.")
+            return
+        }
         if running.contains(conversationID),
            conversations[index].messages.contains(where: { $0.id == messageID && [.queued, .streaming].contains($0.deliveryStatus) }) {
             cancel()
         }
         let removed = conversations[index].messages.first(where: { $0.id == messageID })
+        if removed != nil { loadedMessageIDs[conversationID, default: []].insert(messageID) }
         _ = conversations[index].deleteMessage(id: messageID)
         if replyingToMessageID == messageID { replyingToMessageID = nil }
         Task {
@@ -3121,6 +4487,7 @@ final class AppModel: ObservableObject {
 
     private func persistTranscriptCardConversation(_ conversationID: UUID, execution: BackgroundDirectExecution?,
         cardContinuation: DirectChannelCardContinuation?, humanTurn: ChannelInboundHumanTurn? = nil) async throws {
+        try await waitForDirectSendPreparation(conversationID)
         guard !deletedConversationIDs.contains(conversationID),
               let conversation = conversations.first(where: { $0.id == conversationID }) else {
             throw TranscriptCardActionRoutingError.staleCard
@@ -3129,6 +4496,7 @@ final class AppModel: ObservableObject {
         let lease = execution.map { $0.finalizing && $0.boundWake == nil ? $0.accountLease : $0.lease }
             ?? cardContinuation?.lease ?? humanTurn?.lease
         let bindingLease = execution?.boundWake?.bindingLease ?? cardContinuation?.bindingLease ?? humanTurn?.bindingLease
+        let recreationToken = conversationRecreationTokens[conversation.id]
         for attempt in 0..<3 {
             do {
                 try await store.upsert(
@@ -3137,6 +4505,7 @@ final class AppModel: ObservableObject {
                     historyComplete: completeMessageHistories.contains(conversation.id),
                     expectedBinding: execution == nil && cardContinuation == nil && humanTurn == nil ? nil : conversation.agentBinding,
                     bindingLease: bindingLease,
+                    recreationToken: recreationToken,
                     commit: { write in
                         if let lease { try lease.commit(write) } else { try write() }
                     }
@@ -3193,7 +4562,7 @@ final class AppModel: ObservableObject {
             )
             await channelService.flush()
             await reloadChannelState()
-            guard await channelService.delivery(id: delivery.id)?.status == .delivered else {
+            guard try await channelService.verifiedDelivery(id: delivery.id)?.status == .delivered else {
                 throw TranscriptCardActionRoutingError.operationNotConfirmed("Draft delivery")
             }
         case (.connectListener(let listenerID), .listener(let listenerCard)):
@@ -3377,10 +4746,12 @@ final class AppModel: ObservableObject {
         modelID requestModelID: ModelID,
         providerID: ProviderID,
         reasoningEffort: ReasoningEffort,
+        modelCapabilities: AIModelCapabilities? = nil,
         routine: BackgroundDirectExecution? = nil,
         cardContinuation: DirectChannelCardContinuation? = nil,
         humanTurn: ChannelInboundHumanTurn? = nil,
-        humanInitiatedSend: Bool = false
+        humanInitiatedSend: Bool = false,
+        requiresVisibleAnswer: Bool = false
     ) -> Task<Void, Never> {
         cardContinuation?.runID = assistantID
         humanTurn?.runID = assistantID
@@ -3388,7 +4759,11 @@ final class AppModel: ObservableObject {
         workspaceFolders.beginTurn(conversationID: id)
         let accountScope = settings.accountScope ?? "local"
         let publicationGeneration = autoReviewAccountGeneration
+        let credentialRevision = providerCredentialRevisions[providerID, default: 0]
+        let capabilities = modelCapabilities ?? (modelCatalogProviderID == providerID
+            ? availableModels.first(where: { $0.id == requestModelID })?.capabilities : nil)
         let agentBinding = conversations.first(where: { $0.id == id })?.agentBinding
+        let turnRecreationToken = conversationRecreationTokens[id]
         let reactionScope = AgentWorkflowExecutionScope()
         directReactionScopes[id]?.invalidate()
         directReactionScopes[id] = reactionScope
@@ -3403,6 +4778,8 @@ final class AppModel: ObservableObject {
         }
         let turnTask = Task { [self] in
             var succeeded = false
+            var remoteToolOutcomeUnknown: ToolRemoteOutcomeUnknown?
+            var admittedPersona: AgentWorkflowExecutionScope.Lease?
             var publisher: AgentUserMessageTool?
             var reactionTool: AgentMessageReactionTool?
             var reactionBindingLease: ConversationBindingLease?
@@ -3410,6 +4787,19 @@ final class AppModel: ObservableObject {
             var channelBindingLease: ConversationBindingLease?
             var priorPassUsage: Usage?
             defer {
+                if let unknown = remoteToolOutcomeUnknown, publicationGeneration == autoReviewAccountGeneration,
+                   accountScope == (settings.accountScope ?? "local"), !agentMessagingAccountTransition,
+                   conversationRecreationTokens[id] == turnRecreationToken, conversations.contains(where: { $0.id == id }) {
+                    let rawNotice = unknown.localizedDescription
+                    let notice = FiliconLocalization.message(rawNotice)
+                    var details = [notice]
+                    if unknown.finalStateUnsaved { details.append(l10n("The final conversation state was not saved.")) }
+                    if let existing = errorMessage, !existing.isEmpty {
+                        let localized = FiliconLocalization.message(existing)
+                        if !details.contains(localized) { details.append(localized) }
+                    }
+                    errorMessage = details.joined(separator: "\n")
+                }
                 reactionScope.invalidate()
                 reactionBindingLease?.close()
                 if directReactionScopes[id] === reactionScope { directReactionScopes[id] = nil }
@@ -3420,6 +4810,8 @@ final class AppModel: ObservableObject {
                     directChannelLifetimes.removeValue(forKey: id)
                 }
                 directPublicationIDs.removeValue(forKey: assistantID)
+                directTurnPersonaLeases.removeValue(forKey: assistantID)
+                directTurnPersonaReviewIDs.removeValue(forKey: assistantID)
             }
             do {
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
@@ -3434,6 +4826,18 @@ final class AppModel: ObservableObject {
                 let agentIdentity = try await directTurnAgentIdentity(conversationID: id,
                     binding: agentBinding, accountScope: accountScope, generation: publicationGeneration,
                     providerID: providerID, modelID: requestModelID)
+                let queuedPersona: AgentWorkflowExecutionScope.Lease?
+                let turnPersona: AgentWorkflowExecutionScope.Lease?
+                if let identity = agentIdentity {
+                    guard let agentService, let profile = await agentService.profile(id: identity.agentID),
+                          try DirectAgentExecutionIdentity.resolve(binding: agentBinding, accountID: accountScope,
+                            profile: profile, providerID: providerID, modelID: requestModelID) == identity else { throw CancellationError() }
+                    let queued = try await agentService.captureQueuedTurnIdentity(profile)
+                    let turn = try await agentService.captureDirectTurnIdentity(profile)
+                    try queued.check(); try turn.check()
+                    queuedPersona = queued; turnPersona = turn; admittedPersona = turn
+                    directTurnPersonaLeases[assistantID] = turn
+                } else { queuedPersona = nil; turnPersona = nil }
                 let addresses = Dictionary(current.messages.map { ($0.id, $0.shortAddress) }, uniquingKeysWith: { _, _ in nil })
                 // Host activity cards/receipts are transcript bookkeeping, not
                 // synthetic human prompts or instructions to run/edit routines.
@@ -3471,44 +4875,88 @@ final class AppModel: ObservableObject {
                     }
                     return value
                 }
+                let provider = await registry.provider(id: providerID)
+                let currentUserIndex = requestMessages.lastIndex(where: { $0.role == .user })
+                let transport = provider?.descriptor.attachmentInput
+                var inputMessages = requestMessages.map(Optional.some)
                 var attachmentsByMessageID: [UUID: [InferenceAttachment]] = [:]
-                for message in requestMessages where !message.attachments.isEmpty {
+                var documentBytesRemaining = transport?.maximumDocumentBytesPerRequest
+                // Give the active request first claim on file capacity, then use what remains
+                // for newer history. The final message order is still chronological.
+                var attachmentOrder = Array(requestMessages.indices.reversed())
+                if let currentUserIndex, documentBytesRemaining != nil {
+                    attachmentOrder.removeAll { $0 == currentUserIndex }
+                    attachmentOrder.insert(currentUserIndex, at: 0)
+                }
+                for index in attachmentOrder {
+                    var message = requestMessages[index]
+                    // Only older messages in an interactive turn can omit a
+                    // file. Keep the saved transcript and all references intact.
+                    let isHistory = routine == nil && index != currentUserIndex
+                    if isHistory, message.role == .assistant, [.failed, .cancelled].contains(message.deliveryStatus),
+                       message.attachments.isEmpty, message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        inputMessages[index] = nil
+                        continue
+                    }
+                    guard !message.attachments.isEmpty else { continue }
                     if let routine, let incoming = routine.channelInbound, message.id == incoming.imageInput.transportMessageID {
                         try await validateBackgroundDirectExecution(routine)
                         guard message.attachments == incoming.imageInput.images.map(\.metadata) else { throw CancellationError() }
                         attachmentsByMessageID[message.id] = incoming.imageInput.images
                         continue
                     }
+                    let owner = AttachmentReferenceOwner(conversationID: id, messageID: message.id)
                     var values: [InferenceAttachment] = []
                     for metadata in message.attachments {
-                        let owner = AttachmentReferenceOwner(conversationID: id, messageID: message.id)
-                        let data: Data
-                        if let attachmentLifecycle {
-                            do { data = try await attachmentLifecycle.data(for: metadata, owner: owner) }
-                            catch AttachmentStoreError.missing { data = try await attachmentStore.data(for: metadata) }
-                        } else { data = try await attachmentStore.data(for: metadata) }
-                        values.append(.init(metadata: metadata, data: data))
+                        try Task.checkCancellation()
+                        if !Self.acceptsAttachment(metadata, transport: transport, capabilities: capabilities) {
+                            if isHistory { continue }
+                            throw ProviderError.unsupportedAttachment(metadata.filename)
+                        }
+                        var remainingAfterAttachment = documentBytesRemaining
+                        if let transport, let remaining = documentBytesRemaining {
+                            guard let next = transport.remainingDocumentBytes(remaining, for: metadata.kind,
+                                byteCount: metadata.byteCount) else {
+                                if isHistory { continue }
+                                throw ProviderError.documentInputLimit
+                            }
+                            remainingAfterAttachment = next
+                        }
+                        do {
+                            let data: Data
+                            if let attachmentLifecycle {
+                                do { data = try await attachmentLifecycle.data(for: metadata, owner: owner) }
+                                catch AttachmentStoreError.missing { data = try await attachmentStore.data(for: metadata) }
+                            } else { data = try await attachmentStore.data(for: metadata) }
+                            values.append(.init(metadata: metadata, data: data))
+                            documentBytesRemaining = remainingAfterAttachment
+                        } catch AttachmentStoreError.missing, AttachmentStoreError.corrupt {
+                            if !isHistory { throw UnreadableDirectAttachment(filename: metadata.filename) }
+                        }
                     }
-                    attachmentsByMessageID[message.id] = values
+                    if values.count < message.attachments.count {
+                        message.attachments = values.map(\.metadata)
+                        let note = "[Some attachments from this message are unavailable to the current model.]"
+                        message.text = message.text.isEmpty ? note : message.text + "\n\n" + note
+                    }
+                    if !values.isEmpty { attachmentsByMessageID[message.id] = values }
+                    inputMessages[index] = message
                 }
-                let request = InferenceRequest(
-                    conversationID: id,
-                    modelID: requestModelID,
-                    messages: WorkflowComposerReferences.injectingReferencedWorkflows(
-                        into: (agentIdentity.map { [$0.systemMessage] } ?? []) + (routine == nil ? [] : [ChatMessage(role: .system, text:
-                            routine?.wakeInstructions ?? "")]) + requestMessages,
-                        workflows: routine?.workflowLibrary ?? workflows
-                    ),
-                    attachmentsByMessageID: attachmentsByMessageID,
-                    reasoningEffort: reasoningEffort
+                let inferenceMessages = WorkflowComposerReferences.injectingReferencedWorkflows(
+                    into: (agentIdentity.map { [$0.systemMessage] } ?? []) + (routine == nil ? [] : [ChatMessage(role: .system, text:
+                        routine?.wakeInstructions ?? "")]) + inputMessages.compactMap { $0 },
+                    workflows: routine?.workflowLibrary ?? workflows
                 )
-                let provider = await registry.provider(id: providerID)
-                guard routine == nil || provider?.descriptor.supportsToolCalling == true else {
+                let expectsChatReply = requiresVisibleAnswer && agentBinding == nil
+                    && routine == nil && cardContinuation == nil && humanTurn == nil
+                let modelSupportsTools = await provider?.supportsToolCalling(for: requestModelID) == true
+                try Task.checkCancellation()
+                guard routine == nil || modelSupportsTools else {
                     // A background grant must not silently downgrade to visible
                     // plain assistant text when the reviewed tool runner is absent.
                     throw AutomationDirectSessionError.unavailable
                 }
-                if provider?.descriptor.supportsToolCalling == true {
+                if modelSupportsTools && !FiliconReleaseProfile.limitedBeta {
                     directPublicationIDs[assistantID] = []
                     let imageSource = routine == nil ? requestMessages.last(where: { $0.role == .user }) : nil
                     let images = imageSource?.attachments.filter {
@@ -3547,20 +4995,24 @@ final class AppModel: ObservableObject {
                             channelBindingLease = bindingLease
                             try await validateBackgroundDirectExecution(routine)
                             guard bindingLease.legacyHiddenAt == nil else { throw CancellationError() }
-                            let executionLease = routine.lease
+                            let executionLease = try turnPersona.map { try routine.lease.inheriting($0) } ?? routine.lease
                             publicationLifetime = .init(parent: channelLifetime, commitGuard: { operation in
                                 try executionLease.commit { try bindingLease.withValidBinding(operation) }
                             })
                         } else if let cardContinuation, let bindingLease = cardContinuation.bindingLease {
-                            let lease = cardContinuation.lease
+                            let lease = try turnPersona.map { try cardContinuation.lease.inheriting($0) } ?? cardContinuation.lease
                             publicationLifetime = .init(parent: channelLifetime, commitGuard: { operation in
                                 try lease.commit { try bindingLease.withValidBinding(operation) }
                             })
                         } else if let humanTurn, let bindingLease = humanTurn.bindingLease {
                             try checkChannelInboundHumanTurn(humanTurn)
-                            let lease = humanTurn.lease
+                            let lease = try turnPersona.map { try humanTurn.lease.inheriting($0) } ?? humanTurn.lease
                             publicationLifetime = .init(parent: channelLifetime, commitGuard: { operation in
                                 try lease.commit { try bindingLease.withValidBinding(operation) }
+                            })
+                        } else if let turnPersona {
+                            publicationLifetime = .init(parent: channelLifetime, commitGuard: { operation in
+                                try turnPersona.commit(operation)
                             })
                         } else { publicationLifetime = channelLifetime }
                         channelPublication = try await makeDirectChannelPublication(conversationID: id,
@@ -3594,7 +5046,7 @@ final class AppModel: ObservableObject {
                             account: accountScope, generation: publicationGeneration),
                         channelPublication: channelPublication,
                         replyHistory: replyHistory, receiptSenderID: id, supportsReferenceNavigation: true,
-                        directConversationPresentation: true,
+                        directConversationPresentation: true, expectsUserVisibleReply: expectsChatReply,
                         publishQuestionReceipt: { [weak self] question, replyTo in
                             guard let self else { throw CancellationError() }
                             return try await self.publishDirectText(question.prompt, conversationID: id,
@@ -3650,13 +5102,19 @@ final class AppModel: ObservableObject {
                         $0.role == .user && $0.replyToMessageID == nil ? $0 : nil
                     } : nil
                     let hasChannelImageInput = routine?.channelInbound != nil
+                    let parentLease = routine?.lease ?? cardContinuation?.lease ?? humanTurn?.lease
+                    let delegationLease: AgentWorkflowExecutionScope.Lease?
+                    if let parentLease, let turnPersona { delegationLease = try parentLease.inheriting(turnPersona) }
+                    else { delegationLease = parentLease ?? turnPersona }
+                    let outcomeObservationLease = try workflowExecutionScope.capture()
                     let session = AgentMessagingSession(originConversationID: id, agents: agentService,
                         messenger: agentMessenger, registry: registry, coordinator: coordinator,
                         conversations: agentConversations, accountID: accountScope,
                         management: makeAgentManagementSession(originID: id,
                             allowsSavedMemory: routine.map { $0.memoryAccess == .savedFacts } ?? true,
                             savedMemoryAudience: routine.map { [$0.agentID] }),
-                        directOriginBinding: agentBinding,
+                        directOriginBinding: agentBinding, originExecutionLease: delegationLease,
+                        outcomeObservationLease: outcomeObservationLease,
                         directRequestImages: { [weak self] in
                             guard let self else { throw CancellationError() }
                             if let routine, hasChannelImageInput {
@@ -3704,8 +5162,8 @@ final class AppModel: ObservableObject {
                             guard let self else { throw CancellationError() }
                             try await self.runGroupDelegation(dispatch, session: session,
                                 originID: id, generation: publicationGeneration)
-                        }, finishGroup: { [weak self] groupID, failed in
-                            await self?.finishGroupDelegation(groupID: groupID, originID: id, failed: failed)
+                        }, finishGroup: { [weak self] groupID, failed, unknown in
+                            await self?.finishGroupDelegation(groupID: groupID, originID: id, failed: failed, unknown: unknown)
                         },
                         imageStore: agentImageStore,
                         importGalleryImage: makeGalleryImageImporter(),
@@ -3730,9 +5188,9 @@ final class AppModel: ObservableObject {
                         mailboxGallery: makeMailboxGalleryFactory(originID: id, generation: publicationGeneration),
                         mailboxChannelPublisherFactory: makeMailboxChannelPublisherFactory(originID: id,
                             generation: publicationGeneration, binding: agentBinding,
-                            inheritedExecutionLease: routine?.lease ?? humanTurn?.lease),
+                            inheritedExecutionLease: delegationLease),
                         mailboxReactionFactory: makeMailboxReactionFactory(originID: id, generation: publicationGeneration,
-                            binding: agentBinding, inheritedExecutionLease: routine?.lease ?? humanTurn?.lease),
+                            binding: agentBinding, inheritedExecutionLease: delegationLease),
                         authorize: { [weak self] sender, recipient, text, call, context in
                             guard let self else { throw CancellationError() }
                             try await self.validateDirectDelegation(conversationID: id, binding: agentBinding,
@@ -3757,20 +5215,29 @@ final class AppModel: ObservableObject {
                         await session.prepareMemorySuggestion(profile: profile, exchangeID: human.id, user: human.text)
                     }
                     tools += session.tools(for: agentIdentity.agentID,
-                        memoryQuery: requestMessages.last(where: { $0.role == .user })?.text ?? "")
+                        memoryQuery: requestMessages.last(where: { $0.role == .user })?.text ?? "",
+                        executionLease: delegationLease)
                 }
+                let request = InferenceRequest(conversationID: id, modelID: requestModelID, messages: inferenceMessages,
+                    attachmentsByMessageID: attachmentsByMessageID, reasoningEffort: reasoningEffort)
                 let replyNudge = routine?.channelInbound == nil ? nil
                     : ChannelInboundReplyNudge(createdAt: request.messages.last?.createdAt ?? Date())
                 var passRequest = request
+                let providerExecutionLease = routine?.lease
                 for pass in 0...1 {
                     let trace = pass == 0 ? replyNudge : nil
+                    let recoveringChatReply = pass == 1 && expectsChatReply
                     try await coordinator.send(request: passRequest, providerID: providerID, additionalTools: tools,
                         toolContext: reactionContext,
                         agentID: agentIdentity?.agentID,
                         agentLane: routine?.isManual == true || routine == nil ? .user : .background,
                         priority: humanInitiatedSend && routine == nil && cardContinuation == nil,
-                        executionTimeout: routine == nil ? nil : .seconds(180), onStart: { [weak self] in
+                        executionTimeout: routine == nil ? nil : .seconds(180), providerHandoff: { operation in
+                            if let providerExecutionLease { try providerExecutionLease.commit(operation) }
+                            else { try operation() }
+                        }, onStart: { [weak self] in
                             guard let self else { throw CancellationError() }
+                            try queuedPersona?.check(); try turnPersona?.check()
                             if let humanTurn { try await self.checkChannelInboundHumanTurn(humanTurn) }
                             if let routine { try await self.validateBackgroundDirectExecution(routine) }
                             if let cardContinuation { try await self.validateDirectChannelCardContinuation(cardContinuation) }
@@ -3778,8 +5245,13 @@ final class AppModel: ObservableObject {
                                 binding: agentBinding, accountScope: accountScope, generation: publicationGeneration,
                                 providerID: providerID, modelID: requestModelID)
                             guard liveIdentity == agentIdentity else { throw CancellationError() }
+                            try queuedPersona?.check(); try turnPersona?.check()
                             if let humanTurn { try await self.checkChannelInboundHumanTurn(humanTurn) }
                             if let routine { try await self.validateBackgroundDirectExecution(routine) }
+                            if recoveringChatReply {
+                                try await self.checkDirectChatReplyInputs(conversationID: id, assistantID: assistantID,
+                                    recreationToken: turnRecreationToken, requestMessages: requestMessages)
+                            }
                         }) { [weak self] event in
                         if let humanTurn {
                             guard let self else { throw CancellationError() }
@@ -3793,21 +5265,35 @@ final class AppModel: ObservableObject {
                             guard let self else { throw CancellationError() }
                             try await self.validateDirectChannelCardContinuation(cardContinuation)
                         }
+                        try turnPersona?.check()
                         await trace?.record(event)
-                        await self?.consume(event, conversationID: id, assistantID: assistantID)
+                        try turnPersona?.check()
+                        try await self?.consume(event, conversationID: id, assistantID: assistantID, personaLease: turnPersona)
                     }
-                    guard pass == 0, let replyNudge, let publisher, let routine,
-                          await publisher.publishedTexts.isEmpty else { break }
+                    guard pass == 0 else { break }
                     try Task.checkCancellation()
-                    try await validateBackgroundDirectExecution(routine)
-                    passRequest = try await replyNudge.request(after: request)
+                    if let replyNudge, let publisher, let routine, await publisher.publishedTexts.isEmpty {
+                        try await validateBackgroundDirectExecution(routine)
+                        passRequest = try await replyNudge.request(after: request)
+                    } else if expectsChatReply, publisher != nil,
+                              isUnansweredDirectTurn(conversationID: id, assistantID: assistantID) {
+                        // This pass performed no tool work. Ask once more with the original input and attachments.
+                        var retryMessages = request.messages
+                        let firstConversationMessage = retryMessages.firstIndex { $0.role != .system } ?? retryMessages.endIndex
+                        retryMessages.insert(ChatMessage(role: .system,
+                            text: "The previous attempt did not deliver a reply. Answer the current user now by calling SendMessage with type \"text\" and the answer in content. Plain assistant text will remain private."),
+                            at: firstConversationMessage)
+                        passRequest = .init(conversationID: id, modelID: requestModelID, messages: retryMessages,
+                            attachmentsByMessageID: attachmentsByMessageID, reasoningEffort: reasoningEffort,
+                            terminalTool: providerID == "openai" ? "SendMessage" : nil)
+                    } else { break }
                     // The first pass incurred usage even if the reminder is later
                     // cancelled. Keep its original account/provider receipt; only
                     // the next pass's cumulative frames remain for finishTurn.
                     priorPassUsage = pendingTurnUsage.removeValue(forKey: assistantID)
                     if let priorPassUsage { await recordUsage(accountID: accountScope, providerID: providerID.rawValue, usage: priorPassUsage) }
                     try Task.checkCancellation()
-                    try await validateBackgroundDirectExecution(routine)
+                    if let routine { try await validateBackgroundDirectExecution(routine) }
                 }
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
                 // send has released the foreground agent lane. Draining inside
@@ -3836,6 +5322,7 @@ final class AppModel: ObservableObject {
                 if let routine { try await validateBackgroundDirectExecution(routine) }
                 if let cardContinuation { try await validateDirectChannelCardContinuation(cardContinuation) }
                 if let humanTurn { try checkChannelInboundHumanTurn(humanTurn) }
+                try turnPersona?.check()
                 succeeded = true
             } catch is ToolTurnSuspension {
                 routine?.awaitingReply = true
@@ -3843,6 +5330,24 @@ final class AppModel: ObservableObject {
             } catch is CancellationError {
                 routine?.outcome = .failure(CancellationError())
                 setDeliveryStatus(.cancelled, conversationID: id, assistantID: assistantID)
+            } catch let unknown as ToolRemoteOutcomeUnknown {
+                remoteToolOutcomeUnknown = unknown
+                routine?.outcome = .failure(unknown)
+                if publicationGeneration == autoReviewAccountGeneration, accountScope == (settings.accountScope ?? "local"),
+                   !agentMessagingAccountTransition, conversationRecreationTokens[id] == turnRecreationToken {
+                    setDeliveryStatus(.failed, error: unknown.localizedDescription, conversationID: id, assistantID: assistantID)
+                }
+            } catch let error as any ProviderCredentialFailure
+                where routine == nil && cardContinuation == nil && error.providerCredentialIssue != nil {
+                if let issue = error.providerCredentialIssue,
+                   publicationGeneration == autoReviewAccountGeneration, accountScope == (settings.accountScope ?? "local"),
+                   !agentMessagingAccountTransition, conversationRecreationTokens[id] == turnRecreationToken,
+                   conversations.contains(where: { $0.id == id && $0.providerID == providerID }) {
+                    if credentialRevision == providerCredentialRevisions[providerID, default: 0] {
+                        directProviderCredentialIssues[providerID] = issue
+                    }
+                    setDeliveryStatus(.failed, error: issue.message, conversationID: id, assistantID: assistantID)
+                }
             } catch {
                 routine?.outcome = .failure(error)
                 errorMessage = error.localizedDescription
@@ -3868,6 +5373,14 @@ final class AppModel: ObservableObject {
             await cardContinuation?.waitForReviewActions()
             await humanTurn?.waitForReviewActions()
             routine?.finalizing = true
+            if let admittedPersona, !admittedPersona.isActive, let agentBinding {
+                routine?.outcome = .failure(CancellationError())
+                await retireInvalidDirectPersonaTurn(conversationID: id, assistantID: assistantID,
+                    binding: agentBinding, account: accountScope, generation: publicationGeneration, providerID: providerID,
+                    recreationToken: turnRecreationToken)
+                running.remove(id); turnTasks.removeValue(forKey: id)
+                return
+            }
             if let humanTurn, let binding = humanTurn.bindingLease,
                Task.isCancelled || (try? checkChannelInboundHumanTurn(humanTurn)) == nil {
                 if publicationGeneration == autoReviewAccountGeneration, accountScope == (settings.accountScope ?? "local"),
@@ -3878,7 +5391,7 @@ final class AppModel: ObservableObject {
                 }
                 do {
                     if let retired = try await store.retireActivityAcknowledgment(conversationID: id, runID: assistantID,
-                        expectedBinding: binding.binding, reviewIDs: humanTurn.registeredReviewIDs),
+                        expectedBinding: binding.binding, reviewIDs: humanTurn.registeredReviewIDs, recreationToken: binding.recreationToken),
                        publicationGeneration == autoReviewAccountGeneration, accountScope == (settings.accountScope ?? "local"),
                        let ci = conversations.firstIndex(where: { $0.id == id }), conversations[ci].agentBinding == binding.binding {
                         let cancelled = retired.messages.flatMap(\.transcriptCards).filter {
@@ -3915,7 +5428,7 @@ final class AppModel: ObservableObject {
                 }
                 do {
                     if let retired = try await store.retireActivityAcknowledgment(conversationID: id, runID: assistantID,
-                        expectedBinding: binding.binding, reviewIDs: continuation.registeredReviewIDs),
+                        expectedBinding: binding.binding, reviewIDs: continuation.registeredReviewIDs, recreationToken: binding.recreationToken),
                        publicationGeneration == autoReviewAccountGeneration, accountScope == (settings.accountScope ?? "local"),
                        let ci = conversations.firstIndex(where: { $0.id == id }), conversations[ci].agentBinding == binding.binding {
                         let cancelled = retired.messages.flatMap(\.transcriptCards).filter {
@@ -3949,7 +5462,8 @@ final class AppModel: ObservableObject {
                     accountID: accountScope, providerID: providerID)
                 do {
                     if let retired = try await store.retireActivityAcknowledgment(conversationID: id, runID: assistantID,
-                        expectedBinding: acknowledgment.bindingLease.binding, reviewIDs: acknowledgment.registeredReviewIDs),
+                        expectedBinding: acknowledgment.bindingLease.binding, reviewIDs: acknowledgment.registeredReviewIDs,
+                        recreationToken: acknowledgment.bindingLease.recreationToken),
                        publicationGeneration == autoReviewAccountGeneration, accountScope == (settings.accountScope ?? "local"),
                        let ci = conversations.firstIndex(where: { $0.id == id }),
                        conversations[ci].agentBinding == acknowledgment.bindingLease.binding {
@@ -3982,6 +5496,14 @@ final class AppModel: ObservableObject {
                 running.remove(id); turnTasks.removeValue(forKey: id)
                 return
             }
+            if succeeded, requiresVisibleAnswer, publisher != nil, !reacted,
+               isUnansweredDirectTurn(conversationID: id, assistantID: assistantID) {
+                // A human explicitly requested an answer. Keep a failed row
+                // that can be retried; private model text is never published.
+                succeeded = false
+                setDeliveryStatus(.failed, error: l10n("The model completed without sending a reply. You can resend this message."),
+                    conversationID: id, assistantID: assistantID)
+            }
             finishTurn(conversationID: id, assistantID: assistantID, succeeded: succeeded,
                 accountID: accountScope, providerID: providerID)
             if succeeded, directPublicationIDs[assistantID]?.isEmpty == true,
@@ -3998,10 +5520,22 @@ final class AppModel: ObservableObject {
                 conversations[ci].messages.remove(at: mi)
             }
             do {
-                try await persistOrThrow(conversationID: id)
+                try await persistOrThrow(conversationID: id, personaLease: admittedPersona)
             } catch {
+                if let admittedPersona, !admittedPersona.isActive, let agentBinding {
+                    routine?.outcome = .failure(CancellationError())
+                    await retireInvalidDirectPersonaTurn(conversationID: id, assistantID: assistantID,
+                        binding: agentBinding, account: accountScope, generation: publicationGeneration, providerID: providerID,
+                        recreationToken: turnRecreationToken)
+                    running.remove(id); turnTasks.removeValue(forKey: id)
+                    return
+                }
                 routine?.outcome = .failure(error)
-                errorMessage = l10n("The completed response could not be saved: \(error.localizedDescription)")
+                if error is CancellationError, remoteToolOutcomeUnknown != nil {
+                    errorMessage = l10n("The final conversation state was not saved.")
+                } else {
+                    errorMessage = l10n("The completed response could not be saved: \(error.localizedDescription)")
+                }
                 running.remove(id)
                 turnTasks.removeValue(forKey: id)
                 return
@@ -4048,6 +5582,44 @@ final class AppModel: ObservableObject {
         return turnTask
     }
 
+    /// A revoked persona may only retire already saved native run rows. It may
+    /// not save the stale streaming snapshot or manufacture a new response.
+    private func retireInvalidDirectPersonaTurn(conversationID: UUID, assistantID: UUID,
+        binding: DirectConversationAgentBinding, account: String, generation: UInt64, providerID: ProviderID,
+        recreationToken: UUID?) async {
+        guard generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+              !agentMessagingAccountTransition, conversationRecreationTokens[conversationID] == recreationToken,
+              conversations.contains(where: { $0.id == conversationID && $0.agentBinding == binding }) else { return }
+        let reviewIDs = (directTurnPersonaReviewIDs[assistantID] ?? []).union(pendingAutoReviewByID.values.filter {
+            $0.action.context.conversationID == conversationID && $0.fence.runID == assistantID
+        }.map(\.id))
+        setDeliveryStatus(.cancelled, conversationID: conversationID, assistantID: assistantID)
+        finishTurn(conversationID: conversationID, assistantID: assistantID, succeeded: false,
+                   accountID: account, providerID: providerID)
+        do {
+            let retired = try await store.retireActivityAcknowledgment(conversationID: conversationID, runID: assistantID,
+                expectedBinding: binding, reviewIDs: reviewIDs, recreationToken: recreationToken)
+            guard generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+                  !agentMessagingAccountTransition, conversationRecreationTokens[conversationID] == recreationToken,
+                  let ci = conversations.firstIndex(where: { $0.id == conversationID && $0.agentBinding == binding }) else { return }
+            if let saved = retired?.messages.first(where: { $0.id == assistantID }),
+               let mi = conversations[ci].messages.firstIndex(where: { $0.id == assistantID }) {
+                conversations[ci].messages[mi] = saved
+            } else if directPublicationIDs[assistantID]?.contains(assistantID) != true {
+                conversations[ci].messages.removeAll { $0.id == assistantID }
+            }
+        } catch {
+            if generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+               conversationRecreationTokens[conversationID] == recreationToken {
+                errorMessage = error.localizedDescription
+                if directPublicationIDs[assistantID]?.contains(assistantID) != true,
+                   let ci = conversations.firstIndex(where: { $0.id == conversationID && $0.agentBinding == binding }) {
+                    conversations[ci].messages.removeAll { $0.id == assistantID }
+                }
+            }
+        }
+    }
+
     func cancel() {
         guard isBootstrapped, let selection else { return }
         if let origin = peerRecoveryOrigins[selection] {
@@ -4059,6 +5631,8 @@ final class AppModel: ObservableObject {
 
     @discardableResult private func cancelConversationWork(_ selection: UUID,
                                                           preservingHumanTurn humanTurn: ChannelInboundHumanTurn? = nil) -> Task<Void, Never> {
+        cancelDeferredDirectSend(conversationID: selection)
+        directSendPreparations[selection]?.task.cancel()
         directReactionScopes[selection]?.invalidate()
         if let current = channelInboundHumanTurns[selection], current !== humanTurn { current.close() }
         queuedChannelInboundRedrives[selection]?.close()
@@ -4114,20 +5688,43 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func consume(_ event: InferenceEvent, conversationID: UUID, assistantID: UUID) async {
-        guard let ci = conversations.firstIndex(where: { $0.id == conversationID }), let mi = conversations[ci].messages.firstIndex(where: { $0.id == assistantID }) else { return }
-        if case .usage(let usage) = event {
-            var accumulated = pendingTurnUsage[assistantID] ?? Usage()
-            accumulated.mergeCumulative(usage)
-            pendingTurnUsage[assistantID] = accumulated
+    private func isUnansweredDirectTurn(conversationID: UUID, assistantID: UUID) -> Bool {
+        guard directPublicationIDs[assistantID]?.isEmpty == true,
+              let conversation = conversations.first(where: { $0.id == conversationID }),
+              let message = conversation.messages.first(where: { $0.id == assistantID }) else { return false }
+        return message.toolActivities.isEmpty && message.transcriptCards.isEmpty
+    }
+
+    private func checkDirectChatReplyInputs(conversationID: UUID, assistantID: UUID,
+                                           recreationToken: UUID?, requestMessages: [ChatMessage]) throws {
+        try Task.checkCancellation()
+        guard conversationRecreationTokens[conversationID] == recreationToken,
+              running.contains(conversationID),
+              isUnansweredDirectTurn(conversationID: conversationID, assistantID: assistantID),
+              let conversation = conversations.first(where: { $0.id == conversationID }),
+              Set(requestMessages.map(\.id)).isSubset(of: Set(conversation.messages.map(\.id))) else {
+            throw CancellationError()
         }
-        if directPublicationIDs[assistantID] != nil {
-            switch event {
-            case .textDelta, .reasoningDelta: return
-            default: break
+    }
+
+    private func consume(_ event: InferenceEvent, conversationID: UUID, assistantID: UUID,
+                         personaLease: AgentWorkflowExecutionScope.Lease?) throws {
+        func apply() {
+            guard let ci = conversations.firstIndex(where: { $0.id == conversationID }), let mi = conversations[ci].messages.firstIndex(where: { $0.id == assistantID }) else { return }
+            if case .usage(let usage) = event {
+                var accumulated = pendingTurnUsage[assistantID] ?? Usage()
+                accumulated.mergeCumulative(usage)
+                pendingTurnUsage[assistantID] = accumulated
             }
+            if directPublicationIDs[assistantID] != nil {
+                switch event {
+                case .textDelta, .reasoningDelta: return
+                default: break
+                }
+            }
+            conversations[ci].messages[mi].consume(event)
         }
-        conversations[ci].messages[mi].consume(event)
+        if let personaLease { try personaLease.commit { apply() } } else { apply() }
     }
 
     /// Import immutable, currently admitted bytes into the existing reviewed
@@ -4226,6 +5823,7 @@ final class AppModel: ObservableObject {
 
     private func checkDirectFileScope(_ id: UUID, assistantID: UUID, account: String, generation: UInt64) throws {
         try Task.checkCancellation()
+        try directTurnPersonaLeases[assistantID]?.check()
         if let value = channelInboundHumanTurns[id] {
             try checkChannelInboundHumanTurn(value)
             guard value.runID == assistantID else { throw CancellationError() }
@@ -4302,7 +5900,8 @@ final class AppModel: ObservableObject {
             for prepared in review.localImages {
                 try checkDirectFileScope(id, assistantID: assistantID, account: account, generation: generation)
                 guard let attachmentLifecycle else { throw AgentGalleryPublicationTransaction.Failure.unavailable }
-                let upload = try await quotaWrite(scope: "attachment-blob", key: prepared.file.digest, data: prepared.file.bytes) {
+                let upload = try await quotaWrite(scope: "attachment-blob", key: prepared.file.digest, data: prepared.file.bytes,
+                    accountForPartialFailure: true, reusingQuarantinedAttachment: true) {
                     try await attachmentLifecycle.stage(prepared: prepared.file, verifiedImageMIMEType: prepared.mimeType)
                 }
                 uploads.append(upload)
@@ -4329,7 +5928,8 @@ final class AppModel: ObservableObject {
             let message = ChatMessage(id: messageID, role: .assistant, text: review.text, attachments: localMetadata,
                 replyToMessageID: review.replyTo, remoteImages: review.gallery, imageGalleryLayout: review.layout)
             conversations[ci].messages.append(message)
-            try await persistOrThrow(conversationID: id)
+            loadedMessageIDs[id, default: []].insert(messageID)
+            try await persistOrThrow(conversationID: id, personaLease: directTurnPersonaLeases[assistantID])
         } catch {
             let durable: Conversation?
             do { durable = try await store.conversation(id: id) }
@@ -4364,7 +5964,8 @@ final class AppModel: ObservableObject {
     private func importAgentGalleryImage(_ prepared: PreparedAgentGalleryImage) async throws -> AttachmentMetadata {
         try Task.checkCancellation()
         guard quotaWriter != nil else { throw StorageQuotaError.corruptLedger }
-        let metadata = try await quotaWrite(scope: "agent-image-blob", key: prepared.file.digest, data: prepared.file.bytes) { [agentImageStore] in
+        let metadata = try await quotaWrite(scope: "agent-image-blob", key: prepared.file.digest, data: prepared.file.bytes,
+            accountForPartialFailure: true) { [agentImageStore] in
             try await agentImageStore.importCapturedGalleryImage(prepared)
         }
         guard metadata.id == prepared.file.digest, metadata.filename == prepared.file.filename,
@@ -4446,7 +6047,8 @@ final class AppModel: ObservableObject {
         }
         let message = ChatMessage(role: .assistant, text: "", replyToMessageID: review.replyTo, remoteAttachment: review.reference)
         conversations[ci].messages.append(message)
-        do { try await persistOrThrow(conversationID: id) }
+        loadedMessageIDs[id, default: []].insert(message.id)
+        do { try await persistOrThrow(conversationID: id, personaLease: directTurnPersonaLeases[assistantID]) }
         catch {
             let durable: Conversation?
             do { durable = try await store.conversation(id: id) }
@@ -4522,7 +6124,8 @@ final class AppModel: ObservableObject {
         let id = review.conversationID
         try checkDirectFileScope(id, assistantID: assistantID, account: account, generation: generation)
         guard review.senderID == id, let attachmentLifecycle else { throw AgentFilePublicationError.unavailable }
-        let upload = try await quotaWrite(scope: "attachment-blob", key: review.file.digest, data: review.file.bytes) {
+        let upload = try await quotaWrite(scope: "attachment-blob", key: review.file.digest, data: review.file.bytes,
+            accountForPartialFailure: true, reusingQuarantinedAttachment: true) {
             try await attachmentLifecycle.stage(prepared: review.file)
         }
         // A distinct immutable ID prevents an existing text publication from being overwritten.
@@ -4546,7 +6149,8 @@ final class AppModel: ObservableObject {
             }
             let message = ChatMessage(id: messageID, role: .assistant, text: "", attachments: [file], replyToMessageID: review.replyTo)
             conversations[ci].messages.append(message)
-            try await persistOrThrow(conversationID: id)
+            loadedMessageIDs[id, default: []].insert(messageID)
+            try await persistOrThrow(conversationID: id, personaLease: directTurnPersonaLeases[assistantID])
         } catch {
             // Quota accounting may throw after the canonical save. Do not erase a delivered file.
             let durable: Conversation?
@@ -4586,6 +6190,7 @@ final class AppModel: ObservableObject {
                                    question: AgentQuestion? = nil, images: [AttachmentMetadata] = [],
                                    secret: DirectSecretRequest? = nil) async throws -> RoomMessage {
         try Task.checkCancellation()
+        try directTurnPersonaLeases[assistantID]?.check()
         if let value = channelInboundHumanTurns[conversationID] {
             try checkChannelInboundHumanTurn(value)
             guard value.runID == assistantID else { throw CancellationError() }
@@ -4644,10 +6249,11 @@ final class AppModel: ObservableObject {
             message.attachments = images
             messageID = message.id
             conversations[ci].messages.append(message)
+            loadedMessageIDs[conversationID, default: []].insert(messageID)
         }
         let owner = AttachmentReferenceOwner(conversationID: conversationID, messageID: messageID)
         do {
-            try await persistOrThrow(conversationID: conversationID)
+            try await persistOrThrow(conversationID: conversationID, personaLease: directTurnPersonaLeases[assistantID])
             if !images.isEmpty {
                 guard let attachmentLifecycle else { throw AgentImageError.unavailable }
                 for image in images { try await attachmentLifecycle.addReference(image, owner: owner) }
@@ -4667,7 +6273,7 @@ final class AppModel: ObservableObject {
             if !images.isEmpty {
                 // Keep reachability until the rolled-back transcript is durable.
                 do {
-                    try await persistOrThrow(conversationID: conversationID)
+                    try await persistOrThrow(conversationID: conversationID, personaLease: directTurnPersonaLeases[assistantID])
                     for image in images { try await attachmentLifecycle?.removeReference(blobID: image.id, owner: owner) }
                 } catch { /* Retain references for startup reconciliation. */ }
             }
@@ -4769,114 +6375,785 @@ final class AppModel: ObservableObject {
         catch { errorMessage = error.localizedDescription }
     }
 
-    private func persistOrThrow(conversationID: UUID?, commit: @escaping ConversationCommitGuard = { try $0() }) async throws {
-        guard let conversationID,
-              !deletedConversationIDs.contains(conversationID),
+    /// Other saves must capture the conversation after a provisional send has
+    /// either committed or restored its in-memory edits. Waiting on this barrier
+    /// does not wait for the subsequent model response.
+    private func waitForDirectSendPreparation(_ conversationID: UUID, excluding preparationID: UUID? = nil) async throws {
+        while let preparation = directSendPreparations[conversationID], preparation.id != preparationID {
+            await preparation.completion.wait()
+            try Task.checkCancellation()
+        }
+    }
+
+    private func persistOrThrow(conversationID: UUID?, returnAfterRecoveredQuotaCommit: Bool = false,
+                                directFailureSaveID: UUID? = nil,
+                                personaLease: AgentWorkflowExecutionScope.Lease? = nil,
+                                expectedOwnership: ConversationOwnershipExpectation? = nil,
+                                provisionalSendID: UUID? = nil,
+                                commit: @escaping ConversationCommitGuard = { try $0() }) async throws {
+        guard let conversationID else { return }
+        try await waitForDirectSendPreparation(conversationID, excluding: provisionalSendID)
+        guard !deletedConversationIDs.contains(conversationID),
               let ci = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        if let pending = pendingDirectFailureSaves[conversationID], pending.id != directFailureSaveID {
+            schedulePendingDirectFailureSave(conversationID: conversationID, messageID: pending.messageID,
+                userMessageID: pending.userMessageID, attachments: pending.attachments,
+                staged: pending.stagedAttachments,
+                account: pending.account, generation: pending.generation)
+            throw StorageQuotaError.pendingReservations
+        }
         if completeMessageHistories.contains(conversationID) {
             DirectMessageAddressing.assignMissing(in: &conversations[ci])
         }
         let conversation = conversations[ci]
         let loadedIDs = loadedMessageIDs[conversation.id] ?? []
         let historyComplete = completeMessageHistories.contains(conversation.id)
+        let recreationToken = conversationRecreationTokens[conversation.id]
         let routine = backgroundDirectExecutions[conversation.id]
         let cardContinuation = directChannelCardScopes[conversation.id]
         let humanTurn = channelInboundHumanTurns[conversation.id]
-        let lease = routine.map { $0.finalizing && $0.boundWake == nil ? $0.accountLease : $0.lease }
+        let existingLease = routine.map { $0.finalizing && $0.boundWake == nil ? $0.accountLease : $0.lease }
             ?? cardContinuation?.lease ?? humanTurn?.lease
+        var lease = existingLease
+        var personas = conversation.messages.compactMap { directTurnPersonaLeases[$0.id] }
+        if let personaLease { personas.append(personaLease) }
+        for persona in personas {
+            if let current = lease { lease = try current.inheriting(persona) }
+            else { lease = persona }
+        }
         let bindingLease = routine?.boundWake?.bindingLease ?? cardContinuation?.bindingLease ?? humanTurn?.bindingLease
         let expectedBinding = routine == nil && cardContinuation == nil && humanTurn == nil ? nil : conversation.agentBinding
         // The repository owns the binding-lease lock around its storage-only
         // commit. Wrapping its general save in the same lock re-enters lease
         // cleanup and deadlocks; credential writes use a separate fence below.
-        let operation: @Sendable () async throws -> Void = { [store, conversation, loadedIDs, historyComplete, lease, expectedBinding, bindingLease, commit] in
+        let operation: @Sendable () async throws -> Void = { [store, conversation, loadedIDs, historyComplete, lease, expectedBinding, expectedOwnership, bindingLease, recreationToken, commit] in
             try await store.upsert(conversation, replacingLoadedMessageIDs: loadedIDs, historyComplete: historyComplete,
-                expectedBinding: expectedBinding, bindingLease: bindingLease, commit: { write in
+                expectedBinding: expectedBinding, expectedOwnership: expectedOwnership, bindingLease: bindingLease, recreationToken: recreationToken, commit: { write in
                     if let lease { try lease.commit { try commit(write) } } else { try commit(write) }
                 })
         }
-        if let quotaWriter {
-            let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .secondsSince1970
-            _ = try await quotaWriter.perform(scope: "conversation", key: conversation.id.uuidString, data: encoder.encode(conversation), operation: operation)
-            if let quotaLedger { quotaUsage = await quotaLedger.usage() }
-        } else {
-            try await operation()
-        }
+        let quotaWriter = try requireQuotaWriter()
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .secondsSince1970
+        _ = try await quotaWriter.perform(scope: "conversation", key: conversation.id.uuidString, data: encoder.encode(conversation),
+            returnAfterRecoveredCommit: returnAfterRecoveredQuotaCommit, operation: operation)
+        conversationOwnershipSnapshots[conversation.id] = ConversationOwnershipSnapshot(conversation)
+        if let quotaLedger, let usage = try? await quotaLedger.currentUsage() { quotaUsage = usage }
         await reloadConversationUnreadState(id: conversation.id)
     }
 
-    private func scheduleDraftPersistence() {
-        guard !isRestoringDraft, let conversationID = selection else { return }
+    private func scheduleDraftPersistence(cachedBeforeEdit: ComposerDraft? = nil) {
+        guard !isRestoringDraft, !agentMessagingAccountTransition,
+              activeComposerCacheAccount == (settings.accountScope ?? "local"), let conversationID = selection else { return }
+        let revisionScope = ComposerDraftScope(account: settings.accountScope ?? "local", conversationID: conversationID)
+        composerInputRevisions[revisionScope, default: 0] &+= 1
         draftLoadGeneration += 1
         let value = draft
-        draftCache[conversationID] = value
-        let previous = draftSaveTask
-        draftSaveTask = Task { [draftStore] in
-            await previous?.value
-            try? await draftStore.save(value, for: conversationID)
+        if presentedComposerConversationID != conversationID {
+            let account = settings.accountScope ?? "local"
+            let scope = ComposerDraftScope(account: account, conversationID: conversationID)
+            var protection = unloadedDraftProtections[scope] ?? UnloadedDraftProtection(token: UUID(), cachedDrafts: [])
+            let cached = cachedBeforeEdit ?? draftCache[conversationID].map {
+                ComposerDraft(text: $0, replyToMessageID: replyDraftCache[conversationID])
+            }
+            if let cached, cached != ComposerDraft(), !protection.cachedDrafts.contains(cached) {
+                protection.cachedDrafts.append(cached)
+            }
+            protection.token = UUID()
+            unloadedDraftProtections[scope] = protection
+            replyDraftCache[conversationID] = replyingToMessageID
         }
+        presentedComposerConversationID = conversationID
+        draftCache[conversationID] = value
+        enqueueDraftSave(value, for: conversationID)
     }
 
     private func persistCurrentDraftImmediately() {
-        guard let conversationID = selection else { return }
+        // A newly selected account may still be loading this conversation's
+        // saved draft. Its temporary empty presentation must not erase it.
+        guard !agentMessagingAccountTransition, activeComposerCacheAccount == (settings.accountScope ?? "local"),
+              let conversationID = selection,
+              presentedComposerConversationID == conversationID else { return }
         let value = draft
         draftCache[conversationID] = value
+        enqueueDraftSave(value, for: conversationID)
+    }
+
+    private func enqueueDraftSave(_ value: String, for conversationID: UUID) {
         let previous = draftSaveTask
-        draftSaveTask = Task { [draftStore] in
+        let generation = autoReviewAccountGeneration, account = settings.accountScope ?? "local"
+        let scope = ComposerDraftScope(account: account, conversationID: conversationID)
+        let snapshot = ComposerDraft(text: value, replyToMessageID: replyDraftCache[conversationID])
+        draftSaveTask = Task { [weak self, draftStore] in
             await previous?.value
-            try? await draftStore.save(value, for: conversationID)
+            guard let self else { return }
+            let protection = self.unloadedDraftProtections[scope]
+            do {
+                let preserved = try await draftStore.saveComparing(snapshot, expected: self.composerKnownSnapshots[scope],
+                    cachedDrafts: protection?.cachedDrafts ?? [], for: conversationID, accountID: account)
+                self.composerKnownSnapshots[scope] = snapshot
+                if let protection {
+                    if self.unloadedDraftProtections[scope]?.token == protection.token {
+                        self.unloadedDraftProtections.removeValue(forKey: scope)
+                    }
+                }
+                self.failedComposerDraftSaves[account]?.remove(conversationID)
+                guard generation == self.autoReviewAccountGeneration,
+                      account == (self.settings.accountScope ?? "local"), !self.agentMessagingAccountTransition else { return }
+                self.draftSaveFailureReported = false
+                if (protection != nil || preserved), self.selection == conversationID { self.scheduleComposerLegacyStatus(for: conversationID) }
+            } catch {
+                self.failedComposerDraftSaves[account, default: []].insert(conversationID)
+                guard generation == self.autoReviewAccountGeneration,
+                      account == (self.settings.accountScope ?? "local"), !self.agentMessagingAccountTransition,
+                      !self.draftSaveFailureReported else { return }
+                self.draftSaveFailureReported = true
+                self.errorMessage = l10n("Could not save the draft. Check storage and try editing again.")
+            }
         }
+    }
+
+    /// Reconcile only after the sender is known to be gone. A fresh canonical
+    /// read decides whether the message committed; unknown storage stays pending.
+    private func recoverComposerSends(account: String) async throws -> Set<UUID> {
+        var restored: Set<UUID> = []
+        for pending in try await draftStore.pendingSends(accountID: account) {
+            try Task.checkCancellation()
+            if composerSenderIsActive(pending) { continue }
+            guard let conversation = try await store.conversation(id: pending.conversationID) else { continue }
+            let message = conversation.messages.first(where: { $0.id == pending.messageID })
+            if let message {
+                guard message.role == .user,
+                      message.text == pending.draft.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                      message.replyToMessageID == pending.draft.replyToMessageID else {
+                    throw PersistenceError.corrupt(operation: "composer draft send transcript mismatch")
+                }
+            }
+            let outcome = try await draftStore.resolveSendPreservingDraft(pending, messageIsDurable: message != nil)
+            if outcome == .restored { restored.insert(pending.conversationID) }
+        }
+        return restored
     }
 
     private func restoreDraft(for conversationID: UUID, generation: Int) async {
         guard selection == conversationID, draftLoadGeneration == generation else { return }
+        let accountGeneration = autoReviewAccountGeneration, account = settings.accountScope ?? "local"
+        let pendingSave = draftSaveTask
+        await pendingSave?.value
+        guard selection == conversationID, draftLoadGeneration == generation,
+              accountGeneration == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+              !agentMessagingAccountTransition else { return }
         do {
-            let value: String
-            if let cached = draftCache[conversationID] { value = cached }
-            else {
-                value = try await draftStore.draft(for: conversationID)
+            let restored = try await recoverComposerSends(account: account)
+            guard selection == conversationID, draftLoadGeneration == generation,
+                  accountGeneration == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+                  !agentMessagingAccountTransition else { return }
+            if restored.contains(conversationID), presentedComposerConversationID != conversationID,
+               (draftCache[conversationID] ?? "").isEmpty, replyDraftCache[conversationID] == nil {
+                draftCache.removeValue(forKey: conversationID)
             }
-            guard selection == conversationID, draftLoadGeneration == generation else { return }
-            draftCache[conversationID] = value
+            scheduleComposerLegacyStatus(for: conversationID)
+            let value: ComposerDraft
+            let loadedFromDisk: Bool
+            if let cached = draftCache[conversationID] {
+                value = ComposerDraft(text: cached, replyToMessageID: replyDraftCache[conversationID])
+                loadedFromDisk = false
+            }
+            else {
+                value = try await draftStore.snapshot(for: conversationID, accountID: account)
+                loadedFromDisk = true
+            }
+            let reply: ChatMessage?
+            if let id = value.replyToMessageID {
+                if let visible = conversations.first(where: { $0.id == conversationID })?.messages.first(where: { $0.id == id }) {
+                    reply = visible
+                } else {
+                    reply = try await store.conversation(id: conversationID)?.messages.first(where: { $0.id == id })
+                }
+            } else { reply = nil }
+            guard selection == conversationID, draftLoadGeneration == generation,
+                  accountGeneration == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+                  !agentMessagingAccountTransition else { return }
+            if loadedFromDisk {
+                composerKnownSnapshots[ComposerDraftScope(account: account, conversationID: conversationID)] = value
+            }
+            draftCache[conversationID] = value.text
+            replyDraftCache[conversationID] = reply?.id
             isRestoringDraft = true
-            draft = value
+            draft = value.text
+            replyingToMessageID = reply?.id
+            restoredReplyPreview = reply
             isRestoringDraft = false
-        } catch { errorMessage = error.localizedDescription }
+            presentedComposerConversationID = conversationID
+            if (value.replyToMessageID != nil && reply == nil)
+                || failedComposerDraftSaves[account]?.contains(conversationID) == true {
+                enqueueDraftSave(value.text, for: conversationID)
+            }
+        } catch {
+            if selection == conversationID, accountGeneration == autoReviewAccountGeneration,
+               account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func switchComposerDraftPresentation(to account: String?) {
+        for browser in mcpResourceBrowsers.values where browser.destination != nil { browser.close() }
+        if let previous = activeComposerCacheAccount {
+            composerDraftCachesByAccount[previous] = draftCache
+            composerReplyCachesByAccount[previous] = replyDraftCache
+        }
+        composerScopeEpoch &+= 1
+        composerLegacyStatusRevision &+= 1
+        draftLoadGeneration += 1
+        draftSaveFailureReported = false
+        presentedComposerConversationID = nil
+        isRestoringDraft = true
+        draft = ""
+        replyingToMessageID = nil
+        restoredReplyPreview = nil
+        hasUnassignedComposerDraft = false
+        stagedLegacyComposerDraft = nil
+        preservedComposerDrafts = []
+        isRestoringDraft = false
+        activeComposerCacheAccount = account
+        draftCache = account.flatMap { composerDraftCachesByAccount[$0] } ?? [:]
+        replyDraftCache = account.flatMap { composerReplyCachesByAccount[$0] } ?? [:]
+    }
+
+    private func scheduleComposerDraftRestore(for conversationID: UUID) {
+        let generation = draftLoadGeneration, account = settings.accountScope ?? "local"
+        let pending = draftSaveTask
+        scheduleComposerLegacyStatus(for: conversationID)
+        Task { [weak self] in
+            await pending?.value
+            guard let self, self.isBootstrapped, !self.agentMessagingAccountTransition,
+                  account == (self.settings.accountScope ?? "local") else { return }
+            await self.restoreDraft(for: conversationID, generation: generation)
+        }
+    }
+
+    private func scheduleComposerLegacyStatus(for conversationID: UUID) {
+        composerLegacyStatusRevision &+= 1
+        let revision = composerLegacyStatusRevision
+        let account = settings.accountScope ?? "local", generation = autoReviewAccountGeneration, epoch = composerScopeEpoch
+        Task { [weak self, draftStore] in
+            do {
+                let preserved = try await draftStore.preservedDrafts(for: conversationID, accountID: account)
+                guard let self, self.selection == conversationID, self.composerScopeEpoch == epoch,
+                      self.composerLegacyStatusRevision == revision,
+                      self.autoReviewAccountGeneration == generation, account == (self.settings.accountScope ?? "local"),
+                      !self.agentMessagingAccountTransition else { return }
+                self.preservedComposerDrafts = preserved
+                let status = try await draftStore.legacyDraftStatus(for: conversationID, accountID: account)
+                guard self.selection == conversationID, self.composerScopeEpoch == epoch,
+                      self.composerLegacyStatusRevision == revision,
+                      self.autoReviewAccountGeneration == generation, account == (self.settings.accountScope ?? "local"),
+                      !self.agentMessagingAccountTransition else { return }
+                self.hasUnassignedComposerDraft = status.hasUnassignedDraft
+                self.stagedLegacyComposerDraft = status.stagedDraft
+                self.preservedComposerDrafts = status.preservedDrafts
+            } catch {
+                guard let self, self.selection == conversationID, self.composerScopeEpoch == epoch,
+                      self.composerLegacyStatusRevision == revision,
+                      self.autoReviewAccountGeneration == generation, account == (self.settings.accountScope ?? "local"),
+                      !self.agentMessagingAccountTransition else { return }
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func stageUnassignedComposerDraft() async {
+        guard let id = selection, hasUnassignedComposerDraft, !agentMessagingAccountTransition else { return }
+        composerLegacyStatusRevision &+= 1
+        let revision = composerLegacyStatusRevision
+        let account = settings.accountScope ?? "local", generation = autoReviewAccountGeneration
+        do {
+            _ = try await draftStore.stageLegacyDraft(for: id, accountID: account)
+            let status = try await draftStore.legacyDraftStatus(for: id, accountID: account)
+            guard selection == id, generation == autoReviewAccountGeneration,
+                  account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition else { return }
+            guard revision == composerLegacyStatusRevision else { scheduleComposerLegacyStatus(for: id); return }
+            stagedLegacyComposerDraft = status.stagedDraft
+            hasUnassignedComposerDraft = status.hasUnassignedDraft
+            preservedComposerDrafts = status.preservedDrafts
+        } catch {
+            if generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local") {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func restoreStagedComposerDraft() async {
+        guard let id = selection, isCurrentComposerDraftReady, stagedLegacyComposerDraft != nil,
+              !agentMessagingAccountTransition else { return }
+        let account = settings.accountScope ?? "local", accountGeneration = autoReviewAccountGeneration
+        let generation = draftLoadGeneration, epoch = composerScopeEpoch, previous = draftSaveTask
+        let visible = ComposerDraft(text: draft, replyToMessageID: replyingToMessageID)
+        let scope = ComposerDraftScope(account: account, conversationID: id), protection = unloadedDraftProtections[scope]
+        let operation = Task { [draftStore] in
+            await previous?.value
+            let value = try await draftStore.restoreStagedLegacyDraft(for: id, accountID: account,
+                preserving: [visible] + (protection?.cachedDrafts ?? []))
+            if let value { composerKnownSnapshots[scope] = value }
+            return value
+        }
+        draftSaveTask = Task { _ = await operation.result }
+        do {
+            guard let value = try await operation.value else { return }
+            if let protection, unloadedDraftProtections[scope]?.token == protection.token {
+                unloadedDraftProtections.removeValue(forKey: scope)
+            }
+            if selection == id, composerScopeEpoch == epoch, account == (settings.accountScope ?? "local"),
+               !agentMessagingAccountTransition { scheduleComposerLegacyStatus(for: id) }
+            let reply: ChatMessage?
+            if let replyID = value.replyToMessageID {
+                if let visible = conversations.first(where: { $0.id == id })?.messages.first(where: { $0.id == replyID }) {
+                    reply = visible
+                } else {
+                    reply = try await store.conversation(id: id)?.messages.first(where: { $0.id == replyID })
+                }
+            } else { reply = nil }
+            guard selection == id, generation == draftLoadGeneration, accountGeneration == autoReviewAccountGeneration,
+                  account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition else { return }
+            draftCache[id] = value.text
+            replyDraftCache[id] = reply?.id
+            isRestoringDraft = true
+            draft = value.text
+            replyingToMessageID = reply?.id
+            restoredReplyPreview = reply
+            isRestoringDraft = false
+            presentedComposerConversationID = id
+            if value.replyToMessageID != nil, reply == nil { enqueueDraftSave(value.text, for: id) }
+        } catch {
+            if accountGeneration == autoReviewAccountGeneration, account == (settings.accountScope ?? "local") {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func restorePreservedComposerDraft(_ expected: PreservedComposerDraft) async {
+        guard let id = selection, isCurrentComposerDraftReady, preservedComposerDrafts.contains(expected),
+              !agentMessagingAccountTransition else { return }
+        let account = settings.accountScope ?? "local", accountGeneration = autoReviewAccountGeneration
+        let generation = draftLoadGeneration, epoch = composerScopeEpoch, previous = draftSaveTask
+        let visible = ComposerDraft(text: draft, replyToMessageID: replyingToMessageID)
+        let scope = ComposerDraftScope(account: account, conversationID: id), protection = unloadedDraftProtections[scope]
+        let operation = Task { [draftStore] in
+            await previous?.value
+            let value = try await draftStore.restorePreservedDraft(expected, preserving: [visible] + (protection?.cachedDrafts ?? []),
+                for: id, accountID: account)
+            if let value { composerKnownSnapshots[scope] = value }
+            return value
+        }
+        draftSaveTask = Task { _ = await operation.result }
+        do {
+            guard let value = try await operation.value else { return }
+            if let protection, unloadedDraftProtections[scope]?.token == protection.token {
+                unloadedDraftProtections.removeValue(forKey: scope)
+            }
+            if selection == id, composerScopeEpoch == epoch, account == (settings.accountScope ?? "local"),
+               !agentMessagingAccountTransition { scheduleComposerLegacyStatus(for: id) }
+            let reply: ChatMessage?
+            if let replyID = value.replyToMessageID {
+                if let visible = conversations.first(where: { $0.id == id })?.messages.first(where: { $0.id == replyID }) {
+                    reply = visible
+                } else {
+                    reply = try await store.conversation(id: id)?.messages.first(where: { $0.id == replyID })
+                }
+            } else { reply = nil }
+            guard selection == id, generation == draftLoadGeneration, accountGeneration == autoReviewAccountGeneration,
+                  account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition else { return }
+            draftCache[id] = value.text
+            replyDraftCache[id] = reply?.id
+            isRestoringDraft = true
+            draft = value.text
+            replyingToMessageID = reply?.id
+            restoredReplyPreview = reply
+            isRestoringDraft = false
+            presentedComposerConversationID = id
+            if value.replyToMessageID != nil, reply == nil { enqueueDraftSave(value.text, for: id) }
+        } catch {
+            if accountGeneration == autoReviewAccountGeneration, account == (settings.accountScope ?? "local") {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func discardPreservedComposerDraft(_ value: PreservedComposerDraft, conversationID id: UUID, accountID account: String,
+                                       scopeEpoch: UInt64) async {
+        guard selection == id, preservedComposerDrafts.contains(value), composerScopeEpoch == scopeEpoch,
+              account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition else { return }
+        composerLegacyStatusRevision &+= 1
+        let revision = composerLegacyStatusRevision, generation = autoReviewAccountGeneration
+        let previous = draftSaveTask
+        let operation = Task { [draftStore] in
+            await previous?.value
+            return try await draftStore.discardPreservedDraft(value, for: id, accountID: account)
+        }
+        draftSaveTask = Task { _ = await operation.result }
+        do {
+            let removed = try await operation.value
+            guard selection == id, generation == autoReviewAccountGeneration,
+                  account == (settings.accountScope ?? "local"), composerScopeEpoch == scopeEpoch,
+                  !agentMessagingAccountTransition else { return }
+            guard removed, revision == composerLegacyStatusRevision else { scheduleComposerLegacyStatus(for: id); return }
+            preservedComposerDrafts.removeAll { $0 == value }
+        } catch {
+            if generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local") {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func discardStagedComposerDraft(_ value: StagedLegacyComposerDraft, conversationID id: UUID, accountID account: String,
+                                    scopeEpoch: UInt64) async {
+        guard selection == id, stagedLegacyComposerDraft == value, composerScopeEpoch == scopeEpoch,
+              account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition else { return }
+        composerLegacyStatusRevision &+= 1
+        let revision = composerLegacyStatusRevision
+        let generation = autoReviewAccountGeneration
+        do {
+            let removed = try await draftStore.discardStagedLegacyDraft(value, for: id, accountID: account)
+            guard selection == id, generation == autoReviewAccountGeneration,
+                  account == (settings.accountScope ?? "local"), composerScopeEpoch == scopeEpoch,
+                  stagedLegacyComposerDraft == value,
+                  !agentMessagingAccountTransition else { return }
+            guard removed else { scheduleComposerLegacyStatus(for: id); return }
+            guard revision == composerLegacyStatusRevision else { scheduleComposerLegacyStatus(for: id); return }
+            stagedLegacyComposerDraft = nil
+        } catch {
+            if generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local") {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func restoreUnsentDraft(conversationID: UUID, text: String, attachments: [AttachmentMetadata],
+                                    replyToMessageID: UUID?) {
+        if selection == conversationID, draft.isEmpty, pendingAttachments.isEmpty, replyingToMessageID == nil {
+            draft = text
+            pendingAttachments = attachments
+            replyingToMessageID = replyToMessageID
+        } else if selection != conversationID, (draftCache[conversationID] ?? "").isEmpty,
+                  (attachmentDraftCache[conversationID] ?? []).isEmpty, replyDraftCache[conversationID] == nil {
+            draftCache[conversationID] = text
+            attachmentDraftCache[conversationID] = attachments
+            replyDraftCache[conversationID] = replyToMessageID
+            enqueueDraftSave(text, for: conversationID)
+        }
+    }
+
+    private func removeStagedAttachment(_ staged: StagedAttachment, conversationID: UUID) {
+        if selection == conversationID {
+            if stagedAttachments[staged.metadata.id]?.id == staged.id {
+                stagedAttachments.removeValue(forKey: staged.metadata.id)
+            }
+        } else if stagedDraftCache[conversationID]?[staged.metadata.id]?.id == staged.id {
+            stagedDraftCache[conversationID]?.removeValue(forKey: staged.metadata.id)
+        }
+    }
+
+    private struct AttachmentDraftAdmission {
+        let account: String
+        let generation: UInt64
+    }
+
+    private func currentAttachmentDraftAdmission() -> AttachmentDraftAdmission? {
+        guard !agentMessagingAccountTransition else { return nil }
+        return .init(account: settings.accountScope ?? "local", generation: autoReviewAccountGeneration)
+    }
+
+    private func acceptsAttachmentDraftAdmission(_ admission: AttachmentDraftAdmission) -> Bool {
+        !agentMessagingAccountTransition && admission.generation == autoReviewAccountGeneration
+            && admission.account == (settings.accountScope ?? "local")
+    }
+
+    private func resetAttachmentDraftPresentation() {
+        attachmentDraftCache.removeAll()
+        stagedDraftCache.removeAll()
+        loadedAttachmentDrafts.removeAll()
+        failedAttachmentDraftLoads.removeAll()
+        unresolvedAttachmentDraftLoads.removeAll()
+        pendingAttachmentDraftHandoffs.removeAll()
+        invalidAttachmentDrafts.removeAll()
+        invalidDraftAttachmentIDs = []
+        pendingAttachments = []
+        stagedAttachments = [:]
+    }
+
+    private func refreshAttachmentDraftAfterSend(owner: AttachmentDraftOwner, generation: UInt64) {
+        guard generation == autoReviewAccountGeneration, owner.accountID == (settings.accountScope ?? "local"),
+              !agentMessagingAccountTransition, !deletedConversationIDs.contains(owner.conversationID) else { return }
+        let key = AttachmentDraftLoadKey(owner: owner, generation: generation)
+        loadedAttachmentDrafts.remove(key)
+        if let existing = attachmentDraftLoadTasks[key] {
+            Task {
+                await existing.value
+                guard generation == autoReviewAccountGeneration, owner.accountID == (settings.accountScope ?? "local"),
+                      !agentMessagingAccountTransition, !deletedConversationIDs.contains(owner.conversationID) else { return }
+                loadedAttachmentDrafts.remove(key)
+                scheduleAttachmentDraftRestore(for: owner.conversationID)
+            }
+        } else { scheduleAttachmentDraftRestore(for: owner.conversationID) }
+    }
+
+    private func scheduleAttachmentDraftRestore(for conversationID: UUID) {
+        guard let admission = currentAttachmentDraftAdmission() else { return }
+        let owner = AttachmentDraftOwner(accountID: admission.account, conversationID: conversationID)
+        let key = AttachmentDraftLoadKey(owner: owner, generation: admission.generation)
+        guard !loadedAttachmentDrafts.contains(key), attachmentDraftLoadTasks[key] == nil else { return }
+        guard let attachmentDraftIndex else {
+            failedAttachmentDraftLoads.insert(key)
+            unresolvedAttachmentDraftLoads.insert(key)
+            errorMessage = l10n("Could not restore draft attachments. Check storage and try again.")
+            return
+        }
+        let startingRevision = attachmentDraftUserRevisions[conversationID, default: 0]
+        beginAttachmentImport(conversationID: conversationID)
+        let task = Task {
+            defer {
+                attachmentDraftLoadTasks.removeValue(forKey: key)
+                endAttachmentImport(conversationID: conversationID)
+            }
+            do {
+                await attachmentDraftLoadCheckpoint(conversationID)
+                var claims = try await attachmentDraftIndex.draftUploads(owner: owner)
+                var handoffError: Error?
+                if claims.contains(where: { $0.sendingMessageID != nil }) {
+                    guard let attachmentLifecycle else { throw CocoaError(.fileReadUnknown) }
+                    do {
+                        _ = try await attachmentLifecycle.recoverDraftSends(owner: owner) { [store] id in
+                            try await store.conversation(id: id)
+                        }
+                    } catch { handoffError = error }
+                    claims = try await attachmentDraftIndex.draftUploads(owner: owner)
+                }
+                let hasPendingHandoff = claims.contains { $0.sendingMessageID != nil }
+                if !hasPendingHandoff, let handoffError { throw handoffError }
+                let ready = claims.filter { $0.sendingMessageID == nil }
+                var invalid = Set<String>()
+                for claim in ready {
+                    do { try await attachmentStore.validateDraftBlob(for: claim.upload.metadata) }
+                    catch { invalid.insert(claim.upload.metadata.id) }
+                }
+                guard try await attachmentDraftIndex.draftUploads(owner: owner) == claims else {
+                    throw PersistenceError.busy(operation: "attachment draft changed during recovery")
+                }
+                guard acceptsAttachmentDraftAdmission(admission), !deletedConversationIDs.contains(conversationID),
+                      conversations.contains(where: { $0.id == conversationID }) else { return }
+                let changedDuringLoad = attachmentDraftUserRevisions[conversationID, default: 0] != startingRevision
+                var attachments = changedDuringLoad
+                    ? (selection == conversationID ? pendingAttachments : (attachmentDraftCache[conversationID] ?? [])) : []
+                var uploads = changedDuringLoad
+                    ? (selection == conversationID ? stagedAttachments : (stagedDraftCache[conversationID] ?? [:])) : [:]
+                for claim in ready {
+                    let staged = claim.upload
+                    if let existing = uploads[staged.metadata.id], existing.id != staged.id {
+                        throw PersistenceError.corrupt(operation: "duplicate attachment draft uploads")
+                    }
+                    if !attachments.contains(where: { $0.id == staged.metadata.id }) { attachments.append(staged.metadata) }
+                    uploads[staged.metadata.id] = staged
+                }
+                attachmentDraftCache[conversationID] = attachments
+                stagedDraftCache[conversationID] = uploads
+                invalidAttachmentDrafts[key] = invalid.isEmpty ? nil : invalid
+                unresolvedAttachmentDraftLoads.remove(key)
+                if hasPendingHandoff { pendingAttachmentDraftHandoffs.insert(key) }
+                else { pendingAttachmentDraftHandoffs.remove(key) }
+                if selection == conversationID {
+                    isRestoringAttachmentDrafts = true
+                    stagedAttachments = uploads
+                    pendingAttachments = attachments
+                    invalidDraftAttachmentIDs = invalid
+                    isRestoringAttachmentDrafts = false
+                }
+                if invalid.isEmpty && !hasPendingHandoff {
+                    failedAttachmentDraftLoads.remove(key)
+                    loadedAttachmentDrafts.insert(key)
+                } else {
+                    loadedAttachmentDrafts.remove(key)
+                    failedAttachmentDraftLoads.insert(key)
+                    errorMessage = invalid.isEmpty
+                        ? (handoffError?.localizedDescription ?? l10n("Could not restore draft attachments. Check storage and try again."))
+                        : l10n("Some draft attachments could not be read. Remove them or repair the files before sending.")
+                }
+            } catch {
+                guard acceptsAttachmentDraftAdmission(admission), !deletedConversationIDs.contains(conversationID) else { return }
+                failedAttachmentDraftLoads.insert(key)
+                unresolvedAttachmentDraftLoads.insert(key)
+                errorMessage = error.localizedDescription
+            }
+        }
+        attachmentDraftLoadTasks[key] = task
+    }
+
+    @discardableResult private func addStagedAttachment(_ staged: StagedAttachment, conversationID: UUID,
+                                                        admission: AttachmentDraftAdmission,
+                                                        claim: (() -> Bool)? = nil,
+                                                        publicationAuthority: MCPReplyAuthority? = nil) async -> Bool {
+        guard acceptsAttachmentDraftAdmission(admission), !deletedConversationIDs.contains(conversationID),
+              conversations.contains(where: { $0.id == conversationID }), let attachmentLifecycle else {
+            try? await attachmentLifecycle?.abort(staged)
+            return false
+        }
+        let owner = AttachmentDraftOwner(accountID: admission.account, conversationID: conversationID)
+        let loadKey = AttachmentDraftLoadKey(owner: owner, generation: admission.generation)
+        if let load = attachmentDraftLoadTasks[loadKey] { await load.value }
+        guard acceptsAttachmentDraftAdmission(admission), !deletedConversationIDs.contains(conversationID),
+              conversations.contains(where: { $0.id == conversationID }), !unresolvedAttachmentDraftLoads.contains(loadKey),
+              invalidAttachmentDrafts[loadKey]?.isEmpty != false else {
+            try? await attachmentLifecycle.abort(staged)
+            if acceptsAttachmentDraftAdmission(admission), failedAttachmentDraftLoads.contains(loadKey) {
+                errorMessage = l10n("Could not restore draft attachments. Check storage and try again.")
+            }
+            return false
+        }
+        do { try await attachmentLifecycle.claimDraft(staged, owner: owner) }
+        catch {
+            // A failed receipt may still have installed the claim; try both
+            // owner-checked cleanup paths without touching another draft.
+            try? await attachmentLifecycle.abortDraft(staged, owner: owner)
+            try? await attachmentLifecycle.abort(staged)
+            if acceptsAttachmentDraftAdmission(admission) { errorMessage = error.localizedDescription }
+            return false
+        }
+        guard acceptsAttachmentDraftAdmission(admission), !deletedConversationIDs.contains(conversationID),
+              conversations.contains(where: { $0.id == conversationID }) else {
+            try? await attachmentLifecycle.abortDraft(staged, owner: owner)
+            return false
+        }
+        var duplicate = false
+        let publish = { () -> Bool in
+            guard claim?() ?? true else { return false }
+            if self.selection == conversationID {
+                if !self.pendingAttachments.contains(where: { $0.id == staged.metadata.id }) {
+                    self.stagedAttachments[staged.metadata.id] = staged
+                    self.pendingAttachments.append(staged.metadata)
+                } else { duplicate = true }
+            } else {
+                var attachments = self.attachmentDraftCache[conversationID] ?? []
+                if attachments.contains(where: { $0.id == staged.metadata.id }) { duplicate = true; return true }
+                attachments.append(staged.metadata)
+                self.attachmentDraftCache[conversationID] = attachments
+                self.stagedDraftCache[conversationID, default: [:]][staged.metadata.id] = staged
+                self.attachmentDraftUserRevisions[conversationID, default: 0] &+= 1
+            }
+            return true
+        }
+        let published = publicationAuthority.map { (try? $0.commit { publish() }) ?? false } ?? publish()
+        if !published || duplicate { try? await attachmentLifecycle.abortDraft(staged, owner: owner) }
+        guard published else { return false }
+        return acceptsAttachmentDraftAdmission(admission)
+    }
+
+    func isImportingAttachments(in conversationID: UUID) -> Bool {
+        (attachmentImportsByConversation[conversationID] ?? 0) > 0
+    }
+
+    private func beginAttachmentImport(conversationID: UUID) {
+        attachmentImportsByConversation[conversationID, default: 0] += 1
+        isImportingAttachments = true
+    }
+
+    private func endAttachmentImport(conversationID: UUID) {
+        guard let count = attachmentImportsByConversation[conversationID], count > 0 else {
+            preconditionFailure("Attachment import completion without an active import")
+        }
+        if count == 1 { attachmentImportsByConversation.removeValue(forKey: conversationID) }
+        else { attachmentImportsByConversation[conversationID] = count - 1 }
+        isImportingAttachments = !attachmentImportsByConversation.isEmpty
     }
 
     func importAttachments(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
+        guard !urls.isEmpty, let conversationID = selection,
+              let admission = currentAttachmentDraftAdmission() else { return }
         guard selectedModelAttachmentError == nil else {
             errorMessage = selectedModelAttachmentError
             return
         }
-        isImportingAttachments = true
+        beginAttachmentImport(conversationID: conversationID)
         Task {
-            defer { isImportingAttachments = false }
+            defer { endAttachmentImport(conversationID: conversationID) }
             for url in urls {
+                guard acceptsAttachmentDraftAdmission(admission) else { return }
+                await attachmentImportCheckpoint(url)
+                guard acceptsAttachmentDraftAdmission(admission) else { return }
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 do {
                     let staged = try await stageAttachment(fileURL: url)
-                    if !pendingAttachments.contains(where: { $0.id == staged.metadata.id }) {
-                        stagedAttachments[staged.metadata.id] = staged
-                        pendingAttachments.append(staged.metadata)
-                    } else { try? await attachmentLifecycle?.abort(staged) }
-                } catch { errorMessage = error.localizedDescription }
+                    guard await addStagedAttachment(staged, conversationID: conversationID, admission: admission) else { return }
+                } catch { if acceptsAttachmentDraftAdmission(admission) { errorMessage = error.localizedDescription } }
             }
         }
     }
 
     func removePendingAttachment(id: String) {
-        pendingAttachments.removeAll { $0.id == id }
-        if let staged = stagedAttachments.removeValue(forKey: id) {
-            Task { try? await attachmentLifecycle?.abort(staged) }
+        guard let conversationID = selection, let admission = currentAttachmentDraftAdmission() else { return }
+        guard !isImportingAttachments(in: conversationID) else {
+            errorMessage = l10n("Wait for attachments to finish importing before sending.")
+            return
+        }
+        guard let staged = stagedAttachments[id], let attachmentLifecycle else {
+            pendingAttachments.removeAll { $0.id == id }
+            return
+        }
+        let owner = AttachmentDraftOwner(accountID: admission.account, conversationID: conversationID)
+        beginAttachmentImport(conversationID: conversationID)
+        Task {
+            defer { endAttachmentImport(conversationID: conversationID) }
+            do {
+                try await attachmentLifecycle.abortDraft(staged, owner: owner)
+                guard acceptsAttachmentDraftAdmission(admission), !deletedConversationIDs.contains(conversationID) else { return }
+                if selection == conversationID {
+                    guard stagedAttachments[id]?.id == staged.id else { return }
+                    stagedAttachments.removeValue(forKey: id)
+                    pendingAttachments.removeAll { $0.id == id }
+                } else {
+                    guard stagedDraftCache[conversationID]?[id]?.id == staged.id else { return }
+                    stagedDraftCache[conversationID]?.removeValue(forKey: id)
+                    attachmentDraftCache[conversationID]?.removeAll { $0.id == id }
+                    attachmentDraftUserRevisions[conversationID, default: 0] &+= 1
+                }
+                let key = AttachmentDraftLoadKey(owner: owner, generation: admission.generation)
+                if var invalid = invalidAttachmentDrafts[key], invalid.remove(id) != nil {
+                    invalidAttachmentDrafts[key] = invalid.isEmpty ? nil : invalid
+                    if selection == conversationID { invalidDraftAttachmentIDs = invalid }
+                    if invalid.isEmpty && !unresolvedAttachmentDraftLoads.contains(key)
+                        && !pendingAttachmentDraftHandoffs.contains(key) {
+                        failedAttachmentDraftLoads.remove(key)
+                        loadedAttachmentDrafts.insert(key)
+                    }
+                }
+            } catch {
+                if acceptsAttachmentDraftAdmission(admission) { errorMessage = error.localizedDescription }
+            }
         }
     }
 
-    private func stageAttachment(fileURL: URL, declaredMIMEType: String? = nil) async throws -> StagedAttachment {
+    func stageAttachment(fileURL: URL, declaredMIMEType: String? = nil) async throws -> StagedAttachment {
         guard let attachmentLifecycle else { throw AttachmentStoreError.missing("lifecycle") }
-        return try await attachmentLifecycle.stage(fileURL: fileURL, declaredMIMEType: declaredMIMEType)
+        let captured = try await attachmentLifecycle.captureSelectedFile(fileURL, declaredMIMEType: declaredMIMEType,
+            maximumBytes: AttachmentLimits.videoBytes)
+        return try await stageCapturedAttachment(prepared: captured.file, declaredMIMEType: captured.mimeType,
+            preservingFilename: true)
+    }
+
+    func stageCapturedAttachment(data: Data, filename: String, declaredMIMEType: String,
+                                 preservingFilename: Bool = false) async throws -> StagedAttachment {
+        let prepared = try PreparedAgentPublicationFile(bytes: data, filename: filename, declaredMIMEType: declaredMIMEType)
+        return try await stageCapturedAttachment(prepared: prepared, declaredMIMEType: declaredMIMEType,
+            preservingFilename: preservingFilename)
+    }
+
+    private func stageCapturedAttachment(prepared: PreparedAgentPublicationFile, declaredMIMEType: String,
+                                         preservingFilename: Bool) async throws -> StagedAttachment {
+        guard let attachmentLifecycle else { throw AttachmentStoreError.missing("lifecycle") }
+        return try await quotaWrite(scope: "attachment-blob", key: prepared.digest, data: prepared.bytes,
+            accountForPartialFailure: true, reusingQuarantinedAttachment: true) {
+            try await attachmentLifecycle.stage(data: prepared.bytes, filename: prepared.filename,
+                declaredMIMEType: declaredMIMEType, preservingFilename: preservingFilename)
+        }
     }
 
     func openAttachment(_ metadata: AttachmentMetadata) {
@@ -5024,7 +7301,7 @@ final class AppModel: ObservableObject {
 
     private func validateExternalAttachmentPreview(_ context: ExternalChannelAttachmentPreviewContext) async throws {
         guard acceptsExternalAttachmentPreview(context), let channelService,
-              let delivery = await channelService.delivery(id: context.publication.deliveryID),
+              let delivery = try await channelService.verifiedDelivery(id: context.publication.deliveryID),
               let authority = ChannelTranscriptProjection.publication(for: delivery),
               authority.samePublication(as: context.publication) else { throw CancellationError() }
         switch authority.route {
@@ -5343,12 +7620,25 @@ final class AppModel: ObservableObject {
     }
 
     func openSearchResult(_ result: Conversation) {
-        if !conversations.contains(where: { $0.id == result.id }) {
-            var metadata = result
-            metadata.messages = []
-            conversations.append(metadata)
+        if conversations.contains(where: { $0.id == result.id }) {
+            selectRoute(.conversation(result.id))
+            return
         }
-        selectRoute(.conversation(result.id))
+        Task {
+            do {
+                guard let snapshot = try await store.conversationWithIncarnation(id: result.id) else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                if !conversations.contains(where: { $0.id == result.id }) {
+                    var metadata = snapshot.conversation
+                    metadata.messages = []
+                    conversations.append(metadata)
+                    conversationRecreationTokens[result.id] = snapshot.recreationToken
+                    conversationOwnershipSnapshots[result.id] = ConversationOwnershipSnapshot(metadata)
+                }
+                selectRoute(.conversation(result.id))
+            } catch { errorMessage = error.localizedDescription }
+        }
     }
 
     func openGlobalMessageSearchHit(_ hit: GlobalMessageSearchHit) async {
@@ -5381,9 +7671,12 @@ final class AppModel: ObservableObject {
 
     private func prepareGlobalSearchDestination(conversationID: UUID) async throws {
         if !conversations.contains(where: { $0.id == conversationID }),
-           var conversation = try await store.conversation(id: conversationID) {
+           let snapshot = try await store.conversationWithIncarnation(id: conversationID) {
+            var conversation = snapshot.conversation
             conversation.messages = []
             conversations.append(conversation)
+            conversationRecreationTokens[conversationID] = snapshot.recreationToken
+            conversationOwnershipSnapshots[conversationID] = ConversationOwnershipSnapshot(conversation)
         }
         guard conversations.contains(where: { $0.id == conversationID }) else {
             throw CocoaError(.fileNoSuchFile)
@@ -5524,6 +7817,7 @@ final class AppModel: ObservableObject {
     }
 
     func reloadWorkspaceData() async {
+        guard !FiliconReleaseProfile.limitedBeta else { return }
         if let agentService {
             updateSidebarVisibility(await agentService.currentSnapshot())
             agents = await agentService.list(includeArchived: true)
@@ -5558,6 +7852,8 @@ final class AppModel: ObservableObject {
             channelDescriptors = await channelService.connectorDescriptors()
         }
         await reloadChannelState()
+        beginMCPCatalogTransition()
+        defer { endMCPCatalogTransition() }
         do {
             var storedConfigs = try await mcpConfigStore.load()
             var definitions = try await mcpAccountLibrary.reconcile(existingConfigs: storedConfigs)
@@ -5583,10 +7879,14 @@ final class AppModel: ObservableObject {
             var modes: [String: MCPPermissionMode] = [:]
             for config in mcpConfigs { modes[config.identifier] = await mcpPolicyStore.mode(serverIdentifier: config.identifier) }
             mcpPermissionModes = modes
-            try await saveMCPConfigsWithQuota(mcpConfigs)
             try await mcpService.replaceConfigs(mcpConfigs)
-            mcpCatalog = await mcpService.catalog()
+            mcpCatalog = MCPCatalogSnapshot(revision: mcpCatalog.revision &+ 1, tools: [], statuses: [:])
             await installMCPTools()
+            try await saveMCPConfigsWithQuota(mcpConfigs)
+            if try await mcpAccountLibrary.retryPendingCredentialCleanup() > 0 {
+                errorMessage = l10n("Some previous MCP credentials could not be removed. Cleanup will retry when they are no longer in use.")
+            }
+            await acceptMCPServiceCatalog(await mcpService.catalog())
         } catch { errorMessage = error.localizedDescription }
     }
 
@@ -5664,6 +7964,8 @@ final class AppModel: ObservableObject {
             guard ticket.rootGeneration == rootResilience.generation,
                   ticket.accountGeneration == rootResilience.accountGeneration else { return }
             conversations = page.items
+            conversationRecreationTokens = page.recreationTokens
+            conversationOwnershipSnapshots = Dictionary(uniqueKeysWithValues: page.items.map { ($0.id, ConversationOwnershipSnapshot($0)) })
             conversationContinuation = page.continuation
             hasMoreConversations = page.continuation != nil
             persistenceRecoveryReport = try await store.recoveryReport()
@@ -5678,52 +7980,211 @@ final class AppModel: ObservableObject {
     }
 
     func reconcileQuota() async {
-        guard let quotaWriter else { return }
+        do {
+            guard let attachmentLifecycle else { throw AttachmentStoreError.missing("lifecycle") }
+            quotaUsage = try await attachmentLifecycle.withExclusiveStorageSnapshot { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.readAndReconcileQuota()
+            }
+            quotaReconciliationRetryTask?.cancel()
+            quotaReconciliationRetryTask = nil
+            quotaReconciliationRetryID = nil
+        }
+        catch is CancellationError { return }
+        catch {
+            let underlying = error as NSError
+            if underlying.domain == NSPOSIXErrorDomain, underlying.code == Int(ETIMEDOUT) {
+                scheduleQuotaReconciliationRetry()
+                return
+            }
+            if let error = error as? StorageQuotaError,
+               [.pendingReservations, .staleReconciliation, .coordinationBusy].contains(error) {
+                if let quotaLedger, let usage = try? await quotaLedger.currentUsage() { quotaUsage = usage }
+                scheduleQuotaReconciliationRetry()
+                return
+            }
+            startupBanner = Self.quotaMessage(error)
+            errorMessage = startupBanner
+        }
+    }
+
+    private func readAndReconcileQuota() async throws -> StorageQuotaUsage {
+        let quotaWriter = try requireQuotaWriter()
+        let fence = try await quotaWriter.beginReconciliationScan()
+        await quotaScanCheckpoint()
+        try Task.checkCancellation()
         let filenames = [
-            "composer-drafts.json", "agents.json", "agent-messages.json", "groups.json", "automations.json",
+            "composer-drafts.json", "composer-drafts-v2.json", "agents.json", "agent-messages.json", "groups.json", "automations.json",
             "channels.json", "mcp-servers.json", "mcp-accounts.json", "mcp-approval-policies.json", "settings.json",
             "auto-review-instructions.json", "workspace-bookmarks.json", "local-tool-permissions.json", "plugins-installed.json",
             "plugin-setup.json", "plugin-skills-cache.json", "skill-publications.json", "automation-ingress.json",
         ]
-        var records: [StorageQuotaRecord] = filenames.compactMap { name in
+        var records: [StorageQuotaRecord] = []
+        for name in filenames {
             let url = dataRoot.appending(path: name)
-            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return nil }
-            return .init(scope: "state", key: name, byteCount: Int64(size), generation: 1)
-        }
-        // The SQLite file is an aggregate container, not one logical record. Count
-        // conversations independently so the per-record ceiling remains meaningful.
-        if let conversations = try? await store.load() {
-            let encoder = JSONEncoder()
-            records += conversations.compactMap { conversation in
-                guard let data = try? encoder.encode(conversation) else { return nil }
-                return .init(
-                    scope: "conversation",
-                    key: conversation.id.uuidString.lowercased(),
-                    byteCount: Int64(data.count),
-                    generation: 1
-                )
+            var info = stat()
+            if lstat(url.path, &info) != 0 {
+                if errno == ENOENT { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
+            guard (info.st_mode & S_IFMT) == S_IFREG, info.st_size >= 0 else { throw StorageQuotaError.unsafeRoot }
+            records.append(.init(scope: "state", key: name, byteCount: Int64(info.st_size), generation: 1))
+        }
+        // A failed or partial scan must never be treated as an empty store.
+        let conversations = try await store.load()
+        let encoder = JSONEncoder()
+        for conversation in conversations {
+            let data = try encoder.encode(conversation)
+            records.append(.init(
+                scope: "conversation",
+                key: conversation.id.uuidString,
+                byteCount: Int64(data.count),
+                generation: 1
+            ))
+        }
+        let attachmentInventory = try await attachmentStore.inventory()
+        records += attachmentInventory.active.map { StorageQuotaRecord(scope: "attachment-blob", key: $0.key, byteCount: $0.value, generation: 1) }
+        records += attachmentInventory.quarantined.map { StorageQuotaRecord(scope: "quarantined-attachment-blob", key: $0.key, byteCount: $0.value, generation: 1) }
+        let channelInventory = try await channelAttachmentStore.inventory()
+        records += channelInventory.active.map { StorageQuotaRecord(scope: "channel-attachment-blob", key: $0.key, byteCount: $0.value, generation: 1) }
+        // A retained quarantine copy and a new active copy occupy separate
+        // bytes even when their content hash is identical.
+        records += channelInventory.quarantined.map { StorageQuotaRecord(scope: "channel-quarantined-attachment-blob", key: $0.key, byteCount: $0.value, generation: 1) }
+        let imageInventory = try await agentImageStore.storageInventory()
+        records += imageInventory.active.map { StorageQuotaRecord(scope: "agent-image-blob", key: $0.key, byteCount: $0.value, generation: 1) }
+        records += imageInventory.quarantined.map { StorageQuotaRecord(scope: "quarantined-agent-image-blob", key: $0.key, byteCount: $0.value, generation: 1) }
+        records += try agentAvatarStore.storageInventory().map {
+            StorageQuotaRecord(scope: "avatar-blob", key: $0.relativePath, byteCount: $0.byteCount, generation: 1)
+        }
+        try Task.checkCancellation()
+        return try await quotaWriter.reconcile(records, fence: fence)
+    }
+
+    private func scheduleQuotaReconciliationRetry() {
+        guard quotaReconciliationRetryTask == nil else { return }
+        let tick = quotaReconciliationTick
+        let id = UUID()
+        quotaReconciliationRetryID = id
+        quotaReconciliationRetryTask = Task { [weak self] in
+            do { try await tick() }
+            catch {
+                if self?.quotaReconciliationRetryID == id {
+                    self?.quotaReconciliationRetryID = nil
+                    self?.quotaReconciliationRetryTask = nil
+                }
+                return
+            }
+            guard let self, !Task.isCancelled, self.quotaReconciliationRetryID == id else { return }
+            self.quotaReconciliationRetryID = nil
+            self.quotaReconciliationRetryTask = nil
+            await self.reconcileQuota()
+        }
+    }
+
+    func isDirectMessageRecoveryPending(conversationID: UUID) -> Bool {
+        recoveringDirectFailureConversationIDs.contains(conversationID)
+    }
+
+    private func cancelPendingDirectFailureSave(conversationID: UUID) {
+        guard let pending = pendingDirectFailureSaves.removeValue(forKey: conversationID) else { return }
+        recoveringDirectFailureConversationIDs.remove(conversationID)
+        pending.scope.invalidate()
+        pending.task.cancel()
+    }
+
+    private func ensureDirectFailureAttachments(conversationID: UUID, userMessageID: UUID,
+                                                attachments: [AttachmentMetadata], staged: [String: StagedAttachment], account: String,
+                                                generation: UInt64) async throws {
+        guard !attachments.isEmpty else { return }
+        guard let attachmentLifecycle else { throw CocoaError(.fileWriteUnknown) }
+        let owner = AttachmentReferenceOwner(conversationID: conversationID, messageID: userMessageID)
+        for metadata in attachments {
+            try Task.checkCancellation()
+            guard generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+                  !agentMessagingAccountTransition, !deletedConversationIDs.contains(conversationID) else { throw CancellationError() }
+            if let staged = staged[metadata.id] {
+                do { _ = try await attachmentLifecycle.commit(staged, to: owner) }
+                catch {
+                    try await attachmentLifecycle.addReference(metadata, owner: owner)
+                    // A failed receipt may mean the upload was already
+                    // consumed. If its durable draft claim remains, finish
+                    // the same marked handoff instead of abandoning it.
+                    let draftOwner = AttachmentDraftOwner(accountID: account, conversationID: conversationID)
+                    if try await attachmentLifecycle.draftUploads(owner: draftOwner).contains(where: { $0.upload.id == staged.id }) {
+                        _ = try await attachmentLifecycle.commit(staged, to: owner)
+                    }
+                }
+                removeStagedAttachment(staged, conversationID: conversationID)
+            } else {
+                try await attachmentLifecycle.addReference(metadata, owner: owner)
+            }
+        }
+    }
+
+    private func schedulePendingDirectFailureSave(conversationID: UUID, messageID: UUID,
+                                                  userMessageID: UUID, attachments: [AttachmentMetadata],
+                                                  staged: [String: StagedAttachment],
+                                                  account: String, generation: UInt64) {
+        cancelPendingDirectFailureSave(conversationID: conversationID)
+        let id = UUID(), scope = AgentWorkflowExecutionScope(), tick = quotaReconciliationTick
+        let task = Task { [weak self] in
+            do { try await tick() }
+            catch { self?.retirePendingDirectFailureSave(conversationID: conversationID, id: id); return }
+            guard !Task.isCancelled, let self else { return }
+            await self.retryPendingDirectFailureSave(conversationID: conversationID, messageID: messageID,
+                userMessageID: userMessageID, attachments: attachments,
+                staged: staged,
+                account: account, generation: generation, id: id, scope: scope)
+        }
+        pendingDirectFailureSaves[conversationID] = .init(id: id, messageID: messageID, userMessageID: userMessageID,
+            attachments: attachments, stagedAttachments: staged, account: account,
+            generation: generation, scope: scope, task: task)
+        recoveringDirectFailureConversationIDs.insert(conversationID)
+    }
+
+    private func retirePendingDirectFailureSave(conversationID: UUID, id: UUID) {
+        guard pendingDirectFailureSaves[conversationID]?.id == id else { return }
+        cancelPendingDirectFailureSave(conversationID: conversationID)
+    }
+
+    private func retryPendingDirectFailureSave(conversationID: UUID, messageID: UUID,
+                                               userMessageID: UUID, attachments: [AttachmentMetadata],
+                                               staged: [String: StagedAttachment],
+                                               account: String, generation: UInt64, id: UUID,
+                                               scope: AgentWorkflowExecutionScope) async {
+        guard pendingDirectFailureSaves[conversationID]?.id == id,
+              generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+              !agentMessagingAccountTransition, !deletedConversationIDs.contains(conversationID),
+              let message = conversations.first(where: { $0.id == conversationID })?.messages.first(where: { $0.id == messageID }),
+              message.deliveryStatus == .failed else {
+            retirePendingDirectFailureSave(conversationID: conversationID, id: id)
+            return
+        }
+        if running.contains(conversationID) {
+            schedulePendingDirectFailureSave(conversationID: conversationID, messageID: messageID,
+                userMessageID: userMessageID, attachments: attachments,
+                staged: staged,
+                account: account, generation: generation)
+            return
         }
         do {
-            let attachmentInventory = try await attachmentStore.inventory()
-            let attachmentSizes = attachmentInventory.active.merging(attachmentInventory.quarantined) { max($0, $1) }
-            records += attachmentSizes.map { StorageQuotaRecord(scope: "attachment-blob", key: $0.key, byteCount: $0.value, generation: 1) }
-            let channelInventory = try await channelAttachmentStore.inventory()
-            records += channelInventory.active.map { StorageQuotaRecord(scope: "channel-attachment-blob", key: $0.key, byteCount: $0.value, generation: 1) }
-            // A retained quarantine copy and a new active copy occupy separate
-            // bytes even when their content hash is identical.
-            records += channelInventory.quarantined.map { StorageQuotaRecord(scope: "channel-quarantined-attachment-blob", key: $0.key, byteCount: $0.value, generation: 1) }
-            let imageInventory = try await agentImageStore.storageInventory()
-            let imageSizes = imageInventory.active.merging(imageInventory.quarantined) { max($0, $1) }
-            records += imageSizes.map { StorageQuotaRecord(scope: "agent-image-blob", key: $0.key, byteCount: $0.value, generation: 1) }
-            records += try agentAvatarStore.storageInventory().map {
-                StorageQuotaRecord(scope: "avatar-blob", key: $0.relativePath, byteCount: $0.byteCount, generation: 1)
-            }
-            quotaUsage = try await quotaWriter.reconcile(records)
-        }
-        catch {
-            startupBanner = Self.quotaMessage(error)
-            errorMessage = startupBanner
+            let lease = try scope.capture()
+            try await ensureDirectFailureAttachments(conversationID: conversationID, userMessageID: userMessageID,
+                attachments: attachments, staged: staged, account: account, generation: generation)
+            try Task.checkCancellation()
+            guard pendingDirectFailureSaves[conversationID]?.id == id else { throw CancellationError() }
+            try await persistOrThrow(conversationID: conversationID, returnAfterRecoveredQuotaCommit: true,
+                directFailureSaveID: id,
+                commit: { write in try lease.commit(write) })
+            retirePendingDirectFailureSave(conversationID: conversationID, id: id)
+            refreshAttachmentDraftAfterSend(owner: .init(accountID: account, conversationID: conversationID),
+                generation: generation)
+        } catch {
+            guard pendingDirectFailureSaves[conversationID]?.id == id, !Task.isCancelled else { return }
+            schedulePendingDirectFailureSave(conversationID: conversationID, messageID: messageID,
+                userMessageID: userMessageID, attachments: attachments,
+                staged: staged,
+                account: account, generation: generation)
         }
     }
 
@@ -5737,18 +8198,40 @@ final class AppModel: ObservableObject {
     }
 
     nonisolated static func checkAttachmentQuota(usage: AttachmentStorageUsage, requested: Int64) throws {
-        let recordLimit: Int64 = 8 * 1_024 * 1_024
+        let recordLimit = AttachmentLimits.videoBytes
         let totalLimit: Int64 = 256 * 1_024 * 1_024
         guard requested <= recordLimit else { throw StorageQuotaError.recordTooLarge(limit: recordLimit, requested: requested) }
         let projected = usage.activeBytes + usage.quarantinedBytes + usage.stagedBytes + max(0, requested)
         guard projected <= totalLimit else { throw StorageQuotaError.totalExceeded(limit: totalLimit, projected: projected) }
     }
 
-    private func quotaWrite<T: Sendable>(scope: String, key: String, data: Data, operation: @escaping @Sendable () async throws -> T) async throws -> T {
-        guard let quotaWriter else { return try await operation() }
-        let result = try await quotaWriter.perform(scope: scope, key: key, data: data, operation: operation)
-        if let quotaLedger { quotaUsage = await quotaLedger.usage() }
-        return result
+    private func quotaWrite<T: Sendable>(scope: String, key: String, data: Data,
+                                        accountForPartialFailure: Bool = false,
+                                        reusingQuarantinedAttachment: Bool = false,
+                                        operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        let quotaWriter = try requireQuotaWriter()
+        do {
+            let result = try await quotaWriter.perform(scope: scope, key: key, data: data,
+                accountForPartialFailure: accountForPartialFailure,
+                reusingQuarantinedAttachment: reusingQuarantinedAttachment, operation: operation)
+            if let quotaLedger, let usage = try? await quotaLedger.currentUsage() { quotaUsage = usage }
+            // Blob operations can move or deduplicate a quarantined file.
+            // A scan removes any conservative charge left on the old path.
+            if accountForPartialFailure { scheduleQuotaReconciliationRetry() }
+            return result
+        } catch {
+            if accountForPartialFailure { scheduleQuotaReconciliationRetry() }
+            throw error
+        }
+    }
+
+    private func requireQuotaWriter() throws -> AppQuotaWriter {
+        if let quotaWriter { return quotaWriter }
+        let ledger = try StorageQuotaLedger.live(dataRoot: dataRoot, faultInjector: quotaFaultInjector)
+        let writer = AppQuotaWriter(ledger: ledger, retryTick: quotaReconciliationTick)
+        quotaLedger = ledger
+        quotaWriter = writer
+        return writer
     }
 
     @discardableResult
@@ -5879,7 +8362,8 @@ final class AppModel: ObservableObject {
         recipientID: UUID,
         text: String,
         priority: AgentMessagePriority = .normal,
-        images: [AttachmentMetadata] = []
+        images: [AttachmentMetadata] = [],
+        imageDraftID: UUID? = nil
     ) async -> Bool {
         let generation = autoReviewAccountGeneration
         let accountID = settings.accountScope ?? "local"
@@ -5910,6 +8394,12 @@ final class AppModel: ObservableObject {
             return false
         }
         do {
+            let senderQueued = try await agentService.captureQueuedTurnIdentity(sender)
+            let recipientQueued = try await agentService.captureQueuedTurnIdentity(recipient)
+            let initialQueuedLease = try senderQueued.inheriting(recipientQueued)
+            let senderTurn = try await agentService.captureDirectTurnIdentity(sender)
+            let recipientTurn = try await agentService.captureDirectTurnIdentity(recipient)
+            let initialTurnLease = try senderTurn.inheriting(recipientTurn)
             let scopeID = try await agentConversations.mailboxScope(accountID: accountID, senderID: sender.id, recipientID: recipient.id)
             guard let senderIdentity = Self.channelSenderIdentity(sender, owner: .init(accountID: accountID, agentID: sender.id)),
                   let recipientIdentity = Self.channelSenderIdentity(recipient, owner: .init(accountID: accountID, agentID: recipient.id)) else { return false }
@@ -5928,7 +8418,13 @@ final class AppModel: ObservableObject {
             agentMessagingSessions[scopeID] = session
             workspaceFolders.beginTurn(conversationID: scopeID)
             do {
-                try await session.enqueueUserMessage(senderID: sender.id, recipientID: recipient.id, text: trimmed, priority: priority, images: images)
+                if let imageDraftID {
+                    let captured = try await agentImageDraftStore.load(imageDraftID, matching: images,
+                        accountID: accountID, generation: generation)
+                    try await installAgentMessageImageDraft(captured, generation: generation)
+                }
+                try await session.enqueueUserMessage(senderID: sender.id, recipientID: recipient.id, text: trimmed,
+                    priority: priority, images: images, initialQueuedLease: initialQueuedLease, initialTurnLease: initialTurnLease)
                 guard generation == autoReviewAccountGeneration, !Task.isCancelled,
                       runningAgentMessageScopes.contains(scopeID) else { throw CancellationError() }
             } catch {
@@ -6487,6 +8983,8 @@ final class AppModel: ObservableObject {
 
     private func runAgentMessages(scopeID: UUID, session: AgentMessagingSession) async {
         let generation = autoReviewAccountGeneration
+        let account = settings.accountScope ?? "local"
+        var remoteOutcome: ToolRemoteOutcomeUnknown?
         let isDirect = directMessagingBindings[scopeID] != nil
         let projection: AgentMessagingSession.PeerMessageHandler?
         if isDirect || manualMailboxOrigins[scopeID] != nil {
@@ -6496,12 +8994,25 @@ final class AppModel: ObservableObject {
             }
         } else { projection = nil }
         do { try await session.drain(onPeerMessage: projection) }
+        catch let unknown as ToolRemoteOutcomeUnknown { remoteOutcome = unknown }
         catch is CancellationError {}
         catch { errorMessage = error.localizedDescription }
         do { try await session.close() }
         catch { errorMessage = error.localizedDescription }
         await cancelAgentMessageTools(scopeID: scopeID)
         await reloadAgentMessages()
+        if let remoteOutcome, generation == autoReviewAccountGeneration,
+           account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition,
+           agentMessagingSessions[scopeID]?.id == session.id {
+            let notice = FiliconLocalization.message(remoteOutcome.localizedDescription)
+            var details = [notice]
+            if remoteOutcome.finalStateUnsaved { details.append(l10n("The final conversation state was not saved.")) }
+            if let existing = errorMessage, !existing.isEmpty, existing != remoteOutcome.localizedDescription,
+               existing != notice, !details.contains(existing) {
+                details.append(FiliconLocalization.message(existing))
+            }
+            errorMessage = details.joined(separator: "\n\n")
+        }
         agentMessagingSessions[scopeID] = nil
         agentMessageTasks[scopeID] = nil
         runningAgentMessageScopes.remove(scopeID)
@@ -6514,19 +9025,130 @@ final class AppModel: ObservableObject {
 
     func importAgentMessageImages(_ urls: [URL]) async throws -> [AttachmentMetadata] {
         let generation = autoReviewAccountGeneration
+        let prepared = try await prepareAgentMessageImages(urls, generation: generation)
+        return try await installAgentMessageImages(prepared, generation: generation)
+    }
+
+    func prepareAgentMessageImageDraft(_ urls: [URL], owner: AgentImageDraftOwner) async throws -> AgentImageDraftSelection {
+        let generation = autoReviewAccountGeneration, account = settings.accountScope ?? "local"
+        let prepared = try await prepareAgentMessageImages(urls, generation: generation)
+        let selection = try await agentImageDraftStore.create(prepared, owner: owner, accountID: account, generation: generation)
+        do {
+            try checkAgentMessageImageImport(generation: generation)
+            guard account == (settings.accountScope ?? "local") else { throw CancellationError() }
+            return selection
+        } catch {
+            await agentImageDraftStore.discard(selection.id)
+            throw error
+        }
+    }
+
+    func retainAgentMessageImageDraft(_ id: UUID, owner: AgentImageDraftOwner) -> Bool {
+        guard !agentImageDraftPendingDiscards.contains(id), !agentImageDraftDiscarding.contains(id) else { return false }
+        agentImageDraftPins[id, default: 0] += 1
+        agentImageDraftPinnedOwners[id] = owner
+        return true
+    }
+
+    func finishAgentMessageImageDraftUse(_ id: UUID) async {
+        guard let count = agentImageDraftPins[id], count > 0 else { return }
+        if count > 1 { agentImageDraftPins[id] = count - 1; return }
+        agentImageDraftPins.removeValue(forKey: id)
+        agentImageDraftPinnedOwners.removeValue(forKey: id)
+        if agentImageDraftPendingDiscards.remove(id) != nil { await discardAgentMessageImageDraft(id) }
+    }
+
+    func discardAgentMessageImageDraft(_ id: UUID) async {
+        guard !agentImageDraftDiscarding.contains(id) else { return }
+        if (agentImageDraftPins[id] ?? 0) > 0 { agentImageDraftPendingDiscards.insert(id); return }
+        agentImageDraftDiscarding.insert(id)
+        await agentImageDraftStore.discard(id)
+        agentImageDraftDiscarding.remove(id)
+    }
+
+    private func prepareAgentMessageImages(_ urls: [URL], generation: UInt64) async throws -> [PreparedAgentPublicationFile] {
         guard !agentMessagingAccountTransition, urls.count <= 4 else { throw AgentImageError.limit }
-        var images: [AttachmentMetadata] = []
+        // Capture and validate the entire selection before installing any
+        // bytes or reserving quota. A bad later selection must not leave an
+        // invisible earlier image in this shared, content-addressed store.
+        var preparedImages: [PreparedAgentPublicationFile] = []
+        var preparedByDigest: [String: Data] = [:]
+        var totalBytes = 0
         for url in urls {
-            let image = try await agentImageStore.importImage(fileURL: url)
-            if !images.contains(where: { $0.id == image.id }) { images.append(image) }
+            try Task.checkCancellation()
+            let prepared = try await agentImageStore.prepareUserSelectedImage(fileURL: url)
+            guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition else { throw CancellationError() }
+            if let existing = preparedByDigest[prepared.digest] {
+                guard existing == prepared.bytes else { throw AgentImageError.invalid }
+                continue
+            }
+            totalBytes += prepared.bytes.count
+            guard totalBytes <= AgentImageStore.maximumGalleryBytes else { throw AgentImageError.limit }
+            preparedByDigest[prepared.digest] = prepared.bytes
+            preparedImages.append(prepared)
+        }
+        return preparedImages
+    }
+
+    private func installAgentMessageImages(_ preparedImages: [PreparedAgentPublicationFile], generation: UInt64) async throws -> [AttachmentMetadata] {
+        try checkAgentMessageImageImport(generation: generation)
+        guard !preparedImages.isEmpty else { return [] }
+        let writer = try requireQuotaWriter()
+        let captured = preparedImages
+        let images: [AttachmentMetadata]
+        do {
+            images = try await writer.performBatch(entries: captured.map {
+                .init(scope: "agent-image-blob", key: $0.digest, byteCount: Int64($0.bytes.count))
+            }) { [self, agentImageStore] in
+                var installed: [AttachmentMetadata] = []
+                for prepared in captured {
+                    try await checkAgentMessageImageImport(generation: generation)
+                    installed.append(try await agentImageStore.importImage(data: prepared.bytes, filename: prepared.filename))
+                }
+                try await checkAgentMessageImageImport(generation: generation)
+                return installed
+            }
+            if let quotaLedger, let usage = try? await quotaLedger.currentUsage() { quotaUsage = usage }
+            scheduleQuotaReconciliationRetry()
+        } catch {
+            scheduleQuotaReconciliationRetry()
+            throw error
         }
         _ = try await agentImageStore.load(images)
         guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition else { throw CancellationError() }
         return images
     }
 
+    private func checkAgentMessageImageImport(generation: UInt64) throws {
+        try Task.checkCancellation()
+        guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition else { throw CancellationError() }
+    }
+
+    private func installAgentMessageImageDraft(_ captured: [InferenceAttachment], generation: UInt64) async throws {
+        let prepared = try captured.map { item in
+            let file = try PreparedAgentPublicationFile(bytes: item.data, filename: item.metadata.filename,
+                                                        declaredMIMEType: item.metadata.mimeType)
+            guard file.digest == item.metadata.id, item.metadata.byteCount == Int64(item.data.count),
+                  item.metadata.kind == .image, try AgentImageStore.validate(item.data) == item.metadata.mimeType else {
+                throw AgentImageError.invalid
+            }
+            return file
+        }
+        let installed = try await installAgentMessageImages(prepared, generation: generation)
+        guard installed.count == captured.count, zip(installed, captured).allSatisfy({ saved, original in
+            saved.id == original.metadata.id && saved.filename == original.metadata.filename &&
+                saved.mimeType == original.metadata.mimeType && saved.byteCount == original.metadata.byteCount && saved.kind == .image
+        }) else { throw AgentImageError.invalid }
+    }
+
     func agentMessageImageData(_ image: AttachmentMetadata) async throws -> Data {
         let generation = autoReviewAccountGeneration
+        let account = settings.accountScope ?? "local"
+        if let bytes = await agentImageDraftStore.previewBytes(for: image, accountID: account, generation: generation) {
+            try checkAgentMessageImageImport(generation: generation)
+            guard account == (settings.accountScope ?? "local") else { throw CancellationError() }
+            return bytes
+        }
         let loaded = try await agentImageStore.loadPublishedGallery([image])
         guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
               let bytes = loaded.first?.data else { throw CancellationError() }
@@ -6536,6 +9158,12 @@ final class AppModel: ObservableObject {
     func agentMessageImageThumbnailData(_ image: AttachmentMetadata) async throws -> Data {
         let generation = autoReviewAccountGeneration
         guard !agentMessagingAccountTransition else { throw CancellationError() }
+        let account = settings.accountScope ?? "local"
+        if let bytes = try await agentImageDraftStore.thumbnail(for: image, accountID: account, generation: generation) {
+            try checkAgentMessageImageImport(generation: generation)
+            guard account == (settings.accountScope ?? "local") else { throw CancellationError() }
+            return bytes
+        }
         let bytes = try await agentImageStore.thumbnail(for: image)
         guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition else { throw CancellationError() }
         return bytes
@@ -6544,6 +9172,12 @@ final class AppModel: ObservableObject {
     func agentMessageImageInlinePreview(_ image: AttachmentMetadata) async throws -> RemoteGalleryPreview {
         let generation = autoReviewAccountGeneration
         guard !agentMessagingAccountTransition else { throw CancellationError() }
+        let account = settings.accountScope ?? "local"
+        if let preview = try await agentImageDraftStore.inlinePreview(for: image, accountID: account, generation: generation) {
+            try checkAgentMessageImageImport(generation: generation)
+            guard account == (settings.accountScope ?? "local") else { throw CancellationError() }
+            return preview
+        }
         let preview = try await agentImageStore.inlinePreview(for: image)
         try Task.checkCancellation()
         guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition else { throw CancellationError() }
@@ -6737,7 +9371,8 @@ final class AppModel: ObservableObject {
                                            allowsGroupMailboxChannels: Bool = false,
                                            mailboxExecutionLease: AgentWorkflowExecutionScope.Lease? = nil,
                                            manualOrigin: ManualMailboxOrigin? = nil) -> AgentMessagingSession? {
-        guard let agentService, let agentMessenger, let agentConversations else { return nil }
+        guard let agentService, let agentMessenger, let agentConversations,
+              let outcomeObservationLease = try? workflowExecutionScope.capture() else { return nil }
         let generation = autoReviewAccountGeneration
         let management = makeAgentManagementSession(originID: originID, allowsSavedMemory: allowsSavedMemory,
             savedMemoryAudience: savedMemoryAudience)
@@ -6753,7 +9388,8 @@ final class AppModel: ObservableObject {
             return AgentMessagingSession(originConversationID: originID, agents: agentService, messenger: agentMessenger,
                 registry: registry, coordinator: coordinator, conversations: agentConversations,
                 accountID: settings.accountScope ?? "local", management: management,
-                directOriginBinding: directBinding, supportsMailboxQuestions: supportsMailboxQuestions,
+                directOriginBinding: directBinding, outcomeObservationLease: outcomeObservationLease,
+                supportsMailboxQuestions: supportsMailboxQuestions,
                 publishSecret: secretPublisher,
                 groups: groupService,
                 authorizeGroup: { [weak self] sender, audience, text, call, context in
@@ -6768,8 +9404,8 @@ final class AppModel: ObservableObject {
                     guard let self else { throw CancellationError() }
                     try await self.runGroupDelegation(dispatch, session: session,
                         originID: originID, generation: generation)
-                }, finishGroup: { [weak self] groupID, failed in
-                    await self?.finishGroupDelegation(groupID: groupID, originID: originID, failed: failed)
+                }, finishGroup: { [weak self] groupID, failed, unknown in
+                    await self?.finishGroupDelegation(groupID: groupID, originID: originID, failed: failed, unknown: unknown)
                 },
                 imageStore: agentImageStore,
                 importGalleryImage: makeGalleryImageImporter(),
@@ -6803,6 +9439,7 @@ final class AppModel: ObservableObject {
             originConversationID: originID, agents: agentService, messenger: agentMessenger,
             registry: registry, coordinator: coordinator, conversations: agentConversations,
             accountID: settings.accountScope ?? "local", management: management,
+            outcomeObservationLease: outcomeObservationLease,
             memoryExtractor: collectMemoryEvidence ? AgentMemorySuggestionExtractor(agents: agentService, registry: registry, scheduler: agentExecutionScheduler,
                 record: { [weak self] suggestions, settings, exchangeID, lifetime in
                     guard let self else { throw CancellationError() }
@@ -6826,8 +9463,8 @@ final class AppModel: ObservableObject {
             }, runGroup: { [weak self] dispatch, session in
                 guard let self else { throw CancellationError() }
                 try await self.runGroupDelegation(dispatch, session: session, originID: originID, generation: generation)
-            }, finishGroup: { [weak self] groupID, failed in
-                await self?.finishGroupDelegation(groupID: groupID, originID: originID, failed: failed)
+            }, finishGroup: { [weak self] groupID, failed, unknown in
+                await self?.finishGroupDelegation(groupID: groupID, originID: originID, failed: failed, unknown: unknown)
             },
             imageStore: agentImageStore,
             importGalleryImage: makeGalleryImageImporter(),
@@ -6945,11 +9582,12 @@ final class AppModel: ObservableObject {
         guard channelService != nil else { return nil }
         let originGroup = binding == nil && manualOrigin == nil ? groups.first { $0.id == originID } : nil
         guard binding != nil || originGroup != nil || manualOrigin != nil else { return nil }
-        return { [weak self] incoming, sender, parent in
+        return { [weak self] incoming, sender, parent, deliveryLease in
             guard let self else { throw CancellationError() }
+            let lease = try inheritedExecutionLease.map { original in try deliveryLease.map { try original.inheriting($0) } ?? original } ?? deliveryLease
             return try await self.makeMailboxChannelPublication(incoming, sender: sender, originID: originID,
                 generation: generation, binding: binding, originGroup: originGroup, manualOrigin: manualOrigin,
-                inheritedExecutionLease: inheritedExecutionLease, parent: parent)
+                inheritedExecutionLease: lease, parent: parent)
         }
     }
 
@@ -6958,11 +9596,12 @@ final class AppModel: ObservableObject {
         inheritedExecutionLease: AgentWorkflowExecutionScope.Lease? = nil) -> AgentMessagingSession.MailboxReactionFactory? {
         let originGroup = binding == nil && manualOrigin == nil ? groups.first { $0.id == originID } : nil
         guard binding != nil || originGroup != nil || manualOrigin != nil else { return nil }
-        return { [weak self] incoming, sender, context, admittedHistory, parent in
+        return { [weak self] incoming, sender, context, admittedHistory, parent, deliveryLease in
             guard let self else { throw CancellationError() }
+            let lease = try inheritedExecutionLease.map { original in try deliveryLease.map { try original.inheriting($0) } ?? original } ?? deliveryLease
             return try await self.makeMailboxReaction(incoming, sender: sender, context: context, admittedHistory: admittedHistory,
                 originID: originID, generation: generation, binding: binding, originGroup: originGroup,
-                manualOrigin: manualOrigin, inheritedExecutionLease: inheritedExecutionLease, parent: parent)
+                manualOrigin: manualOrigin, inheritedExecutionLease: lease, parent: parent)
         }
     }
 
@@ -7039,11 +9678,9 @@ final class AppModel: ObservableObject {
             receipt = try await quotaWrite(scope: "conversation", key: destination.uuidString, data: encoder.encode(canonical)) { [store] in
                 let result = try await store.toggleModelReaction(expectedMessage: target, emoji: emoji, bindingLease: bindingLease,
                     commit: { operation in
-                        try lease.commit {
-                            try parent.withValidPublication {
-                                if let membership { return try membership.withValidMembership { try bindings.withValid(operation) } }
-                                return try bindings.withValid(operation)
-                            }
+                        try parent.withValidPublication(inheriting: lease) {
+                            if let membership { return try membership.withValidMembership { try bindings.withValid(operation) } }
+                            return try bindings.withValid(operation)
                         }
                     })
                 await committed.record(result)
@@ -7965,7 +10602,8 @@ final class AppModel: ObservableObject {
         try await checkMailboxFileScope(incoming, originID: originID, generation: generation)
         guard let attachmentLifecycle, let agentMessenger, review.senderID == incoming.recipientID,
               review.conversationID == originID else { throw AgentFilePublicationError.unavailable }
-        let upload = try await quotaWrite(scope: "attachment-blob", key: review.file.digest, data: review.file.bytes) { [weak self] in
+        let upload = try await quotaWrite(scope: "attachment-blob", key: review.file.digest, data: review.file.bytes,
+            accountForPartialFailure: true, reusingQuarantinedAttachment: true) { [weak self] in
             guard let self else { throw CancellationError() }
             try await self.checkMailboxFileScope(incoming, originID: originID, generation: generation)
             return try await attachmentLifecycle.stage(prepared: review.file)
@@ -8155,7 +10793,8 @@ final class AppModel: ObservableObject {
         try checkGroupFileScope(senderID: review.senderID, audience: audience, generation: generation, originID: originID, dispatchID: dispatchID)
         guard let attachmentLifecycle, let groupService, quotaWriter != nil,
               review.conversationID == audience.id else { throw AgentFilePublicationError.unavailable }
-        let upload = try await quotaWrite(scope: "attachment-blob", key: review.file.digest, data: review.file.bytes) { [weak self] in
+        let upload = try await quotaWrite(scope: "attachment-blob", key: review.file.digest, data: review.file.bytes,
+            accountForPartialFailure: true, reusingQuarantinedAttachment: true) { [weak self] in
             guard let self else { throw CancellationError() }
             try await self.checkGroupFileScope(senderID: review.senderID, audience: audience, generation: generation, originID: originID, dispatchID: dispatchID)
             return try await attachmentLifecycle.stage(prepared: review.file)
@@ -8222,9 +10861,16 @@ final class AppModel: ObservableObject {
         // an approved shared-room wake or replace its conversation scope.
         runningGroups.insert(groupID); delegatedGroupOrigins[groupID] = originID
         delegatedGroupPosts[groupID] = dispatch
-        do { try await groupService.postAgentMessage(dispatch.message, audience: dispatch.audience, lifetime: lifetime) }
+        do {
+            let accountLease = try workflowExecutionScope.capture()
+            let noticeLease = try await groupService.leaseReadState(groupID: groupID, inheriting: accountLease)
+            guard noticeLease.memberIDs == dispatch.audience.memberIDs else { throw AgentGroupPostError.changed }
+            delegatedGroupNoticeLeases[groupID] = noticeLease
+            try await groupService.postAgentMessage(dispatch.message, audience: dispatch.audience, lifetime: lifetime)
+        }
         catch {
             runningGroups.remove(groupID); delegatedGroupOrigins[groupID] = nil; delegatedGroupPosts[groupID] = nil
+            delegatedGroupNoticeLeases.removeValue(forKey: groupID)?.close()
             throw error
         }
         groupMessages[groupID] = await groupService.messages(groupID: groupID)
@@ -8236,7 +10882,7 @@ final class AppModel: ObservableObject {
         guard let groupService, delegatedGroupOrigins[groupID] == originID,
               delegatedGroupPosts[groupID]?.message.id == dispatch.message.id,
               generation == autoReviewAccountGeneration, isAgentMessagingScopeActive(originID) else { throw CancellationError() }
-        let executionLease = try workflowExecutionScope.capture()
+        let executionLease = try workflowExecutionScope.capture(inheriting: dispatch.executionLease)
         let backgroundFiles = makeGroupFileServices(originID: originID, generation: generation,
             destinationID: groupID, dispatchID: dispatch.message.id).map { services in
             AgentBackgroundGroupFileServices(originID: originID, groupID: groupID, services: services,
@@ -8301,17 +10947,41 @@ final class AppModel: ObservableObject {
         else { throw CancellationError() }
     }
 
-    private func finishGroupDelegation(groupID: UUID, originID: UUID, failed: Bool) async {
+    private func finishGroupDelegation(groupID: UUID, originID: UUID, failed: Bool,
+                                       unknown: ToolRemoteOutcomeUnknown?) async {
         guard delegatedGroupOrigins[groupID] == originID else { return }
         let channelScopeIDs = delegatedChannelScopes.filter { $0.value.originID == originID && $0.value.group.id == groupID }.map(\.key)
         for id in channelScopeIDs { delegatedChannelScopes.removeValue(forKey: id)?.lifetime.close() }
-        if failed, let dispatch = delegatedGroupPosts[groupID], let groupService {
+        if failed, let dispatch = delegatedGroupPosts[groupID], let groupService, let unknown,
+           let noticeLease = delegatedGroupNoticeLeases[groupID] {
+            var details = [FiliconLocalization.message(unknown.localizedDescription)]
+            if unknown.finalStateUnsaved { details.append(l10n("The final conversation state was not saved.")) }
+            let notice = RoomMessage(groupID: groupID, senderID: dispatch.message.senderID,
+                text: details.joined(separator: "\n\n"), memberOutcome: .failed)
+            do {
+                try await Task.detached {
+                    try await groupService.recordDelegatedOutcomeNotice(notice, lease: noticeLease)
+                }.value
+            } catch {
+                if noticeLease.isMembershipCurrent {
+                    let unsaved = l10n("The final conversation state was not saved.")
+                    if !details.contains(unsaved) { details.append(unsaved) }
+                    errorMessage = details.joined(separator: "\n\n")
+                }
+            }
+        } else if failed, unknown == nil, let dispatch = delegatedGroupPosts[groupID], let groupService {
             let notice = RoomMessage(groupID: groupID, senderID: dispatch.message.senderID,
                 text: l10n("Group reply stopped or failed. The posted message was kept."), memberOutcome: .failed)
             do { try await groupService.recordDelegatedMessage(notice) }
             catch { errorMessage = error.localizedDescription }
         }
-        if let groupService { groupMessages[groupID] = await groupService.messages(groupID: groupID) }
+        if let groupService, unknown == nil {
+            groupMessages[groupID] = await groupService.messages(groupID: groupID)
+        } else if let groupService, let lease = delegatedGroupNoticeLeases[groupID] {
+            let messages = await groupService.messages(groupID: groupID)
+            if lease.isMembershipCurrent, delegatedGroupOrigins[groupID] == originID { groupMessages[groupID] = messages }
+        }
+        delegatedGroupNoticeLeases.removeValue(forKey: groupID)?.close()
         delegatedGroupOrigins[groupID] = nil; delegatedGroupPosts[groupID] = nil
         runningGroups.remove(groupID); thinkingGroupMembers[groupID] = nil
     }
@@ -8553,6 +11223,7 @@ final class AppModel: ObservableObject {
         guard generation == autoReviewAccountGeneration, isAgentMessagingScopeActive(originID),
               let automationService, let agentService,
               let owner = await agentService.profile(id: change.automation.agentID), owner.archivedAt == nil else { throw CancellationError() }
+        let account = settings.accountScope ?? "local"
         let result: Automation
         if change.isDefinitionWrite {
             do {
@@ -8584,8 +11255,11 @@ final class AppModel: ObservableObject {
         }
         // Do not rebind UI to an old account after awaiting storage. The model's
         // existing scheduler observes the same service; no runNow is invoked.
-        let definitions = await automationService.list()
-        if generation == autoReviewAccountGeneration { automations = definitions }
+        if let snapshot = try? await automationService.historySnapshot(accountID: account),
+           generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+           !agentMessagingAccountTransition {
+            publishAutomationHistory(snapshot)
+        }
         return result
     }
 
@@ -8650,14 +11324,25 @@ final class AppModel: ObservableObject {
             saved = try await quotaWrite(scope: "workflow", key: change.proposed.id, data: JSONEncoder().encode(change.proposed)) {
                 try await workflowService.applyAgentWrite(change, lifetime: lifetime)
             }
+        } catch AgentWorkflowWriteError.stale {
+            await refreshWorkflowProjection(workflowService, generation: generation)
+            throw AgentWorkflowWriteError.stale
         } catch {
             guard let receipt = lifetime.committed(for: change) else { throw error }
             errorMessage = Self.quotaMessage(error); saved = receipt
         }
         if let previous = change.previous { invalidateWorkflowDirectExecutions(workflowID: previous.id) }
-        let current = await workflowService.workflows()
-        if generation == autoReviewAccountGeneration { workflows = current }
+        await refreshWorkflowProjection(workflowService, generation: generation)
         return saved
+    }
+
+    private func refreshWorkflowProjection(_ service: WorkflowService, generation: UInt64) async {
+        do {
+            let current = try await service.verifiedSnapshot()
+            if generation == autoReviewAccountGeneration { workflows = current.workflows; workflowLibraryRevision = current.revision }
+        } catch {
+            if generation == autoReviewAccountGeneration { workflowLibraryRevision = nil; workflowError = error.localizedDescription }
+        }
     }
 
     private func authorizeAgentWorkflowWrite(sender: AgentProfile, change: AgentWorkflowWrite,
@@ -8671,10 +11356,13 @@ final class AppModel: ObservableObject {
               isAgentMessagingScopeActive(originID),
               let owner = await agentService.profile(id: change.requesterID), owner.archivedAt == nil else { throw CancellationError() }
         // Removing a definition does not require new quota.
-        try await workflowService.applyAgentDeletion(change, lifetime: lifetime)
+        do { try await workflowService.applyAgentDeletion(change, lifetime: lifetime) }
+        catch AgentWorkflowWriteError.stale {
+            await refreshWorkflowProjection(workflowService, generation: generation)
+            throw AgentWorkflowWriteError.stale
+        }
         invalidateWorkflowDirectExecutions(workflowID: change.workflow.id)
-        let current = await workflowService.workflows()
-        if generation == autoReviewAccountGeneration { workflows = current }
+        await refreshWorkflowProjection(workflowService, generation: generation)
     }
 
     private func authorizeAgentWorkflowChange(sender: AgentProfile, previous: AgentWorkflow?, proposed: AgentWorkflow?,
@@ -8687,7 +11375,7 @@ final class AppModel: ObservableObject {
         let fence = ApprovalFence(accountID: settings.accountScope ?? "local", agentID: context.conversationID.uuidString.lowercased(),
                                   runID: context.runID, generation: generation)
         await autoReviewBroker.activate(fence)
-        let library = await workflowService.workflows()
+        let library = try await workflowService.verifiedSnapshot().workflows
         let routines = await automationService?.list() ?? []
         // Reference names/IDs are shown only to the user, never returned to the
         // requesting model. This snapshot is advisory, not a frozen audience.
@@ -8753,7 +11441,11 @@ final class AppModel: ObservableObject {
               let owner = await agentService.profile(id: change.agentID), owner.archivedAt == nil else { throw CancellationError() }
         try lifetime.check()
         guard generation == autoReviewAccountGeneration, isAgentMessagingScopeActive(originID) else { throw CancellationError() }
-        try await channelService.applyDisconnection(change, lifetime: lifetime)
+        do { try await channelService.applyDisconnection(change, lifetime: lifetime) }
+        catch ChannelServiceError.concurrentUpdate {
+            if generation == autoReviewAccountGeneration { await reloadChannelState() }
+            throw ChannelServiceError.concurrentUpdate
+        }
         // Credentials can be shared with other connections. Retain them, as
         // disclosed before approval; local deletion is not remote revocation.
         if generation == autoReviewAccountGeneration { await reloadChannelState() }
@@ -9246,13 +11938,11 @@ final class AppModel: ObservableObject {
             else { loaded = try await agentImageStore.load(images) }
             try checkScope()
             for attachment in loaded {
-                let saved = try await attachmentStore.ingest(data: attachment.data,
-                    filename: attachment.metadata.filename, declaredMIMEType: attachment.metadata.mimeType)
-                guard saved.id == attachment.metadata.id, saved.byteCount == attachment.metadata.byteCount else {
-                    throw AgentImageError.invalid
+                let owner = AttachmentReferenceOwner(conversationID: destination, messageID: message.id)
+                try await quotaWrite(scope: "attachment-blob", key: attachment.metadata.id, data: attachment.data,
+                                     accountForPartialFailure: true, reusingQuarantinedAttachment: true) {
+                    try await attachmentLifecycle.addReference(attachment.metadata, data: attachment.data, owner: owner)
                 }
-                try await attachmentLifecycle.addReference(attachment.metadata,
-                    owner: .init(conversationID: destination, messageID: message.id))
                 try checkScope()
             }
         }
@@ -9279,6 +11969,7 @@ final class AppModel: ObservableObject {
                 let position = conversations[index].messages.firstIndex { $0.createdAt > saved.createdAt }
                     ?? conversations[index].messages.endIndex
                 conversations[index].messages.insert(saved, at: position)
+                loadedMessageIDs[destination, default: []].insert(saved.id)
             }
             return
         }
@@ -9308,6 +11999,7 @@ final class AppModel: ObservableObject {
         do {
             try await persistOrThrow(conversationID: destination, commit: commit)
             try checkScope()
+            loadedMessageIDs[destination, default: []].insert(projected.id)
             if let sessionID, source.kind == .incoming && destination != origin {
                 directPeerExecutions[destination] = .init(originID: origin, sessionID: sessionID)
             }
@@ -9408,6 +12100,9 @@ final class AppModel: ObservableObject {
     }
 
     deinit {
+        workflowScheduleTask?.cancel()
+        quotaReconciliationRetryTask?.cancel()
+        for pending in pendingDirectFailureSaves.values { pending.scope.invalidate(); pending.task.cancel() }
         memoryTemporalTask?.cancel()
         memorySynthesisAccountLifetime.close()
     }
@@ -9560,14 +12255,19 @@ final class AppModel: ObservableObject {
         await reloadAgentTasks()
     }
 
-    func launchAgentTask(kind: AgentTaskKind, agentID: UUID, title: String, prompt: String) async {
-        guard !agentMessagingAccountTransition else { return }
+    @discardableResult
+    func launchAgentTask(kind: AgentTaskKind, agentID: UUID, title: String, prompt: String,
+                         resumeRemoteRunID: String? = nil, cloudRecoveryKey: String? = nil,
+                         expectedCloudRecoveryScope: AppCloudRecoveryScope? = nil) async -> Bool {
+        guard !agentMessagingAccountTransition else { return false }
         let generation = autoReviewAccountGeneration
+        let accountEpoch = cloudRecoveryAccountEpoch
         guard let subagentService, let agentService,
               let profile = await agentService.profile(id: agentID), profile.archivedAt == nil else {
-            errorMessage = l10n("The selected agent is unavailable."); return
+            errorMessage = l10n("The selected agent is unavailable."); return false
         }
-        guard !agentMessagingAccountTransition, generation == autoReviewAccountGeneration else { return }
+        guard !agentMessagingAccountTransition, generation == autoReviewAccountGeneration,
+              accountEpoch == cloudRecoveryAccountEpoch else { return false }
         let runtime: any AgentAsyncTaskRuntime
         switch kind {
         case .shell:
@@ -9575,17 +12275,97 @@ final class AppModel: ObservableObject {
         case .subagent:
             runtime = AppProviderTaskRuntime(kind: kind, registry: registry, profile: profile)
         case .cloud:
+            guard cloudAccountIsCurrent else {
+                errorMessage = l10n("The current account is not available for cloud tasks.")
+                return false
+            }
+            guard !cloudRecoveryMigrationFailed else {
+                errorMessage = l10n("The saved cloud run or service settings changed. Review it again.")
+                return false
+            }
+            guard let scope = await refreshCloudRecoveryScope() else {
+                if generation == autoReviewAccountGeneration, !agentMessagingAccountTransition {
+                    errorMessage = CloudAgentError.invalidCredential.localizedDescription
+                }
+                return false
+            }
+            guard generation == autoReviewAccountGeneration, accountEpoch == cloudRecoveryAccountEpoch,
+                  !agentMessagingAccountTransition else { return false }
+            if resumeRemoteRunID != nil {
+                guard let expectedCloudRecoveryScope, cloudRecoveryKey != nil,
+                      expectedCloudRecoveryScope == scope else { return false }
+            }
             let endpoint = try? CloudAgentEndpoint(URL(string: cloudAgentEndpoint) ?? URL(fileURLWithPath: "/"))
             let reference = CloudAgentBearerReference(rawValue: cloudAgentCredentialReference)
             let configuration = endpoint.map { CloudAgentBackendConfiguration(endpoint: $0, bearerReference: reference) }
-            let backend = CloudAgentBackend(configuration: configuration, bearerProvider: AppCloudBearerProvider(credentials: credentials))
-            let coordinator = CloudAgentRunCoordinator(backend: backend, agentID: profile.id.uuidString.lowercased())
+            let backend: CloudAgentBackend
+            if let cloudAgentTransportOverride {
+                backend = CloudAgentBackend(configuration: configuration, transport: cloudAgentTransportOverride)
+            } else {
+                backend = CloudAgentBackend(configuration: configuration, bearerProvider: AppCloudBearerProvider(credentials: credentials, expectedBinding: scope.credentialBinding))
+            }
+            let account = settings.accountScope ?? "local"
+            let recoveryKey = cloudRecoveryKey ?? scope.key(agentID: profile.id, taskID: UUID())
+            let recoveryStore: CloudRunRecoveryStore
+            do { recoveryStore = try self.recoveryStore() }
+            catch { errorMessage = error.localizedDescription; return false }
+            if resumeRemoteRunID == nil {
+                do {
+                    let pending = try recoveryStore.pendingStarts(prefix: "FiliconCloudAgentRun.v3.")
+                    let values = pending.mapValues { $0.uuidString.lowercased() }
+                    let matching = scope.entries(records: values) + scope.historicalEntries(records: values)
+                    if matching.contains(where: { $0.agentID == agentID }) {
+                        refreshLegacyCloudRunCandidates()
+                        errorMessage = l10n("A cloud start for this agent is still in progress or needs review.")
+                        return false
+                    }
+                } catch { errorMessage = error.localizedDescription; return false }
+            }
+            let recoveryLease: CloudRunRecoveryLease
+            do {
+                guard let lease = try recoveryStore.claim(key: recoveryKey, expectedRemoteID: resumeRemoteRunID) else {
+                    if let resumeRemoteRunID, try recoveryStore.value(for: recoveryKey) == resumeRemoteRunID {
+                        scheduleCloudRecoveryRetry(key: recoveryKey, runID: resumeRemoteRunID, agentID: agentID,
+                                                   scope: scope, generation: generation)
+                    }
+                    return false
+                }
+                recoveryLease = lease
+                cloudRecoveryRetries.removeValue(forKey: recoveryKey)
+            } catch { errorMessage = error.localizedDescription; return false }
+            let profileID = profile.id
+            let coordinator = CloudAgentRunCoordinator(backend: backend, agentID: profileID.uuidString.lowercased(),
+                onStartPrepared: { requestID in
+                    do {
+                        try recoveryStore.prepareStart(requestID, using: recoveryLease,
+                            scopePrefix: scope.pendingScopePrefix, agentID: profileID)
+                    } catch CloudRunRecoveryError.pendingStartExists {
+                        throw CloudAgentError.pendingStartExists
+                    }
+                },
+                onStartDefinitelyLocal: { requestID in try recoveryStore.discardPreparedStart(requestID, using: recoveryLease) },
+                onStarted: { remoteRunID, requestID in
+                    try recoveryStore.recordStarted(remoteRunID, requestID: requestID, using: recoveryLease)
+                })
             runtime = AppCloudTaskRuntime(
                 runtime: CloudAgentRuntime(
                     coordinator: coordinator,
-                    resumeRemoteRunID: Self.persistedCloudRunID(agentID: profile.id)
+                    resumeRemoteRunID: resumeRemoteRunID
                 ),
-                agentID: profile.id
+                agentID: profile.id, recoveryKey: recoveryKey, expectedStoredRunID: resumeRemoteRunID,
+                recoveryStore: recoveryStore, initialLease: recoveryLease,
+                beforeRemoteStart: { [weak self] in
+                    await self?.cloudTaskCanStart(scope: scope, generation: generation, accountEpoch: accountEpoch) ?? false
+                },
+                onCancellationUnconfirmed: { [weak self] in
+                    await self?.reportCloudCancellationUnconfirmed(account: account, generation: generation)
+                }, onStartOutcomeUnknown: { [weak self] in
+                    await self?.reportCloudStartOutcomeUnknown(account: account, generation: generation)
+                }, onStartConflict: { [weak self] in
+                    await self?.reportCloudStartConflict(account: account, generation: generation)
+                }, onRecoveryFailure: { [weak self] remoteRunID in
+                    await self?.reportCloudRecoveryFailure(account: account, generation: generation, remoteRunID: remoteRunID)
+                }
             )
         }
         do {
@@ -9599,14 +12379,90 @@ final class AppModel: ObservableObject {
                 await subagentService.drain()
                 await self?.reloadAgentTasks()
             }
-        } catch { errorMessage = error.localizedDescription }
+            return true
+        } catch { errorMessage = error.localizedDescription; return false }
     }
 
     func reloadAgentTasks() async {
         guard let agentService else { return }
         agentAsyncTasks = await agentService.subagents().map(AgentAsyncTask.init(record:))
         agents = await agentService.list(includeArchived: true)
+        if !cloudAgentEndpoint.isEmpty { _ = await refreshCloudRecoveryScope() }
+        refreshLegacyCloudRunCandidates()
         await projectAgentNotifications()
+    }
+
+    private func reportCloudCancellationUnconfirmed(account: String, generation: UInt64) {
+        guard !agentMessagingAccountTransition, generation == autoReviewAccountGeneration,
+              account == (settings.accountScope ?? "local") else { return }
+        errorMessage = l10n("Cloud cancellation could not be confirmed. The remote task may still be running.")
+    }
+
+    private func reportCloudStartOutcomeUnknown(account: String, generation: UInt64) {
+        guard !agentMessagingAccountTransition, generation == autoReviewAccountGeneration,
+              account == (settings.accountScope ?? "local") else { return }
+        errorMessage = l10n("The cloud start could not be confirmed. A remote task may have started, but its ID is unavailable.")
+    }
+
+    private func reportCloudStartConflict(account: String, generation: UInt64) {
+        guard !agentMessagingAccountTransition, generation == autoReviewAccountGeneration,
+              account == (settings.accountScope ?? "local") else { return }
+        refreshLegacyCloudRunCandidates()
+        errorMessage = l10n("A cloud start for this agent is still in progress or needs review.")
+    }
+
+    private func reportCloudRecoveryFailure(account: String, generation: UInt64, remoteRunID: String?) {
+        guard !agentMessagingAccountTransition, generation == autoReviewAccountGeneration,
+              account == (settings.accountScope ?? "local") else { return }
+        errorMessage = l10n("Cloud recovery could not be saved. The remote task may still be running.")
+            + (remoteRunID.map { "\n\(l10n("Remote run ID")): \($0)" } ?? "")
+    }
+
+    private func cloudTaskCanStart(scope: AppCloudRecoveryScope, generation: UInt64, accountEpoch: UInt64) -> Bool {
+        cloudAccountIsCurrent && !cloudRecoveryMigrationFailed && autoReviewAccountGeneration == generation
+            && cloudRecoveryAccountEpoch == accountEpoch && cloudRecoveryScope() == scope
+    }
+
+    private func scheduleCloudRecoveryRetry(key: String, runID: String, agentID: UUID,
+                                            scope: AppCloudRecoveryScope, generation: UInt64) {
+        guard cloudRecoveryRetries[key] == nil else { return }
+        let accountEpoch = cloudRecoveryAccountEpoch
+        cloudRecoveryRetries[key] = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard let self else { return }
+                guard self.cloudAccountIsCurrent, !self.cloudRecoveryMigrationFailed, self.autoReviewAccountGeneration == generation,
+                      self.cloudRecoveryAccountEpoch == accountEpoch,
+                      self.cloudRecoveryScope() == scope else {
+                    self.cloudRecoveryRetries.removeValue(forKey: key)
+                    return
+                }
+                do {
+                    guard try self.recoveryStore().value(for: key) == runID else {
+                        self.cloudRecoveryRetries.removeValue(forKey: key)
+                        return
+                    }
+                } catch {
+                    self.errorMessage = error.localizedDescription
+                    self.cloudRecoveryRetries.removeValue(forKey: key)
+                    return
+                }
+                guard let service = self.agentService, let profile = await service.profile(id: agentID), profile.archivedAt == nil else {
+                    self.cloudRecoveryRetries.removeValue(forKey: key)
+                    return
+                }
+                guard self.cloudAccountIsCurrent, !self.cloudRecoveryMigrationFailed, self.autoReviewAccountGeneration == generation,
+                      self.cloudRecoveryAccountEpoch == accountEpoch,
+                      self.cloudRecoveryScope() == scope else {
+                    self.cloudRecoveryRetries.removeValue(forKey: key)
+                    return
+                }
+                await self.launchAgentTask(kind: .cloud, agentID: agentID, title: "Resume cloud task",
+                    prompt: "Resume the persisted remote run.", resumeRemoteRunID: runID,
+                    cloudRecoveryKey: key, expectedCloudRecoveryScope: scope)
+                if self.cloudRecoveryRetries[key] == nil { return }
+            }
+        }
     }
 
     private func projectAgentNotifications() async {
@@ -9674,10 +12530,11 @@ final class AppModel: ObservableObject {
             _ = try CloudAgentEndpoint(URL(string: endpointValue) ?? URL(fileURLWithPath: "/"))
             guard let reference = CloudAgentBearerReference(rawValue: referenceValue) else { throw CloudAgentError.invalidCredential }
             if !bearer.isEmpty {
-                try await credentials.set(bearer, for: Self.cloudCredentialRef(reference.rawValue))
+                try await credentials.setCloudCredential(bearer, for: Self.cloudCredentialRef(reference.rawValue))
             }
             cloudAgentEndpoint = endpointValue
             cloudAgentCredentialReference = reference.rawValue
+            _ = await refreshCloudRecoveryScope()
             UserDefaults.standard.set(endpointValue, forKey: "FiliconCloudAgentEndpoint")
             UserDefaults.standard.set(reference.rawValue, forKey: "FiliconCloudAgentCredentialReference")
             await refreshCloudAgents()
@@ -9702,11 +12559,11 @@ final class AppModel: ObservableObject {
         let reference = CloudAgentBearerReference(rawValue: cloudAgentCredentialReference)
         return CloudAgentBackend(
             configuration: .init(endpoint: endpoint, bearerReference: reference),
-            bearerProvider: AppCloudBearerProvider(credentials: credentials)
+            bearerProvider: AppCloudBearerProvider(credentials: credentials, expectedBinding: nil)
         )
     }
 
-    fileprivate static func cloudCredentialRef(_ reference: String) -> CredentialRef {
+    nonisolated fileprivate static func cloudCredentialRef(_ reference: String) -> CredentialRef {
         .init(providerID: ProviderID(rawValue: "cloud-agent"), account: reference)
     }
 
@@ -9714,21 +12571,229 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.string(forKey: "FiliconCloudAgentRun.\(agentID.uuidString.lowercased())")
     }
 
+    private func recoveryStore() throws -> CloudRunRecoveryStore {
+        if let cloudRunRecoveryStore { return cloudRunRecoveryStore }
+        let store = try CloudRunRecoveryStore(rootURL: dataRoot)
+        cloudRunRecoveryStore = store
+        return store
+    }
+
+    private func cloudRecoveryScope() -> AppCloudRecoveryScope {
+        let reference = cloudAgentCredentialReference
+        let binding = reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "anonymous" :
+            (cloudCredentialBinding?.reference == reference ? cloudCredentialBinding?.value : nil) ?? "unavailable"
+        return .init(root: dataRoot.standardizedFileURL.path, accountID: settings.accountScope ?? "local",
+                     endpoint: cloudAgentEndpoint, credentialReference: reference, credentialBinding: binding)
+    }
+
+    var cloudRecoveryCredentialAvailable: Bool { cloudRecoveryScope().credentialBinding != "unavailable" }
+
+    private var cloudAccountIsCurrent: Bool {
+        guard cloudAccountRestored, !agentMessagingAccountTransition else { return false }
+        let account = settings.accountScope ?? "local"
+        switch accountState {
+        case .signedIn(let session): return account == session.profile.id
+        case .loggedOut: return account == "local"
+        default: return false
+        }
+    }
+
+    private func refreshCloudRecoveryScope() async -> AppCloudRecoveryScope? {
+        let previous = cloudRecoveryScope()
+        let generation = autoReviewAccountGeneration
+        guard let reference = CloudAgentBearerReference(rawValue: previous.credentialReference) else {
+            return previous.credentialBinding == "anonymous" ? previous : nil
+        }
+        do {
+            let binding = try await credentials.cloudCredentialBinding(for: Self.cloudCredentialRef(reference.rawValue))
+            guard !agentMessagingAccountTransition, generation == autoReviewAccountGeneration,
+                  previous.root == dataRoot.standardizedFileURL.path,
+                  previous.accountID == (settings.accountScope ?? "local"),
+                  previous.endpoint == cloudAgentEndpoint, previous.credentialReference == cloudAgentCredentialReference else { return nil }
+            cloudCredentialBinding = (previous.credentialReference, binding)
+            return cloudRecoveryScope()
+        } catch {
+            if previous.credentialReference == cloudAgentCredentialReference,
+               previous.endpoint == cloudAgentEndpoint, generation == autoReviewAccountGeneration,
+               cloudCredentialBinding?.reference == previous.credentialReference { cloudCredentialBinding = nil }
+            return nil
+        }
+    }
+
+    private func refreshLegacyCloudRunCandidates() {
+        guard !agentMessagingAccountTransition else {
+            legacyCloudRunCandidates = []; unconfirmedCloudStartCandidates = []; return
+        }
+        if cloudAgentEndpoint.isEmpty {
+            cloudRecoveryMigrationFailed = false
+            unconfirmedCloudStartCandidates = []
+            cloudPendingRefreshTask?.cancel(); cloudPendingRefreshTask = nil
+            legacyCloudRunCandidates = agents.compactMap { profile in
+                guard let remoteRunID = Self.persistedCloudRunID(agentID: profile.id),
+                      AppCloudRecoveryScope.isValidRemoteRunID(remoteRunID) else { return nil }
+                return LegacyCloudRunCandidate(agentID: profile.id,
+                    sourceKey: "FiliconCloudAgentRun.\(profile.id.uuidString.lowercased())", remoteRunID: remoteRunID)
+            }
+            return
+        }
+        do {
+            let scope = cloudRecoveryScope(), store = try recoveryStore(), defaults = UserDefaults.standard
+            let legacyScoped = scope.entries(defaults: defaults) + scope.historicalEntries(defaults: defaults)
+            let preferences = Dictionary(uniqueKeysWithValues: legacyScoped.map { ($0.key, $0.remoteRunID) })
+            for key in try store.importPreferences(preferences) where defaults.string(forKey: key) == preferences[key] {
+                defaults.removeObject(forKey: key)
+            }
+            let records = try store.entries(prefix: "FiliconCloudAgentRun.")
+            let old = try agents.compactMap { profile -> LegacyCloudRunCandidate? in
+                let key = "FiliconCloudAgentRun.\(profile.id.uuidString.lowercased())"
+                let stored = records[key]
+                let preference = defaults.string(forKey: key)
+                let receipt = try store.importedPreferenceValue(for: key)
+                if let preference, let receipt, preference != receipt { throw CloudRunRecoveryError.staleRecord }
+                let remoteRunID = stored ?? (receipt == nil ? preference : nil)
+                guard let remoteRunID, AppCloudRecoveryScope.isValidRemoteRunID(remoteRunID) else { return nil }
+                return LegacyCloudRunCandidate(agentID: profile.id, sourceKey: key, remoteRunID: remoteRunID)
+            }
+            let knownAgents = Set(agents.map(\.id))
+            let scoped = scope.historicalEntries(records: records).filter { knownAgents.contains($0.agentID) }
+                .map { LegacyCloudRunCandidate(agentID: $0.agentID, sourceKey: $0.key, remoteRunID: $0.remoteRunID) }
+            legacyCloudRunCandidates = old + scoped
+            let pending = try store.pendingStarts(prefix: "FiliconCloudAgentRun.v3.")
+            let pendingStrings = pending.mapValues { $0.uuidString.lowercased() }
+            let pendingEntries = scope.entries(records: pendingStrings) + scope.historicalEntries(records: pendingStrings)
+            unconfirmedCloudStartCandidates = pendingEntries.compactMap { entry in
+                guard let id = pending[entry.key] else { return nil }
+                return UnconfirmedCloudStartCandidate(agentID: entry.agentID, sourceKey: entry.key, requestID: id)
+            }.sorted { $0.sourceKey < $1.sourceKey }
+            var hasOwnedPendingStart = false
+            for candidate in unconfirmedCloudStartCandidates {
+                if try store.canReviewPendingStart(key: candidate.sourceKey, requestID: candidate.requestID) == false {
+                    hasOwnedPendingStart = true
+                }
+            }
+            if hasOwnedPendingStart { scheduleCloudPendingRefresh(scope: scope) }
+            else { cloudPendingRefreshTask?.cancel(); cloudPendingRefreshTask = nil }
+            cloudRecoveryMigrationFailed = false
+        } catch {
+            cloudRecoveryMigrationFailed = true
+            legacyCloudRunCandidates = []
+            unconfirmedCloudStartCandidates = []
+            cloudPendingRefreshTask?.cancel(); cloudPendingRefreshTask = nil
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func scheduleCloudPendingRefresh(scope: AppCloudRecoveryScope) {
+        guard cloudPendingRefreshTask == nil else { return }
+        let generation = autoReviewAccountGeneration, accountEpoch = cloudRecoveryAccountEpoch
+        cloudPendingRefreshTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let self else { return }
+            self.cloudPendingRefreshTask = nil
+            guard self.cloudAccountIsCurrent, self.autoReviewAccountGeneration == generation,
+                  self.cloudRecoveryAccountEpoch == accountEpoch, self.cloudRecoveryScope() == scope else { return }
+            await self.reloadAgentTasks()
+        }
+    }
+
+    func unconfirmedCloudStartReview(for candidate: UnconfirmedCloudStartCandidate) -> UnconfirmedCloudStartReview? {
+        guard cloudAccountIsCurrent, unconfirmedCloudStartCandidates.contains(candidate),
+              let url = URL(string: cloudAgentEndpoint), (try? CloudAgentEndpoint(url)) != nil,
+              let store = try? recoveryStore(),
+              (try? store.canReviewPendingStart(key: candidate.sourceKey, requestID: candidate.requestID)) == true else { return nil }
+        return .init(candidate: candidate, scope: cloudRecoveryScope(),
+                     accountGeneration: autoReviewAccountGeneration, accountEpoch: cloudRecoveryAccountEpoch)
+    }
+
+    func acknowledgeReviewedCloudStart(_ review: UnconfirmedCloudStartReview) async {
+        guard cloudAccountIsCurrent, review.accountGeneration == autoReviewAccountGeneration,
+              review.accountEpoch == cloudRecoveryAccountEpoch, review.scope == cloudRecoveryScope(),
+              unconfirmedCloudStartCandidates.contains(review.candidate) else { return }
+        do {
+            guard try recoveryStore().acknowledgePendingStart(key: review.candidate.sourceKey,
+                requestID: review.candidate.requestID) == true else { throw CloudRunRecoveryError.staleRecord }
+            refreshLegacyCloudRunCandidates()
+        } catch {
+            refreshLegacyCloudRunCandidates()
+            errorMessage = l10n("The saved cloud run or service settings changed. Review it again.")
+        }
+    }
+
+    func legacyCloudRunReview(for candidate: LegacyCloudRunCandidate) -> LegacyCloudRunReview? {
+        guard cloudAccountIsCurrent, legacyCloudRunCandidates.contains(candidate),
+              agents.contains(where: { $0.id == candidate.agentID && $0.archivedAt == nil }),
+              AppCloudRecoveryScope.isValidRemoteRunID(candidate.remoteRunID),
+              cloudRecoveryScope().credentialBinding != "unavailable",
+              let url = URL(string: cloudAgentEndpoint), (try? CloudAgentEndpoint(url)) != nil,
+              let store = try? recoveryStore() else { return nil }
+        let stored = try? store.value(for: candidate.sourceKey)
+        let receipt = try? store.importedPreferenceValue(for: candidate.sourceKey)
+        guard stored == candidate.remoteRunID || (stored == nil && receipt == nil &&
+              UserDefaults.standard.string(forKey: candidate.sourceKey) == candidate.remoteRunID) else { return nil }
+        return LegacyCloudRunReview(candidate: candidate, scope: cloudRecoveryScope(), accountGeneration: autoReviewAccountGeneration)
+    }
+
+    func resumeReviewedLegacyCloudRun(_ review: LegacyCloudRunReview) async {
+        let candidate = review.candidate
+        guard let currentScope = await refreshCloudRecoveryScope(), currentScope == review.scope else {
+            refreshLegacyCloudRunCandidates()
+            errorMessage = l10n("The saved cloud run or service settings changed. Review it again.")
+            return
+        }
+        guard cloudAccountIsCurrent, review.accountGeneration == autoReviewAccountGeneration,
+              review.scope == cloudRecoveryScope(), legacyCloudRunCandidates.contains(candidate),
+              agents.contains(where: { $0.id == candidate.agentID && $0.archivedAt == nil }) else { return }
+        let oldKey = candidate.sourceKey
+        let newKey: String
+        let created: Bool
+        do {
+            let store = try recoveryStore(), defaults = UserDefaults.standard
+            if try store.value(for: oldKey) == nil {
+                guard defaults.string(forKey: oldKey) == candidate.remoteRunID,
+                      try store.importPreferences([oldKey: candidate.remoteRunID]).contains(oldKey) else { throw CloudRunRecoveryError.staleRecord }
+                guard defaults.string(forKey: oldKey) == candidate.remoteRunID else { throw CloudRunRecoveryError.staleRecord }
+                defaults.removeObject(forKey: oldKey)
+            }
+            let records = try store.entries(prefix: "FiliconCloudAgentRun.")
+            let existing = review.scope.entries(records: records).first {
+                $0.agentID == candidate.agentID && $0.remoteRunID == candidate.remoteRunID
+            }
+            newKey = existing?.key ?? review.scope.key(agentID: candidate.agentID, taskID: UUID())
+            guard let result = try store.transfer(sourceKey: oldKey, expectedRemoteID: candidate.remoteRunID,
+                                                  destinationKey: newKey) else { throw CloudRunRecoveryError.staleRecord }
+            created = result
+        } catch {
+            refreshLegacyCloudRunCandidates()
+            errorMessage = l10n("The saved cloud run or service settings changed. Review it again.")
+            return
+        }
+        refreshLegacyCloudRunCandidates()
+        guard created else { return }
+        await launchAgentTask(kind: .cloud, agentID: candidate.agentID, title: "Resume cloud task",
+            prompt: "Resume the reviewed remote run.", resumeRemoteRunID: candidate.remoteRunID,
+            cloudRecoveryKey: newKey, expectedCloudRecoveryScope: review.scope)
+    }
+
     private func resumePersistedCloudRuns() async {
-        guard !cloudAgentEndpoint.isEmpty, let agentService else { return }
-        for profile in agents where Self.persistedCloudRunID(agentID: profile.id) != nil {
-            for record in await agentService.subagents()
-            where record.agentID == profile.id && record.taskKind == .cloud
-                && [.queued, .running, .awaitingInput].contains(record.status) {
-                try? await agentService.updateSubagent(
-                    id: record.id, status: .cancelled,
-                    result: "Reattached after app restart in a replacement task record."
+        guard !cloudAgentEndpoint.isEmpty, agentService != nil, cloudAccountIsCurrent else { refreshLegacyCloudRunCandidates(); return }
+        let scope = await refreshCloudRecoveryScope()
+        refreshLegacyCloudRunCandidates()
+        guard let scope, !cloudRecoveryMigrationFailed else { return }
+        let scoped: [AppCloudRecoveryScope.Entry]
+        do { scoped = scope.entries(records: try recoveryStore().entries(prefix: "FiliconCloudAgentRun.")) }
+        catch { errorMessage = error.localizedDescription; return }
+        for profile in agents {
+            let entries = scoped.filter { $0.agentID == profile.id }
+            guard !entries.isEmpty else { continue }
+            for entry in entries {
+                guard cloudRecoveryScope() == scope, !agentMessagingAccountTransition else { return }
+                await launchAgentTask(
+                    kind: .cloud, agentID: profile.id,
+                    title: "Resume \(profile.name)", prompt: "Resume the persisted remote run.",
+                    resumeRemoteRunID: entry.remoteRunID, cloudRecoveryKey: entry.key,
+                    expectedCloudRecoveryScope: scope
                 )
             }
-            await launchAgentTask(
-                kind: .cloud, agentID: profile.id,
-                title: "Resume \(profile.name)", prompt: "Resume the persisted remote run."
-            )
         }
     }
 
@@ -9782,6 +12847,7 @@ final class AppModel: ObservableObject {
     }
 
     func sendGroupMessage(groupID: UUID, text: String, images: [AttachmentMetadata] = [],
+                          imageDraftID: UUID? = nil,
                           replyToMessageID: UUID? = nil,
                           questionReply: (UUID, AgentQuestionAnswer)? = nil,
                           onPosted: @MainActor () -> Void = {}) async {
@@ -9793,6 +12859,7 @@ final class AppModel: ObservableObject {
               let group = groups.first(where: { $0.id == groupID }), !group.memberIDs.isEmpty else { return }
         guard questionReply == nil || (images.isEmpty && replyToMessageID == nil) else { return }
         let generation = autoReviewAccountGeneration
+        let groupAccountScope = settings.accountScope ?? "local"
         let executionLease: AgentWorkflowExecutionScope.Lease
         do { executionLease = try workflowExecutionScope.capture() }
         catch { return }
@@ -9805,8 +12872,25 @@ final class AppModel: ObservableObject {
         agentMessagingSessions[groupID] = messaging
         var imageRecipientName: String?
         var imageRecipientIDs: Set<UUID> = []
+        var imageAdmissionLease: AgentWorkflowExecutionScope.Lease?
         var preserveMemorySynthesis = false
+        var groupRemoteOutcomeUnknown: ToolRemoteOutcomeUnknown?
+        var groupNoticeLease: GroupReadStateLease?
         defer {
+            if let unknown = groupRemoteOutcomeUnknown, generation == autoReviewAccountGeneration,
+               groupAccountScope == (settings.accountScope ?? "local"), !agentMessagingAccountTransition,
+               groupNoticeLease?.isMembershipCurrent == true,
+               groups.contains(where: { $0.id == groupID && $0.memberIDs == group.memberIDs }) {
+                let notice = FiliconLocalization.message(unknown.localizedDescription)
+                var details = [notice]
+                if unknown.finalStateUnsaved { details.append(l10n("The final conversation state was not saved.")) }
+                if let existing = errorMessage, !existing.isEmpty, existing != unknown.localizedDescription,
+                   existing != notice, !details.contains(existing) {
+                    details.append(FiliconLocalization.message(existing))
+                }
+                errorMessage = details.joined(separator: "\n")
+            }
+            groupNoticeLease?.close()
             questionLifetime.close()
             groupQuestionLifetimes[groupID] = nil
             agentMessagingSessions[groupID] = nil
@@ -9819,7 +12903,19 @@ final class AppModel: ObservableObject {
         }
         do {
             guard text.count <= 8_000 else { throw AgentServiceError.messageTooLong }
-            let loadedImages = try await agentImageStore.load(images)
+            let noticeLease = try await groupService.leaseReadState(groupID: groupID, inheriting: executionLease)
+            guard noticeLease.memberIDs == group.memberIDs else { throw CancellationError() }
+            groupNoticeLease = noticeLease
+            if !images.isEmpty {
+                guard let agentService else { throw AgentMessagingError.invalidRecipient }
+                let roster = try await agentService.captureGroupRosterIdentity(memberIDs: group.memberIDs, expectedProfiles: agents)
+                imageAdmissionLease = try executionLease.inheriting(roster)
+            }
+            let loadedImages: [InferenceAttachment]
+            if let imageDraftID {
+                loadedImages = try await agentImageDraftStore.load(imageDraftID, matching: images,
+                    accountID: settings.accountScope ?? "local", generation: generation)
+            } else { loadedImages = try await agentImageStore.load(images) }
             if !images.isEmpty {
                 let members = agents.filter { group.memberIDs.contains($0.id) && $0.archivedAt == nil }
                 if let unknown = GroupService.unknownMentions(in: text, members: members).first {
@@ -9838,13 +12934,17 @@ final class AppModel: ObservableObject {
             guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
                   !cancelledGroupRuns.contains(groupID) else { throw CancellationError() }
             try Task.checkCancellation()
+            try imageAdmissionLease?.check()
+            if imageDraftID != nil { try await installAgentMessageImageDraft(loadedImages, generation: generation) }
+            guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
+                  !cancelledGroupRuns.contains(groupID) else { throw CancellationError() }
             let posted: RoomMessage
             if let (messageID, answer) = questionReply {
                 posted = try await groupService.answerQuestion(groupID: groupID, messageID: messageID, answer: answer,
                     accountID: settings.accountScope ?? "local", lifetime: questionLifetime)
             } else {
                 posted = try await groupService.postUserMessage(text, groupID: groupID, images: images,
-                    expectedMemberIDs: group.memberIDs, replyToMessageID: replyToMessageID)
+                    expectedMemberIDs: group.memberIDs, replyToMessageID: replyToMessageID, executionLease: imageAdmissionLease)
             }
             guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition else { throw CancellationError() }
             onPosted()
@@ -9855,6 +12955,7 @@ final class AppModel: ObservableObject {
                 groupID: groupID,
                 responder: GroupConversationResponder(groupID: groupID, registry: registry, coordinator: coordinator, messaging: messaging,
                     userMessageID: posted.id, userImages: loadedImages, imageRecipientIDs: imageRecipientIDs,
+                    imageAdmissionLease: imageAdmissionLease,
                     questionAccountID: settings.accountScope ?? "local", questionLifetime: questionLifetime,
                     onExecutionInterrupted: { [weak self] context in await self?.retireInterruptedGroupApprovals(context) }),
                 executionLease: executionLease,
@@ -9886,6 +12987,14 @@ final class AppModel: ObservableObject {
                 await messaging?.suggestMemories()
                 reviewingMemoryGroups.remove(groupID)
                 preserveMemorySynthesis = true
+            }
+        } catch let unknown as ToolRemoteOutcomeUnknown {
+            groupRemoteOutcomeUnknown = unknown
+            let messages = await groupService.messages(groupID: groupID)
+            if generation == autoReviewAccountGeneration, groupAccountScope == (settings.accountScope ?? "local"),
+               !agentMessagingAccountTransition, groupNoticeLease?.isMembershipCurrent == true,
+               groups.contains(where: { $0.id == groupID && $0.memberIDs == group.memberIDs }) {
+                groupMessages[groupID] = messages
             }
         } catch is CancellationError {
             let messages = await groupService.messages(groupID: groupID)
@@ -10038,15 +13147,50 @@ final class AppModel: ObservableObject {
         groupReactions[groupID] = reactions
     }
 
+    func slackConnectionsForRoutine(agentID: UUID) -> [ChannelConnection] {
+        guard !agentMessagingAccountTransition, agents.contains(where: { $0.id == agentID && $0.archivedAt == nil }) else {
+            return []
+        }
+        let account = settings.accountScope ?? "local"
+        return channelConnections.filter {
+            $0.connectorID == "slack" && $0.enabled && $0.authorizationAccountID == account
+                && ($0.agentID == nil || $0.agentID == agentID)
+        }
+    }
+
+    func resolveSlackConversationForRoutine(named name: String, connectionID: UUID, agentID: UUID) async throws -> String {
+        guard let channelService, slackConnectionsForRoutine(agentID: agentID).contains(where: { $0.id == connectionID }) else {
+            throw SlackConversationLookupError.unavailable
+        }
+        let lease = try workflowExecutionScope.capture()
+        let account = settings.accountScope ?? "local"
+        let result: Result<String, Error>
+        do {
+            try lease.check()
+            result = .success(try await channelService.resolveSlackConversation(named: name, connectionID: connectionID,
+                accountID: account, agentID: agentID))
+        } catch { result = .failure(error) }
+        try Task.checkCancellation()
+        try lease.check()
+        guard slackConnectionsForRoutine(agentID: agentID).contains(where: { $0.id == connectionID }) else {
+            throw CancellationError()
+        }
+        return try result.get()
+    }
+
     func createChannelConnection(connectorID: String, displayName: String, channelIDs: String, token: String, agentID: UUID?) async {
         guard let channelService else { errorMessage = l10n("Channel storage is unavailable."); return }
         let ownerAccountID = settings.accountScope ?? "local"
         let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { errorMessage = l10n("Enter the bot token."); return }
+        let accountLease: AgentWorkflowExecutionScope.Lease
+        do { accountLease = try workflowExecutionScope.capture() }
+        catch { errorMessage = error.localizedDescription; return }
         let id = UUID()
         let reference = "keychain://channels/\(id.uuidString.lowercased())"
+        var creation: ChannelConnectionCreationLease?
         do {
-            try await credentials.set(token, for: Self.channelCredentialReference(reference))
+            try accountLease.check()
             let connection = ChannelConnection(
                 id: id,
                 connectorID: connectorID,
@@ -10056,66 +13200,104 @@ final class AppModel: ObservableObject {
                 agentID: agentID,
                 authKind: .botToken, ownerAccountID: ownerAccountID
             )
-            _ = try await channelService.saveConnection(connection)
+            let lease = try await channelService.beginConnectionCreation(connection)
+            creation = lease
+            try accountLease.check()
+            try await credentials.set(token, for: Self.channelCredentialReference(reference))
+            try accountLease.check()
+            _ = try await channelService.publishCreatedConnection(lease, commit: { operation in try accountLease.commit(operation) })
+            creation = nil
             _ = try? await channelService.refreshProfile(connectionID: id)
             try await startChannelConnection(id: id)
             await reloadChannelState()
         } catch {
-            try? await credentials.remove(Self.channelCredentialReference(reference))
+            if let creation { try? await channelService.cancelConnectionCreation(creation) }
+            creation = nil
+            await reloadChannelState()
             errorMessage = error.localizedDescription
         }
     }
 
-    func connectChannelOAuth(connectorID: String, clientID: String, displayName: String, channelIDs: String, agentID: UUID?) async {
+    func connectChannelOAuth(connectorID: String, clientID: String, displayName: String, channelIDs: String,
+                             agentID: UUID?, slackChannelLookup: Bool = false) async {
         guard !channelOAuthInProgress, let channelService else { return }
         let ownerAccountID = settings.accountScope ?? "local"
         let cleanClientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanClientID.isEmpty else { errorMessage = l10n("Enter the OAuth client ID."); return }
+        let accountLease: AgentWorkflowExecutionScope.Lease
+        do { accountLease = try workflowExecutionScope.capture() }
+        catch { errorMessage = error.localizedDescription; return }
         channelOAuthInProgress = true
         let listener = ChannelOAuthLoopbackServer()
+        channelOAuthListener = listener
+        var pendingState: String?
         defer {
             listener.cancel()
+            if channelOAuthListener === listener { channelOAuthListener = nil }
+            channelOAuthExchangeTask?.cancel(); channelOAuthExchangeTask = nil
             channelOAuthInProgress = false
         }
         do {
-            let callback = try await listener.start()
+            let callback = try await withTaskCancellationHandler {
+                try await listener.start()
+            } onCancel: { listener.cancel() }
+            try accountLease.check()
             let configuration: ChannelOAuthConfiguration
             switch connectorID {
-            case "slack": configuration = try .slack(clientID: cleanClientID)
+            case "slack": configuration = try .slack(clientID: cleanClientID, channelLookup: slackChannelLookup)
             case "discord": configuration = try .discord(clientID: cleanClientID)
             default: throw ChannelOAuthError.unsupportedProvider
             }
             let request = try await channelOAuthCoordinator.begin(configuration: configuration, redirectURI: callback)
-            guard NSWorkspace.shared.open(request.authorizationURL) else {
-                await channelOAuthCoordinator.cancel(state: request.state)
+            pendingState = request.state
+            if let checkpoint = channelOAuthBeforeBrowserHandoff { await checkpoint() }
+            let opened = try accountLease.commit { channelOAuthBrowserOpener(request.authorizationURL) }
+            guard opened else {
                 throw ChannelOAuthBrowserError.couldNotOpenBrowser
             }
-            let callbackURL = try await listener.waitForCallback(timeout: .seconds(600))
-            let token = try await channelOAuthCoordinator.complete(callbackURL: callbackURL)
+            let callbackURL = try await withTaskCancellationHandler {
+                try await listener.waitForCallback(timeout: .seconds(600))
+            } onCancel: { listener.cancel() }
+            try accountLease.check()
+            let exchange = Task { try await channelOAuthCoordinator.complete(callbackURL: callbackURL, executionFence: accountLease) }
+            channelOAuthExchangeTask = exchange
+            let token = try await withTaskCancellationHandler { try await exchange.value } onCancel: { exchange.cancel() }
+            channelOAuthExchangeTask = nil
+            pendingState = nil
+            try accountLease.check()
 
             let id = UUID()
             let reference = "keychain://channels/\(id.uuidString.lowercased())"
+            var creation: ChannelConnectionCreationLease?
             do {
-                try await credentials.set(token.accessToken, for: Self.channelCredentialReference(reference))
-                if let refreshToken = token.refreshToken, !refreshToken.isEmpty {
-                    try await credentials.set(refreshToken, for: Self.channelCredentialReference(reference + ".refresh"))
-                }
                 let connection = ChannelConnection(
                     id: id, connectorID: connectorID, displayName: displayName,
                     accountLabel: channelIDs, secretReference: reference,
                     agentID: agentID, authKind: .oauth, ownerAccountID: ownerAccountID
                 )
-                _ = try await channelService.saveConnection(connection)
+                let lease = try await channelService.beginConnectionCreation(connection)
+                creation = lease
+                try accountLease.check()
+                try await credentials.set(token.accessToken, for: Self.channelCredentialReference(reference))
+                if let refreshToken = token.refreshToken, !refreshToken.isEmpty {
+                    try accountLease.check()
+                    try await credentials.set(refreshToken, for: Self.channelCredentialReference(reference + ".refresh"))
+                }
+                try accountLease.check()
+                _ = try await channelService.publishCreatedConnection(lease, commit: { operation in try accountLease.commit(operation) })
+                creation = nil
                 _ = try await channelService.refreshProfile(connectionID: id)
                 try await startChannelConnection(id: id)
                 await reloadChannelState()
             } catch {
-                try? await credentials.remove(Self.channelCredentialReference(reference))
-                try? await credentials.remove(Self.channelCredentialReference(reference + ".refresh"))
+                if let creation { try? await channelService.cancelConnectionCreation(creation) }
+                creation = nil
+                await reloadChannelState()
                 throw error
             }
         } catch {
-            errorMessage = error.localizedDescription
+            if let pendingState { await channelOAuthCoordinator.cancel(state: pendingState) }
+            if !Task.isCancelled, accountLease.isActive { errorMessage = error.localizedDescription }
         }
     }
 
@@ -10125,19 +13307,46 @@ final class AppModel: ObservableObject {
             try await channelService.setConnectionEnabled(id: id, enabled: enabled)
             if enabled { try await startChannelConnection(id: id) }
             await reloadChannelState()
-        } catch { errorMessage = error.localizedDescription }
+        } catch {
+            if case ChannelServiceError.concurrentUpdate = error { await reloadChannelState() }
+            errorMessage = error.localizedDescription
+        }
     }
 
     func removeChannelConnection(id: UUID) async {
         guard let channelService else { return }
         do {
-            let connection = try await channelService.removeConnection(id: id)
-            try? await credentials.remove(Self.channelCredentialReference(connection.secretReference))
-            if connection.authKind == .oauth {
-                try? await credentials.remove(Self.channelCredentialReference(connection.secretReference + ".refresh"))
-            }
+            try await channelService.removeConnectionAndRetireCredentials(id: id)
             await reloadChannelState()
-        } catch { errorMessage = error.localizedDescription }
+        } catch {
+            if case ChannelServiceError.concurrentUpdate = error { await reloadChannelState() }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func stageChannelAttachment(data: Data, filename: String, declaredMIMEType: String) async throws -> ChannelAttachment {
+        guard Int64(data.count) <= AttachmentLimits.regularBytes else {
+            throw AttachmentStoreError.tooLarge(filename: filename, limitBytes: AttachmentLimits.regularBytes)
+        }
+        let name = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prepared = try PreparedAgentPublicationFile(bytes: data, filename: name, declaredMIMEType: declaredMIMEType)
+        return try await stageChannelAttachment(prepared: prepared, declaredMIMEType: declaredMIMEType, preservingFilename: false)
+    }
+
+    func stageChannelAttachment(fileURL: URL) async throws -> ChannelAttachment {
+        guard let attachmentLifecycle else { throw AttachmentStoreError.missing("lifecycle") }
+        let captured = try await attachmentLifecycle.captureSelectedFile(fileURL, maximumBytes: AttachmentLimits.regularBytes)
+        return try await stageChannelAttachment(prepared: captured.file, declaredMIMEType: captured.mimeType, preservingFilename: true)
+    }
+
+    private func stageChannelAttachment(prepared: PreparedAgentPublicationFile, declaredMIMEType: String,
+                                        preservingFilename: Bool) async throws -> ChannelAttachment {
+        let metadata = try await quotaWrite(scope: "channel-attachment-blob", key: prepared.digest, data: prepared.bytes,
+            accountForPartialFailure: true) { [channelAttachmentStore] in
+            try await channelAttachmentStore.ingest(data: prepared.bytes, filename: prepared.filename,
+                declaredMIMEType: declaredMIMEType, preservingFilename: preservingFilename)
+        }
+        return .init(blobID: metadata.id, filename: metadata.filename, mimeType: metadata.mimeType, byteCount: metadata.byteCount)
     }
 
     func sendChannelMessage(connectionID: UUID, channelID: String, threadID: String? = nil, text: String, attachmentURLs: [URL] = []) async {
@@ -10146,13 +13355,7 @@ final class AppModel: ObservableObject {
         do {
             var attachments: [ChannelAttachment] = []
             for url in attachmentURLs {
-                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-                guard values.isRegularFile == true, values.isSymbolicLink != true,
-                      let byteCount = values.fileSize, Int64(byteCount) <= AttachmentLimits.regularBytes else {
-                    throw AttachmentStoreError.tooLarge(filename: url.lastPathComponent, limitBytes: AttachmentLimits.regularBytes)
-                }
-                let metadata = try await channelAttachmentStore.ingest(fileURL: url)
-                attachments.append(.init(blobID: metadata.id, filename: metadata.filename, mimeType: metadata.mimeType, byteCount: metadata.byteCount))
+                attachments.append(try await stageChannelAttachment(fileURL: url))
             }
             let cleanThread = threadID?.trimmingCharacters(in: .whitespacesAndNewlines)
             _ = try await channelService.enqueue(
@@ -10210,9 +13413,9 @@ final class AppModel: ObservableObject {
                 byteCount: attachment.byteCount, kind: Self.attachmentKind(for: attachment.mimeType)
             ))
         }
-        let ingestBlob: ChannelBlobIngestor = { [channelAttachmentStore] data, filename, mimeType in
-            let metadata = try await channelAttachmentStore.ingest(data: data, filename: filename, declaredMIMEType: mimeType)
-            return .init(blobID: metadata.id, filename: metadata.filename, mimeType: metadata.mimeType, byteCount: metadata.byteCount)
+        let ingestBlob: ChannelBlobIngestor = { [weak self] data, filename, mimeType in
+            guard let self else { throw CancellationError() }
+            return try await self.stageChannelAttachment(data: data, filename: filename, declaredMIMEType: mimeType)
         }
         await channelService.register(SlackChannelConnector(resolveSecret: resolver, readBlob: readBlob, ingestBlob: ingestBlob))
         await channelService.register(DiscordChannelConnector(resolveSecret: resolver, readBlob: readBlob, ingestBlob: ingestBlob))
@@ -10243,22 +13446,6 @@ final class AppModel: ObservableObject {
 
     private func handleInboundChannel(_ envelope: ChannelEnvelope) async {
         await reloadChannelState()
-        let payload: [String: Any] = [
-            "channel": envelope.address.channelID,
-            "sender": envelope.senderID,
-            "text": envelope.text,
-            "platform": envelope.address.platform,
-            "authenticated": true,
-        ]
-        if let data = try? JSONSerialization.data(withJSONObject: payload) {
-            await ingestAutomationEvent(.init(
-                connectorID: envelope.connectionID,
-                kind: envelope.address.platform,
-                externalEventID: envelope.externalEventID,
-                payloadJSON: data,
-                occurredAt: envelope.timestamp
-            ))
-        }
         await respondToInboundChannel(envelope)
     }
 
@@ -10383,7 +13570,8 @@ final class AppModel: ObservableObject {
                 guard accepted.receipt.accountID == owner.accountID, accepted.receipt.agentID == owner.agentID,
                       let profile = await agentService.profile(id: owner.agentID), profile.archivedAt == nil,
                       ChannelFailureContext.identity(profile, owner: owner) == identity,
-                      let provider = await registry.provider(id: profile.providerID), provider.descriptor.supportsToolCalling else { continue }
+                      let provider = await registry.provider(id: profile.providerID),
+                      await provider.supportsToolCalling(for: profile.modelID) else { continue }
                 try lease.check(); try accepted.check()
                 let images = try ChannelInboundImageInput.metadata(for: envelope)
                 if !images.isEmpty {
@@ -10533,7 +13721,8 @@ final class AppModel: ObservableObject {
             for image in value.imageInput.images {
                 try await validateChannelInboundImageInstallation(value)
                 let prepared = try PreparedAgentPublicationFile(bytes: image.data, filename: image.metadata.filename)
-                let upload = try await quotaWrite(scope: "attachment-blob", key: prepared.digest, data: prepared.bytes) {
+                let upload = try await quotaWrite(scope: "attachment-blob", key: prepared.digest, data: prepared.bytes,
+                    accountForPartialFailure: true, reusingQuarantinedAttachment: true) {
                     try await attachmentLifecycle.stage(prepared: prepared, verifiedImageMIMEType: image.metadata.mimeType)
                 }
                 uploads.append(upload)
@@ -10580,17 +13769,130 @@ final class AppModel: ObservableObject {
 
     private func reloadChannelState() async {
         guard let channelService else { return }
+        // Retired references cannot be reused, so these idempotent Keychain
+        // deletions remain safe across crashes and concurrent app instances.
+        do {
+            for reference in try await channelService.pendingCredentialCleanup() {
+                try await credentials.remove(Self.channelCredentialReference(reference))
+                try await channelService.acknowledgeCredentialCleanup(reference)
+            }
+        } catch {
+            // Keep the journal entry for a later reload/worker tick.
+            errorMessage = error.localizedDescription
+        }
         let generation = autoReviewAccountGeneration, account = settings.accountScope ?? "local"
-        let connections = await channelService.connections(), inbound = await channelService.inboundEvents()
-        let deliveries = await channelService.deliveries(), wakes = await channelService.failureWakes()
+        let snapshot: ChannelServiceSnapshot
+        do { snapshot = try await channelService.verifiedSnapshot() }
+        catch {
+            if generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local") {
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
         guard !agentMessagingAccountTransition, generation == autoReviewAccountGeneration,
               account == (settings.accountScope ?? "local") else { return }
-        channelConnections = connections; channelInboundEvents = inbound
-        channelDeliveries = deliveries; channelFailureWakes = wakes
+        channelConnections = snapshot.connections; channelInboundEvents = snapshot.inbound
+        channelDeliveries = snapshot.deliveries; channelFailureWakes = snapshot.failureWakes
         invalidateChannelInboundExecutions()
         await reconcileChannelPublications()
         await reconcileChannelFailureFollowUps()
         await reconcileChannelInbound()
+        await reconcileChannelAutomationHandoffs()
+        await refreshChannelHandoffGroups()
+    }
+
+    func refreshChannelHandoffGroups() async {
+        guard let channelService, !agentMessagingAccountTransition else { return }
+        let account = settings.accountScope ?? "local", generation = autoReviewAccountGeneration
+        do {
+            let groups = try await channelService.pendingAutomationHandoffGroups(accountID: account)
+            guard !agentMessagingAccountTransition, generation == autoReviewAccountGeneration,
+                  account == (settings.accountScope ?? "local") else { return }
+            channelPendingAutomationGroups = groups
+        } catch {
+            guard !agentMessagingAccountTransition, generation == autoReviewAccountGeneration,
+                  account == (settings.accountScope ?? "local") else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func channelHandoffDiscardRequest(for group: ChannelAutomationHandoffGroup) -> ChannelHandoffDiscardRequest? {
+        guard !agentMessagingAccountTransition, group.accountID == (settings.accountScope ?? "local"),
+              channelPendingAutomationGroups.contains(where: { $0.id == group.id }) else { return nil }
+        return ChannelHandoffDiscardRequest(group: group, accountGeneration: autoReviewAccountGeneration)
+    }
+
+    func discardChannelHandoffGroup(_ request: ChannelHandoffDiscardRequest) async {
+        let account = settings.accountScope ?? "local"
+        guard !agentMessagingAccountTransition, request.accountGeneration == autoReviewAccountGeneration,
+              request.group.accountID == account, let channelService,
+              let lease = try? workflowExecutionScope.capture() else { return }
+        do {
+            try await channelService.discardAutomationHandoffGroup(request.group, accountID: account,
+                commit: { try lease.commit($0) })
+        } catch {
+            if !(error is CancellationError), request.accountGeneration == autoReviewAccountGeneration,
+               !agentMessagingAccountTransition, account == (settings.accountScope ?? "local") {
+                errorMessage = error.localizedDescription
+            }
+        }
+        await refreshChannelHandoffGroups()
+    }
+
+    /// The channel cursor and this outbox are committed together. The entry
+    /// remains until both downstream journals have accepted the same event.
+    func reconcileChannelAutomationHandoffs() async {
+        guard isBootstrapped, !agentMessagingAccountTransition else { return }
+        if channelAutomationReconciling {
+            channelAutomationRescanRequested = true
+            return
+        }
+        guard let channelService, let lease = try? workflowExecutionScope.capture() else { return }
+        let account = settings.accountScope ?? "local"
+        channelAutomationReconciling = true
+        defer {
+            channelAutomationReconciling = false
+            if channelAutomationRescanRequested {
+                channelAutomationRescanRequested = false
+                Task { [weak self] in await self?.reconcileChannelAutomationHandoffs() }
+            }
+        }
+        do {
+            let pending = try await channelService.pendingAutomationHandoffs(accountID: account)
+            if !pending.isEmpty { await channelHandoffScanCheckpoint() }
+            if channelAutomationScanAccount != account {
+                channelAutomationScanAccount = account
+                channelAutomationScanAnchors = []
+            }
+            let indices = Dictionary(uniqueKeysWithValues: pending.enumerated().map { ($0.element.envelope.id, $0.offset) })
+            let start = channelAutomationScanAnchors.lazy.compactMap { indices[$0] }.first ?? 0
+            let ordered = pending.isEmpty ? [] : Array(pending[start...]) + Array(pending[..<start])
+            let generation = autoReviewAccountGeneration
+            var attempted = 0
+            defer {
+                if channelAutomationScanAccount == account, generation == autoReviewAccountGeneration,
+                   account == (settings.accountScope ?? "local") {
+                    channelAutomationScanAnchors = ordered.dropFirst(attempted).map(\.envelope.id)
+                }
+            }
+            for handoff in ordered.prefix(50) {
+                try lease.check()
+                guard !agentMessagingAccountTransition, account == (settings.accountScope ?? "local") else { return }
+                attempted += 1
+                let envelope = handoff.envelope
+                let data = try handoff.automationPayloadJSON()
+                let event = AutomationEvent(connectorID: envelope.connectionID, kind: envelope.address.platform,
+                    externalEventID: envelope.automationEventID, payloadJSON: data, occurredAt: envelope.timestamp)
+                let sourceFence = AgentWorkflowEventCommitFence { try handoff.commit($0) }
+                guard await ingestAutomationEvent(event, expectedAccount: account, executionLease: lease,
+                                                  sourceFence: sourceFence) else { continue }
+                try lease.check()
+                try await channelService.acknowledgeAutomationHandoff(handoff)
+            }
+        } catch is CancellationError { return }
+        catch {
+            if (try? lease.check()) != nil { errorMessage = error.localizedDescription }
+        }
     }
 
     /// Reads durable receipts only. Reopening does not flush the queue, reread
@@ -10600,7 +13902,8 @@ final class AppModel: ObservableObject {
         let generation = autoReviewAccountGeneration, account = settings.accountScope ?? "local"
         let accountLease: AgentWorkflowExecutionScope.Lease
         do { accountLease = try workflowExecutionScope.capture() } catch { return }
-        let deliveries = await channelService.deliveries()
+        guard let snapshot = try? await channelService.verifiedSnapshot() else { return }
+        let deliveries = snapshot.deliveries
         for delivery in deliveries {
             guard !Task.isCancelled, generation == autoReviewAccountGeneration,
                   account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition else { return }
@@ -10661,8 +13964,8 @@ final class AppModel: ObservableObject {
         let generation = autoReviewAccountGeneration, account = settings.accountScope ?? "local"
         let accountLease: AgentWorkflowExecutionScope.Lease
         do { accountLease = try workflowExecutionScope.capture() } catch { return }
-        let wakes = await channelService.failureWakes(), deliveries = await channelService.deliveries()
-        let followUps = await channelService.failureFollowUps()
+        guard let snapshot = try? await channelService.verifiedSnapshot() else { return }
+        let wakes = snapshot.failureWakes, deliveries = snapshot.deliveries, followUps = snapshot.failureFollowUps
         for wake in wakes {
             guard generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
                   !agentMessagingAccountTransition, !Task.isCancelled else { return }
@@ -10692,7 +13995,8 @@ final class AppModel: ObservableObject {
                       canonical.messages.contains(where: { $0.externalChannelPublication == notice.publication }),
                       let profile = await agentService?.profile(id: notice.publication.owner.agentID),
                       profile.archivedAt == nil, profile.providerID == canonical.providerID, profile.modelID == canonical.modelID,
-                      let provider = await registry.provider(id: canonical.providerID), provider.descriptor.supportsToolCalling else { continue }
+                      let provider = await registry.provider(id: canonical.providerID),
+                      await provider.supportsToolCalling(for: canonical.modelID) else { continue }
                 try admission.check()
                 guard generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
                       !agentMessagingAccountTransition, binding.isActive, !deletedConversationIDs.contains(id) else { continue }
@@ -10786,6 +14090,7 @@ final class AppModel: ObservableObject {
         let store = self.store
         let operation: @Sendable () async throws -> Conversation = {
             try await store.publishExternalChannel(value, expectedHiddenAt: lease.legacyHiddenAt, activityAt: value.queuedAt,
+                recreationToken: lease.recreationToken,
                 commit: { write in try accountLease.commit { try bindingGuard { try lease.withValidBinding(write) } } })
         }
         let saved: Conversation
@@ -10979,7 +14284,7 @@ final class AppModel: ObservableObject {
             guard binding.matchesIdentity(accountID: edit.accountID, conversation: initialProjection, profile: edit.profile) else {
                 throw WorkflowDirectSessionError.reviewRequired
             }
-            let library = await workflowService.workflows()
+            let library = try await workflowService.verifiedSnapshot().workflows
             guard let current = library.first(where: { $0.id == edit.workflow.id }),
                   let profile = await agentService.profile(id: edit.profile.id),
                   let canonical = try await store.conversation(id: conversationID),
@@ -11127,6 +14432,9 @@ final class AppModel: ObservableObject {
             }, guardContext: { [weak self] automation in
                 guard let self else { throw CancellationError() }
                 return try await self.automationSpendGuardContext(for: automation)
+            }, eventScopeProvider: { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.automationEventScope()
             }, prepareNudge: { [weak self] nudge in
                 guard let self else { throw CancellationError() }
                 return try await self.prepareAutomationSpendGuardNudge(nudge)
@@ -11135,6 +14443,35 @@ final class AppModel: ObservableObject {
 
     private func automationSpendGuardTimeZone() -> TimeZone {
         settings.timeZoneIdentifier.flatMap(TimeZone.init(identifier:)) ?? .current
+    }
+
+    private func automationEventScope() throws -> AutomationEventScope {
+        guard !agentMessagingAccountTransition else { throw CancellationError() }
+        let account = settings.accountScope ?? "local"
+        let lease = try workflowExecutionScope.capture()
+        let teams = currentTeamsIdentity()
+        return .init(accountID: account, ingressAuthority: automationIngress?.admissionAuthority,
+                     teamsIdentityLease: teams?.lease, teamsAccountExpiry: teams?.expiry,
+                     restoreTeams: { [weak self] in
+                         guard let self else { throw CancellationError() }
+                         return try await self.restoreAutomationTeamsLease(account: account, executionLease: lease)
+                     },
+                     commit: { operation in try lease.commit(operation) })
+    }
+
+    private func restoreAutomationTeamsLease(account: String, executionLease: AgentWorkflowExecutionScope.Lease)
+        async throws -> MicrosoftTeamsIdentityLease? {
+        try executionLease.check()
+        guard !teamsHostRestorePending, !agentMessagingAccountTransition,
+              (settings.accountScope ?? "local") == account else { throw CancellationError() }
+        switch accountState {
+        case .signedIn(let session) where session.profile.id == account:
+            return try await restoreTeamsRecoveryLease()
+        case .signingIn, .refreshing, .error:
+            throw CancellationError()
+        default:
+            return nil
+        }
     }
 
     /// Classification is derived from canonical, human-reviewed consent, not
@@ -11165,12 +14502,14 @@ final class AppModel: ObservableObject {
         }
         var activitySource: AutomationSpendGuardActivitySource?
         var destination: AutomationSpendGuardDestination?
+        var eventOwnerVersion: String?
         if reviewedGroupID == nil {
             if let observation = try await store.observeUniqueUnreadState(accountID: account, agentID: automation.agentID) {
                 guard let profile = await agentService?.profile(id: automation.agentID), profile.archivedAt == nil else {
                     observation.close(); throw CancellationError()
                 }
                 destination = .init(accountID: observation.binding.accountID, conversationID: observation.conversationID)
+                eventOwnerVersion = observation.ownerVersion
                 activitySource = { operation in
                     try observation.withReadState { state in
                         try operation(.init(lastViewedAt: state.lastViewedAt, unreadCount: state.unreadCount))
@@ -11178,20 +14517,42 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+        struct EventAgentIdentity: Encodable {
+            let id: UUID
+            let name: String?
+            let title: String?
+            let summary: String?
+            let instructions: String?
+            let provider: ProviderID?
+            let model: ModelID?
+            let archivedAt: Date?
+        }
+        let identityIDs = reviewedGroupID != nil ? (saved?.memberIDs ?? [automation.agentID]) : [automation.agentID]
+        var eventIdentities: [EventAgentIdentity] = []
+        for id in identityIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+            let profile = await agentService?.profile(id: id)
+            eventIdentities.append(.init(id: id, name: profile?.name, title: profile?.title,
+                summary: profile?.summary, instructions: profile?.instructions,
+                provider: profile?.providerID, model: profile?.modelID, archivedAt: profile?.archivedAt))
+        }
+        let identityEncoder = JSONEncoder(); identityEncoder.outputFormatting = [.sortedKeys]
+        let eventAgentIdentity = SHA256.hash(data: try identityEncoder.encode(eventIdentities)).map { String(format: "%02x", $0) }.joined()
         try lease.check()
         guard generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
               !agentMessagingAccountTransition, lifetime.isCurrent else { throw CancellationError() }
-        return .init(reviewedGroupBindingID: reviewedGroupID, lifetime: lifetime, activitySource: activitySource, destination: destination)
+        return .init(reviewedGroupBindingID: reviewedGroupID, lifetime: lifetime, activitySource: activitySource, destination: destination,
+                     eventDirectBindingID: direct?.id, eventOwnerVersion: eventOwnerVersion, eventAgentIdentity: eventAgentIdentity,
+                     accountID: account)
     }
 
     /// Publish before inference can claim the app has already asked. The nudge
     /// retains its original canonical destination and context lifetime; a new
     /// account, consent, hidden/rebound chat or later guard stage cannot retarget
-    /// it. The SQL mutation uses a separate tracked fence: never acquire a guard
-    /// context's activity-observation lock inside repository publication locks.
+    /// it. The guard-store write is fenced by the original activity observation;
+    /// repository publication uses a separate fence to preserve lock ordering.
     private func prepareAutomationSpendGuardNudge(_ nudge: AutomationSpendGuardNudge) async throws -> Bool {
         try nudge.checkCurrent()
-        guard !agentMessagingAccountTransition, let automationService,
+        guard !agentMessagingAccountTransition, let automationService, let ownerVersion = nudge.ownerVersion,
               nudge.destination.accountID == (settings.accountScope ?? "local") else { throw CancellationError() }
         let generation = autoReviewAccountGeneration, accountLease = try workflowExecutionScope.capture()
         let lifetime = AutomationSpendGuardLifetime(), mutationID = UUID()
@@ -11208,8 +14569,8 @@ final class AppModel: ObservableObject {
               nudge.destination.accountID == (settings.accountScope ?? "local") else { throw CancellationError() }
         let entry = try await automationService.issueSpendGuardTranscript(agentID: nudge.agentID, cardID: nudge.cardID,
             accountID: nudge.destination.accountID, conversationID: nudge.destination.conversationID,
-            isPaused: false, at: nudge.nudgedAt, lifetime: lifetime,
-            commit: { operation in try lease.withValidBinding(operation) })
+            isPaused: false, at: nudge.nudgedAt, ownerVersion: ownerVersion, lifetime: lifetime,
+            commit: { operation in try nudge.withCurrent(operation) })
         try nudge.checkCurrent(); try accountLease.check()
         try await materializeSpendGuardTranscript(entry, lease: lease, lifetime: lifetime, generation: generation)
         try nudge.checkCurrent(); try accountLease.check()
@@ -11251,7 +14612,7 @@ final class AppModel: ObservableObject {
                   binding.matchesIdentity(accountID: execution.accountID, conversation: canonical, profile: profile) else {
                 throw WorkflowDirectSessionError.reviewRequired
             }
-            let library = await workflowService.writeSnapshot()
+            let library = try await workflowService.verifiedSnapshot()
             // Only cache the immutable recipe digest for an unchanged store
             // revision. Consent, account, persona and conversation are still
             // rechecked for every event/publication, avoiding repeated hashing
@@ -11293,7 +14654,12 @@ final class AppModel: ObservableObject {
     private func executeRoutineDirectSessionIfBound(_ request: AutomationRunRequest) async throws -> AutomationExecutionResult? {
         try request.activityNudge?.checkCurrent()
         guard !agentMessagingAccountTransition else { throw CancellationError() }
-        let generation = autoReviewAccountGeneration, accountLease = try workflowExecutionScope.capture()
+        let generation = autoReviewAccountGeneration
+        let baseLease = try workflowExecutionScope.capture()
+        let accountLease: AgentWorkflowExecutionScope.Lease
+        if let fence = request.eventExecutionFence {
+            accountLease = try baseLease.inheriting(AgentWorkflowExternalFence { operation in try fence.commit(operation) })
+        } else { accountLease = baseLease }
         guard let consentStore = automationDirectBindingStore else { throw AutomationDirectSessionError.unavailable }
         let saved = await consentStore.binding(automationID: request.automation.id)
         try accountLease.check()
@@ -11358,6 +14724,12 @@ final class AppModel: ObservableObject {
         guard let consentStore = workflowDirectBindingStore else { throw WorkflowDirectSessionError.unavailable }
         let saved = try await consentStore.binding(workflowID: request.workflowID)
         try accountLease.check()
+        if let expected = request.eventSession {
+            switch expected {
+            case .none: guard saved == nil else { throw WorkflowDirectSessionError.reviewRequired }
+            case .binding(let id): guard saved?.id == id else { throw WorkflowDirectSessionError.reviewRequired }
+            }
+        }
         guard let binding = saved else { return nil }
         guard let workflowService, let snapshot = request.workflow, snapshot.id == request.workflowID,
               snapshot.agentID == request.agentID, request.stepIndex >= 0, request.stepIndex < snapshot.steps.count,
@@ -11367,7 +14739,7 @@ final class AppModel: ObservableObject {
               let canonical = try await store.conversation(id: binding.conversationID),
               let projected = conversations.first(where: { $0.id == binding.conversationID }),
               !deletedConversationIDs.contains(binding.conversationID) else { throw WorkflowDirectSessionError.reviewRequired }
-        let library = await workflowService.workflows()
+        let library = try await workflowService.verifiedSnapshot().workflows
         guard let current = library.first(where: { $0.id == request.workflowID }) else { throw WorkflowDirectSessionError.reviewRequired }
         let references = try AgentWorkflowReferenceResolver.resolve(in: current, library: library)
         guard binding.matches(workflow: snapshot, references: request.referencedWorkflows, accountID: settings.accountScope ?? "local", conversation: canonical, profile: profile),
@@ -11450,7 +14822,11 @@ final class AppModel: ObservableObject {
     private func executeRoutineGroupSessionIfBound(_ request: AutomationRunRequest) async throws -> AutomationExecutionResult? {
         guard !agentMessagingAccountTransition else { throw CancellationError() }
         let generation = autoReviewAccountGeneration
-        let accountLease = try workflowExecutionScope.capture()
+        let baseLease = try workflowExecutionScope.capture()
+        let accountLease: AgentWorkflowExecutionScope.Lease
+        if let fence = request.eventExecutionFence {
+            accountLease = try baseLease.inheriting(AgentWorkflowExternalFence { operation in try fence.commit(operation) })
+        } else { accountLease = baseLease }
         guard let store = automationGroupBindingStore else { throw AutomationGroupSessionError.unavailable }
         let saved = await store.binding(automationID: request.automation.id)
         try accountLease.check()
@@ -11656,18 +15032,30 @@ final class AppModel: ObservableObject {
         catch { errorMessage = error.localizedDescription }
     }
 
-    func deleteAutomation(id: UUID) async {
-        guard let automationService else { return }
-        let affected = invalidateRoutineGroupExecutions(automationID: id)
-        for groupID in affected { await stopGroup(id: groupID) }
-        do { try await automationService.delete(id: id); await reloadAutomationDetails() }
-        catch { errorMessage = error.localizedDescription }
+    func deleteAutomation(_ automation: Automation) async {
+        guard !agentMessagingAccountTransition, let automationService else { return }
+        let generation = autoReviewAccountGeneration
+        do {
+            let lease = try workflowExecutionScope.capture()
+            let lifetime = AutomationStateChangeLifetime(executionFence: lease)
+            defer { lifetime.close() }
+            _ = try await automationService.applyStateChange(.init(operation: .delete, automation: automation), lifetime: lifetime)
+            try lease.check()
+            let affected = invalidateRoutineGroupExecutions(automationID: automation.id)
+            for groupID in affected { await stopGroup(id: groupID) }
+            await reloadAutomationDetails()
+        } catch is CancellationError {
+            return
+        } catch {
+            if generation == autoReviewAccountGeneration { errorMessage = FiliconLocalization.message(error.localizedDescription) }
+        }
     }
 
     func runAutomationNow(id: UUID) async {
         guard let automationService, let agentService else { return }
         do {
-            _ = try await automationService.runNow(id: id, executor: makeAutomationExecutor(agents: agentService, lane: .user))
+            let scope = try automationEventScope()
+            _ = try await automationService.runNow(id: id, executor: makeAutomationExecutor(agents: agentService, lane: .user), scope: scope)
             await reloadAutomationDetails()
         } catch { errorMessage = error.localizedDescription }
     }
@@ -11681,7 +15069,7 @@ final class AppModel: ObservableObject {
 
     func acknowledgeAutomationWake(id: UUID) async {
         guard let automationService else { return }
-        do { try await automationService.acknowledgeWake(id: id); await reloadAutomationDetails() }
+        do { try await automationService.acknowledgeWake(id: id, scope: automationEventScope()); await reloadAutomationDetails() }
         catch { errorMessage = error.localizedDescription }
     }
 
@@ -11801,6 +15189,10 @@ final class AppModel: ObservableObject {
             guard let owner = await agentService.profile(id: prompt.agentID), owner.archivedAt == nil,
                   !agentMessagingAccountTransition, generation == autoReviewAccountGeneration,
                   prompt.accountID == (settings.accountScope ?? "local") else { return }
+            let transcriptEntries = await automationService.spendGuardTranscriptEntries(accountID: prompt.accountID)
+            var entryID = presentation?.transcriptEntryID ?? transcriptEntries.first(where: {
+                $0.agentID == prompt.agentID && $0.cardID == prompt.id && $0.isPaused == prompt.isPaused && $0.answer == nil
+            })?.id
             let commit: AutomationSpendGuardCommitGuard
             if let presentation {
                 let lease = presentation.bindingLease
@@ -11813,12 +15205,23 @@ final class AppModel: ObservableObject {
                     }
                     return
                 }
-                commit = { try lease.withValidBinding($0) }
-            } else { commit = { try $0() } }
-            let transcriptEntries = await automationService.spendGuardTranscriptEntries(accountID: prompt.accountID)
-            let entryID = presentation?.transcriptEntryID ?? transcriptEntries.first(where: {
-                $0.agentID == prompt.agentID && $0.cardID == prompt.id && $0.isPaused == prompt.isPaused && $0.answer == nil
-            })?.id
+                guard let entry = transcriptEntries.first(where: { $0.id == presentation.transcriptEntryID }),
+                      let version = entry.ownerVersion,
+                      let observation = try await store.observeUniqueUnreadState(accountID: prompt.accountID, agentID: prompt.agentID),
+                      observation.conversationID == entry.conversationID, observation.ownerVersion == version,
+                      acceptsConversationSpendGuardPresentation(presentation) else { throw CancellationError() }
+                commit = { operation in try lease.withValidBinding { try observation.withReadState { _ in try operation() } } }
+            } else if let id = entryID, let entry = transcriptEntries.first(where: { $0.id == id }),
+                      let version = entry.ownerVersion,
+                      let observation = try await store.observeUniqueUnreadState(accountID: prompt.accountID, agentID: prompt.agentID),
+                      observation.conversationID == entry.conversationID, observation.ownerVersion == version {
+                commit = { operation in try observation.withReadState { _ in try operation() } }
+            } else {
+                // A workspace decision remains explicit even when an old chat
+                // outbox entry can no longer prove its original owner.
+                entryID = nil
+                commit = { try $0() }
+            }
             // A separate original lease outlives UI card retirement, but not an
             // account/ownership cycle while applying or queuing the choice.
             let accountLease = isBootstrapped ? try? workflowExecutionScope.capture() : nil
@@ -11976,7 +15379,8 @@ final class AppModel: ObservableObject {
               context.accountID == (settings.accountScope ?? "local"),
               conversationReadContexts[context.conversationID]?.id == context.id,
               let conversation = conversations.first(where: { $0.id == context.conversationID }),
-              conversationHasCurrentReadOwner(conversation), conversation.agentBinding == context.binding else { return false }
+              conversationHasCurrentReadOwner(conversation), conversation.agentBinding == context.binding,
+              conversationRecreationTokens[context.conversationID] == context.recreationToken else { return false }
         guard let epoch = context.visibleEpoch else { return true }
         return epoch == visibleConversationReadEpoch && canReadVisibleConversation && conversationWindowIsFocused
             && route == .conversation(context.conversationID) && selection == context.conversationID
@@ -12009,6 +15413,7 @@ final class AppModel: ObservableObject {
         }
         conversationReadContexts[id]?.lifetime.cancel()
         let context = ConversationReadContext(id: UUID(), conversationID: id, binding: conversation.agentBinding,
+            recreationToken: conversationRecreationTokens[id],
             accountID: settings.accountScope ?? "local", generation: autoReviewAccountGeneration,
             action: action, visibleEpoch: epoch, newestMessageID: conversation.messages.last?.id,
             newestDeliveryStatus: conversation.messages.last?.deliveryStatus, lifetime: .init())
@@ -12047,6 +15452,7 @@ final class AppModel: ObservableObject {
             }
             let state = try await store.updateReadState(conversationID: context.conversationID,
                 action: context.action, at: date, expectedBinding: context.binding,
+                recreationToken: context.recreationToken,
                 commit: { operation in try context.lifetime.commit(operation) })
             guard acceptsConversationRead(context) else { return false }
             publishConversationUnreadState(state, id: context.conversationID)
@@ -12108,6 +15514,10 @@ final class AppModel: ObservableObject {
         conversationWindowIsFocused = focused
         cancelVisibleConversationRead()
         cancelVisibleGroupRead()
+        if focused, isBootstrapped, !agentMessagingAccountTransition, let selection {
+            scheduleComposerSendRecovery(account: settings.accountScope ?? "local")
+            scheduleComposerLegacyStatus(for: selection)
+        }
     }
 
     var visibleGroupID: UUID? {
@@ -12258,6 +15668,7 @@ final class AppModel: ObservableObject {
             && !loadingMessageHistory.contains(read.conversationID)
             && !deletedConversationIDs.contains(read.conversationID)
             && conversations.first(where: { $0.id == read.conversationID })?.agentBinding == read.binding
+            && (read.bindingLease == nil || read.bindingLease?.recreationToken == conversationRecreationTokens[read.conversationID])
             && agents.contains(where: { $0.id == read.binding.agentID && $0.archivedAt == nil })
             && visibleConversationReadContext?.id == read.id
     }
@@ -12277,7 +15688,7 @@ final class AppModel: ObservableObject {
         automationSpendGuardLifetimes[pending.id] = (binding.agentID, pending.lifetime)
         do {
             let lease = try await store.leaseUniqueBinding(accountID: binding.accountID, agentID: binding.agentID, conversationID: id)
-            guard acceptsVisibleConversationRead(pending),
+            guard acceptsVisibleConversationRead(pending), lease.recreationToken == conversationRecreationTokens[id],
                   let profile = await agentService.profile(id: binding.agentID), profile.archivedAt == nil,
                   acceptsVisibleConversationRead(pending), lease.isActive else {
                 lease.close(); throw CancellationError()
@@ -12304,6 +15715,7 @@ final class AppModel: ObservableObject {
         do {
             let state = try await store.updateReadState(conversationID: read.conversationID,
                 action: .viewed(preserveManualUnread: true), at: date, expectedBinding: read.binding,
+                recreationToken: lease.recreationToken,
                 commit: { operation in try read.lifetime.commit { try lease.withValidBinding(operation) } })
             guard acceptsVisibleConversationRead(read) else { return false }
             publishConversationUnreadState(state, id: read.conversationID)
@@ -12357,10 +15769,12 @@ final class AppModel: ObservableObject {
             if let readLease {
                 let state = try await store.updateReadState(conversationID: readLease.conversationID, action: .read,
                     at: date, expectedBinding: readLease.binding,
+                    recreationToken: readLease.recreationToken,
                     commit: { operation in try lifetime.commit { try readLease.withValidBinding(operation) } })
                 guard generation == autoReviewAccountGeneration, !agentMessagingAccountTransition,
                       account == (settings.accountScope ?? "local"), lifetime.isCurrent else { return }
-                if conversations.first(where: { $0.id == readLease.conversationID })?.agentBinding == readLease.binding {
+                if conversations.first(where: { $0.id == readLease.conversationID })?.agentBinding == readLease.binding,
+                   conversationRecreationTokens[readLease.conversationID] == readLease.recreationToken {
                     publishConversationUnreadState(state, id: readLease.conversationID)
                 }
             }
@@ -12379,9 +15793,211 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func ingestAutomationEvent(_ event: AutomationEvent) async {
-        _ = await automationTriggerHub?.ingest(event)
-        await dispatchWorkflowAuthenticatedEvent(event)
+    /// Captures account, persona and session identity before durably accepting
+    /// an event that has already passed connector/webhook authentication.
+    @discardableResult
+    func dispatchWorkflowAuthenticatedEvent(_ event: AutomationEvent, account expectedAccount: String? = nil,
+                                            executionLease suppliedLease: AgentWorkflowExecutionScope.Lease? = nil,
+                                            sourceFence: AgentWorkflowEventCommitFence? = nil,
+                                            executionFence: AgentWorkflowEventCommitFence? = nil,
+                                            recoverySource: Data? = nil,
+                                            canCaptureRecoveryAccount: Bool = false) async -> Bool {
+        guard !agentMessagingAccountTransition, let workflowService,
+              let lease = try? workflowExecutionScope.capture(inheriting: suppliedLease) else { return false }
+        let account = settings.accountScope ?? "local"
+        guard expectedAccount == nil || expectedAccount == account else { return false }
+        let kind = event.kind.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kind.isEmpty else { return false }
+        let key = "connector:\(event.connectorID.uuidString.lowercased()):\(kind)"
+        do {
+            if try await workflowService.hasVerifiedEvent(event, accountID: account, executionLease: lease) { return true }
+            let recoveryAccount = if canCaptureRecoveryAccount {
+                try await captureWorkflowRecoveryAccount(accountID: account, lease: lease)
+            } else {
+                nil as (revision: UUID, fence: AgentWorkflowEventCommitFence)?
+            }
+            let snapshot = try await workflowService.verifiedSnapshot()
+            let matches = snapshot.workflows.filter { $0.isEnabled && $0.trigger == .event(key) }
+            let consentStore = workflowDirectBindingStore
+            var targets: [AgentWorkflowVerifiedEventTarget] = []
+            for workflow in matches {
+                try lease.check()
+                guard let consentStore else { throw WorkflowDirectSessionError.unavailable }
+                let saved = try await consentStore.binding(workflowID: workflow.id)
+                let session: AgentWorkflowEventSession = saved.map { .binding($0.id) } ?? .none
+                var targetLease = lease
+                var agentUnavailable = false
+                var recoveryPersona: QueuedAgentRecoveryIdentity?
+                if let agentID = workflow.agentID {
+                    guard let agentService else { throw WorkflowDirectSessionError.unavailable }
+                    if let profile = await agentService.profile(id: agentID), profile.archivedAt == nil {
+                        if recoverySource != nil {
+                            let (identity, persona) = try await agentService.captureQueuedRecoveryIdentity(profile)
+                            recoveryPersona = identity
+                            targetLease = try targetLease.inheriting(persona)
+                        } else {
+                            let persona = try await agentService.captureQueuedTurnIdentity(profile)
+                            targetLease = try targetLease.inheriting(persona)
+                        }
+                    } else {
+                        try lease.check()
+                        agentUnavailable = true
+                    }
+                }
+                var recoverySession: WorkflowSessionRecoveryIdentity?
+                var sessionFence: AgentWorkflowEventCommitFence?
+                if recoverySource != nil, !agentUnavailable {
+                    let identity = try await consentStore.captureRecoveryIdentity(workflowID: workflow.id,
+                                                                                  expected: saved, lease: targetLease)
+                    recoverySession = identity
+                    sessionFence = .init { operation in
+                        do { try consentStore.commitRecoveryIdentities([identity], operation: operation) }
+                        catch WorkflowDirectSessionError.reviewRequired { throw CancellationError() }
+                    }
+                }
+                targets.append(.init(workflow: workflow, lease: targetLease, session: session,
+                                     agentUnavailable: agentUnavailable, recoveryPersona: recoveryPersona,
+                                     recoverySession: recoverySession, sessionFence: sessionFence))
+            }
+            try lease.check()
+            let sessions = targets.compactMap(\.recoverySession)
+            let admissionFence: AgentWorkflowEventCommitFence?
+            if let sourceFence, let consentStore, !sessions.isEmpty {
+                admissionFence = .init { operation in
+                    try sourceFence.commit { try consentStore.commitRecoveryIdentities(sessions, operation: operation) }
+                }
+            } else { admissionFence = sourceFence }
+            let receiptFence = recoveryAccount?.fence.followed(by: admissionFence) ?? admissionFence
+            let runFence = recoveryAccount?.fence.followed(by: executionFence) ?? executionFence
+            _ = try await workflowService.enqueueVerifiedEvent(event, accountID: account, snapshot: snapshot,
+                targets: targets, executionLease: lease, sourceFence: receiptFence,
+                executionFence: runFence, recoverySource: recoverySource, recoveryAccountRevision: recoveryAccount?.revision)
+            return true
+        } catch is CancellationError { return false }
+        catch {
+            if (try? lease.check()) != nil { workflowError = error.localizedDescription }
+            return false
+        }
+    }
+
+    private func captureWorkflowRecoveryAccount(accountID: String, lease: AgentWorkflowExecutionScope.Lease)
+        async throws -> (revision: UUID, fence: AgentWorkflowEventCommitFence)? {
+        guard workflowRecoveryAccountCanCapture, workflowRecoveryAccountTransitions == 0, cloudAccountIsCurrent else { return nil }
+        let authority = workflowRecoveryAccountAuthority
+        let scopeLease = try workflowRecoveryAccountScope.capture()
+        let observed = try authority.observe()
+        let loginRevision: UUID?
+        let expiry: Date?
+        if case .signedIn(let session) = accountState {
+            guard let revision = try await accountRecoveryLoginRevision(accountID: accountID) else { return nil }
+            loginRevision = revision
+            expiry = session.expiresAt
+        } else {
+            loginRevision = nil
+            expiry = nil
+        }
+        guard workflowRecoveryAccountCanCapture, workflowRecoveryAccountTransitions == 0,
+              cloudAccountIsCurrent, (settings.accountScope ?? "local") == accountID else {
+            throw CancellationError()
+        }
+        guard let revision = try lease.commit({
+            try scopeLease.commit {
+                try authority.activate(accountID: accountID, loginRevision: loginRevision, after: observed)
+            }
+        }) else { return nil }
+        let fence = AgentWorkflowEventCommitFence { operation in
+            try scopeLease.commit {
+                try authority.commit(revision: revision, expiresAt: expiry, operation: operation)
+            }
+        }
+        return (revision, fence)
+    }
+
+    private func beginWorkflowRecoveryAccountTransition() {
+        workflowRecoveryAccountTransitions += 1
+        workflowRecoveryAccountScope.invalidate()
+        clearTeamsIdentity()
+        do {
+            _ = try revokeTeamsRecoverySession()
+        } catch {
+            workflowError = error.localizedDescription
+        }
+        do {
+            try workflowRecoveryAccountAuthority.revoke()
+            workflowRecoveryAccountCanCapture = true
+        } catch {
+            workflowRecoveryAccountCanCapture = false
+            workflowError = error.localizedDescription
+        }
+    }
+
+    func reconcileAbandonedWorkflowEvents() async {
+        guard !workflowEventRecoveryInProgress, cloudAccountIsCurrent, let workflowService,
+              let agentService, let sessions = workflowDirectBindingStore,
+              let ingress = automationIngress?.admissionAuthority,
+              let lease = try? workflowExecutionScope.capture() else { return }
+        let account = settings.accountScope ?? "local"
+        workflowEventRecoveryInProgress = true
+        defer { workflowEventRecoveryInProgress = false }
+        do {
+            let changed = try await workflowService.recoverVerifiedWebhookRuns(
+                accountID: account, agents: agentService, sessions: sessions, ingress: ingress, executionLease: lease,
+                restoreAccount: { [weak self] in try await self?.captureWorkflowRecoveryAccount(accountID: account, lease: lease) },
+                restoreTeams: { [weak self] in try await self?.restoreTeamsRecoveryLease() })
+            if changed { await reloadWorkflows(executionLease: lease) }
+        } catch is CancellationError {
+            return
+        } catch {
+            if (try? lease.check()) != nil { workflowError = error.localizedDescription }
+        }
+    }
+
+    @discardableResult
+    func ingestAutomationEvent(_ event: AutomationEvent, expectedAccount: String? = nil,
+                               executionLease suppliedLease: AgentWorkflowExecutionScope.Lease? = nil,
+                               sourceFence: AgentWorkflowEventCommitFence? = nil,
+                               executionFence: AgentWorkflowEventCommitFence? = nil,
+                               ingressLease: AutomationIngressRouteLease? = nil,
+                               teamsAuthorization: AutomationTeamsEventAuthorization? = nil,
+                               teamsLease: MicrosoftTeamsIdentityLease? = nil,
+                               teamsAccountExpiry: Date? = nil) async -> Bool {
+        // Both sinks are durable and idempotent: a partial handoff is safe
+        // for the sender to retry with the same delivery identity.
+        guard !agentMessagingAccountTransition, let lease = try? workflowExecutionScope.capture(inheriting: suppliedLease) else { return false }
+        let account = settings.accountScope ?? "local"
+        guard expectedAccount == nil || expectedAccount == account else { return false }
+        let scope = AutomationEventScope(accountID: account, ingressLease: ingressLease,
+                                         ingressAuthority: automationIngress?.admissionAuthority,
+                                         teamsAuthorization: teamsAuthorization, teamsIdentityLease: teamsLease,
+                                         teamsAccountExpiry: teamsAccountExpiry, commit: { operation in
+            try lease.commit {
+                if let sourceFence { try sourceFence.commit(operation) } else { try operation() }
+            }
+        })
+        // Capture only from a live verified ingress lease. Legacy unversioned
+        // routes remain accepted but are not marked recoverable.
+        let identity = try? ingressLease?.recoveryIdentity(event: event, teamsAuthorization: teamsAuthorization)
+        var workflowSource = sourceFence
+        var workflowExecution = executionFence
+        let teamsCanRecover = identity?.requiresTeamsIdentity == true && teamsRecoveryRevision != nil &&
+            sourceFence != nil && executionFence != nil
+        let recoverySource = (ingressLease?.isTeamsRoute == true && !teamsCanRecover ? nil : identity)
+            .flatMap { try? JSONEncoder().encode($0) }
+        if let teamsAuthorization, let sourceFence, let executionFence {
+            let teamsFence = AgentWorkflowEventCommitFence { operation in
+                do { try teamsAuthorization.commit(event: event, accountID: account, operation: operation) }
+                catch is MicrosoftTeamsIdentityError { throw CancellationError() }
+            }
+            workflowSource = sourceFence.followed(by: teamsFence)
+            workflowExecution = executionFence.followed(by: teamsFence)
+        }
+        guard await dispatchWorkflowAuthenticatedEvent(event, account: account, executionLease: lease,
+                                                       sourceFence: workflowSource, executionFence: workflowExecution,
+                                                       recoverySource: recoverySource,
+                                                       canCaptureRecoveryAccount: recoverySource != nil) else {
+            return false
+        }
+        return await automationTriggerHub?.ingest(event, scope: scope) ?? false
     }
 
     func setAutomationRuntimeActive(_ active: Bool) async {
@@ -12400,7 +16016,8 @@ final class AppModel: ObservableObject {
 
     private func materializeSpendGuardTranscript(_ entry: AutomationSpendGuardTranscriptEntry, lease: ConversationBindingLease,
                                                  lifetime: AutomationSpendGuardLifetime, generation: UInt64) async throws {
-        guard acceptsSpendGuardTranscript(entry, lease: lease, lifetime: lifetime, generation: generation),
+        guard let ownerVersion = entry.ownerVersion,
+              acceptsSpendGuardTranscript(entry, lease: lease, lifetime: lifetime, generation: generation),
               let canonical = try await store.conversation(id: entry.conversationID),
               canonical.agentBinding == lease.binding, canonical.hiddenAt == lease.legacyHiddenAt,
               acceptsSpendGuardTranscript(entry, lease: lease, lifetime: lifetime, generation: generation) else { throw CancellationError() }
@@ -12421,7 +16038,8 @@ final class AppModel: ObservableObject {
         let store = self.store
         let operation: @Sendable () async throws -> Conversation = {
             try await store.publishAutomationActivity(publication, expectedHiddenAt: lease.legacyHiddenAt,
-                activityAt: entry.createdAt, commit: { write in try lifetime.commit { try lease.withValidBinding(write) } })
+                activityAt: entry.createdAt, recreationToken: lease.recreationToken, expectedOwnerVersion: ownerVersion,
+                commit: { write in try lifetime.commit { try lease.withValidBinding(write) } })
         }
         if publication.messages.allSatisfy({ message in
             canonical.messages.contains { $0.id == message.id && $0.role == message.role && $0.text == message.text
@@ -12464,6 +16082,13 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func publishAutomationHistory(_ history: AutomationHistorySnapshot) {
+        automations = history.definitions
+        automationHistory = history.recentRuns
+        archivedAutomationRuns = history.archivedRuns
+        automationWakes = history.wakes
+    }
+
     func reloadAutomationDetails() async {
         guard !agentMessagingAccountTransition, let automationService else { return }
         automationSpendGuardLoadEpoch &+= 1
@@ -12474,6 +16099,10 @@ final class AppModel: ObservableObject {
             catch {
                 guard loadEpoch == automationSpendGuardLoadEpoch, generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
                       !agentMessagingAccountTransition else { return }
+                if case AutomationServiceError.storageUnavailable = error {
+                    errorMessage = FiliconLocalization.message(error.localizedDescription)
+                    return
+                }
                 invalidateConversationSpendGuardPresentations { _ in true }
                 if !(error is CancellationError) { errorMessage = FiliconLocalization.message(error.localizedDescription) }
                 return
@@ -12481,12 +16110,8 @@ final class AppModel: ObservableObject {
         }
         // Opening the shared workspace cannot imply reading every agent's
         // conversation. Owners are marked read by a separate scoped action.
-        let definitions = await automationService.list()
-        var histories: [UUID: [AutomationRun]] = [:]
-        for automation in definitions { histories[automation.id] = await automationService.history(automationID: automation.id) }
         let groupBindings = await automationGroupBindingStore?.list() ?? []
         let directBindings = await automationDirectBindingStore?.list() ?? []
-        let wakes = await automationService.pendingWakes()
         let spends = await automationService.spendGuardStates()
         guard loadEpoch == automationSpendGuardLoadEpoch, generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
               !agentMessagingAccountTransition else { return }
@@ -12519,6 +16144,9 @@ final class AppModel: ObservableObject {
                       canonical.agentBinding == binding, !isConversationHidden(canonical),
                       loadEpoch == automationSpendGuardLoadEpoch, generation == autoReviewAccountGeneration,
                       account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition else { continue }
+                guard let observation = try await store.observeUniqueUnreadState(accountID: account, agentID: prompt.agentID),
+                      observation.conversationID == canonical.id, observation.legacyHiddenAt == canonical.hiddenAt,
+                      let ownerVersion = observation.ownerVersion else { continue }
                 let lease: ConversationBindingLease
                 if let previous = conversationSpendGuardPresentations[canonical.id], previous.bindingLease.isActive,
                    previous.prompt.id == prompt.id, previous.prompt.generation == generation,
@@ -12539,8 +16167,9 @@ final class AppModel: ObservableObject {
                     continue
                 }
                 let entry = try await automationService.issueSpendGuardTranscript(agentID: prompt.agentID, cardID: prompt.id,
-                    accountID: account, conversationID: canonical.id, isPaused: prompt.isPaused, at: Date(), lifetime: lifetime,
-                    commit: { operation in try lease.withValidBinding(operation) })
+                    accountID: account, conversationID: canonical.id, isPaused: prompt.isPaused, at: Date(),
+                    ownerVersion: ownerVersion, lifetime: lifetime,
+                    commit: { operation in try lease.withValidBinding { try observation.withReadState { _ in try operation() } } })
                 try await materializeSpendGuardTranscript(entry, lease: lease, lifetime: lifetime, generation: generation)
                 guard let chat, canonical.id == chat.id, canonical.hiddenAt == chat.hiddenAt,
                       loadEpoch == automationSpendGuardLoadEpoch, generation == autoReviewAccountGeneration,
@@ -12585,6 +16214,13 @@ final class AppModel: ObservableObject {
         // and making an unrelated owner's next refresh appear to change it.
         let currentEntries = await automationService.spendGuardTranscriptEntries(accountID: account)
         let currentPrompts = prompts(for: await automationService.spendGuardStates())
+        let history: AutomationHistorySnapshot
+        do { history = try await automationService.historySnapshot(accountID: account) }
+        catch {
+            if loadEpoch == automationSpendGuardLoadEpoch, generation == autoReviewAccountGeneration,
+               !agentMessagingAccountTransition { errorMessage = FiliconLocalization.message(error.localizedDescription) }
+            return
+        }
         guard loadEpoch == automationSpendGuardLoadEpoch, generation == autoReviewAccountGeneration,
               account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition else {
             // Do not close a lease reused by a newer refresh.
@@ -12612,38 +16248,66 @@ final class AppModel: ObservableObject {
                 && entry.cardID == presentation.prompt.id && entry.answer == nil
         }.map { ($0.id, $0) })
         conversationSpendGuardPresentations = presentations
-        automations = definitions
+        publishAutomationHistory(history)
         automationGroupBindings = groupBindings
         automationDirectBindings = directBindings
-        automationHistory = histories
-        automationWakes = wakes
         automationSpendGuardPrompts = currentPrompts
         if let automationIngress {
-            let routes = await automationIngress.routes(), audit = await automationIngress.audits(limit: 100)
+            let snapshots: [AutomationIngressRouteSnapshot]
+            do { snapshots = try await automationIngress.routeSnapshots() }
+            catch { errorMessage = error.localizedDescription; return }
+            let routes = snapshots.map(\.route), audit = await automationIngress.audits(limit: 100)
             let status = await automationIngress.status()
             guard loadEpoch == automationSpendGuardLoadEpoch, generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
                   !agentMessagingAccountTransition else { return }
+            automationIngressRouteSnapshots = Dictionary(uniqueKeysWithValues: snapshots.map { ($0.route.id, $0) })
             automationIngressRoutes = routes; automationIngressAudit = audit; automationIngressStatus = status
+            let credentialStore = credentials
+            do {
+                try await automationIngress.cleanupRetiredSecrets { reference in
+                    try await credentialStore.remove(CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(reference)")))
+                }
+            } catch {
+                guard loadEpoch == automationSpendGuardLoadEpoch, generation == autoReviewAccountGeneration,
+                      account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition else { return }
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
     func saveAutomationIngressRoute(name: String, provider: AutomationIngressProvider, secret: String) async {
         guard let automationIngress else { errorMessage = l10n("Automation webhook ingress is unavailable."); return }
         let id = UUID(), reference = "route.\(id.uuidString.lowercased()).secret"
+        var creation: AutomationIngressCreationLease?
         do {
             let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { throw AutomationIngressError.missingSecret }
+            let route = AutomationIngressRoute(id: id, name: name, provider: provider, secretReference: reference)
+            let lease = try await automationIngress.beginRouteCreation(route)
+            creation = lease
             try await credentials.set(trimmed, for: CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(reference)")))
-            _ = try await automationIngress.saveRoute(.init(id: id, name: name, provider: provider, secretReference: reference))
+            _ = try await automationIngress.publishCreatedRoute(lease)
+            creation = nil
             await reloadAutomationDetails()
-        } catch { errorMessage = error.localizedDescription }
+        } catch {
+            let originalError = error.localizedDescription
+            if let creation {
+                do {
+                    try await automationIngress.cancelRouteCreation(creation)
+                    let credentialStore = credentials
+                    try await automationIngress.cleanupRetiredSecrets { reference in
+                        try await credentialStore.remove(CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(reference)")))
+                    }
+                } catch { errorMessage = "\(originalError) \(error.localizedDescription)"; return }
+            }
+            errorMessage = originalError
+        }
     }
 
-    func removeAutomationIngressRoute(id: UUID) async {
-        guard let automationIngress, let route = automationIngressRoutes.first(where: { $0.id == id }) else { return }
+    func removeAutomationIngressRoute(_ snapshot: AutomationIngressRouteSnapshot) async {
+        guard let automationIngress else { return }
         do {
-            try await automationIngress.removeRoute(id: id)
-            try? await credentials.remove(CredentialRef(providerID: ProviderID(rawValue: "automation.ingress.\(route.secretReference)")))
+            try await automationIngress.removeRouteAndRetireSecret(snapshot)
             await reloadAutomationDetails()
         } catch { errorMessage = error.localizedDescription }
     }
@@ -12684,17 +16348,43 @@ final class AppModel: ObservableObject {
     }
 
     func addMCPHTTPServer(identifier: String, displayName: String, endpoint: String) async {
+        guard !FiliconReleaseProfile.limitedBeta else { return }
         await invalidateAllMCPAuthorization()
         do {
             guard let url = URL(string: endpoint) else { throw MCPError.invalidConfiguration("Invalid endpoint URL.") }
             let config = try MCPServerConfig(identifier: identifier, displayName: displayName, transport: .streamableHTTP(url: url, headerReferences: [:]))
             mcpConfigs = try await mcpConfigStore.upsert(config)
+            try await mcpAccountLibrary.allowExplicitServerRecreation(identifier: config.identifier)
             mcpAccountDefinitions = try await mcpAccountLibrary.reconcile(existingConfigs: mcpConfigs)
             await applyMCPConfigs()
         } catch { errorMessage = error.localizedDescription }
     }
 
+    /// Creates a distinct user-owned Gmail MCP configuration and starts the
+    /// browser authorization only after the fixed destination is present.
+    func connectGmailMCP(clientID: String, allowDrafts: Bool) async {
+        guard !FiliconReleaseProfile.limitedBeta else { return }
+        do {
+            let oauth = try GmailMCPSetup.configuration(clientID: clientID, allowDrafts: allowDrafts)
+            let identifier = "gmail-\(UUID().uuidString.lowercased())"
+            errorMessage = nil
+            await addMCPHTTPServer(identifier: identifier, displayName: "Gmail", endpoint: GmailMCPSetup.serverEndpoint.absoluteString)
+            guard let config = mcpConfigs.first(where: { $0.identifier == identifier }),
+                  Self.mcpResourceEndpoint(config.transport) == GmailMCPSetup.serverEndpoint,
+                  let definition = mcpAccountDefinitions.first(where: { $0.id == identifier }),
+                  definition.accounts.contains(where: { $0.accountKey == "default" && $0.serverIdentifier == identifier }) else {
+                if errorMessage == nil { errorMessage = MCPAccountLifecycleError.accountNotFound.localizedDescription }
+                return
+            }
+            await authenticateMCPAccountOAuth(serverID: identifier, accountKey: "default",
+                authorizationEndpoint: oauth.authorizationEndpoint.absoluteString,
+                tokenEndpoint: oauth.tokenEndpoint.absoluteString, clientID: oauth.clientID,
+                scopes: oauth.scopes.joined(separator: " "), audience: "", requiredServer: config)
+        } catch { errorMessage = error.localizedDescription }
+    }
+
     func addMCPStdioServer(identifier: String, displayName: String, executable: String, arguments: [String]) async {
+        guard !FiliconReleaseProfile.limitedBeta else { return }
         await invalidateAllMCPAuthorization()
         do {
             let config = try MCPServerConfig(
@@ -12708,6 +16398,7 @@ final class AppModel: ObservableObject {
                 )
             )
             mcpConfigs = try await mcpConfigStore.upsert(config)
+            try await mcpAccountLibrary.allowExplicitServerRecreation(identifier: config.identifier)
             mcpAccountDefinitions = try await mcpAccountLibrary.reconcile(existingConfigs: mcpConfigs)
             await applyMCPConfigs()
         } catch { errorMessage = error.localizedDescription }
@@ -12760,6 +16451,7 @@ final class AppModel: ObservableObject {
     }
 
     func authenticateMCPAccount(serverID: String, accountKey: String, bearerToken: String) async {
+        guard !FiliconReleaseProfile.limitedBeta else { return }
         await invalidateAllMCPAuthorization()
         let token = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { errorMessage = l10n("Enter a bearer token."); return }
@@ -12770,26 +16462,42 @@ final class AppModel: ObservableObject {
             )
             cancelMCPAccountOAuth(slotID: slot.id)
             await mcpOAuthCoordinator.cancel(serverID: serverID, accountKey: accountKey)
-            guard var config = mcpConfigs.first(where: { $0.identifier == slot.serverIdentifier }) else {
+            guard let config = mcpConfigs.first(where: { $0.identifier == slot.serverIdentifier }) else {
                 throw MCPAccountLifecycleError.accountNotFound
             }
             if case .stdio = config.transport {
                 throw MCPError.invalidConfiguration("Bearer authentication applies only to HTTP MCP accounts.")
             }
-            let reference = Self.mcpAccountAuthorizationReference(slotID: slot.id)
-            try await credentials.set(authorizationValue, for: Self.mcpCredentialRef(reference: reference))
-            config.transport = Self.mcpTransport(config.transport, authorizationReference: reference)
+            guard let resourceEndpoint = Self.mcpResourceEndpoint(config.transport) else { throw MCPAccountLifecycleError.accountNotFound }
+            let operationID = UUID()
+            mcpCredentialWriteIDs[slot.id] = operationID
+            defer {
+                if mcpCredentialWriteIDs[slot.id] == operationID { mcpCredentialWriteIDs.removeValue(forKey: slot.id) }
+            }
+            let reference = Self.mcpAccountAuthorizationReference(slotID: slot.id, operationID: operationID)
+            var committed = false
             do {
-                mcpConfigs = try await mcpConfigStore.upsert(config)
+                try await mcpCredentialStore.storeAuthorization(authorizationValue, resourceEndpoint: resourceEndpoint, reference: reference)
+                try Task.checkCancellation()
+                guard mcpCredentialWriteIDs[slot.id] == operationID,
+                      Self.mcpConfigMatchesDestination(config, in: mcpConfigs) else { throw MCPAccountLifecycleError.concurrentMutation }
                 _ = try await mcpAccountLibrary.setAuthentication(
                     serverID: serverID, accountKey: accountKey,
-                    status: .authenticated, tokenReference: reference
+                    status: .authenticated, tokenReference: reference, ifUnchanged: slot
                 )
+                committed = true
+                guard mcpCredentialWriteIDs[slot.id] == operationID else { return }
+                try await reloadMCPAccountRuntime()
             } catch {
-                try? await credentials.remove(Self.mcpCredentialRef(reference: reference))
+                if !committed {
+                    do { try await mcpCredentialStore.remove(reference: reference) }
+                    catch {
+                        try? await mcpAccountLibrary.scheduleUnreferencedCredentialCleanup(reference)
+                        throw MCPAccountLifecycleError.credentialCleanupRequired(reference)
+                    }
+                }
                 throw error
             }
-            try await reloadMCPAccountRuntime()
         } catch { errorMessage = error.localizedDescription }
     }
 
@@ -12800,22 +16508,29 @@ final class AppModel: ObservableObject {
         tokenEndpoint: String,
         clientID: String,
         scopes: String,
-        audience: String
+        audience: String,
+        requiredServer: MCPServerConfig? = nil
     ) async {
+        guard !FiliconReleaseProfile.limitedBeta else { return }
         await invalidateAllMCPAuthorization()
         errorMessage = nil
         var startedSlot: MCPAccountSlot?
         var attemptID: UUID?
+        var pendingSlot: MCPAccountSlot?
         do {
             let slot = try Self.mcpAccountSlot(
                 definitions: mcpAccountDefinitions, serverID: serverID, accountKey: accountKey
             )
-            guard var config = mcpConfigs.first(where: { $0.identifier == slot.serverIdentifier }) else {
+            guard let config = mcpConfigs.first(where: { $0.identifier == slot.serverIdentifier }) else {
                 throw MCPAccountLifecycleError.accountNotFound
+            }
+            if let requiredServer, !Self.mcpConfigMatchesDestination(requiredServer, in: [config]) {
+                throw MCPAccountLifecycleError.concurrentMutation
             }
             guard !Self.mcpTransportIsStdio(config.transport) else {
                 throw MCPError.invalidConfiguration("OAuth applies only to HTTP MCP accounts.")
             }
+            guard let resourceEndpoint = Self.mcpResourceEndpoint(config.transport) else { throw MCPAccountLifecycleError.accountNotFound }
             let cleanAuthorizationEndpoint = authorizationEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanTokenEndpoint = tokenEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let authorizationURL = URL(string: cleanAuthorizationEndpoint),
@@ -12843,83 +16558,85 @@ final class AppModel: ObservableObject {
 
             // Starting a new flow intentionally revokes the old credential and
             // makes the durable account state accurately reflect the pending UI.
-            _ = try await mcpAccountLibrary.setAuthentication(
+            pendingSlot = try await mcpAccountLibrary.setAuthentication(
                 serverID: serverID, accountKey: accountKey,
-                status: .pending, tokenReference: nil
+                status: .pending, tokenReference: nil, ifUnchanged: slot
             )
-            config.transport = Self.mcpTransport(config.transport, authorizationReference: nil)
-            mcpConfigs = try await mcpConfigStore.upsert(config)
+            guard mcpOAuthAttemptIDs[slot.id] == newAttemptID else { throw MCPOAuthError.superseded }
             try await reloadMCPAccountRuntime()
-            try requireCurrentMCPAttempt(newAttemptID, slot: slot, serverID: serverID, accountKey: accountKey)
+            try requireCurrentMCPAttempt(newAttemptID, slot: slot, serverID: serverID, accountKey: accountKey, config: config)
 
             let listener = ChannelOAuthLoopbackServer()
             mcpOAuthListeners[slot.id] = listener
-            let callbackURL = try await listener.start()
-            try requireCurrentMCPAttempt(newAttemptID, slot: slot, serverID: serverID, accountKey: accountKey)
+            let callbackURL = try await withTaskCancellationHandler {
+                try await listener.start()
+            } onCancel: { listener.cancel() }
+            try requireCurrentMCPAttempt(newAttemptID, slot: slot, serverID: serverID, accountKey: accountKey, config: config)
             let request = try await mcpOAuthFlowCoordinator.begin(
                 serverID: serverID,
                 accountKey: accountKey,
                 configuration: oauthConfiguration,
                 callbackURL: callbackURL
             )
+            if let checkpoint = mcpOAuthBeforeBrowserHandoff { await checkpoint() }
+            try requireCurrentMCPAttempt(newAttemptID, slot: slot, serverID: serverID, accountKey: accountKey, config: config)
             guard mcpOAuthBrowserOpener(request.authorizationURL) else {
                 await mcpOAuthCoordinator.cancel(serverID: serverID, accountKey: accountKey)
                 throw ChannelOAuthBrowserError.couldNotOpenBrowser
             }
-            let callback = try await listener.waitForCallback(timeout: .seconds(600))
-            try requireCurrentMCPAttempt(newAttemptID, slot: slot, serverID: serverID, accountKey: accountKey)
+            let callback = try await withTaskCancellationHandler {
+                try await listener.waitForCallback(timeout: .seconds(600))
+            } onCancel: { listener.cancel() }
+            try requireCurrentMCPAttempt(newAttemptID, slot: slot, serverID: serverID, accountKey: accountKey, config: config)
             let token = try await mcpOAuthFlowCoordinator.complete(
                 callbackURL: callback,
                 request: request,
                 configuration: oauthConfiguration
             )
-            try requireCurrentMCPAttempt(newAttemptID, slot: slot, serverID: serverID, accountKey: accountKey)
+            try requireCurrentMCPAttempt(newAttemptID, slot: slot, serverID: serverID, accountKey: accountKey, config: config)
 
-            let reference = Self.mcpAccountAuthorizationReference(slotID: slot.id)
-            try await credentials.set(
-                token.authorizationHeaderValue,
-                for: Self.mcpCredentialRef(reference: reference)
-            )
+            let reference = Self.mcpAccountAuthorizationReference(slotID: slot.id, operationID: newAttemptID)
+            var committed = false
             do {
-                try requireCurrentMCPAttempt(newAttemptID, slot: slot, serverID: serverID, accountKey: accountKey)
-                guard var exactConfig = mcpConfigs.first(where: { $0.identifier == slot.serverIdentifier }) else {
-                    throw MCPAccountLifecycleError.accountNotFound
-                }
-                exactConfig.transport = Self.mcpTransport(exactConfig.transport, authorizationReference: reference)
-                mcpConfigs = try await mcpConfigStore.upsert(exactConfig)
-                try requireCurrentMCPAttempt(newAttemptID, slot: slot, serverID: serverID, accountKey: accountKey)
+                try await mcpCredentialStore.storeOAuth(token, tokenEndpoint: oauthConfiguration.tokenEndpoint,
+                                                        clientID: oauthConfiguration.clientID, resourceEndpoint: resourceEndpoint, reference: reference)
+                try requireCurrentMCPAttempt(newAttemptID, slot: slot, serverID: serverID, accountKey: accountKey, config: config)
+                guard let pendingSlot else { throw MCPOAuthError.superseded }
                 _ = try await mcpAccountLibrary.setAuthentication(
                     serverID: serverID, accountKey: accountKey,
-                    status: .authenticated, tokenReference: reference
+                    status: .authenticated, tokenReference: reference, ifUnchanged: pendingSlot
                 )
+                committed = true
             } catch {
-                try? await credentials.remove(Self.mcpCredentialRef(reference: reference))
+                if !committed {
+                    do { try await mcpCredentialStore.remove(reference: reference) }
+                    catch {
+                        try? await mcpAccountLibrary.scheduleUnreferencedCredentialCleanup(reference)
+                        throw MCPAccountLifecycleError.credentialCleanupRequired(reference)
+                    }
+                }
                 throw error
             }
-            // Refresh tokens are deliberately not persisted until refresh is
-            // implemented. They remain transient and never enter JSON or logs.
-            _ = token.refreshToken
+            guard mcpOAuthAttemptIDs[slot.id] == newAttemptID else { return }
             finishMCPAccountOAuth(slotID: slot.id, attemptID: newAttemptID)
             try await reloadMCPAccountRuntime()
         } catch {
-            if let slot = startedSlot, let attemptID,
+            if let slot = startedSlot, let attemptID, let pendingSlot,
                mcpOAuthAttemptIDs[slot.id] == attemptID {
                 finishMCPAccountOAuth(slotID: slot.id, attemptID: attemptID)
                 await mcpOAuthCoordinator.cancel(serverID: serverID, accountKey: accountKey)
                 do {
                     _ = try await mcpAccountLibrary.setAuthentication(
                         serverID: serverID, accountKey: accountKey,
-                        status: .failed, tokenReference: nil
+                        status: .failed, tokenReference: nil, ifUnchanged: pendingSlot
                     )
-                    if var config = mcpConfigs.first(where: { $0.identifier == slot.serverIdentifier }) {
-                        config.transport = Self.mcpTransport(config.transport, authorizationReference: nil)
-                        mcpConfigs = try await mcpConfigStore.upsert(config)
-                    }
                     try await reloadMCPAccountRuntime()
                 } catch {
                     errorMessage = error.localizedDescription
                     return
                 }
+            } else if let slot = startedSlot, let attemptID {
+                finishMCPAccountOAuth(slotID: slot.id, attemptID: attemptID)
             }
             errorMessage = error.localizedDescription
         }
@@ -12961,10 +16678,6 @@ final class AppModel: ObservableObject {
             cancelMCPAccountOAuth(slotID: slot.id)
             await mcpOAuthCoordinator.cancel(serverID: serverID, accountKey: accountKey)
             try await mcpAccountLibrary.logout(serverID: serverID, accountKey: accountKey)
-            if var config = mcpConfigs.first(where: { $0.identifier == slot.serverIdentifier }) {
-                config.transport = Self.mcpTransport(config.transport, authorizationReference: nil)
-                mcpConfigs = try await mcpConfigStore.upsert(config)
-            }
             try await reloadMCPAccountRuntime()
         } catch { errorMessage = error.localizedDescription }
     }
@@ -12978,9 +16691,6 @@ final class AppModel: ObservableObject {
             cancelMCPAccountOAuth(slotID: slot.id)
             await mcpOAuthCoordinator.cancel(serverID: serverID, accountKey: accountKey)
             try await mcpAccountLibrary.removeAccount(serverID: serverID, accountKey: accountKey)
-            if let config = mcpConfigs.first(where: { $0.identifier == slot.serverIdentifier }) {
-                mcpConfigs = try await mcpConfigStore.remove(id: config.id)
-            }
             try await reloadMCPAccountRuntime()
         } catch { errorMessage = error.localizedDescription }
     }
@@ -13001,13 +16711,19 @@ final class AppModel: ObservableObject {
     }
 
     private func reloadMCPAccountRuntime() async throws {
+        beginMCPCatalogTransition()
+        defer { endMCPCatalogTransition() }
         await invalidateAllMCPAuthorization()
         mcpAccountDefinitions = try await mcpAccountLibrary.list()
         mcpConfigs = try await mcpAccountLibrary.materializeRuntimeConfigs(existingConfigs: mcpConfigs)
-        try await saveMCPConfigsWithQuota(mcpConfigs)
         try await mcpService.replaceConfigs(mcpConfigs)
-        mcpCatalog = await mcpService.catalog()
+        mcpCatalog = MCPCatalogSnapshot(revision: mcpCatalog.revision &+ 1, tools: [], statuses: [:])
         await installMCPTools()
+        try await saveMCPConfigsWithQuota(mcpConfigs)
+        if try await mcpAccountLibrary.retryPendingCredentialCleanup() > 0 {
+            errorMessage = l10n("Some previous MCP credentials could not be removed. Cleanup will retry when they are no longer in use.")
+        }
+        await acceptMCPServiceCatalog(await mcpService.catalog())
     }
 
     private func saveMCPConfigsWithQuota(_ configs: [MCPServerConfig]) async throws {
@@ -13089,7 +16805,10 @@ final class AppModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
         do {
             let reference = Self.mcpAuthorizationReference(for: id)
-            try await credentials.set(trimmed, for: CredentialRef(providerID: ProviderID(rawValue: "mcp.\(reference)")))
+            guard let resourceEndpoint = Self.mcpResourceEndpoint(config.transport) else {
+                throw MCPError.invalidConfiguration("Authorization headers apply only to HTTP MCP servers.")
+            }
+            try await mcpCredentialStore.storeAuthorization(trimmed, resourceEndpoint: resourceEndpoint, reference: reference)
             switch config.transport {
             case .streamableHTTP(let url, var references):
                 references["Authorization"] = reference
@@ -13116,33 +16835,79 @@ final class AppModel: ObservableObject {
         }
         do {
             mcpConfigs = try await mcpConfigStore.remove(id: id)
-            try? await credentials.remove(CredentialRef(providerID: ProviderID(rawValue: "mcp.\(Self.mcpAuthorizationReference(for: id))")))
+            try? await mcpCredentialStore.remove(reference: Self.mcpAuthorizationReference(for: id))
             await applyMCPConfigs()
         } catch { errorMessage = error.localizedDescription }
     }
 
     func refreshMCP() async {
+        beginMCPCatalogTransition()
+        defer { endMCPCatalogTransition() }
         await invalidateAllMCPAuthorization()
+        do {
+            if try await mcpAccountLibrary.retryPendingCredentialCleanup() > 0 {
+                errorMessage = l10n("Some previous MCP credentials could not be removed. Cleanup will retry when they are no longer in use.")
+            }
+        } catch { errorMessage = error.localizedDescription }
         await mcpService.refresh()
-        mcpCatalog = await mcpService.catalog()
-        await installMCPTools()
+        await acceptMCPServiceCatalog(await mcpService.catalog())
     }
 
     private func applyMCPConfigs() async {
+        beginMCPCatalogTransition()
+        defer { endMCPCatalogTransition() }
         do {
             await invalidateAllMCPAuthorization()
             try await mcpService.replaceConfigs(mcpConfigs)
-            mcpCatalog = await mcpService.catalog()
-            await installMCPTools()
+            if try await mcpAccountLibrary.retryPendingCredentialCleanup() > 0 {
+                errorMessage = l10n("Some previous MCP credentials could not be removed. Cleanup will retry when they are no longer in use.")
+            }
+            await acceptMCPServiceCatalog(await mcpService.catalog())
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func beginMCPCatalogTransition() {
+        mcpCatalogTransitionDepth += 1
+    }
+
+    private func endMCPCatalogTransition() {
+        mcpCatalogTransitionDepth -= 1
+        guard mcpCatalogTransitionDepth == 0, let event = mcpDeferredBackgroundEvent else { return }
+        mcpDeferredBackgroundEvent = nil
+        Task { @MainActor [weak self] in await self?.handleBackgroundMCPCatalogEvent(event) }
+    }
+
+    private func handleBackgroundMCPCatalogEvent(_ event: MCPBackgroundCatalogEvent) async {
+        if let identifier = event.retiredServerIdentifier, let version = event.retiredConfigurationVersion {
+            for browser in mcpResourceBrowsers.values where browser.serverIdentifier == identifier && browser.configurationVersion <= version {
+                browser.close()
+            }
+            await mcpApprovalBroker.retireCatalog(serverIdentifier: identifier, through: version)
+        }
+        if mcpCatalogTransitionDepth > 0 {
+            if mcpDeferredBackgroundEvent.map({ $0.snapshot.revision < event.snapshot.revision }) ?? true {
+                mcpDeferredBackgroundEvent = event
+            }
+            return
+        }
+        await acceptMCPServiceCatalog(event.snapshot)
+    }
+
+    private func acceptMCPServiceCatalog(_ snapshot: MCPCatalogSnapshot) async {
+        guard snapshot.revision >= mcpAcceptedServiceRevision,
+              await mcpService.isCurrentCatalogRevision(snapshot.revision),
+              snapshot.revision >= mcpAcceptedServiceRevision else { return }
+        mcpAcceptedServiceRevision = snapshot.revision
+        mcpCatalog = snapshot
+        await installMCPTools()
     }
 
     private static func mcpAuthorizationReference(for id: UUID) -> String {
         "keychain:server.\(id.uuidString.lowercased()).authorization"
     }
 
-    private static func mcpAccountAuthorizationReference(slotID: UUID) -> String {
-        "keychain:account.\(slotID.uuidString.lowercased()).authorization"
+    private static func mcpAccountAuthorizationReference(slotID: UUID, operationID: UUID) -> String {
+        "keychain:account.\(slotID.uuidString.lowercased()).authorization.\(operationID.uuidString.lowercased())"
     }
 
     private static func mcpCredentialRef(reference: String) -> CredentialRef {
@@ -13153,21 +16918,25 @@ final class AppModel: ObservableObject {
         _ attemptID: UUID,
         slot: MCPAccountSlot,
         serverID: String,
-        accountKey: String
+        accountKey: String,
+        config: MCPServerConfig
     ) throws {
+        try Task.checkCancellation()
         guard mcpOAuthAttemptIDs[slot.id] == attemptID,
               let current = mcpAccountDefinitions
                 .first(where: { $0.id == serverID })?
                 .accounts.first(where: { $0.id == slot.id }),
               current.accountKey == accountKey,
               current.serverIdentifier == slot.serverIdentifier,
-              current.authStatus == .pending else {
+              current.authStatus == .pending,
+              Self.mcpConfigMatchesDestination(config, in: mcpConfigs) else {
             throw MCPOAuthError.superseded
         }
     }
 
     private func cancelMCPAccountOAuth(slotID: UUID) {
         mcpOAuthAttemptIDs.removeValue(forKey: slotID)
+        mcpCredentialWriteIDs.removeValue(forKey: slotID)
         mcpOAuthInProgressSlotIDs.remove(slotID)
         mcpOAuthListeners.removeValue(forKey: slotID)?.cancel()
     }
@@ -13182,6 +16951,19 @@ final class AppModel: ObservableObject {
     private static func mcpTransportIsStdio(_ transport: MCPTransportConfiguration) -> Bool {
         if case .stdio = transport { return true }
         return false
+    }
+
+    private static func mcpResourceEndpoint(_ transport: MCPTransportConfiguration) -> URL? {
+        switch transport {
+        case .streamableHTTP(let url, _), .legacySSE(let url, _): return url
+        case .stdio: return nil
+        }
+    }
+
+    private static func mcpConfigMatchesDestination(_ expected: MCPServerConfig, in configs: [MCPServerConfig]) -> Bool {
+        guard let current = configs.first(where: { $0.identifier == expected.identifier }), current.id == expected.id,
+              let endpoint = mcpResourceEndpoint(expected.transport) else { return false }
+        return mcpResourceEndpoint(current.transport) == endpoint
     }
 
     private static func mcpTransport(
@@ -13247,16 +17029,18 @@ final class AppModel: ObservableObject {
     }
 
     private func installMCPTools() async {
+        guard !FiliconReleaseProfile.limitedBeta else { return }
         let approvals = mcpApprovalBroker
         let dispatcher = mcpDispatcher
         let authorization = mcpAuthorization
-        var executors: [any ToolExecutor] = mcpCatalog.tools.map { tool in
+        var executors: [any ToolExecutor] = mcpCatalog.tools.compactMap { tool in
+            guard let version = mcpCatalog.configurationVersions[tool.serverIdentifier] else { return nil }
             let identity = mcpExecutionIdentity(serverIdentifier: tool.serverIdentifier)
             return AuthorizedMCPToolExecutor(
                 dispatcher: dispatcher, authorization: authorization, approvals: approvals,
                 tool: tool, accountIdentifier: identity.accountIdentifier,
                 serverName: identity.serverName, accountName: identity.accountName,
-                policy: mcpDispatchPolicy(serverIdentifier: tool.serverIdentifier)
+                policy: mcpDispatchPolicy(serverIdentifier: tool.serverIdentifier), expectedConfigurationVersion: version
             )
         }
         executors.append(contentsOf: LocalAppToolExecutor.all(
@@ -13299,6 +17083,356 @@ final class AppModel: ObservableObject {
                 return
             }
         }
+    }
+
+    func resolveMCPForm(_ form: MCPFormPresentation, resolution: AppMCPFormResolution) {
+        Task {
+            if resolution == .openURL {
+                guard await mcpApprovalBroker.openURLIfMatches(form, opener: mcpOAuthBrowserOpener) else {
+                    errorMessage = l10n("Could not open this MCP request. It may have expired or been cancelled.")
+                    return
+                }
+                return
+            }
+            guard await mcpApprovalBroker.resolveFormIfMatches(form, resolution: resolution) else {
+                errorMessage = l10n("This MCP approval is stale or has already been handled.")
+                return
+            }
+        }
+    }
+
+    func canBrowseMCPResources(definition: MCPServerDefinition, slot: MCPAccountSlot) -> Bool {
+        guard let current = mcpAccountDefinitions.first(where: { $0.id == definition.id }),
+              current.accounts.contains(slot),
+              let config = mcpConfigs.first(where: { $0.identifier == slot.serverIdentifier }), config.enabled,
+              mcpCatalog.configurationVersions[slot.serverIdentifier] != nil else { return false }
+        return mcpDispatchPolicy(serverIdentifier: slot.serverIdentifier).effectiveMode != .never
+    }
+
+    func makeMCPResourceBrowser(definition: MCPServerDefinition, slot: MCPAccountSlot,
+                                conversationID: UUID? = nil) -> MCPResourceBrowserSession? {
+        guard canBrowseMCPResources(definition: definition, slot: slot),
+              let config = mcpConfigs.first(where: { $0.identifier == slot.serverIdentifier }),
+              let version = mcpCatalog.configurationVersions[slot.serverIdentifier] else { return nil }
+        var destination: MCPComposerDestination?
+        if let conversationID {
+            guard isCurrentComposerDraftReady, selection == conversationID,
+                  !deletedConversationIDs.contains(conversationID),
+                  let conversation = conversations.first(where: { $0.id == conversationID }),
+                  conversation.agentBinding.map({ $0.accountID == (settings.accountScope ?? "local") }) ?? true else { return nil }
+            destination = .init(conversationID: conversationID, accountID: settings.accountScope ?? "local",
+                                accountGeneration: autoReviewAccountGeneration, scopeEpoch: composerScopeEpoch,
+                                binding: conversation.agentBinding)
+        }
+        let session = MCPResourceBrowserSession(config: config, slot: slot, definitionID: definition.id,
+            serverName: definition.displayName, configurationVersion: version, service: mcpService,
+            broker: mcpApprovalBroker, authorization: mcpAuthorization, destination: destination)
+        mcpResourceBrowsers[session.id] = session
+        return session
+    }
+
+    private struct MCPDraftSource<Value: Encodable>: Encodable {
+        let kind: String
+        let server: String
+        let account: String
+        let identifier: String
+        let value: Value
+    }
+
+    private struct MCPDraftAttachmentSource: Encodable {
+        let contentURI: String?
+        let attachment: AttachmentMetadata
+    }
+
+    private func acceptsMCPDraftInsertion(_ session: MCPResourceBrowserSession, authorityHeld: Bool = false) -> Bool {
+        guard let target = session.destination, !session.closed, !session.loading,
+              mcpResourceBrowsers[session.id] === session,
+              isCurrentComposerDraftReady, selection == target.conversationID,
+              composerScopeEpoch == target.scopeEpoch, autoReviewAccountGeneration == target.accountGeneration,
+              (settings.accountScope ?? "local") == target.accountID,
+              target.binding.map({ $0.accountID == target.accountID }) ?? true,
+              !deletedConversationIDs.contains(target.conversationID),
+              conversations.contains(where: { $0.id == target.conversationID && $0.agentBinding == target.binding }),
+              target.binding.map({ binding in conversations.filter { $0.agentBinding == binding }.count == 1 }) ?? true,
+              let definition = mcpAccountDefinitions.first(where: { $0.id == session.definitionID }),
+              canBrowseMCPResources(definition: definition, slot: session.originalSlot),
+              mcpConfigs.contains(session.originalConfig),
+              mcpCatalog.configurationVersions[session.serverIdentifier] == session.configurationVersion else { return false }
+        if !authorityHeld, (try? session.promptInsertionAuthority().commit {}) == nil { return false }
+        return true
+    }
+
+    private func appendMCPDraftJSON<Value: Encodable>(_ source: MCPDraftSource<Value>,
+                                                       session: MCPResourceBrowserSession, authorityHeld: Bool = false) -> Bool {
+        guard acceptsMCPDraftInsertion(session, authorityHeld: authorityHeld) else { return false }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(source), let text = String(data: data, encoding: .utf8) else { return false }
+        let append = { self.draft += (self.draft.isEmpty ? "" : "\n\n") + text }
+        if authorityHeld { append(); return true }
+        return (try? session.promptInsertionAuthority().commit { append(); return true }) ?? false
+    }
+
+    @discardableResult func insertMCPResourceJSON(_ session: MCPResourceBrowserSession, index: Int) -> Bool {
+        guard session.section != .prompts, session.hasRead, let selected = session.selected,
+              session.contents.indices.contains(index) else { return false }
+        return appendMCPDraftJSON(.init(kind: "mcp_resource", server: session.serverIdentifier,
+            account: session.accountIdentifier, identifier: selected.uri, value: session.contents[index]), session: session)
+    }
+
+    @discardableResult func insertMCPPromptJSON(_ session: MCPResourceBrowserSession) -> Bool {
+        guard session.section == .prompts, let prompt = session.selectedPrompt, let result = session.promptResult else { return false }
+        return appendMCPDraftJSON(.init(kind: "mcp_prompt", server: session.serverIdentifier,
+            account: session.accountIdentifier, identifier: prompt.name, value: result), session: session)
+    }
+
+    private struct PreparedMCPPromptTurn {
+        let id: UUID
+        let role: MessageRole
+        let text: String
+        let originalContentJSON: String
+        let media: Data?
+        let mime: String?
+    }
+
+    private func mcpPromptModality(_ mime: String) -> AIModelModality? {
+        if mime.hasPrefix("image/") { return .image }
+        if mime.hasPrefix("audio/") { return .audio }
+        if mime.hasPrefix("video/") { return .video }
+        if mime.hasPrefix("text/") || mime == "application/pdf" { return .document }
+        return nil
+    }
+
+    private func prepareMCPPromptTurns(_ result: MCPPromptResult, model: AIModel?) throws -> [PreparedMCPPromptTurn] {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        guard !result.messages.isEmpty, result.messages.count <= 1_000,
+              try encoder.encode(result).count <= 4 * 1_024 * 1_024 else { throw MCPError.outputLimitExceeded }
+        return try result.messages.map { message in
+            guard let role = MessageRole(rawValue: message.role), role == .user || role == .assistant,
+                  let fields = message.content.objectValue, let type = fields["type"]?.stringValue else {
+                throw MCPError.malformedMessage("prompt message")
+            }
+            let original = String(decoding: try encoder.encode(message.content), as: UTF8.self)
+            var text = "", media: Data?, mime: String?
+            switch type {
+            case "text":
+                guard let value = fields["text"]?.stringValue else { throw MCPError.malformedMessage("prompt text") }
+                text = value
+            case "image", "audio":
+                guard let encoded = fields["data"]?.stringValue, let bytes = Data(base64Encoded: encoded),
+                      let raw = fields["mimeType"]?.stringValue else { throw MCPError.malformedMessage("prompt media") }
+                let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard value.hasPrefix(type + "/") else { throw MCPError.malformedMessage("prompt media type") }
+                media = bytes; mime = value
+            case "resource":
+                guard let resource = fields["resource"]?.objectValue,
+                      let uri = resource["uri"]?.stringValue, !uri.isEmpty,
+                      resource["mimeType"] == nil || resource["mimeType"]?.stringValue != nil else { throw MCPError.malformedMessage("prompt resource") }
+                if resource["text"]?.stringValue != nil, resource["blob"] == nil {
+                    // Providers do not have an MCP resource block. Keep the
+                    // exact URI and text together in a clearly typed JSON value.
+                    text = String(decoding: try encoder.encode(MCPJSONValue.object(resource)), as: UTF8.self)
+                } else if let encoded = resource["blob"]?.stringValue, resource["text"] == nil,
+                          let bytes = Data(base64Encoded: encoded), let raw = resource["mimeType"]?.stringValue {
+                    var reference = resource; reference.removeValue(forKey: "blob")
+                    text = String(decoding: try encoder.encode(MCPJSONValue.object(reference)), as: UTF8.self)
+                    media = bytes; mime = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                } else { throw MCPError.malformedMessage("prompt resource") }
+            case "resource_link":
+                guard let uri = fields["uri"]?.stringValue, !uri.isEmpty,
+                      let name = fields["name"]?.stringValue, !name.isEmpty else { throw MCPError.malformedMessage("prompt resource link") }
+                text = original
+            default: throw MCPError.malformedMessage("unsupported prompt content")
+            }
+            if let mime {
+                guard let modality = mcpPromptModality(mime) else { throw MCPError.malformedMessage("unsupported prompt media type") }
+                if let model, !model.capabilities.inputModalities.contains(modality) {
+                    throw MCPError.capabilityUnavailable("The selected model does not accept this prompt content.")
+                }
+            }
+            return PreparedMCPPromptTurn(id: UUID(), role: role, text: text, originalContentJSON: original, media: media, mime: mime)
+        }
+    }
+
+    @discardableResult func insertMCPPromptTurns(_ session: MCPResourceBrowserSession) async -> MCPPromptInsertionOutcome {
+        guard acceptsMCPDraftInsertion(session), session.section == .prompts, let target = session.destination,
+              let prompt = session.selectedPrompt, let result = session.promptResult,
+              let conversation = selectedConversation, !isConversationWorking(target.conversationID),
+              pendingDirectFailureSaves[target.conversationID] == nil,
+              mcpPromptInsertionFences[session.id] == nil, let lifecycle = attachmentLifecycle else { return .stale }
+        let turns: [PreparedMCPPromptTurn]
+        do { turns = try prepareMCPPromptTurns(result, model: selectedModel) }
+        catch { return .unsupported }
+        let scopeFence = MCPReplyFence()
+        mcpPromptInsertionFences[session.id] = .init(conversationID: target.conversationID, fence: scopeFence)
+        let authority = session.promptInsertionAuthority().adding(scopeFence)
+        defer {
+            if mcpPromptInsertionFences[session.id]?.fence === scopeFence { mcpPromptInsertionFences.removeValue(forKey: session.id) }
+            scopeFence.invalidate()
+        }
+        let account = target.accountID, generation = target.accountGeneration
+        let conversationID = target.conversationID, revision = session.contentRevision
+        beginAttachmentImport(conversationID: conversationID)
+        defer { endAttachmentImport(conversationID: conversationID) }
+        var staged: [(upload: StagedAttachment, messageID: UUID)] = []
+        func abortStaged() async { for item in staged { try? await lifecycle.abort(item.upload) } }
+        do {
+            try authority.commit {}
+            guard let snapshot = try await store.conversationWithIncarnation(id: conversationID),
+                  snapshot.recreationToken == conversationRecreationTokens[conversationID],
+                  snapshot.conversation.agentBinding == conversation.agentBinding,
+                  snapshot.conversation.providerID == conversation.providerID,
+                  snapshot.conversation.modelID == conversation.modelID,
+                  snapshot.conversation.reasoningEffort == conversation.reasoningEffort,
+                  snapshot.conversation.hiddenAt == conversation.hiddenAt,
+                  acceptsMCPDraftInsertion(session), session.contentRevision == revision else { return .stale }
+            var messages: [ChatMessage] = []
+            let now = Date()
+            for (index, turn) in turns.enumerated() {
+                try Task.checkCancellation(); try authority.commit {}
+                var attachments: [AttachmentMetadata] = []
+                if let bytes = turn.media, let mime = turn.mime {
+                    let ext = UTType(mimeType: mime)?.preferredFilenameExtension ?? "bin"
+                    let safe = !ext.isEmpty && ext.utf8.count <= 12 && ext.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) } ? ext : "bin"
+                    let upload = try await stageCapturedAttachment(data: bytes, filename: "mcp-prompt-\(index + 1).\(safe)", declaredMIMEType: mime)
+                    staged.append((upload, turn.id)); attachments = [upload.metadata]
+                }
+                let source = MCPPromptMessageSource(server: session.serverIdentifier, account: session.accountIdentifier,
+                    prompt: prompt.name, promptDescription: index == 0 ? result.description : nil,
+                    index: index, count: turns.count, originalContentJSON: turn.originalContentJSON)
+                let notice = NoticeTranscriptCard(title: "MCP prompt message",
+                    message: "\(session.serverName) · \(session.accountName) · \(String(prompt.name.prefix(500)))", mcpPromptSource: source)
+                let card = TranscriptCard(lifecycle: .succeeded, createdAt: now, updatedAt: now, payload: .notice(notice))
+                messages.append(ChatMessage(id: turn.id, role: turn.role, text: turn.text, createdAt: now,
+                                            attachments: attachments, transcriptCards: [card]))
+            }
+            try authority.commit {}
+            guard acceptsMCPDraftInsertion(session), session.contentRevision == revision,
+                  !isConversationWorking(conversationID) else { await abortStaged(); return .stale }
+            if let model = selectedModel,
+               turns.compactMap(\.mime).contains(where: { mime in
+                   mcpPromptModality(mime).map { !model.capabilities.inputModalities.contains($0) } ?? true
+               }) {
+                await abortStaged(); return .unsupported
+            }
+            let immutableMessages = messages, expected = snapshot.conversation, token = snapshot.recreationToken
+            var quotaSnapshot = expected
+            quotaSnapshot.messages.append(contentsOf: immutableMessages)
+            quotaSnapshot.updatedAt = max(expected.updatedAt, now)
+            DirectMessageAddressing.assignMissing(in: &quotaSnapshot)
+            let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .secondsSince1970
+            let bytes = try encoder.encode(quotaSnapshot), writer = try requireQuotaWriter(), store = self.store
+            let saved: Conversation
+            var storageRecoveryNeeded = false
+            do {
+                saved = try await writer.perform(scope: "conversation", key: conversationID.uuidString, data: bytes,
+                    accountForPartialFailure: true, returnAfterRecoveredCommit: true) {
+                    try await store.appendReviewedPrompt(immutableMessages, to: expected, recreationToken: token, at: now,
+                        commit: { operation in try authority.commit(operation) })
+                }
+            } catch {
+                // A reconciliation or quota error can arrive after the SQL
+                // commit. Inspect the exact generated IDs before cleanup.
+                do {
+                    let current = try await store.canonicalConversationWithIncarnation(id: conversationID)
+                    let ids = Set(immutableMessages.map(\.id))
+                    let present = Set(current?.conversation.messages.map(\.id) ?? []).intersection(ids)
+                    if present == ids, let current, current.recreationToken == token {
+                        saved = current.conversation
+                        storageRecoveryNeeded = true
+                    }
+                    else if present.isEmpty {
+                        await abortStaged()
+                        return acceptsMCPDraftInsertion(session) && session.contentRevision == revision
+                            && (try? authority.commit {}) != nil ? .failed : .stale
+                    }
+                    else { return .uncertain }
+                } catch { return .uncertain }
+            }
+            var attachmentError = false
+            for item in staged {
+                let owner = AttachmentReferenceOwner(conversationID: conversationID, messageID: item.messageID)
+                do { _ = try await lifecycle.commit(item.upload, to: owner) }
+                catch {
+                    do {
+                        try await lifecycle.addReference(item.upload.metadata, owner: owner)
+                        try? await lifecycle.abort(item.upload)
+                    } catch { attachmentError = true }
+                }
+            }
+            if generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+               !agentMessagingAccountTransition, let index = conversations.firstIndex(where: { $0.id == conversationID }),
+               conversationRecreationTokens[conversationID] == token,
+               conversations[index].agentBinding == expected.agentBinding,
+               conversations[index].providerID == expected.providerID,
+               conversations[index].modelID == expected.modelID,
+               conversations[index].hiddenAt == expected.hiddenAt {
+                var current = conversations[index]
+                let addresses = Dictionary(saved.messages.compactMap { message in
+                    message.shortAddress.map { (message.id, $0) }
+                }, uniquingKeysWith: { first, _ in first })
+                for position in current.messages.indices {
+                    if let address = addresses[current.messages[position].id] { current.messages[position].shortAddress = address }
+                }
+                current.messageAddressReservations.merge(saved.messageAddressReservations) { _, canonical in canonical }
+                current.updatedAt = max(current.updatedAt, saved.updatedAt)
+                let currentIDs = Set(current.messages.map(\.id))
+                let insertedIDs = Set(immutableMessages.map(\.id))
+                let relevant = saved.messages.filter { insertedIDs.contains($0.id) || currentIDs.contains($0.id) }
+                current.messages = ConversationPageMerge.canonical(relevant, into: current.messages,
+                    loadedIDs: loadedMessageIDs[conversationID] ?? [])
+                conversations[index] = current
+                loadedMessageIDs[conversationID, default: []].formUnion(insertedIDs)
+                await reloadConversationUnreadState(id: conversationID)
+            }
+            return attachmentError || storageRecoveryNeeded ? .storageRecoveryNeeded : .inserted
+        } catch {
+            await abortStaged()
+            return acceptsMCPDraftInsertion(session) && session.contentRevision == revision
+                && (try? authority.commit {}) != nil ? .failed : .stale
+        }
+    }
+
+    @discardableResult func attachMCPResource(_ session: MCPResourceBrowserSession, index: Int) async -> Bool {
+        guard acceptsMCPDraftInsertion(session), session.section != .prompts, session.hasRead,
+              let target = session.destination, let selected = session.selected,
+              session.contents.indices.contains(index), let admission = currentAttachmentDraftAdmission(),
+              let conversation = selectedConversation else { return false }
+        let content = session.contents[index], revision = session.contentRevision
+        guard let encoded = content.data, let bytes = Data(base64Encoded: encoded),
+              let rawMIME = content.mimeType else { return false }
+        let mime = rawMIME.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let modality: AIModelModality
+        if mime.hasPrefix("image/") { modality = .image }
+        else if mime.hasPrefix("audio/") { modality = .audio }
+        else if mime.hasPrefix("video/") { modality = .video }
+        else if mime.hasPrefix("text/") || mime == "application/pdf" { modality = .document }
+        else { return false }
+        if let model = selectedModel, !model.capabilities.inputModalities.contains(modality) { return false }
+        let ext = UTType(mimeType: mime)?.preferredFilenameExtension ?? "bin"
+        let safeExtension = !ext.isEmpty && ext.utf8.count <= 12 && ext.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) } ? ext : "bin"
+        beginAttachmentImport(conversationID: target.conversationID)
+        defer { endAttachmentImport(conversationID: target.conversationID) }
+        do {
+            let staged = try await stageCapturedAttachment(data: bytes, filename: "mcp-resource.\(safeExtension)", declaredMIMEType: mime)
+            return await addStagedAttachment(staged, conversationID: target.conversationID, admission: admission, claim: { [self] in
+                guard acceptsMCPDraftInsertion(session, authorityHeld: true), session.contentRevision == revision,
+                      session.selected == selected, session.contents.indices.contains(index), session.contents[index] == content,
+                      selectedConversation?.providerID == conversation.providerID,
+                      selectedConversation?.modelID == conversation.modelID,
+                      selectedModel.map({ $0.capabilities.inputModalities.contains(modality) }) ?? true,
+                      !pendingAttachments.contains(where: { $0.id == staged.metadata.id }) else { return false }
+                return appendMCPDraftJSON(.init(kind: "mcp_resource_attachment", server: session.serverIdentifier,
+                    account: session.accountIdentifier, identifier: selected.uri,
+                    value: MCPDraftAttachmentSource(contentURI: content.uri, attachment: staged.metadata)), session: session, authorityHeld: true)
+            }, publicationAuthority: session.promptInsertionAuthority())
+        } catch { return false }
+    }
+
+    func releaseMCPResourceBrowser(_ session: MCPResourceBrowserSession) {
+        session.close()
+        mcpResourceBrowsers.removeValue(forKey: session.id)
     }
 
     func mcpPermissionMode(serverIdentifier: String) -> MCPPermissionMode {
@@ -13348,6 +17482,8 @@ final class AppModel: ObservableObject {
     }
 
     private func invalidateAllMCPAuthorization() async {
+        for browser in mcpResourceBrowsers.values { browser.close() }
+        mcpResourceBrowsers.removeAll()
         for target in await mcpApprovalBroker.cancelAll() {
             await mcpAuthorization.advanceGeneration(serverIdentifier: target.serverIdentifier,
                                                      accountIdentifier: target.accountIdentifier,
@@ -13447,6 +17583,9 @@ final class AppModel: ObservableObject {
                 return
             }
             humanTurn.registerReview(pending.id)
+        }
+        if directTurnPersonaLeases[pending.fence.runID] != nil {
+            directTurnPersonaReviewIDs[pending.fence.runID, default: []].insert(pending.id)
         }
         pendingAutoReviewByID[pending.id] = pending
         pendingAutoReviewApprovals = pendingAutoReviewByID.values.sorted { $0.createdAt < $1.createdAt }
@@ -13594,7 +17733,117 @@ final class AppModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
 
+    private func prepareWorkflowAction(_ request: AgentWorkflowActionRequest) async throws -> PreparedWorkflowAction {
+        guard isBootstrapped, !agentMessagingAccountTransition, let agentService, let agentID = request.agentID,
+              let executionLease = request.executionLease else { throw CancellationError() }
+        let generation = autoReviewAccountGeneration, account = settings.accountScope ?? "local"
+        try executionLease.check()
+        guard let profile = await agentService.profile(id: agentID), profile.archivedAt == nil else { throw CancellationError() }
+        let persona = try await agentService.captureQueuedTurnIdentity(profile)
+        var boundRequest = request
+        boundRequest.executionLease = try executionLease.inheriting(persona)
+        let plan = try AgentWorkflowActionReviewPlan(accountID: account, request: boundRequest)
+        switch plan.payload {
+        case .notification:
+            guard generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+                  !agentMessagingAccountTransition else { throw CancellationError() }
+            try plan.commitFenced {}
+            return PreparedWorkflowAction(plan: plan)
+        case .draft(let conversationID, _), .transcriptNote(let conversationID, _):
+            guard let observation = try await store.observeUniqueUnreadState(accountID: account, agentID: agentID),
+                  observation.conversationID == conversationID,
+                  let binding = try? await store.leaseUniqueBinding(accountID: account, agentID: agentID, conversationID: conversationID),
+                  generation == autoReviewAccountGeneration, account == (settings.accountScope ?? "local"),
+                  !agentMessagingAccountTransition else { throw CancellationError() }
+            let destination = try WorkflowActionDestinationFence(plan: plan, observation: observation, bindingLease: binding)
+            return PreparedWorkflowAction(plan: plan, destination: destination)
+        }
+    }
+
+    private func refreshWorkflowActionReviews() async {
+        workflowActionReviewRefreshGeneration &+= 1
+        let refresh = workflowActionReviewRefreshGeneration, generation = autoReviewAccountGeneration
+        let reviews = await workflowActionReviewsCoordinator.pendingReviews()
+        guard refresh == workflowActionReviewRefreshGeneration, generation == autoReviewAccountGeneration,
+              !agentMessagingAccountTransition else { return }
+        let account = settings.accountScope ?? "local"
+        workflowActionReviews = reviews.filter { $0.plan.accountID == account }
+    }
+
+    func resolveWorkflowActionReview(_ review: WorkflowActionPendingReview, approve: Bool) async {
+        guard workflowActionReviews.contains(review), resolvingWorkflowActionReviewIDs.insert(review.id).inserted else { return }
+        defer { resolvingWorkflowActionReviewIDs.remove(review.id) }
+        do { try await workflowActionReviewsCoordinator.resolve(review, approve: approve) }
+        catch {
+            if review.plan.accountID == (settings.accountScope ?? "local"), !agentMessagingAccountTransition {
+                workflowError = error.localizedDescription
+            }
+        }
+        await refreshWorkflowActionReviews()
+    }
+
+    private func workflowDraftSaved(id: UUID, account: String) {
+        guard account == (settings.accountScope ?? "local"), !agentMessagingAccountTransition, selection == id else { return }
+        scheduleComposerLegacyStatus(for: id)
+    }
+
+    private func deliverWorkflowNotification(_ plan: AgentWorkflowActionReviewPlan) async throws {
+        guard !agentMessagingAccountTransition, plan.accountID == (settings.accountScope ?? "local") else { throw CancellationError() }
+        try await systemNotifications.deliverWorkflowAction(plan)
+    }
+
+    private func publishWorkflowTranscriptNote(_ review: WorkflowActionPendingReview) async throws {
+        let plan = review.plan
+        guard case .transcriptNote(let conversationID, let text) = plan.payload,
+              let destination = review.destination, let ownerVersion = destination.ownerVersion,
+              let agentID = plan.request.agentID, !agentMessagingAccountTransition,
+              plan.accountID == (settings.accountScope ?? "local") else { throw CancellationError() }
+        try destination.check()
+        let binding = DirectConversationAgentBinding(accountID: plan.accountID, agentID: agentID)
+        guard let canonical = try await store.conversation(id: conversationID), canonical.agentBinding == binding,
+              canonical.hiddenAt == nil else { throw CancellationError() }
+        let digest = Array(SHA256.hash(data: Data("filicon-workflow-note:v1:\(plan.request.runID.uuidString):\(plan.request.stepIndex)".utf8)).prefix(16))
+        let id = UUID(uuid: (digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+                             digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]))
+        let publication = WorkflowTranscriptNotePublication(id: id, conversationID: conversationID, binding: binding,
+                                                            text: text, createdAt: review.createdAt)
+        guard publication.isValid else { throw CancellationError() }
+        var estimate = canonical
+        if !estimate.messages.contains(where: { $0.id == id }) { estimate.messages.append(publication.message) }
+        estimate.updatedAt = max(estimate.updatedAt, publication.createdAt)
+        let store = self.store
+        let operation: @Sendable () async throws -> Conversation = {
+            try await store.publishWorkflowNote(publication, recreationToken: destination.recreationToken,
+                expectedOwnerVersion: ownerVersion, commit: { write in try destination.commitCanonicalWrite(write) })
+        }
+        let writer = try requireQuotaWriter()
+        let saved = try await writer.perform(scope: "conversation", key: conversationID.uuidString,
+            data: JSONEncoder().encode(estimate), accountForPartialFailure: true, returnAfterRecoveredCommit: true, operation: operation)
+        try plan.checkExecutionLease()
+        guard !agentMessagingAccountTransition, plan.accountID == (settings.accountScope ?? "local"),
+              !deletedConversationIDs.contains(conversationID),
+              let index = conversations.firstIndex(where: { $0.id == conversationID }),
+              conversations[index].agentBinding == binding, conversations[index].hiddenAt == nil,
+              conversationRecreationTokens[conversationID] == destination.recreationToken,
+              let note = saved.messages.first(where: { $0.id == id }) else { return }
+        if !conversations[index].messages.contains(where: { $0.id == id }) { conversations[index].messages.append(note) }
+        conversations[index].updatedAt = max(conversations[index].updatedAt, saved.updatedAt)
+        loadedMessageIDs[conversationID, default: []].insert(id)
+    }
+
     func cancelAutoReviewApprovals(nextAccountID: String) async {
+        clearTeamsIdentity()
+        channelOAuthListener?.cancel()
+        channelOAuthExchangeTask?.cancel()
+        for retry in cloudRecoveryRetries.values { retry.cancel() }
+        cloudRecoveryRetries.removeAll()
+        cloudPendingRefreshTask?.cancel(); cloudPendingRefreshTask = nil
+        channelPendingAutomationGroups = []
+        legacyCloudRunCandidates = []
+        unconfirmedCloudStartCandidates = []
+        for id in Array(deferredDirectSendIDs.keys) { cancelDeferredDirectSend(conversationID: id) }
+        for preparation in directSendPreparations.values { preparation.task.cancel() }
+        for id in Array(pendingDirectFailureSaves.keys) { cancelPendingDirectFailureSave(conversationID: id) }
         for (id, humanTurn) in channelInboundHumanTurns {
             humanTurn.close()
             if humanTurn.runID != nil { turnTasks[id]?.cancel() }
@@ -13618,6 +17867,11 @@ final class AppModel: ObservableObject {
         for lifetime in manualSidebarChanges.values { lifetime.close() }
         // Queued peer work is scoped to the account that approved the exchange.
         agentMessagingAccountTransition = true
+        automationHistory = [:]
+        archivedAutomationRuns = []
+        automationWakes = []
+        switchComposerDraftPresentation(to: nil)
+        resetAttachmentDraftPresentation()
         invalidateConversationSpendGuardPresentations { _ in true }
         for context in conversationReadContexts.values { context.lifetime.cancel() }
         conversationReadContexts.removeAll()
@@ -13675,8 +17929,29 @@ final class AppModel: ObservableObject {
         agentMemorySuggestionUILifetime = AgentMemorySuggestionLifetime()
         for session in agentMessagingSessions.values { session.revokeProfileChanges() }
         autoReviewAccountGeneration &+= 1
-        defer { agentMessagingAccountTransition = false; workflowExecutionScope.resume() }
+        newConversationModelDefaults.removeAll()
+        draftSaveFailureReported = false
+        defer {
+            agentMessagingAccountTransition = false
+            workflowExecutionScope.resume()
+            let account = settings.accountScope ?? "local"
+            switchComposerDraftPresentation(to: account)
+            if let selection {
+                scheduleAttachmentDraftRestore(for: selection)
+                scheduleComposerDraftRestore(for: selection)
+            }
+        }
+        await agentImageDraftStore.discardAll()
+        agentImageDraftPins.removeAll()
+        agentImageDraftPinnedOwners.removeAll()
+        agentImageDraftPendingDiscards.removeAll()
+        agentImageDraftDiscarding.removeAll()
         await oldMemoryWorker?.shutdown()
+        await workflowActionReviewsCoordinator.transitionAccount(to: nextAccountID)
+        await workflowActionDispatcher?.clearAuthorizations()
+        workflowActionReviewRefreshGeneration &+= 1
+        workflowActionReviews = []
+        resolvingWorkflowActionReviewIDs = []
         await workflowService?.cancelAll()
         await agentExecutionScheduler.cancelAll()
         await subagentService?.cancelAll()
@@ -13871,6 +18146,49 @@ final class AppModel: ObservableObject {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         try await credentials.set(trimmed, for: CredentialRef(providerID: providerID))
+        refreshCatalogAfterCredentialChange(providerID)
+    }
+
+    func authorizeProviderAPIKey(_ providerID: ProviderID) async throws {
+        try await credentials.authorizeProviderAPIKey(for: CredentialRef(providerID: providerID))
+        refreshCatalogAfterCredentialChange(providerID)
+    }
+
+    func removeProviderAPIKey(_ providerID: ProviderID) async throws {
+        try await credentials.remove(CredentialRef(providerID: providerID))
+        refreshCatalogAfterCredentialChange(providerID, credentialIssue: .missing)
+    }
+
+    func checkProviderModelList(_ providerID: ProviderID) async throws -> ProviderModelListCheck {
+        let revision = providerCredentialRevisions[providerID, default: 0]
+        while true {
+            try Task.checkCancellation()
+            let flight = modelCatalogFlight(providerID: providerID, forceRefresh: true, credentialRevision: revision)
+            await flight.completion.wait()
+            try Task.checkCancellation()
+            guard revision == providerCredentialRevisions[providerID, default: 0] else { return .credentialsChanged }
+            if flight.didTimeOut { return .timedOut }
+            // A background lookup may have been allowed to use its cache.
+            guard flight.forceRefresh else { continue }
+            guard let snapshot = flight.snapshot else { return .unavailable }
+            if let issue = snapshot.credentialIssue { return .credentialIssue(issue) }
+            guard snapshot.source == .dynamic, Self.hasConfirmedModelAvailability(snapshot), !snapshot.models.isEmpty else {
+                return .unavailable
+            }
+            return .loaded(snapshot.models.count)
+        }
+    }
+
+    private func refreshCatalogAfterCredentialChange(_ providerID: ProviderID, credentialIssue: ProviderCredentialIssue? = nil) {
+        providerCredentialRevisions[providerID, default: 0] &+= 1
+        providersNeedingCatalogRefresh.insert(providerID)
+        directProviderCredentialIssues[providerID] = credentialIssue
+        if modelCatalogProviderID == providerID { modelCatalogCredentialIssue = credentialIssue }
+        guard selectedConversation?.providerID == providerID else { return }
+        Task { [weak self] in
+            guard let self, selectedConversation?.providerID == providerID else { return }
+            await refreshModels(forceRefresh: true)
+        }
     }
 
     func setTheme(_ theme: ThemePreference) async {
@@ -13909,6 +18227,7 @@ final class AppModel: ObservableObject {
     func setUpdateTrack(_ track: UpdateTrack) async {
         await updateSettings { $0.updatePolicy.userOverride = $0.updatePolicy.coerce(track) }
         await refreshUpdateSchedule()
+        await checkForUpdates(reportMissingConfiguration: false)
     }
 
     func setInstallUpdatesWhenIdle(_ enabled: Bool) async {
@@ -14296,7 +18615,7 @@ final class AppModel: ObservableObject {
     }
 
     private func dispatchTeachLearningTurn(agentID: String, videoURL: URL) async throws {
-        guard let workflowService, let agentService,
+        guard let admission = currentAttachmentDraftAdmission(), let workflowService, let agentService,
               let profileID = UUID(uuidString: agentID),
               let profile = await agentService.profile(id: profileID),
               profile.archivedAt == nil else {
@@ -14304,6 +18623,7 @@ final class AppModel: ObservableObject {
         }
         _ = try await workflowService.ensureLearningWorkflow(agentID: profileID)
         await reloadWorkflows()
+        guard acceptsAttachmentDraftAdmission(admission) else { throw CancellationError() }
 
         let conversation = Conversation(
             title: "Learn from demonstration · \(profile.name)",
@@ -14321,13 +18641,18 @@ final class AppModel: ObservableObject {
         selection = conversation.id
         setRoute(.conversation(conversation.id), recordingHistory: true)
 
+        beginAttachmentImport(conversationID: conversation.id)
+        var importIsActive = true
+        defer { if importIsActive { endAttachmentImport(conversationID: conversation.id) } }
         let staged = try await stageAttachment(fileURL: videoURL, declaredMIMEType: "video/mp4")
-        stagedAttachments[staged.metadata.id] = staged
-        pendingAttachments = [staged.metadata]
+        guard await addStagedAttachment(staged, conversationID: conversation.id, admission: admission) else { throw CancellationError() }
+        guard selection == conversation.id, !deletedConversationIDs.contains(conversation.id) else { throw CancellationError() }
         isRestoringDraft = true
         draft = "The recording is finished. Learn the task from it. \(WorkflowComposerReferences.learningReference(agentID: agentID))"
         isRestoringDraft = false
         draftCache[conversation.id] = draft
+        endAttachmentImport(conversationID: conversation.id)
+        importIsActive = false
         send()
     }
 
@@ -14343,19 +18668,19 @@ final class AppModel: ObservableObject {
     }
 
     func attachTeachRecording() async {
-        guard let url = teachStatus.savedVideoURL else { return }
+        guard let url = teachStatus.savedVideoURL, let conversationID = selection,
+              let admission = currentAttachmentDraftAdmission() else { return }
+        beginAttachmentImport(conversationID: conversationID)
+        defer { endAttachmentImport(conversationID: conversationID) }
         do {
             let staged = try await stageAttachment(fileURL: url, declaredMIMEType: "video/mp4")
-            let metadata = staged.metadata
-            if !pendingAttachments.contains(where: { $0.id == metadata.id }) {
-                stagedAttachments[metadata.id] = staged
-                pendingAttachments.append(metadata)
-            } else { try? await attachmentLifecycle?.abort(staged) }
-            if let selection { selectRoute(.conversation(selection)) }
+            guard await addStagedAttachment(staged, conversationID: conversationID, admission: admission) else { return }
+            if selection == conversationID { selectRoute(.conversation(conversationID)) }
         } catch { errorMessage = error.localizedDescription }
     }
 
     func configurePluginCatalog(_ rawURL: String) async {
+        guard !FiliconReleaseProfile.limitedBeta else { return }
         let value = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.isEmpty {
             pluginCatalogURLString = ""
@@ -14364,8 +18689,8 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.removeObject(forKey: "FiliconPluginCatalogURL")
             return
         }
-        guard let url = URL(string: value), url.scheme?.lowercased() == "https", url.host != nil else {
-            errorMessage = l10n("Plugin catalogs must use an HTTPS URL.")
+        guard let url = URL(string: value), URLPluginCatalogClient.isValidCatalogURL(url) else {
+            errorMessage = l10n("Plugin catalogs require an HTTPS URL without embedded credentials or fragments.")
             return
         }
         pluginCatalogURLString = value
@@ -14375,6 +18700,7 @@ final class AppModel: ObservableObject {
     }
 
     func reloadPlugins(forceCatalogRefresh: Bool) async {
+        guard !FiliconReleaseProfile.limitedBeta else { return }
         isRefreshingPlugins = true
         defer { isRefreshingPlugins = false }
         do {
@@ -14390,32 +18716,26 @@ final class AppModel: ObservableObject {
     }
 
     func importPlugin(from url: URL, setupValues: [String: String] = [:]) async {
+        guard !FiliconReleaseProfile.limitedBeta else { return }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
             let source: PluginInstallSource
             let values = try url.resourceValues(forKeys: [.isDirectoryKey])
             source = values.isDirectory == true ? .directory(url) : .archive(url)
-            let manifest = try await pluginInstaller.inspect(source)
-            let entry = PluginCatalogEntry(manifest: manifest, ownership: .user, policy: .allowed)
-            _ = try await pluginInstaller.install(entry: entry, from: source, setupValues: setupValues)
+            _ = try await pluginInstaller.importUserPlugin(from: source, setupValues: setupValues)
             await reloadPlugins(forceCatalogRefresh: false)
         } catch { errorMessage = error.localizedDescription }
     }
 
     func installPlugin(_ entry: PluginCatalogEntry, setupValues: [String: String]) async {
+        guard !FiliconReleaseProfile.limitedBeta else { return }
         guard let url = entry.downloadURL else { errorMessage = l10n("This catalog entry has no downloadable artifact."); return }
         do {
-            let (temporary, response) = try await URLSession.shared.download(from: url)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  http.url?.scheme?.lowercased() == "https" else { throw PluginError.malformedCatalog }
-            let size = Int64(try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
-            guard size <= pluginArchiveMaximumBytes else { throw PluginError.archiveTooLarge }
-            let named = temporary.deletingLastPathComponent().appending(path: url.lastPathComponent)
-            try? FileManager.default.removeItem(at: named)
-            try FileManager.default.moveItem(at: temporary, to: named)
-            defer { try? FileManager.default.removeItem(at: named) }
-            _ = try await pluginInstaller.install(entry: entry, from: .archive(named), setupValues: setupValues)
+            let installer = pluginInstaller
+            _ = try await PluginArchiveDownloader().withArchive(from: url) { archive in
+                try await installer.install(entry: entry, from: .archive(archive), setupValues: setupValues)
+            }
             await reloadPlugins(forceCatalogRefresh: false)
         } catch { errorMessage = error.localizedDescription }
     }
@@ -14577,6 +18897,12 @@ final class AppModel: ObservableObject {
 
     private static let skillPublishingCredentialRef = CredentialRef(providerID: ProviderID(rawValue: "skill-publishing"))
 
+    var updateSettingsPresentation: UpdateSettingsPresentation {
+        .init(configuration: configuredUpdates(automaticallyDownloads: false), state: updateState)
+    }
+
+    var hasCustomUpdateSource: Bool { !updateFeedURLString.isEmpty || !updatePublicKeyBase64.isEmpty }
+
     func configureUpdates(feedURL: String, publicKeyBase64: String) async {
         let feed = feedURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = publicKeyBase64.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -14585,6 +18911,7 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.removeObject(forKey: "FiliconUpdateFeedURL")
             UserDefaults.standard.removeObject(forKey: "FiliconUpdatePublicKeyBase64")
             await refreshUpdateSchedule()
+            await checkForUpdates(reportMissingConfiguration: false)
             return
         }
         guard let url = URL(string: feed), url.scheme?.lowercased() == "https", url.host != nil,
@@ -14598,6 +18925,7 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(feed, forKey: "FiliconUpdateFeedURL")
         UserDefaults.standard.set(key, forKey: "FiliconUpdatePublicKeyBase64")
         await refreshUpdateSchedule()
+        await checkForUpdates(reportMissingConfiguration: false)
     }
 
     func checkForUpdates() async {
@@ -14605,30 +18933,34 @@ final class AppModel: ObservableObject {
     }
 
     private func checkForUpdates(reportMissingConfiguration: Bool) async {
+        if case .installing = updateState { return }
         guard let configuration = configuredUpdates(automaticallyDownloads: false) else {
-            if reportMissingConfiguration {
-                errorMessage = l10n("This build has no packaged update feed. Configure an HTTPS update feed and trusted signing key.")
+            let message = l10n("This build has no packaged update feed. Configure an HTTPS update feed and trusted signing key.")
+            if isUpdateRequired {
+                updateState = .failed(message)
+            } else if reportMissingConfiguration {
+                errorMessage = message
             }
             return
         }
-        updateState = await updateManager.check(
+        await updateManager.check(
             configuration: configuration,
             installed: installedVersion,
             systemVersion: operatingSystemVersion,
-            observer: { [weak self] value in await MainActor.run { self?.updateState = value } }
+            observer: updateObserver(for: configuration)
         )
     }
 
     func downloadAvailableUpdate() async {
-        guard case .available(let release) = updateState,
+        guard let release = updateState.downloadableRelease,
+              updateMeetsRequirement(release),
               let configuration = configuredUpdates(automaticallyDownloads: false) else { return }
-        updateState = await updateManager.stage(release, configuration: configuration) { [weak self] value in
-            await MainActor.run { self?.updateState = value }
-        }
+        await updateManager.stage(release, configuration: configuration, observer: updateObserver(for: configuration))
     }
 
     func installStagedUpdate() async {
-        guard case .staged(let staged, let directory) = updateState else { return }
+        guard let (staged, directory) = updateState.stagedInstallation,
+              updateMeetsRequirement(staged.release) else { return }
         if hasUpdateBlockingWork {
             errorMessage = l10n("Filicon is busy. Stop active conversations, groups, and workflows before installing.")
             return
@@ -14638,42 +18970,95 @@ final class AppModel: ObservableObject {
             errorMessage = l10n("Updates can be installed only from a packaged Filicon.app build.")
             return
         }
+        guard let configuration = configuredUpdates(automaticallyDownloads: false) else {
+            updateState = .idle
+            return
+        }
+        let generation = updateConfigurationGeneration
+        var prepared: PreparedUpdateInstall?
         do {
             updateState = .installing(staged)
+            try await updateInstallCoordinator.checkInstallLocation(application)
             let plan = try await updateInstallCoordinator.prepare(
                 staged: staged,
                 stagingDirectory: directory,
                 targetApplication: application,
-                expectedBundleIdentifier: bundleIdentifier
+                expectedBundleIdentifier: bundleIdentifier,
+                signaturePolicy: configuration.signaturePolicy
             )
+            prepared = plan
+            guard generation == updateConfigurationGeneration,
+                  configuration.sharesReleasePolicy(with: configuredUpdates(automaticallyDownloads: false)),
+                  updateMeetsRequirement(staged.release) else {
+                await updateInstallCoordinator.discardPreparation(for: plan)
+                updateState = .idle
+                await checkForUpdates(reportMissingConfiguration: false)
+                return
+            }
             guard !hasUpdateBlockingWork else {
-                updateState = .staged(staged, directory: directory)
-                errorMessage = l10n("Filicon became busy before installation. The verified update remains ready.")
+                await updateInstallCoordinator.discardPreparation(for: plan)
+                if generation == updateConfigurationGeneration {
+                    updateState = .staged(staged, directory: directory)
+                    errorMessage = l10n("Filicon became busy before installation. The verified update remains ready.")
+                } else {
+                    updateState = .idle
+                    await checkForUpdates(reportMissingConfiguration: false)
+                }
                 return
             }
             let helper = application.appending(path: "Contents/Helpers/FiliconUpdateHelper")
-            try await updateInstallCoordinator.launchHelper(for: plan, helperURL: helper)
+            try updateInstallCoordinator.launchHelper(for: plan, helperURL: helper)
             NSApplication.shared.terminate(nil)
         } catch {
-            updateState = .failed(error.localizedDescription)
-            errorMessage = error.localizedDescription
+            if let prepared { await updateInstallCoordinator.discardPreparation(for: prepared) }
+            guard generation == updateConfigurationGeneration else {
+                updateState = .idle
+                await checkForUpdates(reportMissingConfiguration: false)
+                return
+            }
+            if let reason = error as? UpdateInstallBlock {
+                updateState = .installBlocked(staged, directory: directory, reason: reason)
+                errorMessage = reason.message
+            } else if case .incompatibleSystem(let minimumVersion) = error as? UpdateError {
+                updateState = .incompatibleSystem(checkedAt: Date(), minimumVersion: minimumVersion)
+                errorMessage = UpdateState.incompatibleSystemLabel(minimumVersion: minimumVersion)
+            } else {
+                updateState = .failed(error.localizedDescription)
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
     private func refreshUpdateSchedule() async {
-        guard let configuration = configuredUpdates(automaticallyDownloads: settings.updatePolicy.installWhenIdle) else {
-            await updateManager.stopPeriodicChecks(); return
+        let configuration = configuredUpdates(automaticallyDownloads: settings.updatePolicy.installWhenIdle)
+        if !(configuration?.sharesReleasePolicy(with: scheduledUpdateConfiguration) ?? (scheduledUpdateConfiguration == nil)) {
+            updateConfigurationGeneration = UUID()
+            if case .installing = updateState {} else { updateState = .idle }
         }
+        scheduledUpdateConfiguration = configuration
         await updateManager.startPeriodicChecks(
             configuration: configuration,
             installed: installedVersion,
             systemVersion: operatingSystemVersion,
-            observer: { [weak self] value in await MainActor.run { self?.updateState = value } },
+            observer: updateObserver(for: configuration),
             afterCheck: { [weak self] in await self?.attemptIdleUpdateInstallIfSafe() }
         )
     }
 
-    func setMinimumRequiredVersionForPolicy(_ version: String?) {
+    private func updateObserver(for configuration: UpdateConfiguration?) -> UpdateManager.StateObserver {
+        let generation = updateConfigurationGeneration
+        return { [weak self] value in
+            await MainActor.run {
+                guard let self, self.updateConfigurationGeneration == generation else { return }
+                let current = self.configuredUpdates(automaticallyDownloads: false)
+                guard configuration?.sharesReleasePolicy(with: current) ?? (current == nil) else { return }
+                if case .installing = self.updateState { return }
+                self.updateState = value
+            }
+        }
+    }
+
+    func setMinimumRequiredVersionForPolicy(_ version: String?) async {
         let normalized = version?.trimmingCharacters(in: .whitespacesAndNewlines)
         minimumRequiredVersion = normalized?.isEmpty == false ? normalized : nil
         if let minimumRequiredVersion {
@@ -14681,6 +19066,7 @@ final class AppModel: ObservableObject {
         } else {
             UserDefaults.standard.removeObject(forKey: "FiliconMinimumRequiredVersion")
         }
+        await refreshUpdateSchedule()
     }
 
     /// Runtime entry point for a backend or gateway lifecycle/status response.
@@ -14701,19 +19087,32 @@ final class AppModel: ObservableObject {
     }
 
     private func applyBackendUpdateRequirement(_ minimumVersion: String) async {
-        minimumRequiredVersion = minimumVersion
+        guard raiseEffectiveMinimumVersion(to: minimumVersion), isUpdateRequired else { return }
+        await refreshUpdateSchedule()
         await checkForUpdates(reportMissingConfiguration: false)
     }
 
     private func restoreBackendUpdateRequirementPolicy() async {
         guard let persisted = await backendUpdatePolicyStore.snapshot().highestMinimumVersion else { return }
+        raiseEffectiveMinimumVersion(to: persisted)
+    }
+
+    @discardableResult
+    private func raiseEffectiveMinimumVersion(to version: String) -> Bool {
+        guard let proposed = try? ReleaseVersion(version) else { return false }
         if let existing = minimumRequiredVersion,
            let existingVersion = try? ReleaseVersion(existing),
-           let persistedVersion = try? ReleaseVersion(persisted),
-           existingVersion >= persistedVersion {
-            return
+           existingVersion >= proposed {
+            return false
         }
-        minimumRequiredVersion = persisted
+        minimumRequiredVersion = version
+        return true
+    }
+
+    private func updateMeetsRequirement(_ release: UpdateRelease) -> Bool {
+        UpdateRequirementEvaluator.permitsCandidate(
+            version: release.version, minimumRequiredVersion: isUpdateRequired ? minimumRequiredVersion : nil
+        )
     }
 
     private func attemptIdleUpdateInstallIfSafe() async {
@@ -14740,12 +19139,14 @@ final class AppModel: ObservableObject {
     }
 
     private func configuredUpdates(automaticallyDownloads: Bool) -> UpdateConfiguration? {
-        try? UpdateConfigurationResolver.resolve(
+        guard var configuration = try? UpdateConfigurationResolver.resolve(
             channel: FiliconUpdater.UpdateChannel(rawValue: settings.updatePolicy.effectiveTrack.rawValue) ?? .stable,
             automaticallyDownloads: automaticallyDownloads,
             persistedFeedURL: updateFeedURLString,
             persistedPublicKeyBase64: updatePublicKeyBase64
-        )
+        ) else { return nil }
+        configuration.minimumRequiredVersion = isUpdateRequired ? minimumRequiredVersion : nil
+        return configuration
     }
 
     private func makeUpdateConfiguration(feedURL: URL, key: Data, automaticallyDownloads: Bool = false) throws -> UpdateConfiguration {
@@ -15033,6 +19434,221 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func isTeamsHostAccountCurrent(_ accountID: String) -> Bool {
+        guard !agentMessagingAccountTransition, case .signedIn(let session) = accountState,
+              session.profile.id == accountID, (settings.accountScope ?? "local") == accountID else { return false }
+        return session.expiresAt.map { $0 > Date() } ?? true
+    }
+
+    var canConnectTeamsIdentity: Bool {
+        guard case .signedIn(let session) = accountState else { return false }
+        return isTeamsHostAccountCurrent(session.profile.id)
+    }
+
+    private func currentTeamsIdentity() -> (identity: MicrosoftTeamsVerifiedIdentity, lease: MicrosoftTeamsIdentityLease, expiry: Date?)? {
+        guard let identity = teamsIdentity, let lease = teamsIdentityLease,
+              isTeamsHostAccountCurrent(identity.accountID), case .signedIn(let session) = accountState,
+              (try? lease.commit(accountID: identity.accountID, tenantID: identity.tenantID, userID: identity.userID) {}) != nil else { return nil }
+        return (identity, lease, session.expiresAt)
+    }
+
+    var hasCurrentTeamsIdentity: Bool { currentTeamsIdentity() != nil }
+
+    private func teamsIdentityForIngress() throws
+        -> (identity: MicrosoftTeamsVerifiedIdentity, lease: MicrosoftTeamsIdentityLease, expiry: Date?)? {
+        if let current = currentTeamsIdentity() { return current }
+        guard let revision = try teamsRecoveryAuthority.observe()?.activeRevision,
+              teamsIngressUnavailableRevision != revision else { return nil }
+        guard !teamsHostRestorePending, workflowRecoveryAccountTransitions == 0, !teamsIdentityConnecting else {
+            throw CancellationError()
+        }
+        switch accountState {
+        case .signingIn, .refreshing, .error: throw CancellationError()
+        case .signedIn(let session) where isTeamsHostAccountCurrent(session.profile.id): break
+        default: return nil
+        }
+        // The webhook answers promptly while Microsoft or Keychain is unavailable.
+        if !teamsRestoreInProgress, !teamsIngressRestorePending,
+           teamsIngressRetryAfter.map({ $0 <= .now }) ?? true {
+            teamsIngressRestorePending = true
+            let epoch = teamsIdentityEpoch
+            Task { [weak self] in
+                guard let self else { return }
+                defer { self.teamsIngressRestorePending = false }
+                do {
+                    let restored = try await self.restoreTeamsRecoveryLease()
+                    guard self.teamsIdentityEpoch == epoch else { return }
+                    if restored == nil { self.teamsIngressUnavailableRevision = revision }
+                } catch {
+                    guard self.teamsIdentityEpoch == epoch else { return }
+                    self.teamsIngressRetryAfter = .now + .seconds(5)
+                }
+            }
+        }
+        throw CancellationError()
+    }
+
+    private func clearTeamsIdentity() {
+        teamsIdentityEpoch &+= 1
+        teamsIdentityLease?.invalidate(); teamsIdentityLease = nil; teamsIdentity = nil
+        teamsRecoveryRevision = nil
+        teamsHasRecoverySession = false
+        teamsIngressUnavailableRevision = nil
+        teamsIngressRetryAfter = nil
+        teamsIdentityAttemptAccount = nil; teamsIdentityConnecting = false
+        teamsIdentityListener?.cancel(); teamsIdentityListener = nil
+    }
+
+    func disconnectTeamsIdentity() async {
+        clearTeamsIdentity()
+        do { _ = try revokeTeamsRecoverySession() }
+        catch { errorMessage = error.localizedDescription }
+        await teamsIdentityCoordinator.invalidate()
+    }
+
+    private func revokeTeamsRecoverySession() throws -> WorkflowRecoveryAccountAuthority.Observation {
+        let revoked = try teamsRecoveryAuthority.revokeAndObserve()
+        if let previous = revoked.previous, let revision = previous.activeRevision, let login = previous.activeLoginRevision {
+            let context = MicrosoftTeamsSessionCacheContext(id: revision, hostLoginRevision: login)
+            Task { [coordinator = teamsIdentityCoordinator] in try? await coordinator.removeCachedSession(context) }
+        }
+        return revoked.tombstone
+    }
+
+    private func accountRecoveryLoginRevision(accountID: String) async throws -> UUID? {
+        if let accountRecoveryLoginRevisionOverride { return try await accountRecoveryLoginRevisionOverride(accountID) }
+        return try await accountController?.currentRecoveryRevision(accountID: accountID)
+    }
+
+    func restoreTeamsRecoveryLease() async throws -> MicrosoftTeamsIdentityLease? {
+        guard case .signedIn(let session) = accountState, isTeamsHostAccountCurrent(session.profile.id) else { return nil }
+        guard workflowRecoveryAccountTransitions == 0, !teamsIdentityConnecting else { throw CancellationError() }
+        let account = session.profile.id
+        guard !teamsRestoreInProgress else { throw MicrosoftTeamsIdentityError.network }
+        teamsRestoreInProgress = true
+        defer { teamsRestoreInProgress = false }
+        let epoch = teamsIdentityEpoch
+        func checkCurrent() throws {
+            try Task.checkCancellation()
+            guard epoch == teamsIdentityEpoch, isTeamsHostAccountCurrent(account), !teamsIdentityConnecting,
+                  workflowRecoveryAccountTransitions == 0 else { throw CancellationError() }
+        }
+        let login = try await accountRecoveryLoginRevision(accountID: account)
+        try checkCurrent()
+        let revision = try login.flatMap { try teamsRecoveryAuthority.authorizedRevision(accountID: account, loginRevision: $0) }
+        teamsHasRecoverySession = revision != nil
+        if let identity = teamsIdentity, let lease = teamsIdentityLease {
+            guard let current = teamsRecoveryRevision else { return nil }
+            if current == revision {
+                do {
+                    try lease.commit(accountID: account, tenantID: identity.tenantID, userID: identity.userID) {}
+                    return lease
+                } catch is CancellationError { }
+                catch is MicrosoftTeamsIdentityError { }
+            }
+            clearTeamsIdentity()
+            teamsHasRecoverySession = revision != nil
+            return nil
+        }
+        guard let login, let revision else { return nil }
+        let coordinator = teamsIdentityCoordinator
+        await coordinator.invalidate()
+        try checkCurrent()
+        let context = MicrosoftTeamsSessionCacheContext(id: revision, hostLoginRevision: login)
+        let restored: MicrosoftTeamsVerifiedIdentity?
+        do { restored = try await coordinator.restore(accountID: account, cacheContext: context) }
+        catch MicrosoftTeamsIdentityError.expired { return nil }
+        catch MicrosoftTeamsIdentityError.authorizationRejected { return nil }
+        guard let identity = restored else { return nil }
+        let lease = try await coordinator.lease(for: identity, accountID: account)
+        guard try await accountRecoveryLoginRevision(accountID: account) == login else { return nil }
+        try checkCurrent()
+        try installTeamsIdentity(identity, lease: lease, hostExpiry: session.expiresAt, recoveryRevision: revision)
+        return lease
+    }
+
+    private func installTeamsIdentity(_ identity: MicrosoftTeamsVerifiedIdentity, lease: MicrosoftTeamsIdentityLease,
+                                      hostExpiry: Date?, recoveryRevision: UUID?) throws {
+        lease.restrictToHostExpiry(hostExpiry)
+        if case .signedIn(let currentSession) = accountState { lease.restrictToHostExpiry(currentSession.expiresAt) }
+        if let recoveryRevision {
+            let authority = teamsRecoveryAuthority
+            try lease.bindToPersistence { try authority.commit(revision: recoveryRevision, expiresAt: nil, operation: $0) }
+        }
+        try lease.commit(accountID: identity.accountID, tenantID: identity.tenantID, userID: identity.userID) {}
+        teamsIdentity = identity; teamsIdentityLease = lease
+        teamsRecoveryRevision = recoveryRevision
+        teamsHasRecoverySession = recoveryRevision != nil
+    }
+
+    func connectTeamsIdentity(tenantText: String, clientText: String, portText: String, resumeAfterRestart: Bool = false) async {
+        guard case .signedIn(let session) = accountState, isTeamsHostAccountCurrent(session.profile.id),
+              let tenant = UUID(uuidString: tenantText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let client = UUID(uuidString: clientText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)), port != 0,
+              let accountLease = try? workflowExecutionScope.capture() else {
+            errorMessage = l10n("Sign in to Filicon and enter a tenant ID, client ID, and registered callback port.")
+            return
+        }
+        clearTeamsIdentity()
+        let epoch = teamsIdentityEpoch, generation = autoReviewAccountGeneration, account = session.profile.id
+        let listener = ChannelOAuthLoopbackServer()
+        teamsIdentityAttemptAccount = account; teamsIdentityListener = listener; teamsIdentityConnecting = true
+        defer {
+            listener.cancel()
+            if epoch == teamsIdentityEpoch {
+                teamsIdentityListener = nil; teamsIdentityAttemptAccount = nil; teamsIdentityConnecting = false
+            }
+        }
+        func checkCurrent() throws {
+            try Task.checkCancellation(); try accountLease.check()
+            guard epoch == teamsIdentityEpoch, generation == autoReviewAccountGeneration,
+                  isTeamsHostAccountCurrent(account) else { throw CancellationError() }
+        }
+        var uncommittedContext: MicrosoftTeamsSessionCacheContext?
+        do {
+            let tombstone = try revokeTeamsRecoverySession()
+            let login = if resumeAfterRestart {
+                try await accountRecoveryLoginRevision(accountID: account)
+            } else { nil as UUID? }
+            try checkCurrent()
+            if resumeAfterRestart, login == nil {
+                errorMessage = l10n("Sign in to Filicon again to enable Microsoft sign-in restoration.")
+                return
+            }
+            let context = login.map { MicrosoftTeamsSessionCacheContext(id: UUID(), hostLoginRevision: $0) }
+            uncommittedContext = context
+            let redirect = try await withTaskCancellationHandler { try await listener.start(port: port) } onCancel: { listener.cancel() }
+            try checkCurrent()
+            let request = try await teamsIdentityCoordinator.begin(accountID: account, tenantID: tenant, clientID: client, redirectURI: redirect)
+            try checkCurrent()
+            guard teamsOAuthBrowserOpener(request.url) else { throw ChannelOAuthBrowserError.couldNotOpenBrowser }
+            let callback = try await withTaskCancellationHandler { try await listener.waitForCallback(timeout: .seconds(600)) } onCancel: { listener.cancel() }
+            try checkCurrent()
+            let identity = try await teamsIdentityCoordinator.complete(callbackURL: callback, accountID: account, cacheContext: context)
+            try checkCurrent()
+            let lease = try await teamsIdentityCoordinator.lease(for: identity, accountID: account)
+            try checkCurrent()
+            if let context {
+                guard try await accountRecoveryLoginRevision(accountID: account) == context.hostLoginRevision else { throw CancellationError() }
+                try checkCurrent()
+                let activated = try accountLease.commit {
+                    try teamsRecoveryAuthority.activate(accountID: account, loginRevision: context.hostLoginRevision,
+                        after: tombstone, newRevision: context.id)
+                }
+                guard activated == context.id else { throw CancellationError() }
+            }
+            try installTeamsIdentity(identity, lease: lease, hostExpiry: session.expiresAt, recoveryRevision: context?.id)
+            uncommittedContext = nil
+        } catch {
+            if epoch == teamsIdentityEpoch {
+                clearTeamsIdentity()
+                if !(error is CancellationError) { errorMessage = l10n("Microsoft sign-in failed. Check the app registration and try again.") }
+            }
+            if let uncommittedContext { try? await teamsIdentityCoordinator.removeCachedSession(uncommittedContext) }
+        }
+    }
+
     var accountIsConfigured: Bool { accountController != nil }
 
     func configureAccount(
@@ -15042,6 +19658,8 @@ final class AppModel: ObservableObject {
         let values = [authorizationURL, tokenURL, profileURL, entitlementURL, usageURL, clientID]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         if values.allSatisfy(\.isEmpty) {
+            beginWorkflowRecoveryAccountTransition()
+            defer { workflowRecoveryAccountTransitions -= 1 }
             await cancelAutoReviewApprovals(nextAccountID: "local")
             accountAuthorizationURL = ""; accountTokenURL = ""; accountProfileURL = ""
             accountEntitlementURL = ""; accountUsageURL = ""; accountFeedbackURL = ""; accountClientID = ""
@@ -15051,6 +19669,7 @@ final class AppModel: ObservableObject {
             accountEntitlement = nil; accountUsage = nil; accountConnection = .init()
             await synchronizeNotificationTransport()
             await refreshModels(forceRefresh: true)
+            await resumePersistedCloudRuns()
             return
         }
         let trimmedFeedbackURL = feedbackURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -15068,6 +19687,9 @@ final class AppModel: ObservableObject {
                 return
             }
         }
+        beginWorkflowRecoveryAccountTransition()
+        defer { workflowRecoveryAccountTransitions -= 1 }
+        clearTeamsIdentity()
         accountAuthorizationURL = values[0]; accountTokenURL = values[1]; accountProfileURL = values[2]
         accountEntitlementURL = values[3]; accountUsageURL = values[4]
         accountFeedbackURL = trimmedFeedbackURL
@@ -15077,11 +19699,14 @@ final class AppModel: ObservableObject {
         accountController = replacement
         await restoreAccount()
         await refreshModels(forceRefresh: true)
+        await resumePersistedCloudRuns()
     }
 
     func beginAccountSignIn() async {
         guard let accountController else { errorMessage = l10n("Configure an account service first."); return }
         do {
+            beginWorkflowRecoveryAccountTransition()
+            defer { workflowRecoveryAccountTransitions -= 1 }
             let request = try await accountController.beginSignIn()
             accountState = await accountController.state
             await synchronizeNotificationTransport()
@@ -15094,6 +19719,8 @@ final class AppModel: ObservableObject {
         do {
             accountState = try await accountController.handleCallback(url)
             if let identifier = accountState.session?.profile.id {
+                beginWorkflowRecoveryAccountTransition()
+                defer { workflowRecoveryAccountTransitions -= 1 }
                 if activeVNCAccountID != nil, activeVNCAccountID != identifier {
                     await disconnectVNC()
                 }
@@ -15102,6 +19729,7 @@ final class AppModel: ObservableObject {
             }
             await refreshAccountAccess()
             await refreshModels(forceRefresh: true)
+            await resumePersistedCloudRuns()
         } catch {
             accountState = await accountController.state
             await synchronizeNotificationTransport()
@@ -15111,7 +19739,11 @@ final class AppModel: ObservableObject {
 
     func refreshAccount() async {
         guard let accountController else { return }
-        do { accountState = try await accountController.refresh(); await refreshAccountAccess() }
+        do {
+            accountState = try await accountController.refresh()
+            await refreshAccountAccess()
+            await resumePersistedCloudRuns()
+        }
         catch {
             accountState = await accountController.state
             accountConnection = accountConnectionMachine.send(.failed)
@@ -15122,6 +19754,8 @@ final class AppModel: ObservableObject {
 
     func logoutAccount() async {
         guard let accountController else { return }
+        beginWorkflowRecoveryAccountTransition()
+        defer { workflowRecoveryAccountTransitions -= 1 }
         await giveBackVNCControl()
         await cancelAutoReviewApprovals(nextAccountID: "local")
         accountState = await accountController.logout()
@@ -15131,6 +19765,7 @@ final class AppModel: ObservableObject {
         await synchronizeNotificationTransport()
         await updateSettings { $0.clearAccountScope() }
         await refreshModels(forceRefresh: true)
+        await resumePersistedCloudRuns()
     }
 
     func retryAccountConnection() async {
@@ -15173,7 +19808,11 @@ final class AppModel: ObservableObject {
         catch { errorMessage = error.localizedDescription }
         showingOnboarding = onboardingProgress.current != .handOff
         await restoreAccount()
-        await refreshModels(forceRefresh: true)
+        // Account restoration can change provider access. Refresh it in the
+        // background so a protected Keychain item cannot stall workspace
+        // readiness or cloud recovery indefinitely.
+        isLoadingModels = true
+        Task { await refreshModels(forceRefresh: true) }
     }
 
     private func restoreAccount() async {
@@ -15263,6 +19902,12 @@ final class AppModel: ObservableObject {
     ]
 
     private func dispatchDeepLink(_ link: FiliconDeepLink) {
+        if FiliconReleaseProfile.limitedBeta {
+            switch link {
+            case .open, .conversation: break
+            default: return
+            }
+        }
         switch link {
         case .sharedRoomJoin(let token):
             selectRoute(.sharedRooms)
@@ -15291,12 +19936,14 @@ final class AppModel: ObservableObject {
             }
             Task {
                 do {
-                    guard var metadata = try await store.conversation(id: id) else {
+                    guard let snapshot = try await store.conversationWithIncarnation(id: id) else {
                         errorMessage = l10n("That conversation is not available on this Mac.")
                         return
                     }
+                    var metadata = snapshot.conversation
                     metadata.messages = []
                     conversations.append(metadata)
+                    conversationRecreationTokens[id] = snapshot.recreationToken
                     selectRoute(.conversation(id))
                 } catch { errorMessage = error.localizedDescription }
             }
@@ -15464,12 +20111,131 @@ private struct AppRemoteComputerCredentialResolver: RemoteComputerCredentialReso
     }
 }
 
-private struct AppCloudBearerProvider: CloudAgentBearerProvider {
+struct AppCloudBearerProvider: CloudAgentBearerProvider {
     let credentials: KeychainCredentialStore
+    let expectedBinding: String?
 
     func bearer(for reference: CloudAgentBearerReference) async throws -> String? {
-        try? await credentials.value(for: AppModel.cloudCredentialRef(reference.rawValue))
+        let ref = AppModel.cloudCredentialRef(reference.rawValue)
+        if let expectedBinding {
+            return try await credentials.cloudCredentialValue(for: ref, expectedBinding: expectedBinding)
+        }
+        return try? await credentials.value(for: ref)
     }
+}
+
+struct AppCloudRecoveryScope: Equatable, Sendable {
+    struct Entry: Sendable {
+        let agentID: UUID
+        let key: String
+        let remoteRunID: String
+    }
+
+    let root: String
+    let accountID: String
+    let endpoint: String
+    let credentialReference: String
+    var credentialBinding: String = "anonymous"
+
+    static func isValidRemoteRunID(_ value: String) -> Bool {
+        !value.isEmpty && value.count <= 256 && value.unicodeScalars.allSatisfy {
+            CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.:")).contains($0)
+        }
+    }
+
+    private var baseDigest: String {
+        let components = [root, accountID, endpoint, credentialReference]
+        let encoded = components.map { "\($0.utf8.count):\($0)" }.joined()
+        let digest = SHA256.hash(data: Data(encoded.utf8)).map { String(format: "%02x", $0) }.joined()
+        return digest
+    }
+
+    var pendingScopePrefix: String { "FiliconCloudAgentRun.v3.\(baseDigest)." }
+    private var prefix: String { "\(pendingScopePrefix)\(credentialBinding)." }
+
+    func key(agentID: UUID, taskID: UUID) -> String {
+        "\(prefix)\(agentID.uuidString.lowercased()).\(taskID.uuidString.lowercased())"
+    }
+
+    func entries(defaults: UserDefaults) -> [Entry] {
+        entries(records: defaults.dictionaryRepresentation().compactMapValues { $0 as? String })
+    }
+
+    func entries(records: [String: String]) -> [Entry] {
+        let prefix = self.prefix
+        return records.compactMap { key, remoteRunID in
+            guard key.hasPrefix(prefix),
+                  Self.isValidRemoteRunID(remoteRunID) else { return nil }
+            let parts = key.dropFirst(prefix.count).split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 2, let agentID = UUID(uuidString: String(parts[0])),
+                  let taskID = UUID(uuidString: String(parts[1])),
+                  key == self.key(agentID: agentID, taskID: taskID) else { return nil }
+            return Entry(agentID: agentID, key: key, remoteRunID: remoteRunID)
+        }.sorted { $0.key < $1.key }
+    }
+
+    /// Older records and records bound to another credential require review.
+    func historicalEntries(defaults: UserDefaults) -> [Entry] {
+        historicalEntries(records: defaults.dictionaryRepresentation().compactMapValues { $0 as? String })
+    }
+
+    func historicalEntries(records: [String: String]) -> [Entry] {
+        let oldPrefix = "FiliconCloudAgentRun.v2.\(baseDigest)."
+        let newPrefix = "FiliconCloudAgentRun.v3.\(baseDigest)."
+        return records.compactMap { key, remoteRunID in
+            guard Self.isValidRemoteRunID(remoteRunID) else { return nil }
+            let suffix: Substring
+            if key.hasPrefix(oldPrefix) {
+                suffix = key.dropFirst(oldPrefix.count)
+            } else if key.hasPrefix(newPrefix), !key.hasPrefix(prefix) {
+                let parts = key.dropFirst(newPrefix.count).split(separator: ".", omittingEmptySubsequences: false)
+                guard parts.count == 3 else { return nil }
+                let binding = String(parts[0])
+                guard binding == "anonymous" || (binding.count == 64 && binding.allSatisfy({ $0.isASCII && ($0.isNumber || ("a"..."f").contains(String($0))) })) else { return nil }
+                suffix = Substring(parts[1] + "." + parts[2])
+            } else { return nil }
+            let parts = suffix.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 2, let agentID = UUID(uuidString: String(parts[0])),
+                  let taskID = UUID(uuidString: String(parts[1])),
+                  parts[0] == agentID.uuidString.lowercased(), parts[1] == taskID.uuidString.lowercased() else { return nil }
+            return Entry(agentID: agentID, key: key, remoteRunID: remoteRunID)
+        }.sorted { $0.key < $1.key }
+    }
+}
+
+/// Serialize ownership of each recovery slot across runtime instances.
+/// A late callback from a replaced run cannot change the new run's slot.
+private final class AppCloudRunOwnership: @unchecked Sendable {
+    static let shared = AppCloudRunOwnership()
+    private let lock = NSLock()
+    private var owners: [String: UUID] = [:]
+
+    func claim(key: String, expectedRemoteRunID: String?) -> UUID? {
+        lock.withLock {
+            guard owners[key] == nil else { return nil }
+            if let expectedRemoteRunID, UserDefaults.standard.string(forKey: key) != expectedRemoteRunID { return nil }
+            let token = UUID()
+            owners[key] = token
+            return token
+        }
+    }
+
+    func record(_ remoteRunID: String, key: String, token: UUID) {
+        lock.withLock {
+            guard owners[key] == token else { return }
+            UserDefaults.standard.set(remoteRunID, forKey: key)
+        }
+    }
+
+    func finish(key: String, token: UUID, clear: Bool, preserving remoteRunID: String? = nil) {
+        lock.withLock {
+            guard owners[key] == token else { return }
+            if clear { UserDefaults.standard.removeObject(forKey: key) }
+            else if let remoteRunID { UserDefaults.standard.set(remoteRunID, forKey: key) }
+            owners.removeValue(forKey: key)
+        }
+    }
+
 }
 
 /// Persists only the opaque remote run identifier. Endpoint configuration contains a
@@ -15477,42 +20243,206 @@ private struct AppCloudBearerProvider: CloudAgentBearerProvider {
 actor AppCloudTaskRuntime: AgentAsyncTaskRuntime {
     nonisolated let taskKind: AgentTaskKind = .cloud
     private let runtime: CloudAgentRuntime
-    private let agentID: UUID
+    private let recoveryKey: String
+    private let expectedStoredRunID: String?
+    private let recoveryStore: CloudRunRecoveryStore?
+    private var initialLease: CloudRunRecoveryLease?
+    private let beforeRemoteStart: @Sendable () async -> Bool
+    private let beforeObservationCommit: @Sendable () async -> Void
+    private let afterObservationCommit: @Sendable () async -> Void
+    private let onCancellationUnconfirmed: @Sendable () async -> Void
+    private let onStartOutcomeUnknown: @Sendable () async -> Void
+    private let onStartConflict: @Sendable () async -> Void
+    private let onRecoveryFailure: @Sendable (String?) async -> Void
+    private var durableLease: CloudRunRecoveryLease?
+    private var recoveryFailureReported = false
+    private var observationID: UUID?
+    private var didStart = false
+    private var interrupted = false
+    private var executionFinished = false
+    private var pendingStartWarning = false
+    private var startWarningReported = false
 
-    init(runtime: CloudAgentRuntime, agentID: UUID) {
+    init(runtime: CloudAgentRuntime, agentID: UUID, recoveryKey: String? = nil, expectedStoredRunID: String? = nil,
+         recoveryStore: CloudRunRecoveryStore? = nil,
+         initialLease: CloudRunRecoveryLease? = nil,
+         beforeRemoteStart: @escaping @Sendable () async -> Bool = { true },
+         beforeObservationCommit: @escaping @Sendable () async -> Void = {},
+         afterObservationCommit: @escaping @Sendable () async -> Void = {},
+         onCancellationUnconfirmed: @escaping @Sendable () async -> Void = {},
+         onStartOutcomeUnknown: @escaping @Sendable () async -> Void = {},
+         onStartConflict: @escaping @Sendable () async -> Void = {},
+         onRecoveryFailure: @escaping @Sendable (String?) async -> Void = { _ in }) {
         self.runtime = runtime
-        self.agentID = agentID
+        self.recoveryKey = recoveryKey ?? "FiliconCloudAgentRun.\(agentID.uuidString.lowercased())"
+        self.expectedStoredRunID = expectedStoredRunID
+        self.recoveryStore = recoveryStore
+        self.initialLease = initialLease
+        self.beforeRemoteStart = beforeRemoteStart
+        self.beforeObservationCommit = beforeObservationCommit
+        self.afterObservationCommit = afterObservationCommit
+        self.onCancellationUnconfirmed = onCancellationUnconfirmed
+        self.onStartOutcomeUnknown = onStartOutcomeUnknown
+        self.onStartConflict = onStartConflict
+        self.onRecoveryFailure = onRecoveryFailure
     }
 
     func run(prompt: String, scope: SubagentExecutionScope) async throws -> SubagentTurnOutcome {
-        let observer = Task { [runtime, agentID] in
+        guard !didStart else { throw CloudAgentError.replayedRevision }
+        guard !interrupted else { throw CancellationError() }
+        didStart = true
+        let token: UUID
+        if let recoveryStore {
+            let lease: CloudRunRecoveryLease
+            if let initialLease {
+                try recoveryStore.validate(initialLease, key: recoveryKey, expectedRemoteID: expectedStoredRunID)
+                lease = initialLease
+                self.initialLease = nil
+            } else {
+                guard let acquired = try recoveryStore.claim(key: recoveryKey, expectedRemoteID: expectedStoredRunID) else { throw CancellationError() }
+                lease = acquired
+            }
+            durableLease = lease
+            token = UUID()
+        } else {
+            guard let legacyToken = AppCloudRunOwnership.shared.claim(key: recoveryKey, expectedRemoteRunID: expectedStoredRunID) else {
+                throw CancellationError()
+            }
+            token = legacyToken
+        }
+        observationID = token
+        guard await beforeRemoteStart(), !interrupted, observationID == token else {
+            await finishObservation(token: token, clear: false)
+            throw CancellationError()
+        }
+        let observer = Task { [weak self, runtime, beforeObservationCommit, afterObservationCommit] in
             while !Task.isCancelled {
                 let state = await runtime.state()
-                if let remoteRunID = state.remoteRunID {
-                    UserDefaults.standard.set(remoteRunID, forKey: Self.runKey(agentID))
-                }
                 if state.status?.isTerminal == true { return }
+                if let remoteRunID = state.remoteRunID {
+                    await beforeObservationCommit()
+                    guard !Task.isCancelled else { return }
+                    if await self?.persistObservedRun(remoteRunID, token: token) == false {
+                        await self?.handleRecoveryFailure(remoteRunID, token: token)
+                        return
+                    }
+                    await afterObservationCommit()
+                }
                 try? await Task.sleep(for: .milliseconds(100))
             }
         }
-        defer { observer.cancel() }
         do {
             let outcome = try await runtime.run(prompt: prompt, scope: scope)
-            UserDefaults.standard.removeObject(forKey: Self.runKey(agentID))
+            let state = await runtime.state()
+            executionFinished = true
+            let clear = outcome != .interrupted || state.status?.isTerminal == true
+            await finishObservation(token: token, clear: clear, preserving: clear ? nil : state.remoteRunID, reportID: state.remoteRunID)
+            if state.isStartOutcomeUnknown { await reportStartOutcomeUnknown() }
+            if pendingStartWarning, !clear {
+                pendingStartWarning = false
+                if !recoveryFailureReported && !state.isStartOutcomeUnknown && state.remoteRunID != nil { await onCancellationUnconfirmed() }
+            }
+            observer.cancel()
+            await observer.value
             return outcome
-        } catch let error as CloudAgentError {
-            if error == .remoteCancelled { UserDefaults.standard.removeObject(forKey: Self.runKey(agentID)) }
+        } catch {
+            let state = await runtime.state()
+            executionFinished = true
+            if (error as? CloudAgentError) == .pendingStartExists { await onStartConflict() }
+            if case .recoveryPersistence(let remoteRunID) = error as? CloudAgentError {
+                await reportRecoveryFailure(remoteRunID)
+            }
+            let clear = (error as? CloudAgentError) == .remoteCancelled || state.status?.isTerminal == true
+            if !clear, let remoteRunID = state.remoteRunID {
+                if !persistObservedRun(remoteRunID, token: token) { await reportRecoveryFailure(remoteRunID) }
+            }
+            await finishObservation(token: token, clear: clear, reportID: state.remoteRunID)
+            if state.isStartOutcomeUnknown { await reportStartOutcomeUnknown() }
+            if pendingStartWarning, !clear {
+                pendingStartWarning = false
+                if !recoveryFailureReported && !state.isStartOutcomeUnknown && state.remoteRunID != nil { await onCancellationUnconfirmed() }
+            }
+            observer.cancel()
+            await observer.value
             throw error
         }
     }
 
     func interrupt(reason: String) async {
+        guard !interrupted else { return }
+        interrupted = true
+        let token = observationID
+        observationID = nil
         await runtime.interrupt(reason: reason)
-        UserDefaults.standard.removeObject(forKey: Self.runKey(agentID))
+        let state = await runtime.state()
+        if let token {
+            // A start request can reveal its remote ID after cancellation returns.
+            // Keep the slot fenced until that request finishes, so its late ID
+            // can still be retained if remote cancellation is unconfirmed.
+            if !executionFinished && (state.isStartPending || (state.remoteRunID == nil && state.status?.isTerminal != true)) {
+                let saved = state.remoteRunID.map { recordOwned($0, token: token) } ?? true
+                observationID = token
+                pendingStartWarning = true
+                if !saved { await reportRecoveryFailure(state.remoteRunID) }
+                return
+            }
+            await finishOwned(token: token, clear: state.status?.isTerminal == true,
+                              preserving: state.status?.isTerminal == true ? nil : state.remoteRunID,
+                              reportID: state.remoteRunID)
+            if state.isStartOutcomeUnknown { await reportStartOutcomeUnknown() }
+            else if state.status?.isTerminal != true, state.remoteRunID != nil, !recoveryFailureReported { await onCancellationUnconfirmed() }
+        }
     }
 
-    private static func runKey(_ agentID: UUID) -> String {
-        "FiliconCloudAgentRun.\(agentID.uuidString.lowercased())"
+    private func recordOwned(_ remoteRunID: String, token: UUID) -> Bool {
+        if let recoveryStore {
+            guard let durableLease else { return false }
+            do { try recoveryStore.record(remoteRunID, using: durableLease); return true }
+            catch { return false }
+        }
+        AppCloudRunOwnership.shared.record(remoteRunID, key: recoveryKey, token: token)
+        return true
+    }
+
+    private func persistObservedRun(_ remoteRunID: String, token: UUID) -> Bool {
+        guard observationID == token else { return true }
+        return recordOwned(remoteRunID, token: token)
+    }
+
+    private func handleRecoveryFailure(_ remoteRunID: String, token: UUID) async {
+        guard observationID == token else { return }
+        await reportRecoveryFailure(remoteRunID)
+        guard observationID == token else { return }
+        await runtime.interrupt(reason: "Cloud recovery storage failed.")
+    }
+
+    private func reportRecoveryFailure(_ remoteRunID: String?) async {
+        guard !recoveryFailureReported else { return }
+        recoveryFailureReported = true
+        await onRecoveryFailure(remoteRunID)
+    }
+
+    private func reportStartOutcomeUnknown() async {
+        guard !startWarningReported else { return }
+        startWarningReported = true
+        await onStartOutcomeUnknown()
+    }
+
+    private func finishOwned(token: UUID, clear: Bool, preserving remoteRunID: String?, reportID: String?) async {
+        if let recoveryStore {
+            guard let lease = durableLease else { await reportRecoveryFailure(reportID); return }
+            do { try recoveryStore.finish(lease, clear: clear, preserving: remoteRunID) }
+            catch { await reportRecoveryFailure(reportID) }
+            durableLease = nil
+        } else {
+            AppCloudRunOwnership.shared.finish(key: recoveryKey, token: token, clear: clear, preserving: remoteRunID)
+        }
+    }
+
+    private func finishObservation(token: UUID, clear: Bool, preserving remoteRunID: String? = nil, reportID: String? = nil) async {
+        guard observationID == token else { return }
+        observationID = nil
+        await finishOwned(token: token, clear: clear, preserving: remoteRunID, reportID: reportID)
     }
 }
 
@@ -15579,13 +20509,17 @@ private actor AppShellTaskRuntime: AgentAsyncTaskRuntime {
     }
 }
 
-private struct AppPluginSecretStore: PluginSecretStore {
+struct AppPluginSecretStore: PluginSecretStore {
     let credentials: KeychainCredentialStore
     func set(_ value: String, pluginID: String, name: String) async throws {
         try await credentials.set(value, for: reference(pluginID: pluginID, name: name))
     }
     func value(pluginID: String, name: String) async throws -> String? {
-        try? await credentials.value(for: reference(pluginID: pluginID, name: name))
+        try await Self.read { try await credentials.value(for: reference(pluginID: pluginID, name: name)) }
+    }
+    static func read(_ operation: @Sendable () async throws -> String) async throws -> String? {
+        do { return try await operation() }
+        catch ProviderError.missingCredential { return nil }
     }
     func remove(pluginID: String, name: String) async throws {
         try await credentials.remove(reference(pluginID: pluginID, name: name))
@@ -15602,27 +20536,32 @@ private struct AppAutomationExecutor: AutomationRunExecutor {
     var lane: AgentExecutionLane = .background
     var groupSession: @Sendable (AutomationRunRequest) async throws -> AutomationExecutionResult? = { _ in nil }
     var guardContext: @Sendable (Automation) async throws -> AutomationSpendGuardContext = { _ in .init() }
+    var eventScopeProvider: @Sendable () async throws -> AutomationEventScope = { .init(accountID: "local") }
     var prepareNudge: @Sendable (AutomationSpendGuardNudge) async throws -> Bool = { _ in false }
     var timeZone: @Sendable () async -> TimeZone = { .current }
     func spendGuardContext(for automation: Automation) async throws -> AutomationSpendGuardContext { try await guardContext(automation) }
+    func eventScope() async throws -> AutomationEventScope { try await eventScopeProvider() }
     func prepareSpendGuardNudge(_ nudge: AutomationSpendGuardNudge) async throws -> Bool { try await prepareNudge(nudge) }
     func execute(_ request: AutomationRunRequest) async throws -> AutomationExecutionResult {
         try request.activityNudge?.checkCurrent()
+        try request.eventExecutionFence?.check()
         if let result = try await groupSession(request) { return result }
         guard request.reviewedGroupBindingID == nil else { throw AutomationGroupSessionError.reviewRequired }
         let prompt = request.activityNudge == nil ? request.prompt : request.promptWithActivityReminder(timeZone: await timeZone())
         return try await executeTextOnly(automation: request.automation, prompt: prompt,
-            conversationID: request.run.id, nudge: request.activityNudge)
+            conversationID: request.run.id, nudge: request.activityNudge, eventFence: request.eventExecutionFence)
     }
     func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
         try await executeTextOnly(automation: automation, prompt: prompt, conversationID: UUID())
     }
-    private func executeTextOnly(automation: Automation, prompt: String, conversationID: UUID, nudge: AutomationSpendGuardNudge? = nil) async throws -> AutomationExecutionResult {
+    private func executeTextOnly(automation: Automation, prompt: String, conversationID: UUID, nudge: AutomationSpendGuardNudge? = nil,
+                                 eventFence: AutomationEventExecutionFence? = nil) async throws -> AutomationExecutionResult {
         try await scheduler.withExclusiveAccess(agentID: automation.agentID, lane: lane) {
-            try await executeExclusive(automation: automation, prompt: prompt, conversationID: conversationID, nudge: nudge)
+            try await executeExclusive(automation: automation, prompt: prompt, conversationID: conversationID, nudge: nudge, eventFence: eventFence)
         }
     }
-    private func executeExclusive(automation: Automation, prompt: String, conversationID: UUID, nudge: AutomationSpendGuardNudge?) async throws -> AutomationExecutionResult {
+    private func executeExclusive(automation: Automation, prompt: String, conversationID: UUID, nudge: AutomationSpendGuardNudge?,
+                                  eventFence: AutomationEventExecutionFence?) async throws -> AutomationExecutionResult {
         try Task.checkCancellation()
         try nudge?.checkCurrent()
         guard let profile = await agents.profile(id: automation.agentID), profile.archivedAt == nil,
@@ -15633,17 +20572,32 @@ private struct AppAutomationExecutor: AutomationRunExecutor {
         try nudge?.checkCurrent()
         let system = ChatMessage(role: .system, text: profile.instructions)
         let request = InferenceRequest(conversationID: conversationID, modelID: profile.modelID, messages: [system, .init(role: .user, text: prompt)])
-        let result = try await TextOnlyInference.collect(provider.stream(request),
-            maximumOutputBytes: AgentWorkflowLimits.maximumBodyBytes)
+        let stream: AsyncThrowingStream<InferenceEvent, any Error>
+        if let eventFence {
+            var value: AsyncThrowingStream<InferenceEvent, any Error>?
+            try eventFence.commit { value = provider.stream(request) }
+            guard let value else { throw CancellationError() }
+            stream = value
+        } else { stream = provider.stream(request) }
+        let result = try await TextOnlyInference.collect(stream, maximumOutputBytes: AgentWorkflowLimits.maximumBodyBytes)
+        try eventFence?.check()
         return .init(detail: result.text, inputTokens: result.usage?.inputTokens, outputTokens: result.usage?.outputTokens)
     }
 }
 
 private struct MCPKeychainTokenReferenceStore: MCPTokenReferenceStore {
-    let credentials: KeychainCredentialStore
+    let credentials: MCPOAuthCredentialStore
+    let configs: MCPConfigurationStore
 
     func remove(reference: String) async throws {
-        try await credentials.remove(CredentialRef(providerID: ProviderID(rawValue: "mcp.\(reference)")))
+        try await credentials.remove(reference: reference)
+    }
+
+    func removeIfUnreferencedOutsideAccounts(reference: String) async throws -> Bool {
+        guard reference.hasPrefix("keychain:") else { return false }
+        return try await configs.removeCredentialIfUnreferenced(reference) {
+            try await credentials.remove(reference: reference)
+        }
     }
 }
 
@@ -15790,10 +20744,14 @@ struct LocalAppToolExecutor: ToolExecutor {
         case .listDirectory:
             return .listDirectory(root: try string("root", arguments), relativePath: try string("path", arguments))
         case .writeFile:
+            let content = arguments["content"] as? String
             let data: Data
-            if let encoded = arguments["content_base64"] as? String, let decoded = Data(base64Encoded: encoded) {
+            // Some providers send an empty placeholder for the unused encoding.
+            if let encoded = arguments["content_base64"] as? String,
+               !encoded.isEmpty || content == nil,
+               let decoded = Data(base64Encoded: encoded) {
                 data = decoded
-            } else if let content = arguments["content"] as? String {
+            } else if let content {
                 data = Data(content.utf8)
             } else {
                 throw LocalToolError.invalidRequest("write_file requires content or valid content_base64")
@@ -15868,5 +20826,190 @@ struct LocalAppToolExecutor: ToolExecutor {
 
     private func errorResult(_ call: NormalizedToolCall, _ message: String) -> NormalizedToolResult {
         .init(callID: call.id, content: [.text(message)], isError: true)
+    }
+}
+
+extension AppModel {
+    private var chatGPTPlanScopeKey: String {
+        let owner = settings.accountScope ?? "local"
+        let digest = SHA256.hash(data: Data((dataRoot.path + "\u{0}" + owner).utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func chatGPTPlanStore(for key: String) -> ChatGPTPlanAccounts {
+        if let store = chatGPTPlanStores[key] { return store }
+        let lock = dataRoot.appending(path: "Provider Auth").appending(path: key + ".lock")
+        let store = ChatGPTPlanAccounts(secrets: KeychainAccountSecretStore(service: "com.filicon.app.chatgpt-plan"),
+                                        credentialKey: key, lockURL: lock)
+        chatGPTPlanStores[key] = store
+        return store
+    }
+
+    private func scheduleChatGPTPlanAccountReload() {
+        guard !FiliconReleaseProfile.limitedBeta else { return }
+        chatGPTPlanListener?.cancel()
+        chatGPTPlanListener = nil
+        chatGPTPlanWaitingForBrowser = false
+        chatGPTPlanPresentationRevision &+= 1
+        let revision = chatGPTPlanPresentationRevision
+        let key = chatGPTPlanScopeKey
+        let previous = activeChatGPTPlanProvider
+        activeChatGPTPlanProvider = nil
+        activeChatGPTPlanProviderRevision = nil
+        chatGPTPlanStatus = nil
+        chatGPTPlanMessage = nil
+        chatGPTPlanBusy = true
+        Task { [weak self] in
+            guard let self else { return }
+            await registry.replaceProvider(group: ChatGPTPlanProvider.id, generation: revision, with: nil)
+            guard chatGPTPlanPresentationRevision == revision else { return }
+            if let previous { refreshCatalogAfterCredentialChange(previous) }
+            await updateChatGPTPlan(key: key, revision: revision) { try await $0.status() }
+        }
+    }
+
+    func connectChatGPTPlan(clientID: String? = nil) async {
+        guard !FiliconReleaseProfile.limitedBeta, !chatGPTPlanBusy else { return }
+        let key = chatGPTPlanScopeKey
+        chatGPTPlanPresentationRevision &+= 1
+        let revision = chatGPTPlanPresentationRevision
+        chatGPTPlanMessage = nil
+        chatGPTPlanBusy = true
+        let listener = ChannelOAuthLoopbackServer()
+        chatGPTPlanListener = listener
+        let store = chatGPTPlanStore(for: key)
+        var pendingState: String?
+        defer {
+            listener.cancel()
+            if chatGPTPlanListener === listener { chatGPTPlanListener = nil }
+            if revision == chatGPTPlanPresentationRevision {
+                chatGPTPlanWaitingForBrowser = false
+                chatGPTPlanBusy = false
+            }
+        }
+        do {
+            let callback = try await withTaskCancellationHandler {
+                try await listener.start()
+            } onCancel: { listener.cancel() }
+            try checkChatGPTPlanAction(key: key, revision: revision)
+            let authorization = try await store.beginSignIn(redirectURI: callback, clientID: clientID)
+            pendingState = authorization.state
+            try checkChatGPTPlanAction(key: key, revision: revision)
+            guard NSWorkspace.shared.open(authorization.url) else { throw ChannelOAuthBrowserError.couldNotOpenBrowser }
+            chatGPTPlanWaitingForBrowser = true
+            let response = try await withTaskCancellationHandler {
+                try await listener.waitForCallback(timeout: .seconds(600))
+            } onCancel: { listener.cancel() }
+            try checkChatGPTPlanAction(key: key, revision: revision)
+            chatGPTPlanWaitingForBrowser = false
+            let status = try await store.completeSignIn(callback: response)
+            await applyChatGPTPlan(status, key: key, revision: revision)
+        } catch {
+            if let pendingState { await store.cancelSignIn(state: pendingState) }
+            guard revision == chatGPTPlanPresentationRevision else { return }
+            if !(error is CancellationError), (error as? ChannelOAuthBrowserError) != .cancelled {
+                chatGPTPlanMessage = FiliconLocalization.string(error.localizedDescription)
+            }
+        }
+    }
+
+    func cancelChatGPTPlanBrowserSignIn() {
+        chatGPTPlanListener?.cancel()
+    }
+
+    func selectChatGPTPlanAccount(_ clientID: String) async {
+        guard !FiliconReleaseProfile.limitedBeta, !chatGPTPlanBusy else { return }
+        chatGPTPlanPresentationRevision &+= 1
+        let revision = chatGPTPlanPresentationRevision
+        let key = chatGPTPlanScopeKey
+        chatGPTPlanMessage = nil
+        chatGPTPlanBusy = true
+        await updateChatGPTPlan(key: key, revision: revision) { try await $0.select(clientID: clientID) }
+    }
+
+    func signOutChatGPTPlanAccount(_ clientID: String, forget: Bool = false) async {
+        guard !FiliconReleaseProfile.limitedBeta, !chatGPTPlanBusy else { return }
+        chatGPTPlanPresentationRevision &+= 1
+        let revision = chatGPTPlanPresentationRevision
+        let key = chatGPTPlanScopeKey
+        chatGPTPlanMessage = nil
+        chatGPTPlanBusy = true
+        let store = chatGPTPlanStore(for: key)
+        defer { if revision == chatGPTPlanPresentationRevision { chatGPTPlanBusy = false } }
+        if chatGPTPlanStatus?.activeClientID == clientID {
+            let previous = activeChatGPTPlanProvider
+            activeChatGPTPlanProvider = nil
+            activeChatGPTPlanProviderRevision = nil
+            await registry.replaceProvider(group: ChatGPTPlanProvider.id, generation: revision, with: nil)
+            if let previous { refreshCatalogAfterCredentialChange(previous) }
+        }
+        do {
+            let result: (status: ChatGPTPlanAccountStatus, revokedRemotely: Bool)
+            if forget { result = try await store.forget(clientID: clientID) }
+            else { result = try await store.signOut(clientID: clientID) }
+            await applyChatGPTPlan(result.status, key: key, revision: revision)
+            if !result.revokedRemotely, revision == chatGPTPlanPresentationRevision {
+                chatGPTPlanMessage = l10n("Signed out on this Mac. ChatGPT did not confirm remote sign-out.")
+            }
+        } catch {
+            guard revision == chatGPTPlanPresentationRevision else { return }
+            chatGPTPlanMessage = FiliconLocalization.string(error.localizedDescription)
+            if let status = try? await store.status() { await applyChatGPTPlan(status, key: key, revision: revision) }
+        }
+    }
+
+    private func checkChatGPTPlanAction(key: String, revision: UInt64) throws {
+        try Task.checkCancellation()
+        guard key == chatGPTPlanScopeKey, revision == chatGPTPlanPresentationRevision else { throw CancellationError() }
+    }
+
+    private func updateChatGPTPlan(key: String, revision: UInt64,
+                                  operation: (ChatGPTPlanAccounts) async throws -> ChatGPTPlanAccountStatus) async {
+        defer { if revision == chatGPTPlanPresentationRevision { chatGPTPlanBusy = false } }
+        do {
+            try checkChatGPTPlanAction(key: key, revision: revision)
+            let status = try await operation(chatGPTPlanStore(for: key))
+            await applyChatGPTPlan(status, key: key, revision: revision)
+        } catch is CancellationError {} catch {
+            if revision == chatGPTPlanPresentationRevision { chatGPTPlanMessage = FiliconLocalization.string(error.localizedDescription) }
+        }
+    }
+
+    private func applyChatGPTPlan(_ status: ChatGPTPlanAccountStatus, key: String, revision: UInt64) async {
+        guard key == chatGPTPlanScopeKey, revision == chatGPTPlanPresentationRevision else { return }
+        let previous = activeChatGPTPlanProvider
+        let provider: ChatGPTPlanProvider?
+        if let active = status.accounts.first(where: { $0.id == status.activeClientID && $0.canUsePlan }) {
+            let digest = SHA256.hash(data: Data((key + "\u{0}" + active.id).utf8))
+            let route = ProviderID(rawValue: "chatgpt-plan-" + digest.map { String(format: "%02x", $0) }.joined())
+            let store = chatGPTPlanStore(for: key)
+            let clientID = active.id
+            provider = ChatGPTPlanProvider(providerID: route) { [weak self] in
+                guard await self?.isActiveChatGPTPlan(route, key: key, revision: revision) == true else {
+                    throw ChatGPTPlanAccounts.AccountError.notActive
+                }
+                let token = try await store.accessToken(for: clientID)
+                guard await self?.isActiveChatGPTPlan(route, key: key, revision: revision) == true else {
+                    throw ChatGPTPlanAccounts.AccountError.notActive
+                }
+                return token
+            }
+        } else {
+            provider = nil
+        }
+        activeChatGPTPlanProvider = provider?.descriptor.id
+        activeChatGPTPlanProviderRevision = provider == nil ? nil : revision
+        await registry.replaceProvider(group: ChatGPTPlanProvider.id, generation: revision, with: provider)
+        let currentDescriptors = await registry.descriptors()
+        guard revision == chatGPTPlanPresentationRevision else { return }
+        chatGPTPlanStatus = status
+        descriptors = currentDescriptors
+        if let previous, previous != activeChatGPTPlanProvider { refreshCatalogAfterCredentialChange(previous) }
+        if let id = activeChatGPTPlanProvider { refreshCatalogAfterCredentialChange(id) }
+    }
+
+    private func isActiveChatGPTPlan(_ id: ProviderID, key: String, revision: UInt64) -> Bool {
+        !agentMessagingAccountTransition && key == chatGPTPlanScopeKey && id == activeChatGPTPlanProvider
+            && revision == activeChatGPTPlanProviderRevision
     }
 }

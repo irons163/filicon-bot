@@ -1,0 +1,5 @@
+URI Template Tests
+Copyright 2011- The Authors
+https://github.com/uri-templates/uritemplate-test
+Licensed under Apache License 2.0; see LICENSE-APACHE-2.0.txt.
+The four JSON fixtures were copied from the project's master branch on 2026-11-10 and reformatted as JSON without changing their values.

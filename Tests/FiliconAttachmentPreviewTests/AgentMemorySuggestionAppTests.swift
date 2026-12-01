@@ -119,7 +119,7 @@ private actor SynthesisAppTimer {
         }
     }
     private func fixture() async throws -> Fixture {
-        let root = FileManager.default.temporaryDirectory.appending(path: "memory-suggestion-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "memory-suggestion-app-\(UUID())")
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let time = SynthesisAppTime()
         model.memorySynthesisWorkerFactory = { run in
@@ -226,7 +226,7 @@ private actor SynthesisAppTimer {
 
     @Test(arguments: ["stop", "account", "delete"])
     func episodeCleanupRemovesOnlyPendingText(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "episode-cleanup-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "episode-cleanup-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appending(path: "agents.json")
         let service = try AgentService(storeURL: url)
@@ -254,7 +254,7 @@ private actor SynthesisAppTimer {
 
     @Test(arguments: ["scheduled", "account", "disabled"])
     func startupAndHourlyTemporalReviewRemainAccountFenced(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "temporal-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "temporal-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let date = Date(timeIntervalSince1970: 1_900_000_000)
         let service = try AgentService(storeURL: root.appending(path: "agents.json"))

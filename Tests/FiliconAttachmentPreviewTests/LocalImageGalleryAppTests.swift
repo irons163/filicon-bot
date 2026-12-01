@@ -109,6 +109,10 @@ private struct SavedLocalGallery: Equatable {
 
 @Suite("App local and mixed image galleries", .timeLimit(.minutes(1)))
 @MainActor struct LocalImageGalleryAppTests {
+    @Test func peerGalleryProjectionChargesTheAttachmentStoreBeforeScanning() async throws {
+        try await exercise(mode: "approve", scenario: "local-peer", checkProjectedQuota: true)
+    }
+
     @Test(arguments: ["approve", "deny", "stop", "account", "source-changed", "read-deny", "quota-unavailable", "misleading-name"],
         ["local-direct", "mixed-direct", "local-group", "mixed-group", "local-background", "mixed-background",
          "local-mailbox", "mixed-mailbox", "local-peer", "mixed-peer"])
@@ -116,7 +120,10 @@ private struct SavedLocalGallery: Equatable {
         try await exercise(mode: mode, scenario: scenario)
     }
 
-    @Test(arguments: [5, 17, 100],
+    // Each case can materialize 100 images and exercise an entire app route.
+    // Keep those large fixtures from exhausting the shared I/O and UI queues;
+    // each case still exercises the production path and its own concurrency.
+    @Test(.serialized, arguments: [5, 17, 100],
         ["local-direct", "mixed-direct", "local-group", "mixed-group", "local-background", "mixed-background",
          "local-mailbox", "mixed-mailbox", "local-peer", "mixed-peer"])
     func largerGalleriesUseEveryCanonicalAppRoute(count: Int, scenario: String) async throws {
@@ -167,9 +174,9 @@ private struct SavedLocalGallery: Equatable {
     }
 
     private func exercise(mode: String, scenario: String, galleryCount: Int? = nil, repeatedSources: Bool = false,
-                          format: String? = nil) async throws {
+                          format: String? = nil, checkProjectedQuota: Bool = false) async throws {
         let route = String(scenario.split(separator: "-").last!), mixed = scenario.hasPrefix("mixed-")
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-local-gallery-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-local-gallery-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = root.appending(path: "workspace")
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
@@ -223,7 +230,29 @@ private struct SavedLocalGallery: Equatable {
         let helper = LocalToolProcessHost(generation: generation, requiresPermissionReceipts: true,
             authenticate: { _ in true }, verifyReceipt: { authenticator.verify($0) })
         let runtime = LocalToolRuntime(workspaceStore: grants, generation: generation, sessionKey: key, helper: helper)
+        var seededSender: AgentProfile?
+        var seededRecipient: AgentProfile?
+        var seededDesigner: AgentProfile?
+        var seededConversationID: UUID?
         if mode == "quota-unavailable" {
+            // Build the existing workspace before damaging its quota ledger;
+            // creating new agents while that authority is unavailable must fail.
+            let service = try AgentService(storeURL: root.appending(path: "agents.json"))
+            seededSender = try await service.create(name: "Sender", providerID: "local-gallery-fixture", modelID: "vision")
+            if route == "background" {
+                seededDesigner = try await service.create(name: "Designer", providerID: "local-gallery-fixture", modelID: "vision")
+            }
+            if route == "mailbox" || route == "peer" {
+                seededRecipient = try await service.create(name: "Recipient", providerID: "local-gallery-fixture", modelID: "vision")
+            }
+            let id = UUID()
+            var conversation = Conversation(id: id, title: "Existing", providerID: "local-gallery-fixture", modelID: "vision")
+            if route == "peer", let sender = seededSender {
+                conversation.agentBinding = .init(accountID: "local", agentID: sender.id)
+            }
+            let conversations = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+            try await conversations.upsert(conversation, replacingLoadedMessageIDs: [], historyComplete: true)
+            seededConversationID = id
             let quotaRoot = root.appending(path: "quota")
             try FileManager.default.createDirectory(at: quotaRoot, withIntermediateDirectories: true)
             try Data("Invalid quota state".utf8).write(to: quotaRoot.appending(path: "storage-quota-v1.json"))
@@ -236,8 +265,12 @@ private struct SavedLocalGallery: Equatable {
         let succeeds = ["approve", "source-changed", "message-late", "misleading-name"].contains(mode)
         var provider = LocalGalleryProvider(images: imageInputs, bytes: bytes, succeeds: succeeds)
         await model.registry.register(provider)
-        let senderValue = await model.createAgent(name: "Sender", summary: "", instructions: "",
-            providerID: provider.descriptor.id, modelID: "vision")
+        let senderValue: AgentProfile?
+        if mode == "quota-unavailable" { senderValue = seededSender }
+        else {
+            senderValue = await model.createAgent(name: "Sender", summary: "", instructions: "",
+                providerID: provider.descriptor.id, modelID: "vision")
+        }
         let sender = try #require(senderValue)
         var originID = try #require(model.selection), destinationID = originID
         var recipient: AgentProfile?
@@ -246,20 +279,31 @@ private struct SavedLocalGallery: Equatable {
             originID = try #require(model.groups.first(where: { $0.name == "Source" })).id
             destinationID = originID
             if route == "background" {
-                let designerValue = await model.createAgent(name: "Designer", summary: "", instructions: "",
-                    providerID: provider.descriptor.id, modelID: "vision")
+                let designerValue: AgentProfile?
+                if mode == "quota-unavailable" { designerValue = seededDesigner }
+                else {
+                    designerValue = await model.createAgent(name: "Designer", summary: "", instructions: "",
+                        providerID: provider.descriptor.id, modelID: "vision")
+                }
                 let designer = try #require(designerValue)
                 #expect(await model.createGroup(name: "Destination", summary: "", memberIDs: [sender.id, designer.id]))
                 destinationID = try #require(model.groups.first(where: { $0.name == "Destination" })).id
                 provider.destinationID = destinationID
             }
         } else if route == "mailbox" || route == "peer" {
-            let value = await model.createAgent(name: "Recipient", summary: "", instructions: "",
-                providerID: provider.descriptor.id, modelID: "vision")
+            let value: AgentProfile?
+            if mode == "quota-unavailable" { value = seededRecipient }
+            else {
+                value = await model.createAgent(name: "Recipient", summary: "", instructions: "",
+                    providerID: provider.descriptor.id, modelID: "vision")
+            }
             let created = try #require(value)
             recipient = created
             if route == "peer" {
-                originID = try #require(await model.addConversation(agentID: sender.id))
+                if mode == "quota-unavailable" {
+                    originID = try #require(seededConversationID)
+                    model.selection = originID
+                } else { originID = try #require(await model.addConversation(agentID: sender.id)) }
                 provider.recipientID = recipient?.id
             }
         } else {
@@ -284,7 +328,7 @@ private struct SavedLocalGallery: Equatable {
         }
         defer { started.cancel() }
         var delegationID: String?
-        if route == "background" || route == "peer" {
+        if route == "background" || (route == "peer" && mode != "quota-unavailable") {
             let delegation = try await approval(model)
             delegationID = delegation.id
             expectNoDifference(delegation.action.context.metadata["tool"], "SendToAgent")
@@ -345,16 +389,32 @@ private struct SavedLocalGallery: Equatable {
         expectNoDifference(inventory, AttachmentStoreInventory(active: expectedImageSizes, quarantined: [:], temporaryFiles: []))
         if mode != "quota-unavailable" {
             let beforeReconcile = try StorageQuotaLedger.live(dataRoot: root)
+            if checkProjectedQuota {
+                let attachmentStore = AttachmentStore(rootURL: root.appending(path: "attachments"))
+                let attachmentInventory = try await attachmentStore.inventory()
+                for image in prepared {
+                    let size = Int64(image.file.bytes.count)
+                    try #require(attachmentInventory.active[image.file.digest] == size)
+                    let record = try await beforeReconcile.currentRecord(scope: "attachment-blob", key: image.file.digest)
+                    try #require(record?.byteCount == size)
+                }
+                // This dedicated test stops at the pre-reconciliation boundary;
+                // the other cases continue through the full persistence checks.
+                return
+            }
+            var existingGenerations: [String: UInt64] = [:]
             for image in prepared {
                 let record = await beforeReconcile.record(scope: "agent-image-blob", key: image.file.digest)
                 expectNoDifference(record?.byteCount, expectedImageSizes[image.file.digest])
+                if let record { existingGenerations[image.file.digest] = record.generation }
             }
             await model.reconcileQuota()
             let reopenedLedger = try StorageQuotaLedger.live(dataRoot: root)
             for image in prepared {
                 let record = await reopenedLedger.record(scope: "agent-image-blob", key: image.file.digest)
                 let expected = expectedImageSizes[image.file.digest].map {
-                    StorageQuotaRecord(scope: "agent-image-blob", key: image.file.digest, byteCount: $0, generation: 1)
+                    StorageQuotaRecord(scope: "agent-image-blob", key: image.file.digest, byteCount: $0,
+                        generation: existingGenerations[image.file.digest] ?? 1)
                 }
                 expectNoDifference(record, expected)
             }

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import FiliconDomain
+import FiliconSettings
 @testable import Filicon
 
 @Suite("Workspace navigation app bridge")
@@ -19,7 +20,7 @@ struct WorkspaceNavigationBridgeTests {
     }
 
     @Test @MainActor func appNavigationRecordsBranchesAndRestoresRoutesWithoutDuplicatingHistory() {
-        let root = FileManager.default.temporaryDirectory
+        let root = TestScratch.directory
             .appending(path: "filicon-navigation-app-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
@@ -41,7 +42,7 @@ struct WorkspaceNavigationBridgeTests {
     }
 
     @Test @MainActor func deletingConversationRemovesItsHistoricalDestination() {
-        let root = FileManager.default.temporaryDirectory
+        let root = TestScratch.directory
             .appending(path: "filicon-navigation-delete-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
@@ -53,5 +54,29 @@ struct WorkspaceNavigationBridgeTests {
 
         #expect(!model.navigationHistory.entries.contains(.conversation(conversation.id)))
         #expect(model.route != .conversation(conversation.id))
+    }
+
+    @Test @MainActor func bootstrapDefersNavigationWritesUntilSavedHistoryBecomesReadable() async throws {
+        let root = TestScratch.directory
+            .appending(path: "filicon-navigation-unavailable-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let url = root.appending(path: "workspace-navigation.json")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = WorkspaceNavigationHistory(entries: [.search, .agents], index: 1)
+        let bytes = try JSONEncoder().encode(original)
+        try bytes.write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await model.bootstrap()
+        model.selectRoute(.plugins)
+        #expect(!FileManager.default.isReadableFile(atPath: url.path))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        #expect(try Data(contentsOf: url) == bytes)
+
+        await model.retryWorkspaceNavigationIfNeeded()
+        #expect(model.navigationHistory.entries == [.search, .agents, .plugins])
+        #expect(model.route == .plugins)
     }
 }

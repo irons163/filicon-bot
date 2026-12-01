@@ -6,6 +6,12 @@ import Testing
 import FiliconAutomations
 @testable import Filicon
 
+private struct RoutineHistoryFixtureExecutor: AutomationExecutor {
+    func execute(automation: Automation, prompt: String, events: [AutomationEvent]) async throws -> AutomationExecutionResult {
+        .init(detail: "Recorded result")
+    }
+}
+
 @Suite("Manual routine editor app integration", .timeLimit(.minutes(1)))
 @MainActor
 struct RoutineEditAppTests {
@@ -78,7 +84,7 @@ struct RoutineEditAppTests {
 
     @Test(arguments: ["save", "cancel", "account", "stale", "archive", "storage"])
     func appSaveUsesLiveSessionAndPreservesDraftOnFailure(_ mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-routine-edit-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-routine-edit-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let agent = try #require(await model.createAgent(name: "Fixture", summary: "", instructions: "No provider calls", providerID: "fixture", modelID: "fixture"))
@@ -117,7 +123,7 @@ struct RoutineEditAppTests {
     }
 
     @Test func cancellingOneEditorDoesNotRevokeAnother() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-routine-edit-sessions-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-routine-edit-sessions-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let agent = try #require(await model.createAgent(name: "Fixture", summary: "", instructions: "Fixture", providerID: "fixture", modelID: "fixture"))
@@ -129,6 +135,30 @@ struct RoutineEditAppTests {
         var draft = RoutineEditDraft(before); draft.name = "Second editor"
         try await model.saveAutomationEdit(second, draft: draft)
         expectNoDifference(model.automations.first?.name, "Second editor")
+    }
+
+    @Test func confirmedDeletionChecksTheDisplayedDefinitionAndPublishesArchivedRuns() async throws {
+        let root = TestScratch.directory.appending(path: "filicon-routine-history-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        let agent = try #require(await model.createAgent(name: "Fixture", summary: "", instructions: "Fixture", providerID: "fixture", modelID: "fixture"))
+        await model.createAutomation(agentID: agent.id, name: "Original", prompt: "Fixture", schedule: "@daily")
+        let stale = try #require(model.automations.first)
+        await model.setAutomationEnabled(id: stale.id, enabled: false)
+        await model.deleteAutomation(stale)
+        #expect(model.automations.first?.id == stale.id)
+        #expect(model.archivedAutomationRuns.isEmpty)
+
+        let confirmed = try #require(model.automations.first)
+        let service = try AutomationService(storeURL: root.appending(path: "automations.json"))
+        let run = try await service.runNow(id: confirmed.id, executor: RoutineHistoryFixtureExecutor())
+        await model.deleteAutomation(confirmed)
+        #expect(model.automations.isEmpty)
+        #expect(model.archivedAutomationRuns.map(\.run) == [run])
+        #expect(model.archivedAutomationRuns.first?.routineName == confirmed.name)
+        let reopened = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await reopened.reloadAutomationDetails()
+        #expect(reopened.archivedAutomationRuns.first?.run.detail == "Recorded result")
     }
 
     @Test func editorMessagesAreAvailableInSevenLanguages() {
@@ -150,7 +180,7 @@ struct RoutineEditAppTests {
     // test case instead of putting up to 161 renders under one timeout.
     @Test(.serialized, arguments: ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
     func editorSheetRendersSupportedAndReadOnlyStatesInSevenLanguages(language: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-routine-edit-ui-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-routine-edit-ui-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }

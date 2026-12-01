@@ -58,20 +58,23 @@ public struct AutomationSpendGuardTranscriptEntry: Codable, Hashable, Sendable, 
     public let agentID: UUID
     public let accountID: String
     public let conversationID: UUID
+    /// Original canonical owner generation; absent in legacy outbox records.
+    public let ownerVersion: String?
     public let isPaused: Bool
     public let createdAt: Date
     public private(set) var answer: SpendGuardAnswer?
     public private(set) var answeredAt: Date?
 
     init(id: UUID, acknowledgmentID: UUID, cardID: UUID, agentID: UUID, accountID: String,
-         conversationID: UUID, isPaused: Bool, createdAt: Date) {
+         conversationID: UUID, ownerVersion: String?, isPaused: Bool, createdAt: Date) {
         self.id = id; self.acknowledgmentID = acknowledgmentID; self.cardID = cardID
-        self.agentID = agentID; self.accountID = accountID; self.conversationID = conversationID
+        self.agentID = agentID; self.accountID = accountID; self.conversationID = conversationID; self.ownerVersion = ownerVersion
         self.isPaused = isPaused; self.createdAt = Self.stableDate(createdAt)
     }
 
     var isValid: Bool {
         !accountID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (ownerVersion.map { !$0.isEmpty && $0.utf8.count <= 256 } ?? true)
             && id != acknowledgmentID && createdAt.timeIntervalSince1970.isFinite
             && (answer == nil) == (answeredAt == nil)
             && (answeredAt?.timeIntervalSince1970.isFinite ?? true)
@@ -124,13 +127,22 @@ public final class AutomationSpendGuardLifetime: @unchecked Sendable {
 public struct AutomationSpendGuardContext: Sendable {
     public let reviewedGroupBindingID: UUID?
     public let destination: AutomationSpendGuardDestination?
+    public let eventDirectBindingID: UUID?
+    public let eventOwnerVersion: String?
+    public let eventAgentIdentity: String?
     let activitySource: AutomationSpendGuardActivitySource?
     let lifetime: AutomationSpendGuardLifetime
+    let accountID: String?
     public init(reviewedGroupBindingID: UUID? = nil, lifetime: AutomationSpendGuardLifetime = .init(),
                 activitySource: AutomationSpendGuardActivitySource? = nil,
-                destination: AutomationSpendGuardDestination? = nil) {
+                destination: AutomationSpendGuardDestination? = nil,
+                eventDirectBindingID: UUID? = nil, eventOwnerVersion: String? = nil, eventAgentIdentity: String? = nil,
+                accountID: String? = nil) {
         self.reviewedGroupBindingID = reviewedGroupBindingID; self.lifetime = lifetime
         self.activitySource = activitySource; self.destination = destination
+        self.eventDirectBindingID = eventDirectBindingID; self.eventOwnerVersion = eventOwnerVersion
+        self.eventAgentIdentity = eventAgentIdentity
+        self.accountID = accountID
     }
     var isCurrent: Bool { lifetime.isCurrent }
     func commit<Value>(_ operation: () throws -> Value) throws -> Value { try lifetime.commit(operation) }
@@ -150,7 +162,7 @@ public struct AutomationSpendGuardContext: Sendable {
 
 /// Host-only canonical identity. Neither definitions nor external event/model
 /// payloads can choose where an activity check or its hidden reminder goes.
-public struct AutomationSpendGuardDestination: Hashable, Sendable {
+public struct AutomationSpendGuardDestination: Codable, Hashable, Sendable {
     public let accountID: String
     public let conversationID: UUID
     public init(accountID: String, conversationID: UUID) {
@@ -169,6 +181,7 @@ public struct AutomationSpendGuardNudge: Sendable {
     public let unreadCount: Int
     public let firesSinceViewed: Int
     let context: AutomationSpendGuardContext
+    public var ownerVersion: String? { context.eventOwnerVersion }
 
     init(agentID: UUID, cardID: UUID, destination: AutomationSpendGuardDestination,
          state: AutomationSpendGuardState, context: AutomationSpendGuardContext, at date: Date) {
@@ -178,6 +191,12 @@ public struct AutomationSpendGuardNudge: Sendable {
     }
 
     public func checkCurrent() throws { try context.withActivity { _ in } }
+
+    /// Keep the original activity authority through a synchronous host-store
+    /// commit. The operation must not call the issuing repository or suspend.
+    public func withCurrent(_ operation: () throws -> Void) throws {
+        try context.withActivity { _ in try operation() }
+    }
 
     public func reminder(timeZone: TimeZone) -> String {
         let formatter = DateFormatter()

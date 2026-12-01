@@ -7,13 +7,15 @@ public final class ConversationBindingLease: @unchecked Sendable {
     public let conversationID: UUID
     public let binding: DirectConversationAgentBinding
     public let legacyHiddenAt: Date?
+    public let recreationToken: UUID?
     private let lock = NSLock()
     private var active = true
 
-    public init(conversationID: UUID, binding: DirectConversationAgentBinding, legacyHiddenAt: Date? = nil) {
+    public init(conversationID: UUID, binding: DirectConversationAgentBinding, legacyHiddenAt: Date? = nil, recreationToken: UUID? = nil) {
         self.conversationID = conversationID
         self.binding = binding
         self.legacyHiddenAt = legacyHiddenAt
+        self.recreationToken = recreationToken
     }
 
     public var isActive: Bool { lock.withLock { active } }
@@ -28,19 +30,25 @@ public final class ConversationBindingLease: @unchecked Sendable {
     }
 }
 
-/// A live, repository-owned read projection, not a conversation snapshot or an
-/// execution grant. Synchronous consumers cannot race this repository's durable
-/// read/activity publications. Independent repositories/processes are not fenced.
+public typealias ConversationUnreadReadFence = @Sendable (_ operation: (ConversationUnreadState) throws -> Void) throws -> Void
+
+/// A live read projection, not an execution grant. Repository-backed instances
+/// validate their owner and fetch current durable state around each operation.
 public final class ConversationUnreadObservation: @unchecked Sendable {
     public let conversationID: UUID
     public let binding: DirectConversationAgentBinding
     public let legacyHiddenAt: Date?
+    public let ownerEpoch: Int?
+    /// Stable only while this database file and owner incarnation remain live.
+    public let ownerVersion: String?
     private let lock = NSRecursiveLock()
     private var value: ConversationUnreadState?
+    private let readFence: ConversationUnreadReadFence?
 
-    public init(conversationID: UUID, binding: DirectConversationAgentBinding, legacyHiddenAt: Date?, state: ConversationUnreadState) {
+    public init(conversationID: UUID, binding: DirectConversationAgentBinding, legacyHiddenAt: Date?, state: ConversationUnreadState,
+                ownerEpoch: Int? = nil, ownerVersion: String? = nil, readFence: ConversationUnreadReadFence? = nil) {
         self.conversationID = conversationID; self.binding = binding
-        self.legacyHiddenAt = legacyHiddenAt; value = state
+        self.legacyHiddenAt = legacyHiddenAt; value = state; self.ownerEpoch = ownerEpoch; self.ownerVersion = ownerVersion; self.readFence = readFence
     }
 
     public var isActive: Bool { lock.withLock { value != nil } }
@@ -52,8 +60,28 @@ public final class ConversationUnreadObservation: @unchecked Sendable {
         try lock.withLock {
             try Task.checkCancellation()
             guard let value else { throw CancellationError() }
-            return try operation(value)
+            guard let readFence else { return try operation(value) }
+            var result: Value?
+            var entered = false
+            do {
+                try readFence { current in
+                    entered = true
+                    result = try operation(current)
+                }
+            } catch {
+                if !entered, error is CancellationError { self.value = nil }
+                throw error
+            }
+            guard let result else { throw CancellationError() }
+            return result
         }
+    }
+
+    /// Require a repository-backed observation for effects that depend on
+    /// current cross-process ownership, rather than an in-memory projection.
+    public func withDurableReadState<Value>(_ operation: (ConversationUnreadState) throws -> Value) throws -> Value {
+        guard readFence != nil, ownerEpoch != nil, ownerVersion != nil else { throw CancellationError() }
+        return try withReadState(operation)
     }
 
     /// Repository publication plumbing. Recursive locking lets the repository

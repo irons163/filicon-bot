@@ -127,6 +127,32 @@ struct TeamsRoutineEventTests {
         }
     }
 
+    @Test func filtersIgnoreOnlyUnambiguousMentionsOfTheWebhookRecipient() throws {
+        let invocation = "<at>release-hook</at>"
+        let person = "<at>Ada</at>"
+        let bot = ["id": "28:fixture-hook"]
+        let member = ["id": "29:fixture-member"]
+        let mention: [String: Any] = ["type": "mention", "text": invocation, "mentioned": bot]
+        var fields = message
+        fields["recipient"] = bot
+        fields["text"] = "\(invocation) DEPLOY with \(person)"
+        fields["entities"] = [mention, ["type": "mention", "text": person, "mentioned": member]]
+        let event = try normalize(fields)
+        let normalized = try payload(event)
+        #expect(normalized["text"] as? String == "DEPLOY with \(person)")
+        #expect((normalized["raw"] as? [String: Any])?["text"] as? String == fields["text"] as? String)
+        #expect(try trigger(text: "deploy with").matches(event))
+        #expect(try trigger(text: "Ada").matches(event))
+        #expect(try !trigger(text: "release-hook").matches(event))
+        #expect(try normalize(message).externalEventID == event.externalEventID)
+
+        fields["entities"] = [mention, ["type": "mention", "text": invocation, "mentioned": member]]
+        #expect(try trigger(text: "release-hook").matches(normalize(fields)))
+        fields["entities"] = [mention]
+        fields["recipient"] = nil
+        #expect(try trigger(text: "release-hook").matches(normalize(fields)))
+    }
+
     @Test func logicalIdentityIsBoundedScopedAndStableAcrossResignedRetries() throws {
         let event = try normalize(message)
         #expect(event.externalEventID.hasPrefix("teams-message:"))
@@ -177,14 +203,14 @@ struct TeamsRoutineEventTests {
                 _ = await service.fire(events: [event], executor: TeamsFixtureExecutor(), now: now); return true
             }
         _ = try await controller.saveRoute(route)
-        let accepted = await controller.process(try request(message)); expectNoDifference(accepted.status, 202)
+        let accepted = await controller.process(try request(message)); expectNoDifference(accepted.status, 200)
         let replayed = await controller.process(try request(message)); expectNoDifference(replayed.status, 401)
         var retry = message; retry["timestamp"] = "2027-01-15T08:05:00Z"
-        let retried = await controller.process(try request(retry)); expectNoDifference(retried.status, 202)
+        let retried = await controller.process(try request(retry)); expectNoDifference(retried.status, 401)
         var other = message; other["id"] = "1800000000001"
-        let next = await controller.process(try request(other)); expectNoDifference(next.status, 202)
+        let next = await controller.process(try request(other)); expectNoDifference(next.status, 200)
         var rejected = message; rejected["id"] = "REJECTED"; rejected["type"] = "messageDelete"
-        let filtered = await controller.process(try request(rejected)); expectNoDifference(filtered.status, 202)
+        let filtered = await controller.process(try request(rejected)); expectNoDifference(filtered.status, 200)
         let allowedHistory = await service.history(automationID: allowed.id); expectNoDifference(allowedHistory.count, 2)
         let blockedHistory = await service.history(automationID: blocked.id); expectNoDifference(blockedHistory.count, 0)
         let restored = try AutomationService(storeURL: store)
@@ -194,7 +220,7 @@ struct TeamsRoutineEventTests {
                 expectNoDifference(runs, [])
                 return true
             }
-        let aged = await later.process(try request(retry)); expectNoDifference(aged.status, 202)
+        let aged = await later.process(try request(retry)); expectNoDifference(aged.status, 200)
         let restoredAllowed = await restored.history(automationID: allowed.id); expectNoDifference(restoredAllowed.count, 2)
         let restoredBlocked = await restored.history(automationID: blocked.id); expectNoDifference(restoredBlocked.count, 0)
         expectNoDifference(try JSONDecoder().decode(TeamsAutomationTrigger.self,

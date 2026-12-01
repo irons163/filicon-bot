@@ -201,7 +201,8 @@ struct ManualRoutineEditTests {
             .platform(.microsoftTeams(try .init(tenantID: "tenant", teamIDs: ["team"], messageContains: "text", messageContainsIsRegex: true, blockUnauthenticatedUsers: false)))
         ]
         for trigger in triggers {
-            var original = routine; original.trigger = trigger
+            let original = Automation(agentID: routine.agentID, name: routine.name, prompt: routine.prompt,
+                                      trigger: trigger, createdAt: routine.createdAt)
             let before = try await service.save(original, now: now)
             let saved = try await service.updateManualDefinition(change(before), lifetime: .init(), now: now)
             expectNoDifference(saved.trigger, trigger); expectNoDifference(saved.enabled, before.enabled)

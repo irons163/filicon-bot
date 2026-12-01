@@ -115,19 +115,30 @@ public actor WorkspaceNavigationStore {
     }
 
     public func load() -> WorkspaceNavigationHistory {
-        guard fileManager.fileExists(atPath: fileURL.path) else { return .init() }
+        loadIfAvailable() ?? .init()
+    }
+
+    /// Returns nil while an existing history cannot safely be read or moved.
+    /// Callers must defer replacing it until a later read succeeds.
+    public func loadIfAvailable() -> WorkspaceNavigationHistory? {
+        let data: Data
         do {
-            try requireSafeFileIfPresent()
-            let values = try fileURL.resourceValues(forKeys: [.fileSizeKey])
+            let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
             guard (values.fileSize ?? 0) <= Self.maximumFileBytes else {
-                throw WorkspaceNavigationError.fileTooLarge
+                return quarantineMalformedFile() ? .init() : nil
             }
-            let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
+            data = try Data(contentsOf: fileURL)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return .init()
+        } catch {
+            return nil
+        }
+        do {
             guard data.count <= Self.maximumFileBytes else { throw WorkspaceNavigationError.fileTooLarge }
             return try JSONDecoder().decode(WorkspaceNavigationHistory.self, from: data).validated()
         } catch {
-            quarantineMalformedFile()
-            return .init()
+            return quarantineMalformedFile() ? .init() : nil
         }
     }
 
@@ -179,10 +190,10 @@ public actor WorkspaceNavigationStore {
         }
     }
 
-    private func quarantineMalformedFile() {
-        guard fileManager.fileExists(atPath: fileURL.path) else { return }
+    private func quarantineMalformedFile() -> Bool {
+        guard fileManager.fileExists(atPath: fileURL.path) else { return false }
         // Never follow or move a symlink supplied at the destination.
-        if (try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { return }
+        if (try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { return false }
         let timestamp = Int64((clock().timeIntervalSince1970 * 1_000).rounded(.down))
         let base = fileURL.appendingPathExtension("corrupt-\(timestamp)")
         var destination = base
@@ -191,6 +202,11 @@ public actor WorkspaceNavigationStore {
             destination = URL(fileURLWithPath: base.path + "-\(suffix)")
             suffix += 1
         }
-        try? fileManager.moveItem(at: fileURL, to: destination)
+        do {
+            try fileManager.moveItem(at: fileURL, to: destination)
+            return true
+        } catch {
+            return false
+        }
     }
 }

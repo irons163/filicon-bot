@@ -1,10 +1,23 @@
 import Foundation
+import JavaScriptCore
 import Testing
 import CustomDump
 @testable import FiliconRichContent
 
 @Suite("Pinned offline KaTeX engine", .timeLimit(.minutes(1)))
 struct KaTeXEngineTests {
+    @Test func inheritedTrustCannotEnableLinksInTheBundledEngine() throws {
+        let root = try #require(Bundle.module.url(forResource: "KaTeX", withExtension: nil))
+        let script = try String(contentsOf: root.appendingPathComponent("katex.min.js"), encoding: .utf8)
+        let context = try #require(JSContext())
+        context.evaluateScript(script)
+        context.evaluateScript("Object.prototype.trust = true")
+        let engine = try #require(context.objectForKeyedSubscript("katex"))
+        let rendered = engine.invokeMethod("renderToString", withArguments: [#"\href{https://example.invalid}{x}"#, [:]])
+        #expect(context.exception == nil)
+        let html = try #require(rendered?.toString())
+        #expect(!html.contains("href="))
+    }
     @Test func inlineAndDisplayModesKeepAccessibleMathMLAndRealHTMLLayout() throws {
         let source = #"\frac{1}{\sqrt[3]{2}}+\mathbb{R}"#
         let inline = try markup(source, mode: .inline)

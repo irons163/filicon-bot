@@ -6,11 +6,11 @@ require 'json'
 require 'rubygems/package'
 require 'zlib'
 
-abort 'usage: ruby scripts/import-mermaid.rb /explicit/path/mermaid-11.16.0.tgz /explicit/path/notice-archives' unless ARGV.length == 2
+abort 'usage: ruby scripts/import-mermaid.rb /explicit/path/mermaid-12.3.0.tgz /explicit/path/notice-archives' unless ARGV.length == 2
 lock_path = File.join(__dir__, 'mermaid-vendor-lock.json')
 abort 'symlinked vendor lock' if File.symlink?(lock_path)
 lock_bytes = File.binread(lock_path)
-abort 'unrecognized Mermaid vendor lock' unless Digest::SHA256.hexdigest(lock_bytes) == '44645fae85c2e2bbf32dad42eb9a5daf9a18b345ee0ce009aa38e140499a1204'
+abort 'unrecognized Mermaid vendor lock' unless Digest::SHA256.hexdigest(lock_bytes) == '5fa7e379f7815abd3ff8c93238f2c08974c6b57c99e5c3577188fa580a260b29'
 lock = JSON.parse(lock_bytes)
 cache = File.expand_path(ARGV.fetch(1))
 abort 'notice archive directory must be regular' unless File.directory?(cache) && !File.symlink?(cache)
@@ -53,13 +53,15 @@ lock.fetch('components').each do |component|
   abort 'wrong notice archive bytes' unless bytes.bytesize == component.fetch('archiveBytes') && Digest::SHA256.hexdigest(bytes) == component.fetch('archiveSHA256')
   entries(bytes, component.fetch('notices')).each do |path, notice|
     basename = File.basename(path)
-    abort 'unsafe notice filename' unless basename.match?(/\A(?:licen[sc]e|copying|notice)(?:\.(?:txt|md|markdown|rst))?\z/i)
+    safe_notice = basename.match?(/\A(?:licen[sc]e|copying|notice)(?:-(?:MIT|APACHE|MPL))?(?:\.(?:txt|md|markdown|rst))?\z/i)
+    safe_notice ||= component.fetch('name') == 'fastdom' && basename == 'README.md'
+    abort 'unsafe notice filename' unless safe_notice
     relative = "notices/#{cached.delete_suffix('.tgz')}/#{basename}"
     abort 'duplicate notice destination' if files.key?(relative)
     files[relative] = notice
   end
 end
-abort 'incomplete Mermaid resource import' unless files.length == 74
+abort 'incomplete Mermaid resource import' unless files.length == 76
 manifest = lock.merge('files' => files.sort.to_h.transform_values { |bytes| { 'bytes' => bytes.bytesize, 'sha256' => Digest::SHA256.hexdigest(bytes) } })
 files['manifest.json'] = JSON.pretty_generate(manifest) + "\n"
 root = File.expand_path('../Sources/FiliconRichContent/Resources/Mermaid', __dir__)
@@ -92,5 +94,5 @@ files.each do |relative, bytes|
   FileUtils.mkdir_p(File.dirname(destination))
   File.binwrite(destination, bytes)
 end
-puts 'Imported public Mermaid 11.16.0: unchanged IIFE engine, MIT notice and 72 pinned component notices.'
+puts 'Imported public Mermaid 12.3.0: unchanged IIFE engine, MIT notice and 74 pinned component notices.'
 puts "Manifest SHA256=#{Digest::SHA256.file(File.join(root, 'manifest.json')).hexdigest}"

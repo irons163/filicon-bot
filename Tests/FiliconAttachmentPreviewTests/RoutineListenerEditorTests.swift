@@ -137,7 +137,7 @@ struct RoutineListenerEditorTests {
     }
 
     @Test func createdDefinitionsPersistAndMixedListenersRunOnceWithoutMigratingLegacy() async throws {
-        let folder = FileManager.default.temporaryDirectory.appending(path: "filicon-editor-\(UUID().uuidString)")
+        let folder = TestScratch.directory.appending(path: "filicon-editor-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
         let url = folder.appending(path: "automations.json")
         let service = try AutomationService(storeURL: url)

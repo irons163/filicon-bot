@@ -56,7 +56,9 @@ struct FiliconWorkspaceShell<Content: View>: View {
         }
     }
 
-    private func returnToChat() { model.selectRoute(.groups) }
+    private func returnToChat() {
+        model.selectRoute(FiliconReleaseProfile.limitedBeta ? (model.selection.map(WorkspaceRoute.conversation) ?? .search) : .groups)
+    }
 }
 
 struct FiliconSidebar: View {
@@ -72,11 +74,11 @@ struct FiliconSidebar: View {
             HStack {
                 // Leave room for the native macOS window controls.
                 Spacer(minLength: 76)
-                Text(l10n("Filicon")).font(.system(size: 12, weight: .medium))
+                Text(l10n(FiliconReleaseProfile.limitedBeta ? "Filicon Limited Beta" : "Filicon")).font(.system(size: 12, weight: .medium))
                     .foregroundStyle(FiliconTheme.textTertiary)
                 Spacer(minLength: 8)
                 Menu {
-                    Button(l10n("New Group Chat"), action: onNewGroup)
+                    if !FiliconReleaseProfile.limitedBeta { Button(l10n("New Group Chat"), action: onNewGroup) }
                     Button(l10n("New Conversation"), action: model.addConversation)
                 } label: {
                     Image(systemName: "plus").font(.system(size: 16, weight: .regular)).frame(width: 26, height: 28)
@@ -104,6 +106,7 @@ struct FiliconSidebar: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 3) {
+                    if !FiliconReleaseProfile.limitedBeta {
                     sidebarCaption(l10n("Group Chats"))
                     ForEach(model.groups) { group in
                         GroupSidebarRow(group: group)
@@ -112,6 +115,7 @@ struct FiliconSidebar: View {
                         Button(l10n("Create your first group"), action: onNewGroup)
                             .font(.system(size: 12)).foregroundStyle(FiliconTheme.textSecondary)
                             .buttonStyle(.plain).padding(.horizontal, 12).padding(.vertical, 12)
+                    }
                     }
                     sidebarCaption(l10n("Direct Chats")).padding(.top, 14)
                     ForEach(model.visibleConversations) { conversation in
@@ -126,8 +130,11 @@ struct FiliconSidebar: View {
             }.scrollIndicators(.hidden)
 
             VStack(spacing: 2) {
+                if !FiliconReleaseProfile.limitedBeta {
                 FiliconSidebarRow(title: l10n("Agents"), systemName: "person.2", selected: model.route == .agents) { model.selectRoute(.agents) }
-                FiliconSidebarRow(title: l10n("Automations"), systemName: "clock", selected: model.route == .automations) { model.selectRoute(.automations) }
+                FiliconSidebarRow(title: l10n("Automations"), systemName: "clock", selected: model.route == .automations,
+                    badge: model.workflowActionReviews.isEmpty ? nil : String(model.workflowActionReviews.count)) { model.selectRoute(.automations) }
+                    .accessibilityValue(model.workflowActionReviews.isEmpty ? "" : l10n("Workflow actions awaiting review"))
                 Button { showingWorkspace.toggle() } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "square.grid.2x2").frame(width: 18)
@@ -157,6 +164,7 @@ struct FiliconSidebar: View {
                             FiliconIconButton(label: l10n("Forward"), systemName: "arrow.right", action: model.goForward).disabled(!model.canGoForward)
                         }
                     }.padding(10).frame(width: 210).background(FiliconTheme.canvas)
+                }
                 }
             }.padding(8)
 

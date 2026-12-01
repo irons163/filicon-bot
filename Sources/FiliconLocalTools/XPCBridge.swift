@@ -30,10 +30,21 @@ public final class LocalToolXPCClient: @unchecked Sendable, LocalToolHelperProto
         if connectionSnapshot() != nil { return }
         let candidate = XPCConnectionBox(NSXPCConnection(serviceName: LocalToolXPC.serviceName))
         candidate.value.remoteObjectInterface = NSXPCInterface(with: FiliconLocalToolXPCProtocol.self)
-        candidate.value.resume()
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 let gate = XPCReplyGate(continuation)
+                let disconnected: @Sendable () -> Void = { [weak self, weak candidate] in
+                    if let candidate { self?.retire(candidate) }
+                    gate.fail(LocalToolError.ioFailure("Local tool service disconnected"))
+                }
+                candidate.value.interruptionHandler = disconnected
+                candidate.value.invalidationHandler = disconnected
+                candidate.value.resume()
+                // A service that refuses the client may never return an XPC reply.
+                // Retire the pending connection via the same path as other failures.
+                DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(10)) {
+                    gate.fail(LocalToolError.ioFailure("Local tool service did not respond while establishing a session"))
+                }
                 let proxy = candidate.value.remoteObjectProxyWithErrorHandler { error in gate.fail(error) }
                 guard let remote = proxy as? FiliconLocalToolXPCProtocol else {
                     gate.fail(LocalToolError.ioFailure("invalid XPC proxy"))
@@ -45,12 +56,16 @@ public final class LocalToolXPCClient: @unchecked Sendable, LocalToolHelperProto
                 }
             }
             let installed = lock.withLock {
+                guard !candidate.isRetired else { return false }
                 if connection == nil { connection = candidate }
                 return connection === candidate
             }
-            if !installed { candidate.value.invalidate() }
+            if !installed {
+                retire(candidate)
+                guard connectionSnapshot() != nil else { throw LocalToolError.ioFailure("Local tool service disconnected") }
+            }
         } catch {
-            candidate.value.invalidate()
+            retire(candidate)
             throw error
         }
     }
@@ -82,17 +97,9 @@ public final class LocalToolXPCClient: @unchecked Sendable, LocalToolHelperProto
     }
 
     public func cancel(runID: UUID, generation: UUID) async {
-        guard self.generation == generation, let connection = connectionSnapshot() else { return }
-        _ = try? await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let gate = XPCReplyGate(continuation)
-            let proxy = connection.value.remoteObjectProxyWithErrorHandler { error in gate.fail(error) }
-            guard let remote = proxy as? FiliconLocalToolXPCProtocol else {
-                gate.fail(LocalToolError.ioFailure("invalid XPC proxy"))
-                return
-            }
-            remote.cancel(runID: runID.uuidString, generation: generation.uuidString) {
-                gate.succeed(())
-            }
+        guard self.generation == generation else { return }
+        let _: Void? = try? await call { remote, reply in
+            remote.cancel(runID: runID.uuidString, generation: generation.uuidString) { reply(()) }
         }
     }
 
@@ -100,6 +107,7 @@ public final class LocalToolXPCClient: @unchecked Sendable, LocalToolHelperProto
         let previous = lock.withLock {
             let value = connection
             connection = nil
+            value?.isRetired = true
             return value
         }
         previous?.value.invalidate()
@@ -111,13 +119,26 @@ public final class LocalToolXPCClient: @unchecked Sendable, LocalToolHelperProto
         guard let connection = connectionSnapshot() else { throw LocalToolError.ioFailure("XPC connection is unavailable") }
         return try await withCheckedThrowingContinuation { continuation in
             let gate = XPCReplyGate(continuation)
-            let proxy = connection.value.remoteObjectProxyWithErrorHandler { error in gate.fail(error) }
+            let proxy = connection.value.remoteObjectProxyWithErrorHandler { [weak self, weak connection] error in
+                if let connection { self?.retire(connection) }
+                gate.fail(error)
+            }
             guard let remote = proxy as? FiliconLocalToolXPCProtocol else {
                 gate.fail(LocalToolError.ioFailure("invalid XPC proxy"))
                 return
             }
             body(remote) { value in gate.succeed(value) }
         }
+    }
+
+    private func retire(_ candidate: XPCConnectionBox) {
+        let shouldInvalidate = lock.withLock {
+            guard !candidate.isRetired else { return false }
+            candidate.isRetired = true
+            if connection === candidate { connection = nil }
+            return true
+        }
+        if shouldInvalidate { candidate.value.invalidate() }
     }
 
     private func connectionSnapshot() -> XPCConnectionBox? {
@@ -136,6 +157,8 @@ public final class LocalToolXPCClient: @unchecked Sendable, LocalToolHelperProto
 
 private final class XPCConnectionBox: @unchecked Sendable {
     let value: NSXPCConnection
+    // Guarded by the owning client's lock.
+    var isRetired = false
     init(_ value: NSXPCConnection) { self.value = value }
 }
 

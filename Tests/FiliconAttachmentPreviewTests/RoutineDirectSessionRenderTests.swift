@@ -32,7 +32,7 @@ import FiliconDomain
 
     @Test func consentRendersInSevenLanguagesAndBothAppearances() async throws {
         let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-consent-ui-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-direct-consent-ui-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let owner = UUID(uuidString: "00000000-0000-0000-0000-000000000081")!

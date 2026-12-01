@@ -119,7 +119,7 @@ private struct ChannelFailureProvider: InteractiveToolProvider {
     private func fixture(terminalBeforeBootstrap: Bool = true, route: ChannelDeliveryOrigin.Route = .directConversation,
                          behavior: ChannelFailureProvider.Behavior = .correction, gate: ChannelFailureGate? = nil,
                          memoryMode: String? = nil) async throws -> Fixture {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-channel-failure-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-channel-failure-\(UUID())")
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await agents.create(name: "Original owner", instructions: "FAILURE_ORIGINAL_PERSONA",
             providerID: "channel-failure-fixture", modelID: "fixture", at: date)

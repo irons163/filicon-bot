@@ -52,6 +52,13 @@ public struct AutomationIngressRoute: Identifiable, Codable, Hashable, Sendable 
     public var path: String { "/hooks/\(id.uuidString.lowercased())" }
 }
 
+/// The durable version presented to the user alongside one route.
+public struct AutomationIngressRouteSnapshot: Sendable {
+    public let route: AutomationIngressRoute
+    public let version: UUID?
+    public init(route: AutomationIngressRoute, version: UUID?) { self.route = route; self.version = version }
+}
+
 public enum AutomationIngressBindMode: String, Codable, CaseIterable, Sendable {
     case loopback
     case localNetwork
@@ -103,22 +110,34 @@ public struct AutomationIngressAuditEntry: Identifiable, Codable, Hashable, Send
     public let disposition: AutomationIngressAuditDisposition
     public let reason: String
     public let externalEventID: String?
+    public let deliveryID: String?
     public init(id: UUID = UUID(), routeID: UUID?, provider: AutomationIngressProvider?,
                 receivedAt: Date = Date(), disposition: AutomationIngressAuditDisposition,
-                reason: String, externalEventID: String? = nil) {
+                reason: String, externalEventID: String? = nil, deliveryID: String? = nil) {
         self.id = id; self.routeID = routeID; self.provider = provider
         self.receivedAt = receivedAt; self.disposition = disposition
         self.reason = String(reason.prefix(240)); self.externalEventID = externalEventID.map { String($0.prefix(200)) }
+        self.deliveryID = deliveryID.map { String($0.prefix(200)) }
+    }
+}
+
+extension AutomationHTTPRequest {
+    var githubDeliveryID: String? {
+        guard let value = headers["x-github-delivery"], !value.isEmpty, value.utf8.count <= 200,
+              value.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else { return nil }
+        return value
     }
 }
 
 public enum AutomationIngressError: LocalizedError, Equatable, Sendable {
-    case invalidRoute, invalidRequest, unsupportedMethod, unsupportedContentType
+    case invalidRoute, staleRoute, retiredSecret, invalidRequest, unsupportedMethod, unsupportedContentType
     case bodyTooLarge, unauthorized, staleRequest, replay, rateLimited, busy
     case missingSecret, notRunning, localNetworkRequiresOptIn, persistence(String), network(String)
     public var errorDescription: String? {
         switch self {
         case .invalidRoute: "No enabled webhook listener exists for this exact path."
+        case .staleRoute: "This webhook route changed in another window. Reload and try again."
+        case .retiredSecret: "This webhook credential reference was retired. Create a new signing secret."
         case .invalidRequest: "Malformed HTTP request."
         case .unsupportedMethod: "Only POST is supported."
         case .unsupportedContentType: "Webhook bodies must use application/json."

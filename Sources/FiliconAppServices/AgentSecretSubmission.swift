@@ -68,7 +68,7 @@ public final class AgentSecretSubmission: @unchecked Sendable {
         try Task.checkCancellation()
         // Connections cannot be replaced between validation and the Keychain
         // call. The synchronous lifetime fence also excludes Stop/account swaps.
-        return try await channels.commitCredential(connectionID: destination.connectionID) { [self] connections in
+        return try await channels.commitCredential(connectionID: destination.connectionID, commit: commit) { [self] connections in
             try lock.withLock {
                 guard active else { throw AgentSecretSubmissionError.unavailable }
                 try Task.checkCancellation()
@@ -77,10 +77,10 @@ public final class AgentSecretSubmission: @unchecked Sendable {
                 if case .stored(let receipt) = current { return (receipt, false) }
                 guard current == .pending else { throw AgentSecretSubmissionError.unavailable }
                 let receipt = AgentSecretReceipt(requestID: id)
-                do { try commit {
+                do {
                     try write(value, destination.credentialReference)
                     current = .stored(receipt)
-                } }
+                }
                 catch { throw AgentSecretSubmissionError.writeFailed }
                 return (receipt, true)
             }

@@ -28,9 +28,15 @@ public enum UpdateConfigurationResolver {
         )
 
         guard let selected = persisted ?? environmentPair ?? packaged else { return nil }
-        guard let url = URL(string: selected.feed),
-              url.scheme?.lowercased() == "https", url.host?.isEmpty == false else {
+        guard var url = URL(string: selected.feed), UpdateURLPolicy.permits(url) else {
             throw UpdateError.insecureURL
+        }
+        // Packaged channel manifests use the names produced by release-macos.
+        // Explicit overrides can use a different layout and keep their URL.
+        if persisted == nil, environmentPair == nil,
+           UpdateChannel.allCases.contains(where: { "\($0.rawValue).json" == url.lastPathComponent }),
+           url.lastPathComponent != "\(channel.rawValue).json" {
+            url = url.deletingLastPathComponent().appending(path: "\(channel.rawValue).json")
         }
         guard let key = Data(base64Encoded: selected.key), key.count == 32 else {
             throw UpdateError.invalidPublicKey

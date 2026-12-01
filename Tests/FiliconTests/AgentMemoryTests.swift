@@ -132,6 +132,71 @@ struct AgentMemoryTests {
         expectNoDifference(saved, [])
     }
 
+    @Test(arguments: ["owner", "peer"])
+    func staleTurnCannotWriteMemoryAfterExternalPersonaCycleAndReload(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let ownerLease = try await f.agents.captureDirectTurnIdentity(f.owner)
+        let peerLease = try await f.agents.captureDirectTurnIdentity(f.peer)
+        let lease = try ownerLease.inheriting(peerLease)
+        let other = try AgentService(storeURL: f.file)
+        let session = f.session(authorize: { _, _, _, _ in
+            let original = mode == "owner" ? f.owner : f.peer
+            var changed = original; changed.instructions = "Temporary external change"
+            try await other.update(changed); try await other.update(original)
+            // Force this service to adopt the newer snapshot before the
+            // approved memory reaches its actual commit.
+            do { _ = try await f.agents.create(name: "Conflicting writer"); Issue.record("Expected stale write") }
+            catch { }
+        })
+        let tool = session.tools(for: f.owner.id, executionLease: lease)[2]
+        await #expect(throws: (any Error).self) { _ = try await tool.execute(call(), context: f.context) }
+        #expect(await f.agents.memories(accountID: "local", agentID: f.owner.id).isEmpty)
+        let reopened = try AgentService(storeURL: f.file)
+        #expect(await reopened.memories(accountID: "local", agentID: f.owner.id).isEmpty)
+    }
+
+    @Test(arguments: ["owner", "peer", "unrelated"])
+    func memoryCommitRechecksTurnAfterApproval(mode: String) async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let ownerLease = try await f.agents.captureDirectTurnIdentity(f.owner)
+        let peerLease = try await f.agents.captureDirectTurnIdentity(f.peer)
+        let lease = try ownerLease.inheriting(peerLease)
+        let other = try AgentService(storeURL: f.file)
+        let session = f.session(commit: { change, lifetime in
+            if mode == "unrelated" { _ = try await f.agents.create(name: "Unrelated") }
+            else {
+                let original = mode == "owner" ? f.owner : f.peer
+                var changed = original; changed.instructions = "Temporary external change"
+                try await other.update(changed); try await other.update(original)
+                do { _ = try await f.agents.create(name: "Conflicting writer"); Issue.record("Expected stale write") }
+                catch { }
+            }
+            try await f.agents.applyMemoryChange(change, lifetime: lifetime)
+        })
+        let tool = session.tools(for: f.owner.id, executionLease: lease)[2]
+        if mode == "unrelated" { _ = try await tool.execute(call(), context: f.context) }
+        else { await #expect(throws: (any Error).self) { _ = try await tool.execute(call(), context: f.context) } }
+        let reopened = try AgentService(storeURL: f.file)
+        #expect(await reopened.memories(accountID: "local", agentID: f.owner.id).count == (mode == "unrelated" ? 1 : 0))
+    }
+
+    @Test func staleTurnCannotRecallSavedMemory() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let session = f.session()
+        _ = try await session.tools(for: f.owner.id)[2].execute(call(), context: f.context)
+        let lease = try await f.agents.captureDirectTurnIdentity(f.owner)
+        let tools = session.tools(for: f.owner.id, executionLease: lease)
+        let runtime = try #require(tools[2] as? any ToolRuntimeContextProviding)
+        let search = try #require(tools.first(where: { $0.descriptor.name == "SearchMemory" }))
+        let other = try AgentService(storeURL: f.file)
+        var changed = f.owner; changed.instructions = "Temporary external change"
+        try await other.update(changed); try await other.update(f.owner)
+        await #expect(throws: (any Error).self) { _ = try await runtime.runtimeContext(for: f.context) }
+        await #expect(throws: (any Error).self) {
+            _ = try await search.execute(.init(id: "search", name: "SearchMemory", argumentsJSON: Data(#"{}"#.utf8)), context: f.context)
+        }
+    }
+
     @Test func memoryAndProfileChangesShareBudget() async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         let session = f.session(), tools = session.tools(for: f.owner.id)

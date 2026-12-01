@@ -121,7 +121,7 @@ struct AppSurfaceCoverageTests {
     }
 
     @Test @MainActor func emptyAppModelSurfaceFailsClosed() {
-        let root = FileManager.default.temporaryDirectory
+        let root = TestScratch.directory
             .appending(path: "filicon-app-surface-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)

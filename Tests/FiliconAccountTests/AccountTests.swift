@@ -4,11 +4,13 @@ import XCTest
 private actor MemorySecrets: AccountSecretStore {
     var values: [String: Data] = [:]
     var deleteFails = false
+    var readFails = false
     var writeDelay: Duration = .zero
-    func read(_ key: String) async throws -> Data? { values[key] }
+    func read(_ key: String) async throws -> Data? { if readFails { throw TestError.failed }; return values[key] }
     func write(_ value: Data, for key: String) async throws { try await Task.sleep(for: writeDelay); values[key] = value }
     func delete(_ key: String) async throws { if deleteFails { throw TestError.failed }; values[key] = nil }
     func failDeletion() { deleteFails = true }
+    func failReads() { readFails = true }
     func delayWrites(_ value: Duration) { writeDelay = value }
     func contains(_ key: String) -> Bool { values[key] != nil }
 }
@@ -196,6 +198,59 @@ final class AccountTests: XCTestCase, @unchecked Sendable {
         await provider.omitRotatedRefreshToken()
         guard case .signedIn = try await account.refresh() else { return XCTFail() }
         guard case .signedIn = await controller(provider: provider, secrets: secrets).restore() else { return XCTFail() }
+    }
+
+    func testRecoveryRevisionSurvivesRestoreAndRefreshButChangesOnSameAccountLogin() async throws {
+        let provider = Provider(), secrets = MemorySecrets()
+        let first = controller(provider: provider, secrets: secrets)
+        let request = try await first.beginSignIn()
+        _ = try await first.handleCallback(URL(string: "filicon://oauth/callback?code=first&state=\(request.state)")!)
+        let firstRevision = try await first.currentRecoveryRevision(accountID: "user")
+        let original = try XCTUnwrap(firstRevision)
+        let wrongAccount = try await first.currentRecoveryRevision(accountID: "another")
+        XCTAssertNil(wrongAccount)
+
+        let reopened = controller(provider: provider, secrets: secrets)
+        guard case .signedIn = await reopened.restore() else { return XCTFail("Expected restored sign-in") }
+        let restoredRevision = try await reopened.currentRecoveryRevision(accountID: "user")
+        XCTAssertEqual(restoredRevision, original)
+        _ = try await reopened.refresh()
+        let refreshedRevision = try await reopened.currentRecoveryRevision(accountID: "user")
+        XCTAssertEqual(refreshedRevision, original)
+
+        _ = await reopened.logout()
+        let loggedOutRevision = try await reopened.currentRecoveryRevision(accountID: "user")
+        let staleRevision = try await first.currentRecoveryRevision(accountID: "user")
+        XCTAssertNil(loggedOutRevision)
+        XCTAssertNil(staleRevision)
+        let next = try await reopened.beginSignIn()
+        _ = try await reopened.handleCallback(URL(string: "filicon://oauth/callback?code=second&state=\(next.state)")!)
+        let nextRevision = try await reopened.currentRecoveryRevision(accountID: "user")
+        XCTAssertNotEqual(try XCTUnwrap(nextRevision), original)
+        let staleAfterLogin = try await first.currentRecoveryRevision(accountID: "user")
+        XCTAssertNil(staleAfterLogin)
+        do {
+            _ = try await first.refresh()
+            XCTFail("A stale controller refreshed a different login")
+        } catch { XCTAssertEqual(error as? AuthenticationError, .superseded) }
+    }
+
+    func testLegacyCredentialsStillRestoreAndGainRecoveryRevisionOnRefresh() async throws {
+        let secrets = MemorySecrets()
+        let legacy = Data(#"{"accessToken":"fixture-access","refreshToken":"fixture-refresh"}"#.utf8)
+        try await secrets.write(legacy, for: AccountController.tokenKey)
+        let account = controller(secrets: secrets)
+        guard case .signedIn = await account.restore() else { return XCTFail("Expected restored legacy sign-in") }
+        let before = try await account.currentRecoveryRevision(accountID: "user")
+        XCTAssertNil(before)
+        _ = try await account.refresh()
+        let after = try await account.currentRecoveryRevision(accountID: "user")
+        XCTAssertNotNil(after)
+        await secrets.failReads()
+        do {
+            _ = try await account.currentRecoveryRevision(accountID: "user")
+            XCTFail("A read failure was treated as missing authority")
+        } catch { XCTAssertEqual(error as? TestError, .failed) }
     }
 
     func testBackwardAccountAndConnectionDecode() throws {

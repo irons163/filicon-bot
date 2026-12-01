@@ -39,6 +39,7 @@ private struct MemberPreemptionTool: ToolExecutor {
     let descriptor = ToolDescriptor(name: "member-cleanup")
     let gates: [MemberPreemptionGate]
     let probe: MemberPreemptionProbe
+    var unknownOnCancellation = false
     func execute(_ call: NormalizedToolCall, context: ToolContext) async throws -> NormalizedToolResult {
         struct Arguments: Decodable { let attempt: Int }
         let attempt = try JSONDecoder().decode(Arguments.self, from: call.argumentsJSON).attempt
@@ -48,6 +49,7 @@ private struct MemberPreemptionTool: ToolExecutor {
         // A cancelled provider transport is not that cleanup boundary.
         await gates[attempt - 1].wait()
         await probe.cleanup(attempt)
+        if unknownOnCancellation && Task.isCancelled { throw ToolRemoteOutcomeUnknown() }
         return .init(callID: call.id, content: [.text("cleaned")])
     }
 }
@@ -127,7 +129,8 @@ struct GroupMemberPreemptionTests {
 
     private func fixture(interruptions: Int = 1, publishBeforeInterruption: Bool = false,
                          holdHuman: Bool = false, reactionBeforeInterruption: Int = 0,
-                         invalidReactionBeforeInterruption: Bool = false) async throws -> Fixture {
+                         invalidReactionBeforeInterruption: Bool = false,
+                         unknownOnCancellation: Bool = false) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appending(path: "filicon-member-preemption-\(UUID())")
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let agent = try await agents.create(name: "Worker", instructions: "MEMBER_PERSONA",
@@ -140,7 +143,7 @@ struct GroupMemberPreemptionTests {
         let gates = (0..<interruptions).map { _ in MemberPreemptionGate() }
         let humanGate = holdHuman ? MemberPreemptionGate() : nil
         let coordinator = TurnCoordinator(registry: registry,
-            toolCatalog: ToolCatalog([MemberPreemptionTool(gates: gates, probe: probe)]), agentScheduler: scheduler)
+            toolCatalog: ToolCatalog([MemberPreemptionTool(gates: gates, probe: probe, unknownOnCancellation: unknownOnCancellation)]), agentScheduler: scheduler)
         await registry.register(MemberPreemptionProvider { request, execute in
             let attempt = await probe.record(request, groupID: room.id)
             guard request.conversationID == room.id else {
@@ -233,6 +236,33 @@ struct GroupMemberPreemptionTests {
             let events = await f.probe.events
             expectNoDifference(events, published ? ["group 1", "tool 1", "cleanup 1", "human"]
                 : ["group 1", "tool 1", "cleanup 1", "human", "group 2"])
+        } catch {
+            group.cancel(); human?.cancel()
+            await f.groups.stop(groupID: f.room.id)
+            await f.release()
+            _ = await group.result; _ = await human?.result
+            throw error
+        }
+    }
+
+    @Test func uncertainRemoteOutcomePreventsPriorityRedrive() async throws {
+        let f = try await fixture(unknownOnCancellation: true)
+        defer { f.lifetime.close(); try? FileManager.default.removeItem(at: f.root) }
+        let group = try f.groupTurn()
+        var human: Task<Void, any Error>?
+        do {
+            try await waitUntil { await f.gates[0].isWaiting }
+            human = f.humanTurn()
+            try await waitUntil { await f.scheduler.snapshot(agentID: f.agent.id).queuedCount == 1 }
+            await f.gates[0].open()
+            try await human?.value
+            do {
+                _ = try await group.value
+                Issue.record("A remote outcome that may have occurred must not be replayed")
+            } catch { #expect(error is ToolRemoteOutcomeUnknown) }
+            let requests = await f.probe.requests
+            #expect(requests.filter { $0.conversationID == f.room.id }.count == 1)
+            #expect(!(await f.groups.messages(groupID: f.room.id).contains { $0.text == "Recovered group result" }))
         } catch {
             group.cancel(); human?.cancel()
             await f.groups.stop(groupID: f.room.id)

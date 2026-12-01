@@ -29,6 +29,19 @@
 "CI passed" = "CI 성공";
 "CI failed" = "CI 실패";
 "Slack conversation ID or *" = "Slack 대화 ID 또는 *";
+"Slack conversation ID, #channel, or *" = "Slack 대화 ID, #채널 이름 또는 *";
+"Look up #channel through an active Slack connection. The routine saves its conversation ID. * covers connected conversations. Mention targets the connected bot. Keywords allow up to 120 characters. Reactions accept up to 8 emoji names or any emoji if left blank." = "활성 Slack 연결을 통해 #채널 이름을 검색하세요. 루틴에는 대화 ID가 저장됩니다. *는 연결된 대화 전체에 적용됩니다. 멘션은 연결된 봇을 대상으로 합니다. 키워드는 최대 120자입니다. 반응은 이모지 이름을 최대 8개 지정할 수 있으며, 비워 두면 모든 이모지 반응에 적용됩니다.";
+"Slack connection" = "Slack 연결";
+"Find Slack channel" = "Slack 채널 찾기";
+"Enter a Slack channel name starting with #." = "#으로 시작하는 Slack 채널 이름을 입력하세요.";
+"Choose an active Slack connection for this routine." = "이 루틴에 사용할 활성 Slack 연결을 선택하세요.";
+"The Slack workspace changed. Verify the connection and try again." = "Slack 워크스페이스가 변경되었습니다. 연결을 확인하고 다시 시도하세요.";
+"Slack channel lookup requires channels:read and groups:read permissions." = "Slack 채널을 검색하려면 channels:read 및 groups:read 권한이 필요합니다.";
+"This Slack connection could not find that channel." = "이 Slack 연결에서 해당 채널을 찾을 수 없습니다.";
+"More than one Slack channel has that name. Enter the conversation ID." = "이름이 같은 Slack 채널이 여러 개 있습니다. 대화 ID를 입력하세요.";
+"The Slack channel list is too large to search here. Enter the conversation ID." = "Slack 채널 목록이 너무 깁니다. 대화 ID를 입력하세요.";
+"Slack lookup failed. Try again or enter the conversation ID." = "Slack 검색에 실패했습니다. 다시 시도하거나 대화 ID를 입력하세요.";
+"Find a Slack channel to use its conversation ID." = "Slack 채널을 찾아 대화 ID를 가져오세요.";
 "Use a conversation ID (C/G/D...), not a channel or user name. * covers connected conversations only. Mention means the connected app or bot. Keyword: up to 120 characters. Reactions: up to 8 emoji names; empty means any. Self-only matching is unavailable. Clear incompatible filters when switching matches." = "채널명이나 사용자명 대신 대화 ID(C/G/D…)를 사용하세요. *는 연결된 대화만 포함합니다. 멘션은 연결된 앱 또는 봇을 뜻합니다. 키워드는 최대 120자, 반응은 이모지 이름 최대 8개이며 비워 두면 모두 허용합니다. 본인만 일치시키는 기능은 지원하지 않습니다. 모드 변경 시 호환되지 않는 필터를 지우세요.";
 "Select at least one event. CI requires one exact branch and ignores allowed users; each completed push workflow is separate, not an all-checks summary. Optional users: up to 50 logins, comma-separated. They filter PR owners, review actors and PR owners together, or the actor assigning an issue (not the assignee). Empty means any." = "이벤트를 하나 이상 선택하세요. CI에는 정확한 브랜치 하나가 필요하며 허용 사용자 필터를 무시합니다. 완료된 push 워크플로마다 개별 판정하며 전체 검사 집계가 아닙니다. 사용자 지정은 선택 사항으로 로그인 이름 최대 50개를 쉼표로 구분합니다. PR 작성자, 리뷰 수행자와 PR 작성자 모두, 또는 이슈를 할당한 사람(담당자가 아님)을 필터링합니다. 비워 두면 모두 허용합니다.";
 "Use 1 to 8 flat cron, GitHub, Slack, Linear, Sentry or PagerDuty conditions. Any one can trigger the same task. Nested groups and other platforms are not supported. No invalid condition is ignored." = "중첩 없이 cron, GitHub, Slack, Linear, Sentry 또는 PagerDuty 조건을 1~8개 사용하세요. 어느 조건이든 같은 작업을 실행할 수 있습니다. 중첩 그룹과 다른 플랫폼은 지원하지 않습니다. 잘못된 조건을 무시하지 않습니다.";
@@ -242,6 +255,22 @@
 "Character" = "문자";
 "Character (up to 2)" = "문자(최대 2자)";
 "Check Now" = "지금 예약";
+"Updating Filicon requires macOS {0} or later." = "Filicon을 업데이트하려면 macOS {0} 이상이 필요합니다.";
+"Filicon is on a read-only disk. Copy it to Applications and open that copy." = "Filicon이 읽기 전용 디스크에 있습니다. 응용 프로그램 폴더에 복사한 다음 해당 사본을 여세요.";
+"Filicon cannot update in this folder. Move it to a folder you can write to and reopen it." = "이 폴더에서는 Filicon을 업데이트할 수 없습니다. 쓰기 권한이 있는 폴더로 옮긴 다음 다시 여세요.";
+"Free up space on the disk where Filicon is installed, then retry the installation." = "Filicon이 설치된 디스크의 공간을 확보한 다음 설치를 다시 시도하세요.";
+"Filicon's installation location is unavailable. Reopen the installed app and try again." = "Filicon의 설치 위치를 사용할 수 없습니다. 설치된 앱을 다시 열고 시도하세요.";
+"Retry Installation" = "설치 다시 시도";
+"Check Model List" = "모델 목록 확인";
+"Checks the model list with the saved key without sending a chat message." = "저장된 키로 모델 목록을 가져옵니다. 채팅 메시지는 전송되지 않습니다.";
+"Model list loaded ({0})" = "모델 목록을 불러왔습니다({0})";
+"Could not load the model list. Check the saved key and connection, then retry." = "모델 목록을 불러오지 못했습니다. 저장된 키와 연결을 확인한 후 다시 시도하세요.";
+"The saved key changed. Check the model list again." = "저장된 키가 변경되었습니다. 모델 목록을 다시 확인하세요.";
+"Remove Saved API Key" = "저장된 API 키 제거";
+"Remove Saved API Key?" = "저장된 API 키를 제거할까요?";
+"Enter the key again to use {0} in Filicon." = "Filicon에서 {0} 서비스를 사용하려면 키를 다시 입력하세요.";
+"Saved API key removed." = "저장된 API 키가 제거되었습니다.";
+"A compatible version that meets the requirement is unavailable." = "현재 최소 버전 요구 사항을 충족하고 이 Mac과 호환되는 업데이트가 없습니다.";
 "Checking for updates…" = "업데이트에 대해...";
 "Choose Source…" = "소스를 선택 ...";
 "Choose a SKILL.md directory or archive" = "SKILL.md 디렉토리 또는 아카이브 선택";
@@ -309,7 +338,7 @@
 "Copy SHA-256" = "복사 SHA-256";
 "Copy Version Info" = "복사 버전 Info";
 "Copy invite" = "관련 링크";
-"Copy request ID" = "복사 요청 ID";
+"Copy request ID" = "요청 ID 복사";
 "Could not open the OAuth authorization page." = "OAuth 허가 페이지를 열 수 없습니다.";
 "Could not start the OAuth callback listener on this Mac." = "이 Mac에서 OAuth 콜백 리스너를 시작할 수 없습니다.";
 "Create" = "만들기";
@@ -373,6 +402,7 @@
 "Downloading" = "다운로드";
 "Downloading computer image" = "컴퓨터 이미지를 다운로드";
 "Downloading update…" = "다운로드 업데이트 ...";
+"Verifying update…" = "업데이트 확인 중…";
 "Download…" = "다운로드 ...";
 "Draft" = "회사 소개";
 "Draft · {0}" = "초안 · {0}";
@@ -449,8 +479,8 @@
 "Filicon {0}" = "Filicon {0}";
 "Filter" = "제품정보";
 "Finalizing…" = "파이널화...";
-"Find in Chat" = "자주 묻는 질문";
-"Find in Chat (⌘F)" = "채팅 찾기 (⌘F)";
+"Find in Chat" = "채팅에서 찾기";
+"Find in Chat (⌘F)" = "채팅에서 찾기 (⌘F)";
 "Find in this chat" = "이 채팅에서 찾기";
 "Finding {0}" = "검토 결과 {0}";
 "Finish" = "제품 정보";
@@ -539,7 +569,7 @@
 "Japanese" = "일본어";
 "Join a room" = "대화방 참여";
 "Join requests" = "참여 요청";
-"Jump to replied message" = "답장을 취소";
+"Jump to replied message" = "원본 메시지로 이동";
 "Keep running" = "계속 실행";
 "Keychain account" = "키 체인 계정";
 "Keychain error {0}." = "키 체인 오류 {0}.";
@@ -676,7 +706,8 @@
 "No output." = "출력 없음.";
 "No plugins match these filters." = "플러그인이 필터와 일치하지 않습니다.";
 "No provider usage has been recorded on this Mac." = "이 Mac에서 공급자 사용이 기록되지 않았습니다.";
-"No response was delivered." = "응답이 전달되지 않았습니다.";
+"No response was delivered." = "응답이 도착하지 않았습니다.";
+"The model completed without sending a reply. You can resend this message." = "모델 처리가 완료됐지만 답변이 전송되지 않았습니다. 이 메시지를 다시 보낼 수 있습니다.";
 "No runs yet" = "아직 실행되지 않음";
 "No scheduled instant exists within 366 days." = "예정된 즉시는 366 일 안에 존재합니다.";
 "No shared rooms" = "공유 객실";
@@ -743,7 +774,7 @@
 "Pages: {0}" = "페이지 수: {0}";
 "Paste a file or image" = "파일 또는 이미지 붙여넣기";
 "Paste a filicon://shared-room/join invite" = "filicon://shared-room/join 초대 링크 붙여넣기";
-"Paste files" = "Paste 파일";
+"Paste files" = "파일 붙여넣기";
 "Path" = "오시는길";
 "Pause" = "일시 중지";
 "Pending" = "대기 중";
@@ -756,6 +787,8 @@
 "Pin" = "고정";
 "Pinned" = "고정됨";
 "Plugin catalogs must use an HTTPS URL." = "플러그인 카탈로그는 HTTPS URL을 사용해야합니다.";
+"Plugin catalogs require an HTTPS URL without embedded credentials or fragments." = "플러그인 카탈로그에는 인증 정보나 프래그먼트가 포함되지 않은 HTTPS URL이 필요합니다.";
+"Some previous MCP credentials could not be removed. Cleanup will retry when they are no longer in use." = "일부 이전 MCP 인증 정보를 제거하지 못했습니다. 더 이상 사용하지 않을 때 정리를 다시 시도합니다.";
 "Plugin “{0}” is not available in the configured catalogs." = "플러그인 “{0}” 구성 된 카탈로그에서 사용할 수 없습니다.";
 "Plugins" = "플러그인";
 "Policy v{0} · {1}" = "정책 v{0} · {1}";
@@ -823,7 +856,7 @@
 "Reconnecting" = "연결하기";
 "Reconnecting workspace…" = "작업 공간에 연결 ...";
 "Record again" = "다시 기록";
-"Record voice message" = "기록 음성 메시지";
+"Record voice message" = "음성 메시지 녹음";
 "Recorded cost: {0}" = "기록된 비용: {0}";
 "Recording" = "관련 기사";
 "Recording failed" = "기록 실패";
@@ -877,7 +910,7 @@
 "Requesting microphone access…" = "마이크 액세스 요청 ...";
 "Requests" = "제품정보";
 "Required" = "견적 요청";
-"Resend" = "이름 *";
+"Resend" = "다시 보내기";
 "Reset" = "재설정";
 "Reset identity" = "ID 재설정";
 "Reset stored trust" = "보관된 신뢰";
@@ -946,7 +979,7 @@
 "Send Feedback…" = "이메일:";
 "Send exact input" = "정확한 입력";
 "Send line" = "연락처";
-"Send message" = "자주 묻는 질문";
+"Send message" = "메시지 보내기";
 "Send process input" = "공정 입력";
 "Send the first message between the selected agents." = "선택한 에이전트 간에 첫 메시지를 보내세요.";
 "Sending…" = "전송 중…";
@@ -1257,7 +1290,7 @@
 "Try again" = "다시 시도";
 "Two active agents required" = "활성 에이전트 2개가 필요합니다";
 "Type" = "유형";
-"Type / after a space to reference an enabled workflow" = "Type / 활성화된 워크플로우를 참조하기 위한 공간 후";
+"Type / after a space to reference an enabled workflow" = "활성화된 워크플로우를 참조하려면 공백 뒤에 /를 입력하세요";
 "Typing" = "뚱 베어";
 "Unavailable" = "이용안내";
 "Unavailable: {0}" = "사용할 수 없음: {0}";
@@ -1298,6 +1331,9 @@
 "Update extraction failed: {0}" = "업데이트 추출 실패: {0}";
 "Update failed" = "업데이트 실패";
 "Update failed — Retry" = "업데이트 실패 — Retry";
+"Cannot reach the update server" = "업데이트 서버에 연결할 수 없습니다";
+"Update download interrupted" = "업데이트 다운로드가 중단되었습니다";
+"Retry download" = "다운로드 다시 시도";
 "Update installation failed: {0}" = "업데이트 설치 실패: {0}";
 "Update server returned HTTP {0}" = "서버가 HTTP {0}를 반환했습니다";
 "Update {0}" = "업데이트 {0}";
@@ -1322,7 +1358,7 @@
 "User control" = "사용자 관리";
 "User present" = "사용자 현재";
 "User-owned" = "사용자 소유";
-"Uses a single-use IPv4 loopback callback. Refresh tokens are not retained." = "단일 사용 IPv4 루프백 콜백을 사용합니다. 새로 고침 토큰은 유지되지 않습니다.";
+"Uses a single-use IPv4 loopback callback. Refresh tokens, when provided, are stored in Keychain." = "일회용 IPv4 루프백 콜백을 사용합니다. 갱신 토큰이 제공되면 키체인에 저장합니다.";
 "VNC allows only loopback HTTP or the exact HTTPS origin you entered, with a matching session token." = "VNC만 루프백 HTTP 또는 일치하는 세션 토큰과 함께 입력된 정확한 HTTPS 기원을 허용합니다.";
 "VNC connection" = "VNC 연결";
 "VNC renderer stopped repeatedly" = "VNC 렌더는 반복적으로 멈추었습니다";
@@ -1527,7 +1563,7 @@
 "PagerDuty supports incidentTriggered, incidentAcknowledged, incidentResolved, incidentEscalated or incidentAny, with optional serviceIds (up to 50 exact case-sensitive ID strings, 1 to 200 characters each). Empty means any service. No name lookup or wildcard IDs. Whitespace, control characters, unknown fields and invalid filters are rejected." = "PagerDuty는 incidentTriggered, incidentAcknowledged, incidentResolved, incidentEscalated 또는 incidentAny를 지원하며 serviceIds는 선택 사항입니다(대소문자를 구분하는 정확한 ID 문자열 최대 50개, 각각 1~200자). 빈 목록은 모든 서비스를 의미합니다. 이름 조회나 와일드카드 ID는 지원하지 않습니다. 공백, 제어 문자, 알 수 없는 필드 및 잘못된 필터는 거부됩니다.";
 "PagerDuty requires existing authenticated ingress; no webhook or connection is installed or started. Supports incident triggering, acknowledgment, resolution and escalation; incidentAny matches these four cases only. Service filters use exact case-sensitive IDs with no name lookup; empty means any service. Replay protection is bounded; occurred_at is event time, not delivery freshness. Queued events may trigger after approval and incur model costs." = "PagerDuty에는 기존의 인증된 이벤트 수신 경로가 필요하며 webhook이나 연결을 설치하거나 시작하지 않습니다. 인시던트 발생, 확인, 해결 및 에스컬레이션을 지원하며 incidentAny는 이 네 가지 경우만 포함합니다. 서비스 필터는 대소문자를 구분하는 정확한 ID를 사용하며 이름을 조회하지 않습니다. 빈 목록은 모든 서비스를 의미합니다. 재전송 방지에는 기한이 있으며 occurred_at는 이벤트 발생 시각으로, 최근 전달임을 증명하지 않습니다. 승인 후 대기 중인 이벤트가 실행되어 모델 비용이 발생할 수 있습니다.";
 "Teams outgoing webhook Authorization: HMAC base64(HMAC(rawBody)); signing key is base64 text or decoded bytes. HMAC verifies transport, not Filicon user sign-in. Replay protection is bounded; no signed timestamp proves freshness." = "Teams 발신 webhook은 Authorization: HMAC base64(HMAC(rawBody))를 사용하며 서명 키는 base64 텍스트 또는 디코딩된 바이트입니다. HMAC은 전송 출처를 인증하지만 Filicon 사용자 로그인을 증명하지는 않습니다. 재전송 방지는 범위가 제한되며 최신성을 증명하는 서명된 타임스탬프는 없습니다.";
-"Teams native ingress supports only outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Signed-in-user matching and root-post classification are unavailable. This editor keeps blockUnauthenticatedUsers enabled, so Teams event conditions do not run. No account, Graph subscription or webhook is installed." = "Teams 기본 수신 경로는 명시적인 텍스트 필터가 있는 발신 채널 메시지만 지원합니다. Graph 팀 UUID에는 aadGroupId가 필요하며 Bot 팀 ID와는 구별됩니다. 로그인한 사용자 확인과 원글 분류는 지원하지 않습니다. 이 편집기는 blockUnauthenticatedUsers를 활성화된 상태로 유지하므로 Teams 이벤트 조건이 실행되지 않습니다. 계정 연결, Graph 구독 또는 webhook은 설치되지 않습니다.";
+"Teams ingress supports outgoing channel messages with an explicit text filter. Graph team UUIDs require aadGroupId; Bot team IDs are separate. Restricted events require a signed Teams route and a Microsoft account linked to the current Filicon account. Only messages from that user can run; root-post classification is unavailable. Saving installs no webhook or login." = "Teams 수신은 명시적 텍스트 필터가 있는 발신 채널 메시지를 지원합니다. Graph 팀 UUID에는 aadGroupId가 필요하며 Bot 팀 ID는 별도입니다. 제한된 이벤트에는 서명된 Teams 경로와 현재 Filicon 계정에 연결된 Microsoft 계정이 필요합니다. 해당 사용자의 메시지만 실행할 수 있으며 원본 게시물 분류는 지원되지 않습니다. 저장해도 webhook이나 로그인이 설치되지 않습니다.";
 "Issue created" = "이슈 생성";
 "Issue status changed" = "이슈 상태 변경";
 "Cycle completed" = "주기 완료";
@@ -1612,11 +1648,11 @@
 "No channel connection owned by this agent is available for that platform." = "해당 플랫폼에 이 에이전트가 소유한 사용 가능한 채널 연결이 없습니다.";
 "This agent has multiple connections on that platform. Choose the exact connection in Channels instead." = "이 에이전트는 해당 플랫폼에 여러 연결이 있습니다. 채널에서 정확한 연결을 선택하세요.";
 "Channel data changed while awaiting approval. Request approval again." = "승인을 기다리는 동안 채널 데이터가 변경되었습니다. 다시 승인을 요청하세요.";
-"Teams event execution unavailable" = "Teams 이벤트 실행을 사용할 수 없음";
+"Teams event requirements" = "Teams 이벤트 요구 사항";
 "Tenant UUID" = "테넌트 UUID";
 "Graph UUIDs or exact Bot team IDs, comma-separated" = "Graph UUID 또는 정확한 Bot 팀 ID (쉼표로 구분)";
 "Literal message filter (required, up to 120 characters)" = "메시지 문자열 필터 (필수, 최대 120자)";
-"Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. Saving does not enable Teams event execution." = "각 ID 목록은 중복 제거 전 최대 50개입니다. 채널 ID가 비어 있으면 선택한 팀의 모든 채널을 포함합니다. UUID는 대소문자를 구분하지 않지만 Bot 및 채널 ID는 정확히 일치해야 합니다. 텍스트는 답글을 포함해 대소문자 구분 없이 부분 문자열로 검색하며 정규식은 아닙니다. 저장해도 Teams 이벤트 실행이 활성화되지 않습니다.";
+"Each ID list accepts up to 50 entries before removing duplicates. Empty channel IDs means every channel in the selected teams. UUIDs ignore case; Bot and channel IDs are exact. Text matches a case-insensitive substring, including replies, not regex. A signed route and linked Microsoft account are required for restricted events." = "각 ID 목록은 중복 제거 전에 최대 50개입니다. 채널 ID가 비어 있으면 선택한 팀의 모든 채널이 포함됩니다. UUID는 대소문자를 구분하지 않으며 Bot 및 채널 ID는 정확히 일치해야 합니다. 텍스트는 답장을 포함해 대소문자를 구분하지 않는 부분 문자열로 일치하며 정규식이 아닙니다. 제한된 이벤트에는 서명된 경로와 연결된 Microsoft 계정이 필요합니다.";
 "Teams needs one tenant UUID and 1 to 50 team IDs. Channel IDs are optional (up to 50). Use Graph team UUIDs or exact Bot team IDs; no name lookup. IDs must be 1 to 200 UTF-8 bytes, without whitespace, control characters, commas or wildcards. Empty comma items are invalid." = "Teams에는 테넌트 UUID 1개와 팀 ID 1~50개가 필요합니다. 채널 ID는 선택 사항이며 최대 50개입니다. Graph 팀 UUID 또는 정확한 Bot 팀 ID를 사용하세요. 이름 검색은 지원하지 않습니다. ID는 UTF-8 기준 1~200바이트이며 공백, 제어 문자, 쉼표, 와일드카드를 포함할 수 없습니다. 쉼표 사이의 빈 항목은 허용되지 않습니다.";
 "Enter a literal Teams message filter of 1 to 120 characters, without control characters. Empty filters and regular expressions cannot be edited here." = "제어 문자 없이 1~120자의 Teams 메시지 문자열 필터를 입력하세요. 빈 필터와 정규식은 여기에서 편집할 수 없습니다.";
 "This editor preserves the Teams signed-in-user restriction and supports literal text only. Existing conditions with a different policy or regex remain read-only; name and instruction edits preserve them." = "이 편집기는 Teams의 로그인한 사용자 제한을 유지하며 문자열 일치만 지원합니다. 다른 정책이나 정규식을 사용하는 기존 조건은 읽기 전용으로 유지되며, 이름과 지침을 편집해도 그대로 보존됩니다.";
@@ -1648,10 +1684,10 @@
 
 /* Bounded Teams model proposals: definitions do not enable Teams execution. */
 "Routine create needs name, prompt and either schedule or a supported trigger, never both. Update needs your own id and at least one changed field. Only name, prompt, schedule, trigger and boolean enabled are supported." = "루틴 생성에는 이름, 지시 사항, 일정 또는 지원되는 트리거 중 하나가 필요합니다. 둘 다 지정할 수 없습니다. 수정에는 본인 루틴 ID와 최소 한 개의 변경 필드가 필요합니다. 이름, 지시 사항, 일정, 트리거 및 불리언 활성화 상태만 지원합니다.";
-"Use 1 to 8 flat supported conditions. Executable branches use OR; restricted Teams conditions cannot execute. Nested groups and unsupported platforms are rejected. No invalid condition is ignored." = "지원되는 조건 1~8개를 중첩 없이 사용하세요. 실행 가능한 분기는 OR로 연결되며, 제한된 Teams 조건은 실행할 수 없습니다. 중첩 그룹과 지원하지 않는 플랫폼은 거부됩니다. 잘못된 조건을 무시하지 않습니다.";
+"Use 1 to 8 flat supported conditions. Branches use OR; restricted Teams conditions require a signed route and linked Microsoft account. Nested groups and unsupported platforms are rejected. No invalid condition is ignored." = "지원되는 평면 조건을 1~8개 사용하세요. 분기는 OR로 작동하며 제한된 Teams 조건에는 서명된 경로와 연결된 Microsoft 계정이 필요합니다. 중첩 그룹과 지원되지 않는 플랫폼은 거부되며 잘못된 조건을 무시하지 않습니다.";
 "Routine writes support valid time schedules, supported platform events and restricted Teams definitions. Groups allow up to eight flat conditions. Time zones must be valid, with a next run within 366 days; intervals must be between one minute and 366 days." = "유효한 일정, 지원되는 플랫폼 이벤트 및 제한된 Teams 정의를 저장할 수 있습니다. 그룹은 중첩 없이 최대 8개 조건을 허용합니다. 유효한 시간대와 366일 이내의 다음 실행이 필요하며 간격은 1분~366일이어야 합니다.";
 "Teams proposals need a tenant UUID, 1 to 50 exact team IDs, up to 50 channel IDs and literal text of 1 to 120 characters. No regex, wildcards, control characters, guessed IDs or relaxed sign-in policy. Teams events cannot execute until trusted user identity is available." = "Teams 제안에는 테넌트 UUID, 정확한 팀 ID 1~50개, 채널 ID 최대 50개, 1~120자의 리터럴 텍스트가 필요합니다. 정규식, 와일드카드, 제어 문자, 추측한 ID 또는 로그인 제한 완화는 허용되지 않습니다. 신뢰할 수 있는 사용자 신원이 확보되기 전에는 Teams 이벤트를 실행할 수 없습니다.";
-"Approval saves a Teams definition only. Teams events cannot run because trusted user identity is unavailable; the signed-in-user restriction stays on and regex stays off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. No connection, login or tool permissions are granted." = "승인하면 Teams 정의만 저장됩니다. 신뢰할 수 있는 사용자 신원이 없어 Teams 이벤트는 실행할 수 없으며, 로그인 사용자 제한은 켜지고 정규식은 꺼진 상태를 유지합니다. 정확한 ID와 리터럴 텍스트를 사용하세요. 채널 ID를 비우면 선택한 팀의 모든 채널을 허용합니다. 다른 OR 조건과 명시적인 ‘지금 실행’은 실행되어 모델 비용이 발생할 수 있습니다. 연결, 로그인 또는 도구 권한은 부여되지 않습니다.";
+"Approval saves a Teams definition. Restricted events require an existing signed Teams route and a Microsoft account linked to the current Filicon account; regex remains off. Use exact IDs and literal text; empty channel IDs allow any channel in the selected teams. Other OR conditions and explicit Run Now may still run and incur model costs. Approval grants no connection, login or tool permissions." = "승인하면 Teams 정의가 저장됩니다. 제한된 이벤트에는 기존의 서명된 Teams 경로와 현재 Filicon 계정에 연결된 Microsoft 계정이 필요하며 정규식은 꺼진 상태로 유지됩니다. 정확한 ID와 리터럴 텍스트를 사용하세요. 채널 ID가 비어 있으면 선택한 팀의 모든 채널이 포함됩니다. 다른 OR 조건과 지금 실행은 모델 비용을 발생시킬 수 있습니다. 승인해도 연결, 로그인 또는 도구 권한은 부여되지 않습니다.";
 "Replying to" = "답장 대상";
 "Original message unavailable" = "원본 메시지를 사용할 수 없음";
 "View original message" = "원본 메시지 보기";
@@ -1832,3 +1868,304 @@
 "Only the first image is sent to the channel. The remaining images are not sent." = "첫 번째 이미지만 채널로 전송됩니다. 나머지 이미지는 전송되지 않습니다.";
 "Images not sent" = "전송되지 않는 이미지";
 "External channel message" = "외부 채널 메시지";
+
+"The saved message is waiting for storage to recover. Try again shortly." = "저장된 메시지가 저장소 복구를 기다리고 있습니다. 잠시 후 다시 시도하세요.";
+
+"Wait for attachments to finish importing before sending." = "첨부 파일 가져오기가 완료된 후 전송하세요.";
+"Could not save the draft. Check storage and try editing again." = "초안을 저장하지 못했습니다. 저장소를 확인한 후 다시 편집하여 재시도하세요.";
+"Could not restore draft attachments. Check storage and try again." = "초안의 첨부 파일을 복원하지 못했습니다. 저장소를 확인한 후 다시 시도하세요.";
+"Some draft attachments could not be read. Remove them or repair the files before sending." = "초안의 일부 첨부 파일을 읽을 수 없습니다. 보내기 전에 삭제하거나 파일을 복구하세요.";
+"File unavailable. Remove or repair it." = "파일을 읽을 수 없습니다. 삭제하거나 복구하세요.";
+"Choose a model and provider that accept attachments." = "첨부 파일을 지원하는 모델과 제공업체를 선택하세요.";
+"“{0}” cannot be sent by this model or provider. Change the model or remove the file." = "선택한 모델 또는 제공업체에서 ‘{0}’ 파일을 보낼 수 없습니다. 모델을 변경하거나 파일을 제거하세요.";
+"The selected model or provider does not accept audio." = "선택한 모델 또는 제공업체에서 오디오를 지원하지 않습니다.";
+"Unsupported by this model or provider" = "이 모델 또는 제공업체에서 지원하지 않음";
+"“{0}” is missing or damaged. Attach a working copy to send it." = "‘{0}’ 파일이 없거나 손상되었습니다. 전송하려면 읽을 수 있는 파일을 다시 첨부하세요.";
+"“{0}” cannot be resent by this model or provider. Choose a compatible model." = "선택한 모델 또는 제공업체에서 ‘{0}’ 파일을 다시 보낼 수 없습니다. 호환되는 모델을 선택하세요.";
+"Remove attachment" = "첨부 파일 삭제";
+
+"An older draft is available. Choose this account to recover it." = "이전 초안이 있습니다. 이 계정으로 복원할 수 있습니다.";
+"Recover older draft" = "이전 초안 복원";
+"Saved draft copy" = "저장된 초안 사본";
+"Reply target saved" = "답장 대상 저장됨";
+"Remove saved copy" = "저장된 사본 삭제";
+"Remove saved draft copy?" = "저장된 초안 사본을 삭제할까요?";
+"The older app may still keep its original draft." = "이전 앱에 원래 초안이 남아 있을 수 있습니다.";
+"Earlier draft saved" = "이전 초안이 저장되었습니다";
+"More saved drafts are available." = "저장된 다른 초안이 있습니다.";
+"Restoring saves the current draft as another copy." = "복원하면 현재 초안이 별도 사본으로 저장됩니다.";
+"Scroll to see all saved drafts." = "스크롤하여 저장된 초안을 모두 확인하세요.";
+
+"Reasoning level: model default" = "모델 기본값";
+"Reasoning level: minimal" = "최소";
+"Reasoning level: low" = "낮음";
+"Reasoning level: medium" = "보통";
+"Reasoning level: high" = "높음";
+"Reasoning level: extra high" = "매우 높음";
+"Reasoning level: maximum" = "최대";
+"These draft images are no longer available. Select them again." = "이 초안 이미지를 더 이상 사용할 수 없습니다. 다시 선택해 주세요.";
+"Too many draft images are open. Remove some and try again." = "열려 있는 초안 이미지가 너무 많습니다. 일부를 제거하고 다시 시도해 주세요.";
+"Workflow actions awaiting review" = "검토 대기 중인 워크플로 작업";
+"Agent ID" = "에이전트 ID";
+"Conversation ID" = "대화 ID";
+"Run ID" = "실행 ID";
+"Step" = "단계";
+"Expires" = "만료 시간";
+"Draft to save for review" = "검토를 위해 저장할 초안";
+"Approve draft" = "초안 승인";
+"This saves a separate draft. It does not send a message or replace your current draft." = "별도 초안으로 저장하며, 메시지를 보내거나 현재 초안을 덮어쓰지 않습니다.";
+"Without reviewed session consent, prompt steps are text-only. Draft actions require separate approval; other workflow actions remain unavailable." = "검토된 세션 동의가 없으면 프롬프트 단계는 텍스트만 생성합니다. 초안 작업에는 별도 승인이 필요하며 다른 워크플로 작업은 사용할 수 없습니다.";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; draft actions require separate approval." = "질문이 게시되면 나머지 워크플로 단계가 중단됩니다. 대화에서 답변해 주세요. 이후 단계는 자동으로 재개되지 않습니다. 이 세션 승인은 워크플로 작업을 승인하지 않으며 초안 작업에는 별도 승인이 필요합니다.";
+"Draft saved for review." = "검토할 초안을 저장했습니다.";
+"The workflow action review is no longer available." = "이 워크플로 작업 검토는 더 이상 사용할 수 없습니다.";
+"The workflow action payload is invalid." = "워크플로 작업 내용이 올바르지 않습니다.";
+"Prepare draft for conversation" = "대화의 초안 준비";
+"No matching conversations loaded" = "일치하는 대화를 불러오지 않았습니다";
+"Choosing a conversation replaces this step's action and payload. Enter the draft text in the JSON field named text." = "대화를 선택하면 이 단계의 작업과 내용이 바뀝니다. JSON의 text 필드에 초안 내용을 입력하세요.";
+"Enter a valid conversation ID and nonempty draft text before running this action." = "실행하기 전에 올바른 대화 ID와 비어 있지 않은 초안을 입력하세요.";
+"Notification title" = "알림 제목";
+"Notification body" = "알림 내용";
+"Approve notification" = "알림 승인";
+"This submits a local notification; macOS notification settings control its presentation." = "로컬 알림을 전송하며 표시 방식은 macOS 알림 설정을 따릅니다.";
+"Prepare local notification" = "로컬 알림 준비";
+"Enter a nonempty notification title and body before running this action." = "실행하기 전에 알림 제목과 내용을 입력하세요.";
+"Without reviewed session consent, prompt steps are text-only. Draft and notification actions require separate approval; transcript notes remain unavailable." = "검토된 세션 동의가 없으면 프롬프트는 텍스트만 생성합니다. 초안과 알림 작업에는 별도 승인이 필요하며 대화 메모는 사용할 수 없습니다.";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; draft and notification actions require separate approval." = "질문이 게시되면 나머지 단계가 중단됩니다. 대화에서 답변해 주세요. 이후 단계는 자동으로 재개되지 않습니다. 이 세션 승인은 워크플로 작업을 승인하지 않으며 초안과 알림에는 별도 승인이 필요합니다.";
+"Notification submitted." = "알림을 시스템에 전달했습니다.";
+"Local notifications are unavailable for this account." = "이 계정에서는 로컬 알림을 사용할 수 없습니다.";
+"Allow notifications in macOS settings before running this action." = "실행하기 전에 macOS 설정에서 알림을 허용하세요.";
+"Preparing an action replaces this step's action and payload. Enter the draft text or notification title and body in the JSON fields." = "작업을 준비하면 이 단계의 기존 작업과 내용이 바뀝니다. JSON 필드에 초안 내용 또는 알림 제목과 내용을 입력하세요.";
+"Workflow note" = "워크플로 메모";
+"Note to append" = "추가할 메모";
+"Approve note" = "메모 승인";
+"This adds a local note to the conversation. It does not send a message or add model instructions." = "대화에 로컬 메모를 추가합니다. 메시지를 보내거나 모델 지시를 추가하지 않습니다.";
+"Prepare note for conversation" = "대화의 메모 준비";
+"Enter a valid conversation ID and nonempty note text before running this action." = "실행하기 전에 올바른 대화 ID와 비어 있지 않은 메모를 입력하세요.";
+"Preparing an action replaces this step's action and payload. Enter the draft or note text, or the notification title and body, in the JSON fields." = "작업을 준비하면 이 단계의 기존 작업과 내용이 바뀝니다. JSON 필드에 초안이나 메모 또는 알림 제목과 내용을 입력하세요.";
+"Without reviewed session consent, prompt steps are text-only. Each workflow action requires separate approval." = "검토된 세션 동의가 없으면 프롬프트는 텍스트만 생성합니다. 각 워크플로 작업에는 별도 승인이 필요합니다.";
+"A published question stops the remaining workflow steps. Reply in the conversation; later steps are not automatically resumed. This session approval does not authorize workflow actions; each action requires separate approval." = "질문이 게시되면 나머지 단계가 중단됩니다. 대화에서 답변해 주세요. 이후 단계는 자동으로 재개되지 않습니다. 이 세션 승인은 워크플로 작업을 승인하지 않으며 각 작업에는 별도 승인이 필요합니다.";
+"Note added to conversation." = "대화에 메모를 추가했습니다.";
+"Choose an action" = "작업 선택";
+"Create draft" = "초안 만들기";
+"Add conversation note" = "대화 메모 추가";
+"Send local notification" = "로컬 알림 보내기";
+"Choosing an action replaces this step's current action and content." = "작업을 선택하면 이 단계의 현재 작업과 내용이 바뀝니다.";
+"Edit advanced action" = "고급 작업 편집";
+"Edit action details" = "작업 세부사항 편집";
+"This conversation is not available for the selected agent." = "선택한 에이전트에서 이 대화를 사용할 수 없습니다.";
+
+"Pending automation events" = "대기 중인 자동화 이벤트";
+"Unavailable connection" = "사용할 수 없는 연결";
+"Waiting for delivery" = "전달 대기 중";
+"Source changed" = "원본이 변경됨";
+"pending events" = "개의 대기 중인 이벤트";
+"Skip pending events" = "대기 중인 이벤트 건너뛰기";
+"Skip these pending events?" = "이 대기 중인 이벤트를 건너뛰시겠습니까?";
+"Skip events" = "이벤트 건너뛰기";
+"Skipping removes these events from the delivery queue. Work already accepted may still run. This cannot be undone." = "건너뛰면 이 이벤트가 전달 대기열에서 제거됩니다. 이미 수락된 작업은 계속 실행될 수 있습니다. 이 작업은 되돌릴 수 없습니다.";
+
+"Cloud cancellation could not be confirmed. The remote task may still be running." = "클라우드 취소를 확인할 수 없습니다. 원격 작업이 계속 실행 중일 수 있습니다.";
+
+"Previous cloud runs need review" = "이전 클라우드 작업 확인 필요";
+"Some saved runs cannot be verified against the current account, service, or credential. They will not resume automatically." = "저장된 일부 실행은 현재 계정, 서비스 또는 자격 증명과의 일치 여부를 확인할 수 없어 자동으로 재개되지 않습니다.";
+"Review previous run" = "이전 작업 검토";
+"Resume this previous cloud run?" = "이전 클라우드 작업을 재개하시겠습니까?";
+"Resume previous run" = "이전 작업 재개";
+"Only continue if this run belongs to the displayed account and service. It will use the current credential." = "이 작업이 표시된 계정과 서비스에 속하는지 확인한 후 계속하세요. 현재 자격 증명이 사용됩니다.";
+"Remote run ID" = "원격 작업 ID";
+"The saved cloud run or service settings changed. Review it again." = "저장된 클라우드 작업 또는 서비스 설정이 변경되었습니다. 다시 검토하세요.";
+
+"Credential reference" = "자격 증명 참조";
+"Configure an available cloud credential to review saved runs." = "저장된 실행을 검토하려면 사용 가능한 클라우드 자격 증명을 설정하세요.";
+"Cloud recovery could not be saved. The remote task may still be running." = "클라우드 복구 정보를 저장하지 못했습니다. 원격 작업이 계속 실행 중일 수 있습니다.";
+"The current account is not available for cloud tasks." = "현재 계정에서는 클라우드 작업을 사용할 수 없습니다.";
+"The cloud start could not be confirmed. A remote task may have started, but its ID is unavailable." = "클라우드 작업 시작을 확인할 수 없습니다. 원격 작업이 시작되었을 수 있지만 ID를 확인할 수 없습니다.";
+"Unconfirmed cloud starts" = "확인되지 않은 클라우드 시작";
+"A cloud start is in progress or its outcome is unknown. If the app stops before a run ID is received, it will not retry the request automatically." = "클라우드 작업을 시작 중이거나 결과를 알 수 없습니다. 실행 ID를 받기 전에 앱이 중단되면 요청을 자동으로 다시 시도하지 않습니다.";
+"Review request" = "요청 검토";
+"Cloud request needs review" = "클라우드 요청을 확인해야 합니다";
+"This request may belong to an earlier credential. Check the correct cloud service using this request ID. Marking it reviewed removes this record but does not stop any remote task." = "이 요청은 이전 자격 증명에 속할 수 있습니다. 요청 ID로 올바른 클라우드 서비스를 확인하세요. 검토 완료로 표시하면 기록은 삭제되지만 원격 작업은 중지되지 않습니다.";
+"Request ID" = "요청 ID";
+"Mark reviewed" = "검토 완료로 표시";
+"Review unavailable" = "지금은 검토할 수 없음";
+"A cloud start for this agent is still in progress or needs review." = "이 에이전트의 클라우드 시작이 진행 중이거나 검토가 필요합니다.";
+"Task added to history; your input is kept." = "작업이 기록에 추가되었으며 입력 내용은 유지됩니다.";
+
+"Connect Gmail (developer preview)" = "Gmail 연결(개발자 프리뷰)";
+"Requires Google Workspace Developer Preview access, a Google Cloud project with Gmail MCP enabled, and a desktop OAuth client marked for an AI agent." = "Google Workspace 개발자 프리뷰 접근 권한, Gmail MCP가 사용 설정된 Google Cloud 프로젝트, AI 에이전트용으로 표시된 데스크톱 OAuth 클라이언트가 필요합니다.";
+"Google Gmail MCP setup guide" = "Google Gmail MCP 설정 가이드";
+"Google desktop OAuth client ID" = "Google 데스크톱 OAuth 클라이언트 ID";
+"Allow drafts (also grants Gmail send permission)" = "임시보관함 허용(Gmail 전송 권한도 부여)";
+"Connecting Gmail…" = "Gmail 연결 중…";
+"Connect Gmail" = "Gmail 연결";
+"Read-only access is requested by default. A successful browser sign-in and server connection are still required." = "기본적으로 읽기 전용 권한을 요청합니다. 브라우저 로그인과 서버 연결이 성공해야 합니다.";
+
+"Some Gmail actions may require server confirmation that Filicon does not yet support." = "일부 Gmail 작업에는 Filicon이 아직 지원하지 않는 서버 확인이 필요할 수 있습니다.";
+
+"MCP server request" = "MCP 서버 요청";
+"This information will be sent to the server. Do not enter passwords, access tokens, or payment credentials." = "이 정보는 서버로 전송됩니다. 비밀번호, 액세스 토큰 또는 결제 자격 증명을 입력하지 마세요.";
+"The server sent this request while the tool was running. Its connection to this specific call cannot be verified." = "도구가 실행되는 동안 서버가 이 요청을 보냈습니다. 이 호출과의 관련성은 확인할 수 없습니다.";
+"Check the requested fields and try again." = "요청된 항목을 확인한 후 다시 시도하세요.";
+"Select an option" = "옵션 선택";
+"Yes" = "예";
+"No" = "아니요";
+
+"Browse resources…" = "리소스 찾아보기…";
+"Server resources" = "서버 리소스";
+"Choose a resource to read. Its contents remain in this window and are not sent to a conversation." = "읽을 리소스를 선택하세요. 내용은 이 창에만 표시되며 대화로 전송되지 않습니다.";
+"This resource session is no longer available. Close and reopen it." = "이 리소스 세션을 더 이상 사용할 수 없습니다. 닫은 후 다시 여세요.";
+"No resources available." = "사용 가능한 리소스가 없습니다.";
+"Select a resource to read." = "읽을 리소스를 선택하세요.";
+"Binary content (Base64)" = "바이너리 콘텐츠(Base64)";
+"Preview limited to the first 100,000 characters. Copy includes the full content." = "미리보기에는 처음 100,000자만 표시됩니다. 복사에는 전체 내용이 포함됩니다.";
+"The server sent this request while the resource was being read. Its connection to this specific read cannot be verified." = "리소스를 읽는 동안 서버가 이 요청을 보냈습니다. 이 읽기와의 연관성은 확인할 수 없습니다.";
+"This resource returned no content." = "이 리소스가 콘텐츠를 반환하지 않았습니다.";
+
+/* MCP prompt browser */
+"Browse prompts…" = "프롬프트 탐색…";
+"Server prompts" = "서버 프롬프트";
+"Content type" = "콘텐츠 유형";
+"Resources" = "리소스";
+"Prompts" = "프롬프트";
+"Choose a prompt and provide its arguments. Review the result before copying it into a conversation." = "프롬프트를 선택하고 인수를 입력하세요. 대화에 복사하기 전에 결과를 확인하세요.";
+"No prompts available." = "사용 가능한 프롬프트가 없습니다.";
+"Required argument" = "필수 인수";
+"Value" = "값";
+"Get prompt" = "프롬프트 가져오기";
+"Select a prompt to fill in its arguments." = "인수를 입력할 프롬프트를 선택하세요.";
+"Copy all as JSON" = "모두 JSON으로 복사";
+
+/* MCP argument completion */
+"Get suggestions" = "추천 가져오기";
+"No suggestions available." = "사용 가능한 추천이 없습니다.";
+"More suggestions may be available." = "더 많은 추천이 있을 수 있습니다.";
+"Requesting suggestions sends entered argument values to this server." = "추천을 요청하면 입력한 인수 값이 이 서버로 전송됩니다.";
+
+/* MCP resource templates */
+"Resource templates" = "리소스 템플릿";
+"No resource templates available." = "사용 가능한 리소스 템플릿이 없습니다.";
+"Select a resource template to fill in its variables." = "리소스 템플릿을 선택하고 변수를 입력하세요.";
+"Include variable" = "변수 포함";
+"Value type" = "값 유형";
+"List (JSON)" = "목록(JSON)";
+"Object (JSON)" = "객체(JSON)";
+"Use a JSON list or object containing only string values." = "문자열 값만 포함된 JSON 목록 또는 객체를 사용하세요.";
+"Resolved URI" = "확장된 URI";
+"Read resource" = "리소스 읽기";
+"Requesting suggestions sends entered text values to this server." = "추천을 요청하면 입력한 텍스트 값이 이 서버로 전송됩니다.";
+"Text value" = "텍스트 값";
+
+/* MCP composer source */
+"Add MCP content" = "MCP 콘텐츠 추가";
+"Browse MCP resources and prompts" = "MCP 리소스 및 프롬프트 찾아보기";
+"Review the result. Adding it as JSON changes the draft but does not send it." = "결과를 확인하세요. JSON을 추가하면 초안이 변경되지만 전송되지는 않습니다.";
+"Added to draft." = "초안에 추가했습니다.";
+"The draft or server session changed. Reopen the browser and try again." = "초안 또는 서버 세션이 변경되었습니다. 브라우저를 다시 열고 시도하세요.";
+"Add prompt JSON to draft" = "프롬프트 JSON을 초안에 추가";
+"Roles and media remain JSON in one user message; they are not inserted as separate turns." = "역할과 미디어는 하나의 사용자 메시지 안에 JSON으로 유지되며 별도의 대화 차례로 삽입되지 않습니다.";
+"Add resource JSON to draft" = "리소스 JSON을 초안에 추가";
+"Binary data is added as Base64 text, not as a file attachment." = "바이너리 데이터는 파일 첨부가 아닌 Base64 텍스트로 추가됩니다.";
+"Add binary as file attachment" = "바이너리를 파일 첨부로 추가";
+"File added to draft." = "파일을 초안에 추가했습니다.";
+"Could not add this file. Check the selected model, content type, and session." = "파일을 추가할 수 없습니다. 선택한 모델, 콘텐츠 유형 및 세션을 확인하세요.";
+"File support depends on the selected model and provider." = "파일 지원 여부는 선택한 모델과 제공업체에 따라 다릅니다.";
+"Adding a file also adds its source and attachment details to the draft. File support depends on the selected model and provider." = "파일을 추가하면 출처와 첨부 파일 세부 정보도 초안에 추가됩니다. 파일 지원 여부는 선택한 모델과 제공업체에 따라 다릅니다.";
+
+/* MCP prompt turns */
+"MCP prompt message" = "MCP 프롬프트 메시지";
+"Insert prompt turns into conversation" = "프롬프트 대화 차례 삽입";
+"Prompt turns inserted into the conversation." = "프롬프트 대화 차례를 삽입했습니다.";
+"The conversation or server session changed. Reopen the browser and try again." = "대화 또는 서버 세션이 변경되었습니다. 브라우저를 다시 열고 시도하세요.";
+"This prompt contains content the selected model or attachment store cannot accept." = "선택한 모델 또는 첨부 파일 저장소에서 허용하지 않는 콘텐츠가 포함되어 있습니다.";
+"Could not save the prompt turns. Your conversation was not changed." = "프롬프트 대화 차례를 저장하지 못했습니다. 대화는 변경되지 않았습니다.";
+"Could not verify whether the prompt was saved. Check the conversation before retrying." = "프롬프트 저장 여부를 확인할 수 없습니다. 다시 시도하기 전에 대화를 확인하세요.";
+"Prompt turns were saved, but some attachments need storage recovery." = "프롬프트 대화 차례는 저장되었지만 일부 첨부 파일의 저장소 복구가 필요합니다.";
+"Inserts all roles as conversation turns without sending. Assistant turns come from the server, not the model." = "모든 역할을 대화 차례로 삽입하지만 전송하지는 않습니다. 어시스턴트 차례는 모델이 아닌 서버에서 제공합니다.";
+"Embedded resources become text or attachments; resource links remain JSON text." = "포함된 리소스는 텍스트 또는 첨부 파일이 되며 리소스 링크는 JSON 텍스트로 유지됩니다.";
+"Could not save the prompt turns." = "프롬프트 대화 차례를 저장하지 못했습니다.";
+"Prompt turns were saved, but storage recovery is needed." = "프롬프트 대화 차례는 저장되었지만 저장소 복구가 필요합니다.";
+"Some providers do not support every role and media combination." = "일부 제공업체는 모든 역할과 미디어 조합을 지원하지 않습니다.";
+"Preview limited to the first 100,000 characters. Copy and insertion include the full content." = "미리보기는 처음 100,000자로 제한됩니다. 복사 및 삽입에는 전체 내용이 포함됩니다.";
+"A newer message uses this address. Reload the conversation and try again." = "새 메시지가 이 식별자를 사용하고 있습니다. 대화를 다시 불러온 후 시도하세요.";
+"Review the result. Inserting turns saves them to this conversation but does not send them." = "결과를 확인하세요. 대화 차례를 삽입하면 이 대화에 저장되지만 전송되지는 않습니다.";
+
+"This conversation's owner or visibility changed. Reload the conversation before sending." = "이 대화의 소유자 또는 공개 상태가 변경되었습니다. 보내기 전에 대화를 다시 불러오세요.";
+
+"The server list may have changed. Review it before using it." = "서버 목록이 변경되었을 수 있습니다. 사용하기 전에 확인하세요.";
+
+"This resource may have changed. Read it again to review the latest content." = "이 리소스가 변경되었을 수 있습니다. 최신 내용을 확인하려면 다시 읽으세요.";
+
+"Checking returned resources for changes. The server may request input again." = "반환된 리소스의 변경 사항을 확인하고 있습니다. 서버가 다시 입력을 요청할 수 있습니다.";
+
+"Some resource changes cannot be monitored. Read again before using the contents." = "일부 리소스의 변경 사항을 감시할 수 없습니다. 내용을 사용하기 전에 다시 읽으세요.";
+
+"Live list updates are unavailable. Refresh to check for changes." = "목록을 실시간으로 업데이트할 수 없습니다. 변경 사항을 확인하려면 새로 고치세요.";
+
+"Review all arguments below. Values under sensitive keys are hidden." = "아래의 모든 인수를 확인하세요. 민감한 키의 값은 숨겨집니다.";
+
+"Malformed annotations" = "주석 형식이 올바르지 않습니다";
+
+"Unknown annotation fields" = "알 수 없는 주석 필드가 있습니다";
+
+"Read-only and destructive hints conflict" = "읽기 전용 및 파괴적 작업 힌트가 충돌합니다";
+
+"MCP tool arguments are too large or complex to review." = "MCP 도구 인수가 너무 크거나 복잡하여 검토할 수 없습니다.";
+"Teams signed-in user" = "Teams 로그인 사용자";
+"Link your current Filicon account to your Microsoft work or school account. Only matching signed Teams messages can start restricted routines." = "현재 Filicon 계정을 Microsoft 회사 또는 학교 계정에 연결합니다. 사용자와 일치하는 서명된 Teams 메시지만 제한된 루틴을 시작할 수 있습니다.";
+"Restore Microsoft sign-in after restart" = "재시작 후 Microsoft 로그인 복원";
+"This option saves the short-lived Microsoft access token in Keychain. Restore requires the same Filicon sign-in and an unexpired token." = "이 옵션은 수명이 짧은 Microsoft 액세스 토큰을 키체인에 저장합니다. 복원하려면 동일한 Filicon 로그인과 유효한 토큰이 필요합니다.";
+"Sign in to Filicon again to enable Microsoft sign-in restoration." = "Microsoft 로그인 복원을 사용하려면 Filicon에 다시 로그인하세요.";
+"Microsoft tenant ID" = "Microsoft 테넌트 ID";
+"Microsoft application client ID" = "Microsoft 애플리케이션 클라이언트 ID";
+"Registered callback port" = "등록된 콜백 포트";
+"Register this public-client redirect URI in the Microsoft application manifest using the same port." = "Microsoft 애플리케이션 매니페스트에서 동일한 포트를 사용해 이 공용 클라이언트 리디렉션 URI를 등록하세요.";
+"Microsoft user ID" = "Microsoft 사용자 ID";
+"Microsoft verification expires" = "Microsoft 확인 만료 시각";
+"The linked sign-in expired or is unavailable. Reconnect to resume restricted routines." = "연결된 로그인이 만료되었거나 사용할 수 없습니다. 제한된 루틴을 재개하려면 다시 연결하세요.";
+"Connect Microsoft account" = "Microsoft 계정 연결";
+"Sign in to Filicon and enter a tenant ID, client ID, and registered callback port." = "Filicon에 로그인하고 테넌트 ID, 클라이언트 ID 및 등록된 콜백 포트를 입력하세요.";
+"Microsoft sign-in failed. Check the app registration and try again." = "Microsoft 로그인에 실패했습니다. 앱 등록을 확인하고 다시 시도하세요.";
+"Website requested by this server" = "이 서버에서 요청한 웹사이트";
+"Review the full address before opening it. The page opens in your browser; Filicon cannot verify whether the interaction succeeds." = "열기 전에 전체 주소를 확인하세요. 페이지는 브라우저에서 열리며 Filicon은 작업 성공 여부를 확인할 수 없습니다.";
+"This address contains an internationalized domain. Check it carefully." = "이 주소에는 국제화 도메인이 포함되어 있습니다. 주의해서 확인하세요.";
+"Continue after finishing" = "완료 후 계속";
+"Open in browser" = "브라우저에서 열기";
+"Could not open this MCP request. It may have expired or been cancelled." = "이 MCP 요청을 열 수 없습니다. 만료되었거나 취소되었을 수 있습니다.";
+"After the required steps, continuing will retry the original request. Verify the external step before continuing." = "필요한 단계를 마친 후 계속하면 원래 요청을 다시 시도합니다. 계속하기 전에 외부 작업을 확인하세요.";
+
+"The server reports this step is complete. Verify it before continuing." = "서버에서 이 단계가 완료되었다고 보고했습니다. 계속하기 전에 확인하세요.";
+"Filicon Limited Beta" = "Filicon 제한 베타";
+"Limited beta: chat and attachments are available. Choose a provider and enter its API key; Demo is offline. Integrations are disabled." = "제한 베타에서는 채팅과 첨부 파일을 사용할 수 있습니다. 공급자를 선택하고 API 키를 입력하세요. 데모는 오프라인이며 연동 기능은 비활성화되어 있습니다.";
+
+"The model catalog did not respond. Check Keychain access and your connection, then retry." = "모델 목록이 응답하지 않습니다. 키체인 접근 및 네트워크 연결을 확인한 후 다시 시도하세요.";
+"A remote tool's outcome is unknown. It may still be running; check before retrying." = "원격 도구의 실행 결과를 알 수 없습니다. 아직 실행 중일 수 있으므로 다시 시도하기 전에 결과를 확인하세요.";
+"The final conversation state was not saved." = "대화의 최종 상태가 저장되지 않았습니다.";
+"Allow Slack channel lookup" = "Slack 채널 검색 허용";
+"Routine run history" = "루틴 실행 기록";
+"Deleted routine runs" = "삭제된 루틴의 실행 기록";
+"Show more runs" = "실행 기록 더 보기";
+"Delete this routine?" = "이 루틴을 삭제하시겠습니까?";
+"Deleting the routine removes its future triggers and keeps its recorded runs in history." = "루틴을 삭제하면 이후의 트리거는 제거되고 이미 기록된 실행 결과는 기록에 남습니다.";
+"Allow Keychain Access" = "키체인 접근 허용";
+"Keychain access confirmed." = "키체인 접근을 확인했습니다.";
+"This API key needs Keychain permission. In Settings, select the provider and choose Allow Keychain Access." = "이 API 키에는 키체인 접근 권한이 필요합니다. 설정에서 제공업체를 선택하고 키체인 접근 허용을 누르세요.";
+"Finish the open Keychain prompt, then try again." = "열린 키체인 확인 창을 처리한 후 다시 시도하세요.";
+"Choose Always Allow in the macOS prompt to use this saved key for later requests." = "이후 요청에서도 저장된 키를 사용하려면 macOS 확인 창에서 항상 허용을 선택하세요.";
+"Active update server" = "사용 중인 업데이트 서버";
+"Use Default Update Source" = "기본 업데이트 소스 사용";
+"Add an API key for this provider in Settings." = "설정에서 이 제공업체의 API 키를 추가하세요.";
+"Open AI Provider Settings" = "AI 제공업체 설정 열기";
+"The attached documents exceed this provider’s upload limit. Remove some files and try again." = "첨부 문서가 이 제공업체의 업로드 한도를 초과했습니다. 일부 파일을 제거한 후 다시 시도하세요.";
+
+// ChatGPT plan accounts
+"ChatGPT plan" = "ChatGPT 플랜";
+"Continue with ChatGPT" = "ChatGPT로 계속";
+"Add ChatGPT account" = "ChatGPT 계정 추가";
+"Waiting for ChatGPT sign-in…" = "ChatGPT 로그인 대기 중…";
+"Manage ChatGPT usage" = "ChatGPT 사용량 관리";
+"Remove saved ChatGPT connection?" = "저장된 ChatGPT 연결을 삭제할까요?";
+"Filicon will remove this saved registration. Reconnecting will require a new sign-in." = "Filicon에서 저장된 연결을 삭제합니다. 다시 연결하려면 로그인해야 합니다.";
+"ChatGPT account" = "ChatGPT 계정";
+"Allow ChatGPT plan usage to send messages." = "메시지를 보내려면 ChatGPT 플랜 사용을 허용하세요.";
+"Use this account" = "이 계정 사용";
+"Signed out on this Mac. ChatGPT did not confirm remote sign-out." = "이 Mac에서 로그아웃했습니다. ChatGPT에서 원격 로그아웃을 확인하지 않았습니다.";

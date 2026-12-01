@@ -3,62 +3,98 @@ import Speech
 
 @MainActor
 public final class SystemSpeechTranscriber: VoiceTranscribing {
-    private let locale: Locale
-    private var task: SFSpeechRecognitionTask?
+    typealias RecognitionCompletion = @Sendable (Result<String, any Error>) -> Void
+    typealias RecognitionStart = @MainActor (URL, @escaping RecognitionCompletion) throws -> @MainActor () -> Void
+
+    private let permission: @MainActor () async -> Bool
+    private let startRecognition: RecognitionStart
+    private var cancelRecognition: (@MainActor () -> Void)?
     private var continuation: CheckedContinuation<String, any Error>?
+    private(set) var activeRecognitionID: UUID?
 
-    public init(locale: Locale = .current) { self.locale = locale }
-
-    public func requestPermission() async -> Bool {
-        switch SFSpeechRecognizer.authorizationStatus() {
-        case .authorized: return true
-        case .notDetermined:
-            return await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { status in
-                    continuation.resume(returning: status == .authorized)
+    public init(locale: Locale = .current) {
+        permission = {
+            switch SFSpeechRecognizer.authorizationStatus() {
+            case .authorized: return true
+            case .notDetermined:
+                return await withCheckedContinuation { continuation in
+                    SFSpeechRecognizer.requestAuthorization { status in
+                        continuation.resume(returning: status == .authorized)
+                    }
+                }
+            default: return false
+            }
+        }
+        startRecognition = { fileURL, complete in
+            guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
+                throw VoiceComposerError.recognizerUnavailable
+            }
+            let request = SFSpeechURLRecognitionRequest(url: fileURL)
+            request.shouldReportPartialResults = false
+            if recognizer.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
+            let task = recognizer.recognitionTask(with: request) { result, error in
+                if let error { complete(.failure(error)) }
+                else if let result, result.isFinal {
+                    let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                    complete(text.isEmpty ? .failure(VoiceComposerError.emptyTranscript) : .success(text))
                 }
             }
-        default: return false
+            return { task.cancel() }
         }
     }
 
-    public func transcribe(fileURL: URL) async throws -> String {
-        cancel()
-        guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
-            throw VoiceComposerError.recognizerUnavailable
-        }
-        let request = SFSpeechURLRecognitionRequest(url: fileURL)
-        request.shouldReportPartialResults = false
-        if recognizer.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
+    init(permission: @escaping @MainActor () async -> Bool, startRecognition: @escaping RecognitionStart) {
+        self.permission = permission
+        self.startRecognition = startRecognition
+    }
 
+    public func requestPermission() async -> Bool { await permission() }
+
+    public func transcribe(fileURL: URL) async throws -> String {
+        try Task.checkCancellation()
+        cancel()
+        let id = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                activeRecognitionID = id
                 self.continuation = continuation
-                task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-                    guard let self, let continuation = self.continuation else { return }
-                    if let error {
-                        self.continuation = nil
-                        self.task = nil
-                        continuation.resume(throwing: error)
-                    } else if let result, result.isFinal {
-                        self.continuation = nil
-                        self.task = nil
-                        let text = result.bestTranscription.formattedString
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        if text.isEmpty { continuation.resume(throwing: VoiceComposerError.emptyTranscript) }
-                        else { continuation.resume(returning: text) }
+                do {
+                    cancelRecognition = try startRecognition(fileURL) { [weak self] result in
+                        Task { @MainActor [weak self] in self?.finish(id: id, result: result) }
                     }
+                } catch {
+                    finish(id: id, result: .failure(error))
                 }
             }
         } onCancel: {
-            Task { @MainActor [weak self] in self?.cancel() }
+            Task { @MainActor [weak self] in self?.cancelIfCurrent(id: id) }
         }
     }
 
+    private func finish(id: UUID, result: Result<String, any Error>) {
+        guard activeRecognitionID == id, let continuation else { return }
+        activeRecognitionID = nil
+        self.continuation = nil
+        cancelRecognition = nil
+        continuation.resume(with: result)
+    }
+
+    func cancelIfCurrent(id: UUID) {
+        guard activeRecognitionID == id else { return }
+        cancel()
+    }
+
     public func cancel() {
-        task?.cancel()
-        task = nil
+        activeRecognitionID = nil
+        let cancel = cancelRecognition
+        cancelRecognition = nil
+        let continuation = self.continuation
+        self.continuation = nil
+        cancel?()
         continuation?.resume(throwing: CancellationError())
-        continuation = nil
     }
 }

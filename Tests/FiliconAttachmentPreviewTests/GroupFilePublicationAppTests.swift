@@ -102,7 +102,7 @@ private struct GroupFileAppProvider: AIProvider {
 @MainActor struct GroupFilePublicationAppTests {
     @Test(arguments: ["approve", "deny", "stop", "destination-stop", "account", "members"], [false, true])
     func galleryPublicationRequiresWholeMessageReview(mode: String, background: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-gallery-host-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-gallery-host-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -164,7 +164,7 @@ private struct GroupFileAppProvider: AIProvider {
 
     @Test(arguments: ["approve", "deny", "stop", "destination-stop", "account", "members"], [false, true])
     func remotePublicationRequiresHostReview(mode: String, background: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-remote-host-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-remote-host-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -227,7 +227,7 @@ private struct GroupFileAppProvider: AIProvider {
 
     @Test(arguments: ["approve", "reply", "deny", "stop", "account", "direct-message-reserve", "direct-message-late"], [false, true])
     func directMainPublishesReviewedRemote(mode: String, gallery: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-remote-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-direct-remote-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let fault = GroupFileQuotaFault(groupsURL: root.appending(path: "unused.json"), directCheckpointTarget: 1)
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false,
@@ -299,7 +299,7 @@ private struct GroupFileAppProvider: AIProvider {
     }
 
     private func checkDirectMainFile(mode: String, type: String = "txt") async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-direct-file-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-direct-file-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = root.appending(path: "workspace")
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
@@ -374,7 +374,7 @@ private struct GroupFileAppProvider: AIProvider {
     @Test(arguments: ["approve", "deny", "stop", "account"], ["remote", "remote-direct", "gallery", "gallery-direct"])
     func mailboxRemoteRequiresAppApproval(mode: String, route: String) async throws {
         let direct = route.hasSuffix("-direct"), gallery = route.hasPrefix("gallery")
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mailbox-remote-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-mailbox-remote-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -472,7 +472,7 @@ private struct GroupFileAppProvider: AIProvider {
     }
 
     private func checkMailboxFile(mode: String, route: String, type: String = "txt") async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-mailbox-file-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-mailbox-file-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = root.appending(path: "workspace")
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
@@ -645,7 +645,7 @@ private struct GroupFileAppProvider: AIProvider {
 
     private func checkGroupFile(mode: String, route: String, type: String = "txt") async throws {
         let background = route != "foreground"
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-file-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-file-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = root.appending(path: "workspace")
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)

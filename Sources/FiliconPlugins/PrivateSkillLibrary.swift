@@ -128,10 +128,11 @@ public actor PrivateSkillLibrary {
             _ = try PluginSecurity.inspectDirectory(sourceURL)
             candidate = sourceURL
         case .archive(let archive):
-            let local = transaction.appending(path: archive.lastPathComponent)
-            try fileManager.copyItem(at: archive, to: local)
             let extracted = transaction.appending(path: "extracted", directoryHint: .isDirectory)
-            _ = try await extractor.extract(archive: local, to: extracted)
+            let archiveExtractor = extractor
+            _ = try await PluginArchiveSnapshot.withSnapshot(source: archive) { snapshot in
+                try await archiveExtractor.extract(archive: snapshot, to: extracted)
+            }
             candidate = try skillRoot(in: extracted)
         }
         _ = try PluginSecurity.inspectDirectory(candidate)

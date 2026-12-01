@@ -17,7 +17,7 @@ public struct OfflineMathPresenter: Sendable {
     public init() {}
     /// The pinned stylesheet embeds all 20 fonts as data, never a file or network URL.
     public static var stylesheet: String? { KaTeXAssets.loaded?.stylesheet }
-    public static let engineVersion = "0.16.45"
+    public static let engineVersion = "0.19.1"
 
     public func presentation(for source: String, mode: MathMode) -> MathPresentation {
         guard Self.accepts(source), let markup = KaTeXRuntime.shared.render(source, display: mode == .display)
@@ -159,7 +159,7 @@ struct KaTeXAssets: Sendable {
     static func load(root: URL) -> Self? {
         guard !isSymbolicLink(root), !isSymbolicLink(root.appendingPathComponent("manifest.json")),
               let manifest = try? Data(contentsOf: root.appendingPathComponent("manifest.json")),
-              SHA256.hash(data: manifest).map({ String(format: "%02x", $0) }).joined() == "d4b959a788c2804d10b996b32be1eaf83f997eaf917b4a7767e0aaf26d6a7ee9",
+              SHA256.hash(data: manifest).map({ String(format: "%02x", $0) }).joined() == "c207e9bda327b32c463078fbbe4ae2cd7094d9302a40b3b9360a840f18352723",
               let object = try? JSONSerialization.jsonObject(with: manifest) as? [String: Any],
               object["version"] as? String == OfflineMathPresenter.engineVersion,
               let files = object["files"] as? [String: [String: Any]], files.count == 23 else { return nil }

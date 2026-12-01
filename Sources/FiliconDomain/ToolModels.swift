@@ -66,9 +66,15 @@ public struct ToolContext: Hashable, Sendable {
 
 public struct ToolExchange: Hashable, Sendable {
     public let assistantText: String
+    public let assistantReasoning: String
     public let calls: [NormalizedToolCall]
     public let results: [NormalizedToolResult]
-    public init(assistantText: String = "", calls: [NormalizedToolCall], results: [NormalizedToolResult]) { self.assistantText = assistantText; self.calls = calls; self.results = results }
+    public init(assistantText: String = "", assistantReasoning: String = "", calls: [NormalizedToolCall], results: [NormalizedToolResult]) {
+        self.assistantText = assistantText
+        self.assistantReasoning = assistantReasoning
+        self.calls = calls
+        self.results = results
+    }
 }
 
 public protocol ToolExecutor: Sendable {

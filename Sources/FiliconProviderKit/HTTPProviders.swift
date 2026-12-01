@@ -4,7 +4,21 @@ import FiliconDomain
 
 public typealias CredentialResolver = @Sendable () async throws -> String
 
-private enum WireFormat: Sendable { case openAIResponses, openAIChat, anthropic, gemini, ollama }
+private enum WireFormat: Sendable {
+    case openAIResponses, chatGPTPlan, openAIChat, anthropic, gemini, ollama
+
+    var usesResponses: Bool { self == .openAIResponses || self == .chatGPTPlan }
+
+    var attachmentInput: ProviderAttachmentInput {
+        switch self {
+        case .openAIResponses, .chatGPTPlan: .init(kinds: [.image, .document], pdfRequiresImageInput: true,
+                                     maximumDocumentBytesPerRequest: 50_000_000)
+        case .openAIChat, .ollama: .init(kinds: [.image])
+        case .anthropic: .init(kinds: [.image, .document], documentMIMETypes: ["application/pdf"])
+        case .gemini: .init(kinds: [.image, .audio, .video, .document])
+        }
+    }
+}
 
 private struct JSONValue: @unchecked Sendable {
     let object: [String: Any]
@@ -32,6 +46,8 @@ private struct DecodeState {
     var completedToolIDs = Set<ToolCallID>()
     var nextGeminiID = 0
     var hadTools = false
+    var normalizeHostTextPublication = false
+    var ollamaToolNames: Set<ToolName> = []
 }
 
 private struct ToolAccumulator {
@@ -42,13 +58,19 @@ private struct ToolAccumulator {
 }
 
 private struct HTTPStreamingProvider: AIProvider {
-    let descriptor: ProviderDescriptor
+    let identity: ProviderDescriptor
     let availableModels: [AIModel]
     let baseURL: URL
     let credential: CredentialResolver?
     let format: WireFormat
     let session: URLSession
     let catalog: ProviderModelCatalog
+
+    var descriptor: ProviderDescriptor {
+        var descriptor = identity
+        descriptor.attachmentInput = format.attachmentInput
+        return descriptor
+    }
 
     func models() async throws -> [AIModel] { await catalog.snapshot().models }
     func modelCatalog(forceRefresh: Bool) async -> ProviderModelCatalogSnapshot { await catalog.snapshot(forceRefresh: forceRefresh) }
@@ -57,12 +79,14 @@ private struct HTTPStreamingProvider: AIProvider {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let request = try await makeRequest(input)
+                    let (request, ollamaToolNames) = try await makeRequest(input)
                     let (bytes, response) = try await session.bytes(for: request)
                     guard let http = response as? HTTPURLResponse else { throw ProviderError.invalidResponse }
                     guard let finalURL = http.url, Self.sameOrigin(request.url!, finalURL) else { throw ProviderError.transport("cross-origin redirect rejected") }
                     guard (200..<300).contains(http.statusCode) else { throw ProviderError.httpStatus(http.statusCode) }
                     var sse = SSEParser(), ndjson = NDJSONParser(), state = DecodeState()
+                    state.ollamaToolNames = ollamaToolNames
+                    state.normalizeHostTextPublication = format.usesResponses && input.tools.contains(where: isHostPublishingTool)
                     var packet = Data(); packet.reserveCapacity(2048)
                     for try await byte in bytes {
                         try Task.checkCancellation(); packet.append(byte)
@@ -80,6 +104,8 @@ private struct HTTPStreamingProvider: AIProvider {
                     continuation.finish(throwing: CancellationError())
                 } catch let error as ProviderError {
                     continuation.finish(throwing: error)
+                } catch let error as any ProviderCredentialFailure where error.providerCredentialIssue != nil {
+                    continuation.finish(throwing: error)
                 } catch {
                     continuation.finish(throwing: ProviderError.transport(error.localizedDescription))
                 }
@@ -88,20 +114,40 @@ private struct HTTPStreamingProvider: AIProvider {
         }
     }
 
-    private func makeRequest(_ input: InferenceRequest) async throws -> URLRequest {
+    private func makeRequest(_ input: InferenceRequest) async throws -> (URLRequest, Set<ToolName>) {
         let catalogSnapshot = await catalog.snapshot()
+        try Task.checkCancellation()
         let model = catalogSnapshot.models.first { $0.id == input.modelID }
-        if catalogSnapshot.source == .dynamic, model == nil { throw ProviderError.modelUnavailable(input.modelID) }
+        if catalogSnapshot.source == .dynamic || format == .chatGPTPlan {
+            guard model != nil else { throw ProviderError.modelUnavailable(input.modelID) }
+        }
+        if format == .chatGPTPlan, !input.tools.isEmpty || !input.toolExchanges.isEmpty || input.terminalTool != nil,
+           model?.capabilities.inputModalities.contains(.tools) != true {
+            throw ProviderError.unsupportedAttachment("tools")
+        }
         if let model {
             guard model.capabilities.supports(input.reasoningEffort) else { throw ProviderError.unsupportedReasoningEffort(model: input.modelID, effort: input.reasoningEffort) }
-            try validateModalities(input, capabilities: model.capabilities)
         } else if input.reasoningEffort != .disabled {
             throw ProviderError.unsupportedReasoningEffort(model: input.modelID, effort: input.reasoningEffort)
         }
+        let ollamaTools: [ToolDescriptor]
+        if format == .ollama {
+            let supportsTools = model?.capabilities.inputModalities.contains(.tools) == true
+            if !supportsTools, input.terminalTool != nil || !input.toolExchanges.isEmpty {
+                throw ProviderError.unsupportedAttachment("tools")
+            }
+            ollamaTools = supportsTools ? input.tools : []
+        } else {
+            ollamaTools = []
+        }
+        try validateModalities(input, capabilities: model?.capabilities)
         let key = try await credential?() ?? ""
+        // Keychain can finish after this inference was cancelled. Never start
+        // a network request with that late result.
+        try Task.checkCancellation()
         let endpoint: URL
         switch format {
-        case .openAIResponses: endpoint = baseURL.appending(path: "responses")
+        case .openAIResponses, .chatGPTPlan: endpoint = baseURL.appending(path: "responses")
         case .openAIChat: endpoint = baseURL.appending(path: "chat/completions")
         case .anthropic: endpoint = baseURL.appending(path: "v1/messages")
         case .gemini: endpoint = baseURL.appending(path: "v1beta/models/\(input.modelID.rawValue):streamGenerateContent").appending(queryItems: [.init(name: "alt", value: "sse")])
@@ -110,16 +156,29 @@ private struct HTTPStreamingProvider: AIProvider {
         var request = URLRequest(url: endpoint); request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         switch format {
-        case .openAIResponses, .openAIChat: request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        case .openAIResponses, .chatGPTPlan, .openAIChat: request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         case .anthropic: request.setValue(key, forHTTPHeaderField: "x-api-key"); request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         case .gemini: request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         case .ollama: break
         }
         let body: [String: Any]
         switch format {
-        case .openAIResponses:
-            var value: [String: Any] = ["model": input.modelID.rawValue, "stream": true, "input": try responsesInput(input)]
-            if !input.tools.isEmpty { value["tools"] = try input.tools.map(openAIResponseTool) }
+        case .openAIResponses, .chatGPTPlan:
+            var rows = try responsesInput(input)
+            var value: [String: Any] = ["model": input.modelID.rawValue, "stream": true]
+            if format == .chatGPTPlan { value["store"] = false }
+            if let terminalTool = input.terminalTool {
+                guard input.tools.contains(where: { $0.name == terminalTool }) else { throw ProviderError.invalidResponse }
+                value["tool_choice"] = ["type": "function", "name": terminalTool.rawValue]
+                value["parallel_tool_calls"] = false
+            }
+            if !input.tools.isEmpty {
+                let tools = try input.tools.map { try openAIResponseTool($0, terminal: $0.name == input.terminalTool) }
+                if format == .chatGPTPlan {
+                    rows.insert(["type": "additional_tools", "role": "developer", "tools": tools], at: 0)
+                } else { value["tools"] = tools }
+            }
+            value["input"] = rows
             if input.reasoningEffort != .disabled { value["reasoning"] = ["effort": input.reasoningEffort.rawValue, "summary": "auto"] }
             body = value
         case .openAIChat:
@@ -128,41 +187,59 @@ private struct HTTPStreamingProvider: AIProvider {
             if input.reasoningEffort != .disabled { value["reasoning"] = ["effort": input.reasoningEffort.rawValue] }
             body = value
         case .anthropic:
-            let outputTokens = input.reasoningEffort == .disabled ? 4_096 : max(4_096, reasoningBudget(input.reasoningEffort) + 1_024)
+            let outputTokens = input.reasoningEffort == .disabled ? 4_096 : max(4_096, try reasoningBudget(input.reasoningEffort, model: input.modelID) + 1_024)
             var value: [String: Any] = ["model": input.modelID.rawValue, "stream": true, "max_tokens": outputTokens,
                 "messages": try anthropicMessages(input)]
             let system = input.messages.filter { $0.role == .system }.map(\.text).joined(separator: "\n\n")
             if !system.isEmpty { value["system"] = system }
             if !input.tools.isEmpty { value["tools"] = try input.tools.map(anthropicTool) }
-            if input.reasoningEffort != .disabled { value["thinking"] = ["type": "enabled", "budget_tokens": reasoningBudget(input.reasoningEffort)] }
+            if input.reasoningEffort != .disabled { value["thinking"] = ["type": "enabled", "budget_tokens": try reasoningBudget(input.reasoningEffort, model: input.modelID)] }
             body = value
         case .gemini:
             var value: [String: Any] = ["contents": try geminiContents(input)]
             let system = input.messages.filter { $0.role == .system }.map(\.text).joined(separator: "\n\n")
             if !system.isEmpty { value["systemInstruction"] = ["parts": [["text": system]]] }
             if !input.tools.isEmpty { value["tools"] = [["functionDeclarations": try input.tools.map(geminiTool)]] }
-            if input.reasoningEffort != .disabled { value["generationConfig"] = ["thinkingConfig": ["thinkingBudget": reasoningBudget(input.reasoningEffort)]] }
+            if input.reasoningEffort != .disabled { value["generationConfig"] = ["thinkingConfig": ["thinkingBudget": try reasoningBudget(input.reasoningEffort, model: input.modelID)]] }
             body = value
         case .ollama:
             var value: [String: Any] = ["model": input.modelID.rawValue, "stream": true, "messages": try ollamaMessages(input)]
             value["think"] = input.reasoningEffort == .disabled ? false : input.reasoningEffort.rawValue
+            if !ollamaTools.isEmpty { value["tools"] = try ollamaTools.map(openAIChatTool) }
             body = value
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        return request
+        return (request, Set(ollamaTools.map(\.name)))
     }
 
-    private func reasoningBudget(_ effort: ReasoningEffort) -> Int {
-        switch effort { case .disabled: 0; case .minimal: 512; case .low: 1_024; case .medium: 4_096; case .high: 8_192; case .xhigh: 16_384 }
+    private func reasoningBudget(_ effort: ReasoningEffort, model: ModelID) throws -> Int {
+        switch effort {
+        case .disabled: 0
+        case .minimal: 512
+        case .low: 1_024
+        case .medium: 4_096
+        case .high: 8_192
+        case .xhigh: 16_384
+        case .max: throw ProviderError.unsupportedReasoningEffort(model: model, effort: effort)
+        }
     }
 
-    private func validateModalities(_ input: InferenceRequest, capabilities: AIModelCapabilities) throws {
-        if !input.tools.isEmpty, !capabilities.inputModalities.contains(.tools) { throw ProviderError.unsupportedAttachment("tools") }
+    private func validateModalities(_ input: InferenceRequest, capabilities: AIModelCapabilities?) throws {
+        if format != .ollama, let capabilities, !input.tools.isEmpty, !capabilities.inputModalities.contains(.tools) {
+            throw ProviderError.unsupportedAttachment("tools")
+        }
+        let transport = format.attachmentInput
+        var documentBytesRemaining = transport.maximumDocumentBytesPerRequest
         for attachments in input.attachmentsByMessageID.values {
             for attachment in attachments {
-                let modality: AIModelModality
-                switch attachment.metadata.kind { case .image: modality = .image; case .audio: modality = .audio; case .video: modality = .video; case .document: modality = .document; case .other: throw ProviderError.unsupportedAttachment(attachment.metadata.filename) }
-                guard capabilities.inputModalities.contains(modality) else { throw ProviderError.unsupportedAttachment(attachment.metadata.filename) }
+                guard transport.accepts(attachment.metadata, model: capabilities) else {
+                    throw ProviderError.unsupportedAttachment(attachment.metadata.filename)
+                }
+                if let remaining = documentBytesRemaining {
+                    guard let next = transport.remainingDocumentBytes(remaining, for: attachment.metadata.kind,
+                        byteCount: Int64(attachment.data.count)) else { throw ProviderError.documentInputLimit }
+                    documentBytesRemaining = next
+                }
             }
         }
     }
@@ -179,7 +256,44 @@ private struct HTTPStreamingProvider: AIProvider {
         guard let object = try JSONSerialization.jsonObject(with: call.argumentsJSON) as? [String: Any] else { throw ProviderError.malformedEvent("Invalid arguments for tool \(call.name.rawValue)") }
         return object
     }
-    private func openAIResponseTool(_ value: ToolDescriptor) throws -> [String: Any] { ["type": "function", "name": value.name.rawValue, "description": value.description ?? "", "parameters": try schemaObject(value)] }
+    private func isHostPublishingTool(_ value: ToolDescriptor) -> Bool {
+        value.name.rawValue == "SendMessage" &&
+            value.description?.hasPrefix("Your only voice to the user in this conversation, not to a peer.") == true
+    }
+    private func openAIResponseTool(_ value: ToolDescriptor, terminal: Bool) throws -> [String: Any] {
+        let hostPublishingTool = isHostPublishingTool(value)
+        if terminal && hostPublishingTool {
+            let parameters: [String: Any] = [
+                "type": "object",
+                "properties": ["type": ["type": "string", "enum": ["text"]], "content": ["type": "string"]],
+                "required": ["type", "content"],
+                "additionalProperties": false,
+            ]
+            return ["type": "function", "name": value.name.rawValue, "description": "Deliver the text reply to the current user.",
+                "parameters": parameters, "strict": true]
+        }
+        let rawSchema = try schemaObject(value)
+        var parameters = rawSchema
+        if hostPublishingTool, var schema = rawSchema as? [String: Any] {
+            // Responses rejects top-level combinators even for non-strict function
+            // schemas. The host's SendMessage executor independently validates
+            // field combinations, destination and all publication approvals.
+            schema.removeValue(forKey: "anyOf")
+            schema.removeValue(forKey: "allOf")
+            // Every supported variant except the legacy shorthand has a type.
+            // Without this, models can produce content without a type, which
+            // the host correctly rejects instead of publishing.
+            var required = schema["required"] as? [String] ?? []
+            if !required.contains("type") { required.append("type") }
+            schema["required"] = required
+            parameters = schema
+        }
+        var tool: [String: Any] = ["type": "function", "name": value.name.rawValue, "description": value.description ?? "", "parameters": parameters]
+        // Preserve the host publisher's optional fields without changing the
+        // pre-existing strictness of unrelated tools.
+        if hostPublishingTool { tool["strict"] = false }
+        return tool
+    }
     private func openAIChatTool(_ value: ToolDescriptor) throws -> [String: Any] { ["type": "function", "function": ["name": value.name.rawValue, "description": value.description ?? "", "parameters": try schemaObject(value)]] }
     private func anthropicTool(_ value: ToolDescriptor) throws -> [String: Any] { ["name": value.name.rawValue, "description": value.description ?? "", "input_schema": try schemaObject(value)] }
     private func geminiTool(_ value: ToolDescriptor) throws -> [String: Any] { ["name": value.name.rawValue, "description": value.description ?? "", "parameters": try schemaObject(value)] }
@@ -187,7 +301,8 @@ private struct HTTPStreamingProvider: AIProvider {
     private func responsesInput(_ input: InferenceRequest) throws -> [[String: Any]] {
         var rows: [[String: Any]] = try input.messages.map { message in
             let attachments = input.attachmentsByMessageID[message.id] ?? []
-            guard !attachments.isEmpty else { return ["role": message.role.rawValue, "content": message.text] }
+            let role = format == .chatGPTPlan && message.role == .system ? "developer" : message.role.rawValue
+            guard !attachments.isEmpty else { return ["role": role, "content": message.text] }
             var content: [[String: Any]] = message.text.isEmpty ? [] : [["type": "input_text", "text": message.text]]
             for attachment in attachments {
                 switch attachment.metadata.kind {
@@ -198,7 +313,7 @@ private struct HTTPStreamingProvider: AIProvider {
                 default: throw ProviderError.unsupportedAttachment(attachment.metadata.filename)
                 }
             }
-            return ["role": message.role.rawValue, "content": content]
+            return ["role": role, "content": content]
         }
         for exchange in input.toolExchanges {
             if !exchange.assistantText.isEmpty { rows.append(["role": "assistant", "content": exchange.assistantText]) }
@@ -326,7 +441,7 @@ private struct HTTPStreamingProvider: AIProvider {
     }
 
     private func ollamaMessages(_ input: InferenceRequest) throws -> [[String: Any]] {
-        try input.messages.map { message in
+        var rows: [[String: Any]] = try input.messages.map { message in
             let attachments = input.attachmentsByMessageID[message.id] ?? []
             for attachment in attachments where attachment.metadata.kind != .image {
                 throw ProviderError.unsupportedAttachment(attachment.metadata.filename)
@@ -335,17 +450,43 @@ private struct HTTPStreamingProvider: AIProvider {
             if !attachments.isEmpty { row["images"] = attachments.map { $0.data.base64EncodedString() } }
             return row
         }
+        for exchange in input.toolExchanges {
+            if exchange.assistantText.isEmpty && exchange.assistantReasoning.isEmpty && exchange.calls.isEmpty &&
+                exchange.results.isEmpty { continue }
+            var assistant: [String: Any] = ["role": "assistant", "content": exchange.assistantText]
+            if !exchange.assistantReasoning.isEmpty { assistant["thinking"] = exchange.assistantReasoning }
+            var names: [ToolCallID: ToolName] = [:]
+            if !exchange.calls.isEmpty {
+                assistant["tool_calls"] = try exchange.calls.enumerated().map { index, call -> [String: Any] in
+                    guard names.updateValue(call.name, forKey: call.id) == nil else {
+                        throw ProviderError.malformedEvent("Duplicate Ollama tool call ID in history")
+                    }
+                    return ["id": call.id.rawValue, "function": [
+                        "index": index, "name": call.name.rawValue, "arguments": try argumentsObject(call)
+                    ]]
+                }
+            }
+            rows.append(assistant)
+            for result in exchange.results {
+                guard let name = names[result.callID] else {
+                    throw ProviderError.malformedEvent("Ollama tool output has no matching call")
+                }
+                rows.append(["role": "tool", "tool_name": name.rawValue, "tool_call_id": result.callID.rawValue,
+                             "content": result.wireText])
+            }
+        }
+        return rows
     }
 
     private func emit(_ records: [String], state: inout DecodeState, to c: AsyncThrowingStream<InferenceEvent, Error>.Continuation) throws {
         for record in records {
             if record == "[DONE]" {
-                guard format == .openAIChat || format == .openAIResponses else { continue }
+                guard format == .openAIChat || format.usesResponses else { continue }
                 if !state.terminal { c.yield(.completed(.unknown)) }; state.terminal = true; continue
             }
             let json = try JSONValue(record)
             switch format {
-            case .openAIResponses: try emitOpenAIResponses(json, state: &state, to: c)
+            case .openAIResponses, .chatGPTPlan: try emitOpenAIResponses(json, state: &state, to: c)
             case .openAIChat: try emitOpenAIChat(json, state: &state, to: c)
             case .anthropic: try emitAnthropic(json, state: &state, to: c)
             case .gemini: try emitGemini(json, state: &state, to: c)
@@ -502,11 +643,30 @@ private struct HTTPStreamingProvider: AIProvider {
     }
 
     private func emitOllama(_ j: JSONValue, state: inout DecodeState, to c: AsyncThrowingStream<InferenceEvent, Error>.Continuation) throws {
+        guard !state.terminal else { throw ProviderError.malformedEvent("Ollama sent data after completion") }
         if let message = j.string("error") { throw providerError(nil, message) }
+        if let thinking = j.string("message", "thinking"), !thinking.isEmpty { c.yield(.reasoningDelta(thinking)) }
         if let text = j.string("message", "content"), !text.isEmpty { c.yield(.textDelta(text)) }
+        if let wireCalls = j.dictionary("message")?["tool_calls"], !(wireCalls is NSNull) {
+            guard let calls = wireCalls as? [[String: Any]] else {
+                throw ProviderError.malformedEvent("Invalid Ollama tool call list")
+            }
+            for call in calls {
+                guard let function = call["function"] as? [String: Any], let name = function["name"] as? String,
+                      state.ollamaToolNames.contains(ToolName(rawValue: name)),
+                      let arguments = function["arguments"] as? [String: Any] else {
+                    throw ProviderError.malformedEvent("Invalid or unoffered Ollama tool call")
+                }
+                let id = (call["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "ollama-\(UUID().uuidString)"
+                try startTool(key: id, id: id, name: name, state: &state, to: c)
+                let data = try JSONSerialization.data(withJSONObject: arguments, options: .sortedKeys)
+                try completeTool(key: id, argumentsData: data, state: &state, to: c)
+            }
+        }
         if (j.object["done"] as? Bool) == true {
             c.yield(.usage(.init(inputTokens: j.int("prompt_eval_count") ?? 0, outputTokens: j.int("eval_count") ?? 0)))
-            c.yield(.completed(finishReason(j.string("done_reason") ?? "stop"))); state.terminal = true
+            let reason = finishReason(j.string("done_reason") ?? "stop")
+            c.yield(.completed(state.hadTools && reason == .stop ? .toolUse : reason)); state.terminal = true
         }
     }
 
@@ -567,7 +727,15 @@ private struct HTTPStreamingProvider: AIProvider {
         if state.tools[key] == nil, let id, let name { try startTool(key: key, id: id, name: name, state: &state, to: c) }
         guard let value = state.tools[key] else { throw ProviderError.malformedEvent("Tool completion arrived before start for \(key)") }
         guard !state.completedToolIDs.contains(value.id) else { throw ProviderError.malformedEvent("Duplicate tool completion \(value.id.rawValue)") }
-        let data = argumentsData ?? Data((arguments ?? value.arguments).utf8)
+        var data = argumentsData ?? Data((arguments ?? value.arguments).utf8)
+        // Non-strict OpenAI calls can omit required fields. Canonicalize only
+        // the unambiguous content-only form into the host's text form. Never
+        // infer a destination, attachment, reply target, or approval.
+        if state.normalizeHostTextPublication, value.name.rawValue == "SendMessage",
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           Set(object.keys) == ["content"], let content = object["content"] as? String {
+            data = try JSONSerialization.data(withJSONObject: ["type": "text", "content": content], options: .sortedKeys)
+        }
         let call: NormalizedToolCall
         do { call = try NormalizedToolCall(id: value.id, name: value.name, argumentsJSON: data) }
         catch { throw ProviderError.malformedEvent("Tool \(value.id.rawValue) arguments are not one complete JSON object") }
@@ -614,33 +782,70 @@ private func productionProviderSession() -> URLSession {
     return URLSession(configuration: configuration, delegate: ProviderOriginRedirectDelegate(), delegateQueue: nil)
 }
 
+/// The OAuth resolver belongs to one verified ChatGPT registration for this
+/// provider instance. Replace the instance when the active account changes.
+public struct ChatGPTPlanProvider: AIProvider, DynamicModelCatalogProviding {
+    public static let id: ProviderID = "chatgpt-plan"
+    private let core: HTTPStreamingProvider
+    public var descriptor: ProviderDescriptor { core.descriptor }
+
+    public init(providerID: ProviderID = Self.id, credential: @escaping CredentialResolver) {
+        self.init(providerID: providerID, credential: credential, session: productionProviderSession())
+    }
+
+    init(providerID: ProviderID = Self.id, credential: @escaping CredentialResolver, session: URLSession) {
+        let baseURL = URL(string: "https://api.openai.com/v1")!
+        let catalog = ProviderModelCatalog(providerID: providerID, baseURL: baseURL, format: .chatGPTPlan,
+                                           fallback: [], credential: credential, session: session)
+        core = .init(identity: .init(id: providerID, displayName: "ChatGPT plan", requiresAPIKey: false),
+                     availableModels: [], baseURL: baseURL, credential: credential, format: .chatGPTPlan,
+                     session: session, catalog: catalog)
+    }
+
+    public func models() async throws -> [AIModel] { try await core.models() }
+
+    public func modelCatalog(forceRefresh: Bool) async -> ProviderModelCatalogSnapshot {
+        await core.modelCatalog(forceRefresh: forceRefresh)
+    }
+
+    public func supportsToolCalling(for modelID: ModelID) async -> Bool {
+        await modelCatalog(forceRefresh: false).models.first { $0.id == modelID }?
+            .capabilities.inputModalities.contains(.tools) == true
+    }
+
+    public func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> { core.stream(request) }
+}
+
 public struct OpenAIProvider: AIProvider, DynamicModelCatalogProviding {
     private let core: HTTPStreamingProvider; public var descriptor: ProviderDescriptor { core.descriptor }
-    public init(baseURL: URL = URL(string: "https://api.openai.com/v1")!, models: [AIModel] = [.init(id: "gpt-5.4", capabilities: .init(inputModalities: [.text, .image, .document, .tools], reasoningEfforts: [.disabled, .minimal, .low, .medium, .high]))], credential: @escaping CredentialResolver, session: URLSession? = nil) { let session = session ?? productionProviderSession(); let catalog = ProviderModelCatalog(providerID: "openai", baseURL: baseURL, format: .openAI, fallback: models, credential: credential, session: session); core = .init(descriptor: .init(id: "openai", displayName: "OpenAI", requiresAPIKey: true), availableModels: models, baseURL: baseURL, credential: credential, format: .openAIResponses, session: session, catalog: catalog) }
+    public init(baseURL: URL = URL(string: "https://api.openai.com/v1")!, models: [AIModel] = [.init(id: "gpt-5.4", capabilities: .init(inputModalities: [.text, .image, .document, .tools], reasoningEfforts: [.disabled, .minimal, .low, .medium, .high]))], credential: @escaping CredentialResolver, session: URLSession? = nil) { let session = session ?? productionProviderSession(); let catalog = ProviderModelCatalog(providerID: "openai", baseURL: baseURL, format: .openAI, fallback: models, credential: credential, session: session); core = .init(identity: .init(id: "openai", displayName: "OpenAI", requiresAPIKey: true), availableModels: models, baseURL: baseURL, credential: credential, format: .openAIResponses, session: session, catalog: catalog) }
     public func models() async throws -> [AIModel] { try await core.models() }; public func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> { core.stream(request) }
     public func modelCatalog(forceRefresh: Bool = false) async -> ProviderModelCatalogSnapshot { await core.modelCatalog(forceRefresh: forceRefresh) }
 }
 public struct OpenRouterProvider: AIProvider, DynamicModelCatalogProviding {
     private let core: HTTPStreamingProvider; public var descriptor: ProviderDescriptor { core.descriptor }
-    public init(baseURL: URL = URL(string: "https://openrouter.ai/api/v1")!, models: [AIModel] = [.init(id: "openai/gpt-4.1-mini", capabilities: .init(inputModalities: [.text, .image, .tools]))], credential: @escaping CredentialResolver, session: URLSession? = nil) { let session = session ?? productionProviderSession(); let catalog = ProviderModelCatalog(providerID: "openrouter", baseURL: baseURL, format: .openRouter, fallback: models, credential: credential, session: session); core = .init(descriptor: .init(id: "openrouter", displayName: "OpenRouter", requiresAPIKey: true), availableModels: models, baseURL: baseURL, credential: credential, format: .openAIChat, session: session, catalog: catalog) }
+    public init(baseURL: URL = URL(string: "https://openrouter.ai/api/v1")!, models: [AIModel] = [.init(id: "openai/gpt-4.1-mini", capabilities: .init(inputModalities: [.text, .image, .tools]))], credential: @escaping CredentialResolver, session: URLSession? = nil) { let session = session ?? productionProviderSession(); let catalog = ProviderModelCatalog(providerID: "openrouter", baseURL: baseURL, format: .openRouter, fallback: models, credential: credential, session: session); core = .init(identity: .init(id: "openrouter", displayName: "OpenRouter", requiresAPIKey: true), availableModels: models, baseURL: baseURL, credential: credential, format: .openAIChat, session: session, catalog: catalog) }
     public func models() async throws -> [AIModel] { try await core.models() }; public func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> { core.stream(request) }
     public func modelCatalog(forceRefresh: Bool = false) async -> ProviderModelCatalogSnapshot { await core.modelCatalog(forceRefresh: forceRefresh) }
 }
 public struct AnthropicProvider: AIProvider, DynamicModelCatalogProviding {
     private let core: HTTPStreamingProvider; public var descriptor: ProviderDescriptor { core.descriptor }
-    public init(baseURL: URL = URL(string: "https://api.anthropic.com")!, models: [AIModel] = [.init(id: "claude-sonnet-4-5", capabilities: .init(inputModalities: [.text, .image, .document, .tools], reasoningEfforts: [.disabled, .low, .medium, .high]))], credential: @escaping CredentialResolver, session: URLSession? = nil) { let session = session ?? productionProviderSession(); let catalog = ProviderModelCatalog(providerID: "anthropic", baseURL: baseURL, format: .anthropic, fallback: models, credential: credential, session: session); core = .init(descriptor: .init(id: "anthropic", displayName: "Anthropic", requiresAPIKey: true), availableModels: models, baseURL: baseURL, credential: credential, format: .anthropic, session: session, catalog: catalog) }
+    public init(baseURL: URL = URL(string: "https://api.anthropic.com")!, models: [AIModel] = [.init(id: "claude-sonnet-4-5", capabilities: .init(inputModalities: [.text, .image, .document, .tools], reasoningEfforts: [.disabled, .low, .medium, .high]))], credential: @escaping CredentialResolver, session: URLSession? = nil) { let session = session ?? productionProviderSession(); let catalog = ProviderModelCatalog(providerID: "anthropic", baseURL: baseURL, format: .anthropic, fallback: models, credential: credential, session: session); core = .init(identity: .init(id: "anthropic", displayName: "Anthropic", requiresAPIKey: true), availableModels: models, baseURL: baseURL, credential: credential, format: .anthropic, session: session, catalog: catalog) }
     public func models() async throws -> [AIModel] { try await core.models() }; public func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> { core.stream(request) }
     public func modelCatalog(forceRefresh: Bool = false) async -> ProviderModelCatalogSnapshot { await core.modelCatalog(forceRefresh: forceRefresh) }
 }
 public struct GeminiProvider: AIProvider, DynamicModelCatalogProviding {
     private let core: HTTPStreamingProvider; public var descriptor: ProviderDescriptor { core.descriptor }
-    public init(baseURL: URL = URL(string: "https://generativelanguage.googleapis.com")!, models: [AIModel] = [.init(id: "gemini-2.5-flash", capabilities: .init(inputModalities: [.text, .image, .audio, .video, .document, .tools], reasoningEfforts: [.disabled, .low, .medium, .high]))], credential: @escaping CredentialResolver, session: URLSession? = nil) { let session = session ?? productionProviderSession(); let catalog = ProviderModelCatalog(providerID: "gemini", baseURL: baseURL, format: .gemini, fallback: models, credential: credential, session: session); core = .init(descriptor: .init(id: "gemini", displayName: "Google Gemini", requiresAPIKey: true), availableModels: models, baseURL: baseURL, credential: credential, format: .gemini, session: session, catalog: catalog) }
+    public init(baseURL: URL = URL(string: "https://generativelanguage.googleapis.com")!, models: [AIModel] = [.init(id: "gemini-2.5-flash", capabilities: .init(inputModalities: [.text, .image, .audio, .video, .document, .tools], reasoningEfforts: [.disabled, .low, .medium, .high]))], credential: @escaping CredentialResolver, session: URLSession? = nil) { let session = session ?? productionProviderSession(); let catalog = ProviderModelCatalog(providerID: "gemini", baseURL: baseURL, format: .gemini, fallback: models, credential: credential, session: session); core = .init(identity: .init(id: "gemini", displayName: "Google Gemini", requiresAPIKey: true), availableModels: models, baseURL: baseURL, credential: credential, format: .gemini, session: session, catalog: catalog) }
     public func models() async throws -> [AIModel] { try await core.models() }; public func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> { core.stream(request) }
     public func modelCatalog(forceRefresh: Bool = false) async -> ProviderModelCatalogSnapshot { await core.modelCatalog(forceRefresh: forceRefresh) }
 }
 public struct OllamaProvider: AIProvider, DynamicModelCatalogProviding {
     private let core: HTTPStreamingProvider; public var descriptor: ProviderDescriptor { core.descriptor }
-    public init(baseURL: URL = URL(string: "http://127.0.0.1:11434")!, models: [AIModel] = [.init(id: "llama3.2")], session: URLSession? = nil) { let session = session ?? productionProviderSession(); let catalog = ProviderModelCatalog(providerID: "ollama", baseURL: baseURL, format: .ollama, fallback: models, credential: nil, session: session); core = .init(descriptor: .init(id: "ollama", displayName: "Ollama (local)", requiresAPIKey: false), availableModels: models, baseURL: baseURL, credential: nil, format: .ollama, session: session, catalog: catalog) }
+    public init(baseURL: URL = URL(string: "http://127.0.0.1:11434")!, models: [AIModel] = [.init(id: "llama3.2")], session: URLSession? = nil) { let session = session ?? productionProviderSession(); let catalog = ProviderModelCatalog(providerID: "ollama", baseURL: baseURL, format: .ollama, fallback: models, credential: nil, session: session); core = .init(identity: .init(id: "ollama", displayName: "Ollama (local)", requiresAPIKey: false), availableModels: models, baseURL: baseURL, credential: nil, format: .ollama, session: session, catalog: catalog) }
     public func models() async throws -> [AIModel] { try await core.models() }; public func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> { core.stream(request) }
     public func modelCatalog(forceRefresh: Bool = false) async -> ProviderModelCatalogSnapshot { await core.modelCatalog(forceRefresh: forceRefresh) }
+    public func supportsToolCalling(for modelID: ModelID) async -> Bool {
+        await modelCatalog().models.first { $0.id == modelID }?.capabilities.inputModalities.contains(.tools) == true
+    }
 }

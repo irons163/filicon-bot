@@ -64,7 +64,7 @@ private struct GroupReadQuestionResponder: GroupAgentResponder {
     private let now = Date(timeIntervalSince1970: 10_000)
 
     private func fixture(count: Int = 1, question: Bool = false) async throws -> (URL, AppModel, AgentGroup, AgentGroup) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-group-read-ui-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-group-read-ui-\(UUID())")
         let agents = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await agents.create(name: "Fixture member", providerID: "group-read-fixture", modelID: "fixture")
         let clock = GroupReadAppClock()

@@ -1,26 +1,104 @@
 import Foundation
 import CSQLite
+import Darwin
 import FiliconDomain
+
+struct ConversationDatabaseIdentity: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+
+    static func capture(_ url: URL) throws -> Self {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            throw PersistenceError.unsafePath(url.path)
+        }
+        return .init(device: info.st_dev, inode: info.st_ino)
+    }
+}
 
 extension ConversationRepository {
     /// Canonical lookup and registration happen together. No paged UI cache or
     /// routine title can establish the owner. Missing/invalid state is an error.
     public func observeUniqueUnreadState(accountID: String, agentID: UUID) throws -> ConversationUnreadObservation? {
-        try database.transaction("observe owned conversation read state") {
+        let url = URL(fileURLWithPath: database.path), identity = observationDatabaseIdentity
+        let captured: (Conversation, DirectConversationAgentBinding, ConversationUnreadState, Int)? = try ConversationRecovery.withSharedRecoveryLock(databaseURL: url) {
+            guard (try? ConversationDatabaseIdentity.capture(url)) == identity else { throw CancellationError() }
+            return try database.transaction("observe owned conversation read state") {
             guard let conversation = try uniqueBoundConversation(accountID: accountID, agentID: agentID),
                   let binding = conversation.agentBinding else { return nil }
             let state = try requireUnreadState(conversation.id)
-            unreadObservations.removeAll { $0.value?.isActive != true }
-            if let current = unreadObservations.compactMap(\.value).first(where: {
-                $0.conversationID == conversation.id && $0.binding == binding && $0.legacyHiddenAt == conversation.hiddenAt
-            }) {
-                current.publish(state)
-                return current
+            let epoch = try Self.ownerEpoch(binding, database: database)
+            return (conversation, binding, state, epoch)
             }
-            let observation = ConversationUnreadObservation(conversationID: conversation.id,
-                binding: binding, legacyHiddenAt: conversation.hiddenAt, state: state)
-            unreadObservations.append(.init(value: observation))
-            return observation
+        }
+        guard let (conversation, binding, state, epoch) = captured else { return nil }
+        // The database transaction is over before acquiring an observation
+        // lock; readers acquire the observation lock before the SQLite lock.
+        unreadObservations.removeAll { $0.value?.isActive != true }
+        for old in unreadObservations.compactMap(\.value) where old.binding == binding &&
+            (old.conversationID != conversation.id || old.legacyHiddenAt != conversation.hiddenAt || old.ownerEpoch != epoch) { old.close() }
+        if let current = unreadObservations.compactMap(\.value).first(where: {
+            $0.isActive && $0.conversationID == conversation.id && $0.binding == binding &&
+                $0.legacyHiddenAt == conversation.hiddenAt && $0.ownerEpoch == epoch
+        }) { current.publish(state); return current }
+        let conversationID = conversation.id, hiddenAt = conversation.hiddenAt
+        let observation = ConversationUnreadObservation(conversationID: conversationID,
+            binding: binding, legacyHiddenAt: hiddenAt, state: state, ownerEpoch: epoch,
+            ownerVersion: "\(identity.device):\(identity.inode):\(epoch)", readFence: { operation in
+                try Self.withCurrentUnreadState(databaseURL: url, identity: identity, binding: binding,
+                    conversationID: conversationID, hiddenAt: hiddenAt, epoch: epoch, operation: operation)
+            })
+        unreadObservations.append(.init(value: observation))
+        return observation
+    }
+
+    static func ownerEpoch(_ binding: DirectConversationAgentBinding, database: SQLiteDatabase) throws -> Int {
+        let row = try database.prepare("SELECT epoch FROM conversation_owner_epochs WHERE account_id=? AND agent_id=?", operation: "load conversation owner epoch")
+        try row.bind(binding.accountID, at: 1); try row.bind(binding.agentID.uuidString, at: 2)
+        guard try row.step() == SQLITE_ROW, row.int(0) > 0 else { throw PersistenceError.recoveryRequired("conversation owner epoch is missing") }
+        return row.int(0)
+    }
+
+    /// Call only inside the target SQLite transaction, while holding the
+    /// shared recovery lock. This also rejects a replaced database file.
+    func requireOwnerVersion(_ version: String?, binding: DirectConversationAgentBinding?) throws {
+        guard let version else { return }
+        guard let binding,
+              (try? ConversationDatabaseIdentity.capture(URL(fileURLWithPath: database.path))) == observationDatabaseIdentity else {
+            throw CancellationError()
+        }
+        let epoch = try Self.ownerEpoch(binding, database: database)
+        let current = "\(observationDatabaseIdentity.device):\(observationDatabaseIdentity.inode):\(epoch)"
+        guard current == version else { throw CancellationError() }
+    }
+
+    private static func withCurrentUnreadState(databaseURL: URL, identity: ConversationDatabaseIdentity,
+                                               binding: DirectConversationAgentBinding, conversationID: UUID,
+                                               hiddenAt: Date?, epoch: Int,
+                                               operation: (ConversationUnreadState) throws -> Void) throws {
+        try ConversationRecovery.withSharedRecoveryLock(databaseURL: databaseURL) {
+            guard (try? ConversationDatabaseIdentity.capture(databaseURL)) == identity else { throw CancellationError() }
+            let connection = try SQLiteDatabase(url: databaseURL, createIfMissing: false)
+            try connection.configure()
+            try connection.transaction("read current conversation activity") {
+                guard (try? ConversationDatabaseIdentity.capture(databaseURL)) == identity,
+                      try ownerEpoch(binding, database: connection) == epoch else { throw CancellationError() }
+                let rows = try connection.prepare("SELECT id,title,provider_id,model_id,updated_at,hidden_at,reasoning_effort,message_addresses_json,agent_binding_json FROM conversations", operation: "verify observed conversation owner")
+                var matching: Conversation?
+                while try rows.step() == SQLITE_ROW {
+                    let value = try decodeConversationMetadata(rows)
+                    guard value.agentBinding == binding else { continue }
+                    guard matching == nil else { throw CancellationError() }
+                    matching = value
+                }
+                guard matching?.id == conversationID, matching?.hiddenAt == hiddenAt else { throw CancellationError() }
+                let row = try connection.prepare("SELECT last_activity_at,last_viewed_at,manual_unread,unread_count FROM conversation_read_state WHERE conversation_id=?", operation: "read current conversation activity")
+                try row.bind(conversationID.uuidString, at: 1)
+                guard try row.step() == SQLITE_ROW else {
+                    throw PersistenceError.invalidData(table: "conversation_read_state", row: conversationID.uuidString, field: "missing state")
+                }
+                try operation(try decodeUnreadState(row, conversationID: conversationID))
+            }
         }
     }
 
@@ -39,7 +117,8 @@ extension ConversationRepository {
                         do { current = try uniqueBoundConversation(accountID: observation.binding.accountID, agentID: observation.binding.agentID) }
                         catch BoundConversationLookupError.ambiguous { return nil }
                         guard let current, current.id == observation.conversationID,
-                              current.hiddenAt == observation.legacyHiddenAt else { return nil }
+                              current.hiddenAt == observation.legacyHiddenAt,
+                              try Self.ownerEpoch(observation.binding, database: database) == observation.ownerEpoch else { return nil }
                         return try requireUnreadState(current.id)
                     }
                     return (result, publications)
@@ -73,6 +152,7 @@ extension ConversationRepository {
     @discardableResult
     public func updateReadState(conversationID: UUID, action: ConversationReadAction, at: Date,
                                expectedBinding: DirectConversationAgentBinding?,
+                               recreationToken: UUID? = nil,
                                commit: ConversationCommitGuard = { try $0() }) throws -> ConversationUnreadState {
         guard at.timeIntervalSince1970.isFinite else {
             throw PersistenceError.invalidData(table: "conversation_read_state", row: conversationID.uuidString, field: "timestamp")
@@ -80,6 +160,7 @@ extension ConversationRepository {
         var result: ConversationUnreadState?
         try commit {
             result = try withUnreadObservationTransaction("update conversation read state") {
+                try requireCurrentIncarnation(conversationID: conversationID, token: recreationToken)
                 let current = try unreadBinding(conversationID)
                 guard current.exists, current.binding == expectedBinding else { throw CancellationError() }
                 var state = try requireUnreadState(conversationID)

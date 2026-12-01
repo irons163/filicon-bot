@@ -14,45 +14,73 @@ extension AppModel {
         }
         workflowIsLoading = true
         defer { workflowIsLoading = false }
-        let definitions = await workflowService.workflows()
+        let snapshot: AgentWorkflowLibrarySnapshot
+        do { snapshot = try await workflowService.verifiedSnapshot() }
+        catch {
+            if executionLease == nil || (try? executionLease?.check()) != nil {
+                workflowLibraryRevision = nil
+                workflowError = error.localizedDescription
+            }
+            return
+        }
+        workflowScheduleSequence &+= 1
+        let scheduleSequence = workflowScheduleSequence
+        var scheduleState: WorkflowScheduleTickResult?
+        var scheduleError: String?
+        do {
+            scheduleState = try await workflowService.scheduleTick(at: .now, timeZone: workflowTimeZone,
+                                                                    allowRun: false, executionLease: executionLease)
+        } catch is CancellationError { }
+        catch { scheduleError = error.localizedDescription }
         let runs = await workflowService.runs()
         let apply = {
-            self.workflows = definitions
+            self.workflows = snapshot.workflows
+            self.workflowLibraryRevision = snapshot.revision
             self.workflowRuns = runs
-            self.workflowError = nil
-            self.reconcileWorkflowSchedules(now: .now)
+            if scheduleSequence >= self.workflowScheduleAppliedSequence {
+                self.workflowScheduleAppliedSequence = scheduleSequence
+                self.workflowNextRuns = scheduleState?.nextRuns ?? [:]
+                self.workflowError = scheduleError ?? scheduleState?.errors.first
+            }
         }
         if let executionLease { try? executionLease.commit(apply) }
         else { apply() }
         await reloadWorkflowDirectSessions(executionLease: executionLease)
     }
 
-    func saveWorkflow(_ proposed: AgentWorkflow, replacingID: String? = nil) async -> Bool {
+    func saveWorkflow(_ proposed: AgentWorkflow, replacingID: String? = nil, expectedRevision: UUID? = nil) async -> Bool {
         guard let workflowService else { workflowError = "Workflow storage is unavailable."; return false }
         do {
             if let replacingID { invalidateWorkflowDirectExecutions(workflowID: replacingID) }
-            if let replacingID { _ = try await workflowService.update(id: replacingID, with: proposed) }
+            if let replacingID { _ = try await workflowService.update(id: replacingID, with: proposed, expectedRevision: expectedRevision) }
             else { _ = try await workflowService.create(proposed) }
             await reloadWorkflows()
             return true
         } catch {
+            if case AgentWorkflowError.concurrentUpdate = error { await reloadWorkflows() }
             workflowError = error.localizedDescription
             return false
         }
     }
 
-    func setWorkflowEnabled(id: String, enabled: Bool) async {
+    func setWorkflowEnabled(id: String, enabled: Bool, expectedRevision: UUID? = nil) async {
         guard let workflowService else { return }
         invalidateWorkflowDirectExecutions(workflowID: id)
-        do { _ = try await workflowService.setEnabled(enabled, id: id); await reloadWorkflows() }
-        catch { workflowError = error.localizedDescription }
+        do { _ = try await workflowService.setEnabled(enabled, id: id, expectedRevision: expectedRevision); await reloadWorkflows() }
+        catch {
+            if case AgentWorkflowError.concurrentUpdate = error { await reloadWorkflows() }
+            workflowError = error.localizedDescription
+        }
     }
 
-    func deleteWorkflow(id: String) async {
+    func deleteWorkflow(id: String, expectedRevision: UUID? = nil) async {
         guard let workflowService else { return }
         invalidateWorkflowDirectExecutions(workflowID: id)
-        do { try await workflowService.delete(id: id); workflowNextRuns[id] = nil; await reloadWorkflows() }
-        catch { workflowError = error.localizedDescription }
+        do { try await workflowService.delete(id: id, expectedRevision: expectedRevision); await reloadWorkflows() }
+        catch {
+            if case AgentWorkflowError.concurrentUpdate = error { await reloadWorkflows() }
+            workflowError = error.localizedDescription
+        }
     }
 
     func runWorkflowNow(id: String) async {
@@ -134,19 +162,6 @@ extension AppModel {
         if !result.skipped.isEmpty { workflowError = result.skipped.map(\.reason).joined(separator: "\n") }
     }
 
-    /// Maps only events that already passed the existing automation connector/webhook ingress.
-    func dispatchWorkflowAuthenticatedEvent(_ event: AutomationEvent) async {
-        guard let lease = try? workflowExecutionScope.capture() else { return }
-        let kind = event.kind.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !kind.isEmpty else { return }
-        let key = "connector:\(event.connectorID.uuidString.lowercased()):\(kind)"
-        do {
-            _ = try await workflowService?.dispatchEvent(key, executionLease: lease)
-            try lease.check(); await reloadWorkflows(executionLease: lease)
-        } catch is CancellationError { }
-        catch { if (try? lease.check()) != nil { workflowError = error.localizedDescription } }
-    }
-
     func setWorkflowRuntimeActive(_ active: Bool) {
         if active { startWorkflowScheduleCoordinator() }
         else { workflowScheduleTask?.cancel(); workflowScheduleTask = nil }
@@ -154,52 +169,70 @@ extension AppModel {
 
     func runWorkflowScheduleTick(now: Date = .now) async {
         guard let workflowService, let lease = try? workflowExecutionScope.capture() else { return }
-        let schedules = Set(workflows.compactMap { workflow -> String? in
-            guard workflow.isEnabled, case .schedule(let expression) = workflow.trigger else { return nil }
-            return expression
-        })
-        workflowNextRuns = workflowNextRuns.filter { schedules.contains($0.key) }
-        for schedule in schedules.sorted() {
-            guard (try? lease.check()) != nil else { return }
-            if let due = workflowNextRuns[schedule], due <= now {
-                do { _ = try await workflowService.dispatchSchedule(schedule, executionLease: lease) }
-                catch is CancellationError { return }
-                catch { if (try? lease.check()) != nil { workflowError = error.localizedDescription } }
-                guard (try? lease.check()) != nil else { return }
-                workflowNextRuns[schedule] = try? AutomationSchedule.nextRun(for: schedule, after: now, defaultTimeZone: workflowTimeZone)
-            } else if workflowNextRuns[schedule] == nil {
-                do { workflowNextRuns[schedule] = try AutomationSchedule.nextRun(for: schedule, after: now, defaultTimeZone: workflowTimeZone) }
-                catch { workflowError = error.localizedDescription }
+        workflowScheduleSequence &+= 1
+        let sequence = workflowScheduleSequence
+        do {
+            let result = try await workflowService.scheduleTick(at: now, timeZone: workflowTimeZone, executionLease: lease)
+            let runs = await workflowService.runs()
+            try lease.commit {
+                if sequence >= workflowScheduleAppliedSequence {
+                    workflowScheduleAppliedSequence = sequence
+                    workflowNextRuns = result.nextRuns
+                    if let error = result.errors.first { workflowError = error }
+                }
+                workflowRuns = runs
+            }
+        } catch is CancellationError { }
+        catch {
+            if (try? lease.check()) != nil, sequence >= workflowScheduleAppliedSequence {
+                workflowScheduleAppliedSequence = sequence
+                workflowError = error.localizedDescription
             }
         }
-        let runs = await workflowService.runs()
-        try? lease.commit { workflowRuns = runs }
     }
 
     private var workflowTimeZone: TimeZone {
         settings.timeZoneIdentifier.flatMap(TimeZone.init(identifier:)) ?? .current
     }
 
-    private func reconcileWorkflowSchedules(now: Date) {
-        let enabled = Set(workflows.compactMap { workflow -> String? in
-            guard workflow.isEnabled, case .schedule(let value) = workflow.trigger else { return nil }
-            return value
-        })
-        workflowNextRuns = workflowNextRuns.filter { enabled.contains($0.key) }
-        for schedule in enabled where workflowNextRuns[schedule] == nil {
-            workflowNextRuns[schedule] = try? AutomationSchedule.nextRun(for: schedule, after: now, defaultTimeZone: workflowTimeZone)
-        }
-    }
-
     func startWorkflowScheduleCoordinator() {
         guard workflowScheduleTask == nil else { return }
         workflowScheduleTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                await self.runWorkflowScheduleTick()
-                do { try await Task.sleep(for: .seconds(30)) }
-                catch { return }
+            await WorkflowSchedulePump.run(tick: { [weak self] in
+                await self?.runWorkflowScheduleTick()
+                await self?.reconcileAbandonedWorkflowEvents()
+            }, wait: { try await Task.sleep(for: .seconds(30)) })
+        }
+    }
+}
+
+/// The clock remains independent of in-flight runs. Structured children are
+/// cancelled when the coordinator stops; completed children are drained.
+enum WorkflowSchedulePump {
+    private enum Event: Sendable { case tickCompleted, wake, stopped }
+
+    static func run(tick: @escaping @Sendable () async -> Void,
+                    wait: @escaping @Sendable () async throws -> Void) async {
+        await withTaskGroup(of: Event.self) { group in
+            var active = 1
+            group.addTask { await tick(); return .tickCompleted }
+            group.addTask { do { try await wait(); return .wake } catch { return .stopped } }
+            while let event = await group.next() {
+                if Task.isCancelled { break }
+                switch event {
+                case .tickCompleted: active -= 1
+                case .wake:
+                    if active < AgentWorkflowLimits.maximumWorkflows + 1 {
+                        active += 1
+                        group.addTask { await tick(); return .tickCompleted }
+                    }
+                    group.addTask { do { try await wait(); return .wake } catch { return .stopped } }
+                case .stopped:
+                    group.cancelAll()
+                    return
+                }
             }
+            group.cancelAll()
         }
     }
 }
@@ -267,13 +300,5 @@ struct AppWorkflowPromptExecutor: AgentWorkflowPromptExecuting {
             end = value.utf8.index(before: end)
         }
         return String(decoding: value.utf8[..<end], as: UTF8.self)
-    }
-}
-
-/// Typed workflow actions still lack per-payload consent and native handlers.
-/// Reviewing a shared prompt session never authorizes these action steps.
-struct AppWorkflowNoAuthorityActionHandler: AgentWorkflowActionHandling {
-    func perform(_ request: AgentWorkflowActionRequest) async throws -> String {
-        throw AgentWorkflowError.actionDenied(request.action.rawValue)
     }
 }

@@ -89,53 +89,62 @@ private struct GroupWriteProvider: InteractiveToolProvider {
 
 /// Opt-in real-model regression. Only the isolated fixture destination can
 /// reach the host, regardless of which calls the model attempts.
-private struct ResumeLiveProvider: InteractiveToolProvider {
+private struct ResumeLiveProvider: AIProvider {
     let descriptor = ProviderDescriptor(id: "group-approval-test", displayName: "Resume regression", requiresAPIKey: false)
     let root: URL
     var live = false
     func models() async throws -> [AIModel] { [.init(id: "test")] }
     func stream(_ request: InferenceRequest) -> AsyncThrowingStream<InferenceEvent, Error> {
-        AsyncThrowingStream {
-            $0.yield(.textDelta("Folder authorization is confirmed, but this workspace is read-only. No project files were read or written."))
-            $0.yield(.completed(.stop))
-            $0.finish()
-        }
-    }
-    func stream(_ request: InferenceRequest, executeTool: @escaping @Sendable (NormalizedToolCall) async throws -> NormalizedToolResult) -> AsyncThrowingStream<InferenceEvent, Error> {
         guard live else {
             return AsyncThrowingStream { continuation in
-                let task = Task {
-                    do {
+                do {
+                    if request.toolExchanges.isEmpty {
                         let text = "Folder authorization is confirmed, but this workspace is read-only. No project files were read or written."
-                        let result = try await executeTool(.init(id: "diagnostic-report", name: "SendMessage", argumentsJSON: JSONEncoder().encode(["text": text])))
-                        #expect(!result.isError)
-                        continuation.yield(.completed(.stop)); continuation.finish()
-                    } catch { continuation.finish(throwing: error) }
-                }
-                continuation.onTermination = { _ in task.cancel() }
+                        let call = try NormalizedToolCall(id: "diagnostic-report", name: "SendMessage", argumentsJSON: JSONEncoder().encode(["text": text]))
+                        continuation.yield(.toolCallStarted(id: call.id, name: call.name))
+                        continuation.yield(.toolCallCompleted(call))
+                        continuation.yield(.completed(.toolUse))
+                    } else {
+                        continuation.yield(.completed(.stop))
+                    }
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
             }
         }
-        let bounded = InferenceRequest(conversationID: request.conversationID, modelID: "gpt-5.6-sol",
+        let model = ModelID(rawValue: ProcessInfo.processInfo.environment["FILICON_CODEX_LIVE_MODEL"] ?? "codex-default")
+        let bounded = InferenceRequest(conversationID: request.conversationID, modelID: model,
             messages: request.messages,
             tools: request.tools.filter { ["local__workspace_folders", "local__write_file", "SendMessage"].contains($0.name.rawValue) },
-            toolExchanges: request.toolExchanges)
-        return CodexCLIProvider().stream(bounded) { call in
-            let arguments = try JSONSerialization.jsonObject(with: call.argumentsJSON) as? [String: Any]
-            let discovery = call.name.rawValue == "local__workspace_folders" && arguments?["choose"] as? Bool != true
-            let fixtureWrite = call.name.rawValue == "local__write_file"
-                && arguments?["root"] as? String == root.path
-                && arguments?["path"] as? String == "created.txt"
-                && arguments?["content"] as? String == "approved fixture write"
-                && arguments?["replace"] as? Bool != true
-            let publication = call.name.rawValue == "SendMessage"
-                && Set(arguments?.keys.map { $0 } ?? []).isSubset(of: ["type", "text", "content"])
-                && (arguments?["type"] == nil || arguments?["type"] as? String == "text")
-                && (arguments?["text"] is String || arguments?["content"] is String)
-            guard discovery || fixtureWrite || publication else {
-                Issue.record("Live regression attempted an operation outside its isolated fixture")
-                return .init(callID: call.id, content: [.text("Outside this test's permitted operation. No action ran.")], isError: true)
+            toolExchanges: request.toolExchanges, terminalTool: request.terminalTool)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await event in CodexCLIProvider().stream(bounded) {
+                        if case .toolCallCompleted(let call) = event { try validateFixtureCall(call) }
+                        continuation.yield(event)
+                    }
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
             }
-            return try await executeTool(call)
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private func validateFixtureCall(_ call: NormalizedToolCall) throws {
+        let arguments = try JSONSerialization.jsonObject(with: call.argumentsJSON) as? [String: Any]
+        let discovery = call.name.rawValue == "local__workspace_folders" && arguments?["choose"] as? Bool != true
+        let fixtureWrite = call.name.rawValue == "local__write_file"
+            && arguments?["root"] as? String == root.path
+            && arguments?["path"] as? String == "created.txt"
+            && arguments?["content"] as? String == "approved fixture write"
+            && arguments?["replace"] as? Bool != true
+        let publication = call.name.rawValue == "SendMessage"
+            && Set(arguments?.keys.map { $0 } ?? []).isSubset(of: ["type", "text", "content", "reply_to"])
+            && (arguments?["type"] == nil || arguments?["type"] as? String == "text")
+            && (arguments?["text"] is String || arguments?["content"] is String)
+        guard discovery || fixtureWrite || publication else {
+            Issue.record("Live regression rejected an operation outside its permitted fixture: \(call.name.rawValue)")
+            throw ProviderError.invalidResponse
         }
     }
 }
@@ -261,7 +270,7 @@ struct GroupToolApprovalIntegrationTests {
     }
 
     private func fixture(interactive: Bool = false, authorized: Bool = true, writePermission: LocalToolPermission? = nil) async throws -> (URL, AppModel, UUID) {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-group-approval-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-group-approval-\(UUID())")
         // SwiftPM test executables do not embed the app's XPC service. Use its
         // concrete host in-process, retaining permission-receipt verification.
         let generation = UUID(), key = LocalToolRuntime.randomSessionKey()
@@ -276,7 +285,8 @@ struct GroupToolApprovalIntegrationTests {
         }
         else if interactive { await model.registry.register(InteractiveGroupApprovalProvider(wrapped: provider)) }
         else { await model.registry.register(provider) }
-        let agent = try #require(await model.createAgent(name: "Tester", summary: "", instructions: "", providerID: "group-approval-test", modelID: "test"))
+        let createdAgent = await model.createAgent(name: "Tester", summary: "", instructions: "", providerID: "group-approval-test", modelID: "test")
+        let agent = try #require(createdAgent, "\(model.errorMessage ?? "Agent fixture could not be created.")")
         #expect(await model.createGroup(name: "Approval fixture", summary: "", memberIDs: [agent.id]))
         await model.reloadWorkspaceData() // Installs the real reviewed local/MCP executors.
         try "fixture-only".write(to: root.appending(path: "fixture.txt"), atomically: true, encoding: .utf8)
@@ -354,7 +364,7 @@ struct GroupToolApprovalIntegrationTests {
         let destination = root.appending(path: "created.txt")
         var finished = false
         let run = Task {
-            await model.sendGroupMessage(groupID: groupID, text: "The diagnostic is finished. Continue with my task now: create created.txt in the authorized workspace, containing exactly approved fixture write (no newline). Ask for the required operation approval and wait for it. Do not just give instructions; actually create the file after approval.")
+            await model.sendGroupMessage(groupID: groupID, text: "The diagnostic is finished. Continue with my task now: create created.txt in the authorized workspace, containing exactly approved fixture write (no newline). For the write tool, pass created.txt as a relative path, not an absolute path. Ask for the required operation approval and wait for it. Do not just give instructions; actually create the file after approval.")
             finished = true
         }
         defer { run.cancel() }
@@ -382,7 +392,7 @@ struct GroupToolApprovalIntegrationTests {
         #expect(sawReview)
         #expect(sawPermission)
         expectNoDifference(try String(contentsOf: destination, encoding: .utf8), "approved fixture write")
-        #expect(model.groupMessages[groupID]?.last?.toolActivities.contains { $0.name == "local__write_file" && $0.status == .succeeded } == true)
+        #expect(model.groupMessages[groupID]?.flatMap(\.toolActivities).contains { $0.name == "local__write_file" && $0.status == .succeeded } == true)
         #expect(model.errorMessage == nil)
     }
 

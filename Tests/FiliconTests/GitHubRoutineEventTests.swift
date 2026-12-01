@@ -85,10 +85,10 @@ struct GitHubRoutineEventTests {
             ("pull_request_review", "submitted", ["pull_request": pr, "review": ["state": "approved"]], "review-approved"),
             ("pull_request_review", "submitted", ["pull_request": pr, "review": ["state": "changes_requested"]], "review-changes-requested"),
             ("pull_request_review", "submitted", ["pull_request": pr, "review": ["state": "commented"]], "review-commented"),
-            ("issue_comment", "created", ["issue": ["user": ["login": "author"], "pull_request": [:]]], "pr-comment"),
-            ("pull_request_review_comment", "created", ["pull_request": pr], "inline-review-comment"),
-            ("pull_request_review_thread", "resolved", ["pull_request": pr], "review-thread-resolved"),
-            ("pull_request_review_thread", "unresolved", ["pull_request": pr], "review-thread-unresolved"),
+            ("issue_comment", "created", ["issue": ["user": ["login": "author"], "pull_request": [:]], "comment": ["id": 1]], "pr-comment"),
+            ("pull_request_review_comment", "created", ["pull_request": pr, "comment": ["id": 2]], "inline-review-comment"),
+            ("pull_request_review_thread", "resolved", ["pull_request": pr, "thread": ["id": 3]], "review-thread-resolved"),
+            ("pull_request_review_thread", "unresolved", ["pull_request": pr, "thread": ["id": 3]], "review-thread-unresolved"),
             ("issues", "assigned", ["issue": ["user": ["login": "author"]]], "issue-assigned")
         ]
         for (header, action, extra, expected) in vectors {
@@ -97,16 +97,25 @@ struct GitHubRoutineEventTests {
             expectNoDifference(payload["event"] as? String, expected)
             expectNoDifference(payload["actor"] as? String, "reviewer")
             expectNoDifference(payload["prOwner"] as? String, expected == "issue-assigned" ? nil : "author")
-            expectNoDifference(normalized.externalEventID, "delivery")
+            expectNoDifference(normalized.externalEventID, "nonce")
+            expectNoDifference(payload["deliveryId"] as? String, "delivery")
             let matcher = PlatformAutomationTrigger.github(try .init(repo: "example/project", events: [expected], userAllowlist: ["author", "reviewer"]))
             #expect(matcher.matches(normalized))
         }
         for (header, action, extra) in [
             ("push", "", ["ref": "refs/heads/main"] as [String: Any]),
-            ("issue_comment", "created", ["issue": ["user": ["login": "author"]]]),
+            ("issue_comment", "created", ["issue": ["user": ["login": "author"]], "comment": ["id": 1]]),
+            ("issue_comment", "created", ["issue": ["pull_request": NSNull()], "comment": ["id": 1]]),
             ("pull_request_review", "submitted", ["pull_request": pr, "review": ["state": "dismissed"]]),
+            ("pull_request_review", "submitted", ["review": ["state": "approved"]]),
             ("pull_request", "closed", ["pull_request": ["merged": false]]),
-            ("pull_request_review_comment", "edited", ["pull_request": pr])
+            ("pull_request", "closed", ["pull_request": ["merged": 1]]),
+            ("pull_request", "opened", ["pull_request": NSNull()]),
+            ("pull_request_review_comment", "edited", ["pull_request": pr, "comment": ["id": 2]]),
+            ("pull_request_review_comment", "created", ["pull_request": pr]),
+            ("pull_request_review_thread", "resolved", ["pull_request": pr]),
+            ("issues", "assigned", ["pull_request": pr]),
+            ("pr", "opened", ["pull_request": pr])
         ] {
             let normalized = try webhook(header, action: action, extra: extra)
             let payload = try #require(JSONSerialization.jsonObject(with: normalized.payloadJSON) as? [String: Any])
@@ -163,7 +172,8 @@ struct GitHubRoutineEventTests {
         let routine = try await service.save(.init(agentID: UUID(), name: "Review", prompt: "Review only matched PRs",
             trigger: .platform(.github(try .init(repo: "example/project", events: ["pr-opened"], userAllowlist: ["author"])))))
         let secret = Data("fixture-not-a-real-key".utf8)
-        let controller = try AutomationIngressController(stateURL: root.appending(path: "routes.json"), auditURL: root.appending(path: "audit.json"),
+        let state = root.appending(path: "routes.json"), audit = root.appending(path: "audit.json")
+        let controller = try AutomationIngressController(stateURL: state, auditURL: audit,
             secrets: GitHubFixtureSecrets(value: secret)) { event in
                 let runs = await service.fire(events: [event], executor: GitHubFixtureExecutor(), now: now)
                 return !runs.isEmpty
@@ -178,8 +188,20 @@ struct GitHubRoutineEventTests {
         headers["x-hub-signature-256"] = "sha256=" + signature
         let accepted = await controller.process(.init(method: "POST", path: route.path, headers: headers, body: body))
         expectNoDifference(accepted.status, 202)
-        _ = await controller.process(.init(method: "POST", path: route.path, headers: headers, body: body))
+        let restored = try AutomationIngressController(stateURL: state, auditURL: audit,
+            secrets: GitHubFixtureSecrets(value: secret)) { _ in
+                Issue.record("GitHub retry reached the sink")
+                return true
+            }
+        let retry = await restored.process(.init(method: "POST", path: route.path, headers: headers, body: body))
+        expectNoDifference(retry.status, 401)
         let history = await service.history(automationID: routine.id)
         expectNoDifference(history.count, 1); expectNoDifference(history.first?.status, .ok)
+        let bodyIdentity = "github-body:" + SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+        expectNoDifference(history.first?.coalescedEventIDs, [bodyIdentity])
+        let entries = await restored.audits()
+        let acceptedAudit = try #require(entries.first { $0.disposition == .accepted })
+        expectNoDifference(acceptedAudit.externalEventID, bodyIdentity)
+        expectNoDifference(acceptedAudit.deliveryID, "fixture-1")
     }
 }

@@ -3,6 +3,15 @@ import Foundation
 public struct AgentWorkflowLibrarySnapshot: Sendable {
     public let revision: UUID
     public let workflows: [AgentWorkflow]
+    public let scheduleRevisions: [String: UUID]
+    /// Present only on a verified, durable read. Revalidate at the effect itself.
+    public let definitionLease: AgentWorkflowDefinitionLease?
+
+    init(revision: UUID, workflows: [AgentWorkflow], definitionLease: AgentWorkflowDefinitionLease? = nil,
+         scheduleRevisions: [String: UUID] = [:]) {
+        self.revision = revision; self.workflows = workflows; self.definitionLease = definitionLease
+        self.scheduleRevisions = scheduleRevisions
+    }
 }
 
 /// A complete, explicitly reviewed prompt replacement, never arbitrary workflow JSON.
@@ -43,20 +52,41 @@ public final class AgentWorkflowWriteLifetime: @unchecked Sendable {
     private let lock = NSLock()
     private var active = true
     private var receipts: [(AgentWorkflowWrite, AgentWorkflow)] = []
-    public init() {}
+    private let parent: AgentWorkflowWriteLifetime?
+    private let executionLease: AgentWorkflowExecutionScope.Lease?
+    public init(parent: AgentWorkflowWriteLifetime? = nil, executionLease: AgentWorkflowExecutionScope.Lease? = nil) {
+        self.parent = parent; self.executionLease = executionLease
+    }
     public func close() { lock.withLock { active = false } }
     public func check() throws {
-        try lock.withLock { if !active { throw CancellationError() } }
-        try Task.checkCancellation()
+        try combinedExecutionLease()?.check()
+        try withActive { }
     }
     public func committed(for change: AgentWorkflowWrite) -> AgentWorkflow? {
         lock.withLock { receipts.last(where: { $0.0 == change })?.1 }
     }
+    private func combinedExecutionLease() throws -> AgentWorkflowExecutionScope.Lease? {
+        let ancestor = try parent?.combinedExecutionLease()
+        guard let executionLease else { return ancestor }
+        return try ancestor.map { try $0.inheriting(executionLease) } ?? executionLease
+    }
+    private func withActive<Value>(_ operation: () throws -> Value) throws -> Value {
+        func own() throws -> Value {
+            try lock.withLock {
+                guard active else { throw CancellationError() }
+                try Task.checkCancellation()
+                return try operation()
+            }
+        }
+        if let parent { return try parent.withActive { try own() } }
+        return try own()
+    }
     func commit(_ change: AgentWorkflowWrite, operation: () throws -> AgentWorkflow) throws -> AgentWorkflow {
-        try lock.withLock {
-            guard active else { throw CancellationError() }
-            try Task.checkCancellation()
-            let saved = try operation()
+        let executionLease = try combinedExecutionLease()
+        return try withActive {
+            let saved: AgentWorkflow
+            if let executionLease { saved = try executionLease.commit(operation) }
+            else { saved = try operation() }
             receipts.append((change, saved))
             return saved
         }
@@ -88,18 +118,38 @@ public final class AgentWorkflowDeletionLifetime: @unchecked Sendable {
     private let lock = NSLock()
     private var active = true
     private var receipts: [AgentWorkflowDeletion] = []
-    public init() {}
+    private let parent: AgentWorkflowDeletionLifetime?
+    private let executionLease: AgentWorkflowExecutionScope.Lease?
+    public init(parent: AgentWorkflowDeletionLifetime? = nil, executionLease: AgentWorkflowExecutionScope.Lease? = nil) {
+        self.parent = parent; self.executionLease = executionLease
+    }
     public func close() { lock.withLock { active = false } }
     public func check() throws {
-        try lock.withLock { if !active { throw CancellationError() } }
-        try Task.checkCancellation()
+        try combinedExecutionLease()?.check()
+        try withActive { }
     }
     public func committed(_ change: AgentWorkflowDeletion) -> Bool { lock.withLock { receipts.contains(change) } }
+    private func combinedExecutionLease() throws -> AgentWorkflowExecutionScope.Lease? {
+        let ancestor = try parent?.combinedExecutionLease()
+        guard let executionLease else { return ancestor }
+        return try ancestor.map { try $0.inheriting(executionLease) } ?? executionLease
+    }
+    private func withActive<Value>(_ operation: () throws -> Value) throws -> Value {
+        func own() throws -> Value {
+            try lock.withLock {
+                guard active else { throw CancellationError() }
+                try Task.checkCancellation()
+                return try operation()
+            }
+        }
+        if let parent { return try parent.withActive { try own() } }
+        return try own()
+    }
     func commit(_ change: AgentWorkflowDeletion, operation: () throws -> Void) throws {
-        try lock.withLock {
-            guard active else { throw CancellationError() }
-            try Task.checkCancellation()
-            try operation()
+        let executionLease = try combinedExecutionLease()
+        try withActive {
+            if let executionLease { try executionLease.commit(operation) }
+            else { try operation() }
             receipts.append(change)
         }
     }

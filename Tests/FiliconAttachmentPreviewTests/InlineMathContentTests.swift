@@ -156,7 +156,7 @@ import FiliconRichContent
 
     @Test(arguments: ["direct", "group"], ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"])
     func actualTranscriptsKeepMathOnTheTextLineAndReflowWithTables(route: String, language: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-inline-math-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-inline-math-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let date = Date(timeIntervalSince1970: 1_000)

@@ -243,6 +243,7 @@ public struct InstalledPlugin: Codable, Hashable, Sendable, Identifiable {
     public var installPath: String
     public var ownership: PluginOwnership
     public var policy: PluginInstallPolicy
+    public var teamID: String?
     public var disabledToolNames: Set<String>
     public var installedAt: Date
 
@@ -251,6 +252,7 @@ public struct InstalledPlugin: Codable, Hashable, Sendable, Identifiable {
         installPath: String,
         ownership: PluginOwnership,
         policy: PluginInstallPolicy,
+        teamID: String? = nil,
         disabledToolNames: Set<String> = [],
         installedAt: Date = .now
     ) {
@@ -259,12 +261,13 @@ public struct InstalledPlugin: Codable, Hashable, Sendable, Identifiable {
         self.installPath = installPath
         self.ownership = ownership
         self.policy = policy
+        self.teamID = teamID
         self.disabledToolNames = disabledToolNames
         self.installedAt = installedAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, manifest, installPath, ownership, policy, disabledToolNames, installedAt
+        case id, manifest, installPath, ownership, policy, teamID, disabledToolNames, installedAt
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -274,6 +277,7 @@ public struct InstalledPlugin: Codable, Hashable, Sendable, Identifiable {
             installPath: try c.decode(String.self, forKey: .installPath),
             ownership: try c.decodeIfPresent(PluginOwnership.self, forKey: .ownership) ?? .user,
             policy: try c.decodeIfPresent(PluginInstallPolicy.self, forKey: .policy) ?? .allowed,
+            teamID: try c.decodeIfPresent(String.self, forKey: .teamID),
             disabledToolNames: try c.decodeIfPresent(Set<String>.self, forKey: .disabledToolNames) ?? [],
             installedAt: Self.compatibleDate(try c.decodeIfPresent(Double.self, forKey: .installedAt)) ?? .distantPast
         )
@@ -320,6 +324,10 @@ public enum PluginError: Error, LocalizedError, Equatable {
     case removalDenied
     case pluginNotFound
     case missingRequiredVariable(String)
+    case setupRollbackFailed
+    case installationRecoveryRequired(String)
+    case installationCleanupRequired(String)
+    case setupAndFileRecoveryRequired(String)
     case malformedCatalog
     case authenticationRequired
 
@@ -339,6 +347,10 @@ public enum PluginError: Error, LocalizedError, Equatable {
         case .removalDenied: "Team policy requires this plugin or its policy is unknown."
         case .pluginNotFound: "The plugin is not installed."
         case .missingRequiredVariable(let name): "A required setup value is missing: \(name)"
+        case .setupRollbackFailed: "Plugin setup could not be fully restored after an error. Check the plugin settings and credentials."
+        case .installationRecoveryRequired(let path): "The previous plugin could not be restored automatically. Its recovery copy is at: \(path)"
+        case .installationCleanupRequired(let path): "The incomplete plugin could not be removed automatically. Check its files at: \(path)"
+        case .setupAndFileRecoveryRequired(let path): "Plugin settings could not be fully restored. Plugin files also require attention at: \(path)"
         case .malformedCatalog: "The plugin catalog is malformed."
         case .authenticationRequired: "Authentication is required for this plugin marketplace."
         }

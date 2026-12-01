@@ -146,6 +146,13 @@ public enum UpdateRequirementEvaluator {
               let minimum = try? ReleaseVersion(minimumRequiredVersion) else { return false }
         return installed < minimum
     }
+
+    public static func permitsCandidate(version: String, minimumRequiredVersion: String?) -> Bool {
+        guard let minimumRequiredVersion else { return true }
+        guard let candidate = try? ReleaseVersion(version),
+              let minimum = try? ReleaseVersion(minimumRequiredVersion) else { return false }
+        return candidate >= minimum
+    }
 }
 
 public struct StagedUpdate: Codable, Equatable, Sendable {
@@ -160,13 +167,23 @@ public struct StagedUpdate: Codable, Equatable, Sendable {
     }
 }
 
+public enum UpdateInstallBlock: Error, Equatable, Sendable {
+    case readOnlyVolume
+    case permissionDenied
+    case insufficientSpace
+    case locationUnavailable
+}
+
 public enum UpdateError: Error, Equatable, LocalizedError {
     case insecureURL
     case invalidHTTPStatus(Int)
     case invalidFeedSchema(Int)
+    case feedTooLarge
     case channelMismatch
     case invalidVersion(String)
     case invalidDigest
+    case invalidArtifactSize
+    case artifactTooLarge
     case sizeMismatch(expected: Int64, actual: Int64)
     case checksumMismatch
     case missingSignature
@@ -179,8 +196,10 @@ public enum UpdateError: Error, Equatable, LocalizedError {
     case unsupportedArtifactFormat(UpdateArtifactFormat)
     case extractionFailed(String)
     case invalidApplicationBundle(String)
+    case incompatibleSystem(minimumVersion: String)
     case codeSignatureInvalid(Int32)
     case installFailed(String)
+    case relaunchFailed(String)
     case helperUnavailable
 
     public var errorDescription: String? {
@@ -188,9 +207,12 @@ public enum UpdateError: Error, Equatable, LocalizedError {
         case .insecureURL: "Update URLs must use HTTPS"
         case let .invalidHTTPStatus(status): "Update server returned HTTP \(status)"
         case let .invalidFeedSchema(version): "Unsupported update feed schema \(version)"
+        case .feedTooLarge: "The update feed is too large"
         case .channelMismatch: "The update feed channel does not match the requested channel"
         case let .invalidVersion(value): "Invalid version: \(value)"
         case .invalidDigest: "The release SHA-256 digest is invalid"
+        case .invalidArtifactSize: "The release archive must have a positive size"
+        case .artifactTooLarge: "The release archive exceeds 512 MiB"
         case let .sizeMismatch(expected, actual): "Artifact size mismatch (expected \(expected), got \(actual))"
         case .checksumMismatch: "Artifact SHA-256 verification failed"
         case .missingSignature: "The update is missing a required Ed25519 signature"
@@ -203,8 +225,10 @@ public enum UpdateError: Error, Equatable, LocalizedError {
         case let .unsupportedArtifactFormat(format): "Unsupported update artifact format: \(format.rawValue)"
         case let .extractionFailed(message): "Update extraction failed: \(message)"
         case let .invalidApplicationBundle(message): "Invalid update application bundle: \(message)"
+        case let .incompatibleSystem(minimumVersion): "Updating Filicon requires macOS \(minimumVersion) or later."
         case let .codeSignatureInvalid(status): "The update code signature is invalid (\(status))"
         case let .installFailed(message): "Update installation failed: \(message)"
+        case let .relaunchFailed(message): "Filicon was installed. macOS could not reopen it: \(message)"
         case .helperUnavailable: "The update installer helper is unavailable"
         }
     }

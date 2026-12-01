@@ -32,6 +32,8 @@ struct AgentMessagingView: View {
     @State private var mailbox = Mailbox.thread
     @State private var feedback: String?
     @State private var images: [AttachmentMetadata] = []
+    @State private var imageDraftID: UUID?
+    @State private var imageDraftOwner = AgentImageDraftOwner()
     @State private var importing = false
     @State private var sending = false
     @State private var referenceTargetID: UUID?
@@ -125,7 +127,7 @@ struct AgentMessagingView: View {
         .onChange(of: recipientID) { _, _ in referenceSelectionChanged() }
         .onChange(of: mailbox) { _, _ in referenceSelectionChanged() }
         .onChange(of: model.settings.accountScope) { _, _ in referenceSelectionChanged() }
-        .onChange(of: model.settings.accountScope) { _, _ in images.removeAll() }
+        .onChange(of: model.settings.accountScope) { _, _ in removeImages() }
     }
 
     private var controls: some View {
@@ -160,7 +162,7 @@ struct AgentMessagingView: View {
                 Text(l10n("Images will be sent to the selected recipient's configured model."))
                     .font(.caption).foregroundStyle(.secondary)
                 ScrollView { AgentMessageImagePreviews(images: images) }.frame(maxHeight: 200)
-                Button(l10n("Remove images")) { images.removeAll() }.disabled(sending)
+                Button(l10n("Remove images")) { removeImages() }.disabled(sending)
             }
             HStack(alignment: .bottom) {
                 TextEditor(text: $draft)
@@ -212,7 +214,15 @@ struct AgentMessagingView: View {
                 if let images = message.images { AgentMessageImagePreviews(images: images) }
                 if let delivery = message.delivery {
                     Text(deliveryTitle(delivery.state)).font(.caption).foregroundStyle(.secondary)
-                    if (delivery.publications ?? []).isEmpty, let response = delivery.response, !response.isEmpty, response.uppercased() != "PASS" {
+                    if delivery.remoteOutcomeUnknown == true {
+                        Text(FiliconLocalization.string(ToolRemoteOutcomeUnknown().localizedDescription))
+                            .font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+                        if delivery.remoteOutcomeFinalStateUnsaved == true {
+                            Text(FiliconLocalization.string("The final conversation state was not saved."))
+                                .font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+                        }
+                    }
+                    if delivery.remoteOutcomeUnknown != true, (delivery.publications ?? []).isEmpty, let response = delivery.response, !response.isEmpty, response.uppercased() != "PASS" {
                         Text((delivery.state == .cancelled && response == AgentExecutionSuperseded().localizedDescription)
                              || AgentImageError(rawValue: response) != nil
                              ? FiliconLocalization.string(response) : response).font(.callout).textSelection(.enabled)
@@ -320,20 +330,35 @@ struct AgentMessagingView: View {
         guard canSend, let senderID, let recipientID else { return }
         let message = draft
         let selectedImages = images
+        let selectedImageDraftID = imageDraftID
+        if let selectedImageDraftID, !model.retainAgentMessageImageDraft(selectedImageDraftID, owner: imageDraftOwner) {
+            feedback = FiliconLocalization.string(AgentImageDraftError.unavailable.localizedDescription)
+            return
+        }
         let selectedPriority = priority
         sending = true
         feedback = nil
         Task {
-            defer { sending = false }
-            if await model.sendAgentMessage(senderID: senderID, recipientID: recipientID, text: message, priority: selectedPriority, images: selectedImages) {
+            defer {
+                sending = false
+                if let selectedImageDraftID { Task { await model.finishAgentMessageImageDraftUse(selectedImageDraftID) } }
+            }
+            if await model.sendAgentMessage(senderID: senderID, recipientID: recipientID, text: message,
+                                            priority: selectedPriority, images: selectedImages, imageDraftID: selectedImageDraftID) {
                 if draft == message { draft = "" }
-                images.removeAll()
+                if images == selectedImages && imageDraftID == selectedImageDraftID { removeImages() }
                 feedback = agentMessageString("Queued")
                 mailbox = .thread
             } else {
                 feedback = agentMessageString("Not sent. You can edit and retry.")
             }
         }
+    }
+
+    private func removeImages() {
+        let previous = imageDraftID
+        images.removeAll(); imageDraftID = nil
+        if let previous { Task { await model.discardAgentMessageImageDraft(previous) } }
     }
 
     private func attachImagesButtonTapped() async {
@@ -344,7 +369,13 @@ struct AgentMessagingView: View {
         panel.allowedContentTypes = [.png, .jpeg, .gif, .webP]
         panel.allowsMultipleSelection = true; panel.canChooseDirectories = false
         guard await panel.begin() == .OK, accountScope == model.settings.accountScope else { return }
-        do { images = try await model.importAgentMessageImages(panel.urls); feedback = nil }
+        do {
+            let selected = try await model.prepareAgentMessageImageDraft(panel.urls, owner: imageDraftOwner)
+            guard accountScope == model.settings.accountScope else { await model.discardAgentMessageImageDraft(selected.id); return }
+            let previous = imageDraftID
+            images = selected.images; imageDraftID = selected.id; feedback = nil
+            if let previous { await model.discardAgentMessageImageDraft(previous) }
+        }
         catch is CancellationError {}
         catch { feedback = FiliconLocalization.string(error.localizedDescription) }
     }

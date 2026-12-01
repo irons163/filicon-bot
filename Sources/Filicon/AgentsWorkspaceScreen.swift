@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import UniformTypeIdentifiers
 import FiliconDomain
 import FiliconAgents
@@ -613,6 +614,12 @@ private struct AgentAsyncTasksView: View {
     @State private var agentID: UUID?
     @State private var title = ""
     @State private var prompt = ""
+    @State private var isLaunching = false
+    @State private var cloudLaunchNotice = false
+    @State private var legacyReview: LegacyCloudRunReview?
+    @State private var confirmingLegacyRun = false
+    @State private var unconfirmedReview: UnconfirmedCloudStartReview?
+    @State private var confirmingUnconfirmedStart = false
     var body: some View {
         let _ = uiLocale.identifier
         List {
@@ -626,6 +633,10 @@ private struct AgentAsyncTasksView: View {
                         ForEach(model.agents.filter { $0.archivedAt == nil }) { Text($0.name).tag(Optional($0.id)) }
                     }
                 }
+                if cloudLaunchNotice && kind == .cloud {
+                    Text(agentString("Task added to history; your input is kept."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 TextField(agentString("Task title"), text: $title)
                 TextField(agentString(kind == .shell ? l10n("Shell command") : l10n("Task prompt")), text: $prompt, axis: .vertical).lineLimit(2...6)
                 HStack {
@@ -634,7 +645,28 @@ private struct AgentAsyncTasksView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(agentString("Launch")) { launch() }.disabled(agentID == nil || title.trimmed.isEmpty || prompt.trimmed.isEmpty)
+                    Button(agentString("Launch")) { launch() }
+                        .disabled(isLaunching || agentID == nil || title.trimmed.isEmpty || prompt.trimmed.isEmpty)
+                }
+            }
+            if !model.legacyCloudRunCandidates.isEmpty {
+                Section(agentString("Previous cloud runs need review")) {
+                    LegacyCloudRecoveryRows { candidate in
+                        if let request = model.legacyCloudRunReview(for: candidate) {
+                            legacyReview = request
+                            confirmingLegacyRun = true
+                        }
+                    }
+                }
+            }
+            if !model.unconfirmedCloudStartCandidates.isEmpty {
+                Section(agentString("Unconfirmed cloud starts")) {
+                    UnconfirmedCloudStartRows { candidate in
+                        if let request = model.unconfirmedCloudStartReview(for: candidate) {
+                            unconfirmedReview = request
+                            confirmingUnconfirmedStart = true
+                        }
+                    }
                 }
             }
             Section(agentString("History")) {
@@ -660,15 +692,107 @@ private struct AgentAsyncTasksView: View {
             }
             }
         }
+        .confirmationDialog(agentString("Resume this previous cloud run?"), isPresented: $confirmingLegacyRun,
+            titleVisibility: .visible, presenting: legacyReview) { request in
+            Button(agentString("Resume previous run")) { Task { await model.resumeReviewedLegacyCloudRun(request) } }
+        } message: { request in
+            Text(agentString("Only continue if this run belongs to the displayed account and service. It will use the current credential."))
+            + Text("\n\(agentString("Remote run ID")): \(request.candidate.remoteRunID)")
+            + Text("\n\(agentString("Account")): \(request.scope.accountID)")
+            + Text("\n\(agentString("Service")): \(request.scope.endpoint)")
+            + Text("\n\(agentString("Credential reference")): \(request.scope.credentialReference.isEmpty ? agentString("None") : request.scope.credentialReference)")
+        }
+        .confirmationDialog(agentString("Cloud request needs review"), isPresented: $confirmingUnconfirmedStart,
+            titleVisibility: .visible, presenting: unconfirmedReview) { request in
+            Button(agentString("Copy request ID")) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(request.candidate.requestID.uuidString.lowercased(), forType: .string)
+            }
+            Button(agentString("Mark reviewed"), role: .destructive) { Task { await model.acknowledgeReviewedCloudStart(request) } }
+        } message: { request in
+            Text(agentString("This request may belong to an earlier credential. Check the correct cloud service using this request ID. Marking it reviewed removes this record but does not stop any remote task."))
+            + Text("\n\(agentString("Request ID")): \(request.candidate.requestID.uuidString.lowercased())")
+            + Text("\n\(agentString("Account")): \(request.scope.accountID)")
+            + Text("\n\(agentString("Service")): \(request.scope.endpoint)")
+            + Text("\n\(agentString("Credential reference")): \(request.scope.credentialReference.isEmpty ? agentString("None") : request.scope.credentialReference)")
+        }
         .task { await model.reloadAgentTasks() }
         .refreshable { await model.reloadAgentTasks() }
     }
     private func agentName(_ id: UUID) -> String { model.agents.first(where: { $0.id == id })?.name ?? agentString("Unknown agent") }
     private func launch() {
-        guard let agentID else { return }
+        guard let agentID, !isLaunching else { return }
         let values = (kind, agentID, title.trimmed, prompt.trimmed)
-        title = ""; prompt = ""
-        Task { await model.launchAgentTask(kind: values.0, agentID: values.1, title: values.2, prompt: values.3) }
+        isLaunching = true
+        cloudLaunchNotice = false
+        Task {
+            defer { isLaunching = false }
+            let launched = await model.launchAgentTask(kind: values.0, agentID: values.1, title: values.2, prompt: values.3)
+            if launched, values.0 == .cloud {
+                cloudLaunchNotice = true
+            } else if launched, kind == values.0, self.agentID == values.1,
+               title.trimmed == values.2, prompt.trimmed == values.3 {
+                title = ""; prompt = ""
+            }
+        }
+    }
+}
+
+struct UnconfirmedCloudStartRows: View {
+    @Environment(\.locale) private var uiLocale
+    @EnvironmentObject private var model: AppModel
+    let review: (UnconfirmedCloudStartCandidate) -> Void
+
+    var body: some View {
+        let _ = uiLocale.identifier
+        VStack(alignment: .leading, spacing: 8) {
+            Text(agentString("A cloud start is in progress or its outcome is unknown. If the app stops before a run ID is received, it will not retry the request automatically."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ForEach(model.unconfirmedCloudStartCandidates) { candidate in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(model.agents.first(where: { $0.id == candidate.agentID })?.name ?? agentString("Unknown agent"))
+                        Text(candidate.requestID.uuidString.lowercased()).font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                        if model.unconfirmedCloudStartReview(for: candidate) == nil {
+                            Text(agentString("Review unavailable")).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button(agentString("Review request")) { review(candidate) }
+                        .disabled(model.unconfirmedCloudStartReview(for: candidate) == nil)
+                }
+            }
+        }
+    }
+}
+
+struct LegacyCloudRecoveryRows: View {
+    @Environment(\.locale) private var uiLocale
+    @EnvironmentObject private var model: AppModel
+    let review: (LegacyCloudRunCandidate) -> Void
+
+    var body: some View {
+        let _ = uiLocale.identifier
+        VStack(alignment: .leading, spacing: 8) {
+            Text(agentString("Some saved runs cannot be verified against the current account, service, or credential. They will not resume automatically."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !model.cloudRecoveryCredentialAvailable {
+                Text(agentString("Configure an available cloud credential to review saved runs."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(model.legacyCloudRunCandidates) { candidate in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(model.agents.first(where: { $0.id == candidate.agentID })?.name ?? agentString("Unknown agent"))
+                        Text(candidate.remoteRunID).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button(agentString("Review previous run")) { review(candidate) }
+                        .disabled(model.legacyCloudRunReview(for: candidate) == nil)
+                }
+            }
+        }
     }
 }
 

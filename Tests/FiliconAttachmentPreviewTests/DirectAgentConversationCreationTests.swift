@@ -11,7 +11,7 @@ import Testing
 struct DirectAgentConversationCreationTests {
     @Test(arguments: ["success", "disk", "foreign", "archived"])
     func manualSidebarVisibilityIsDurableAndSharedWithSearch(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-sidebar-app-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-sidebar-app-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -60,7 +60,7 @@ struct DirectAgentConversationCreationTests {
 
     @Test(arguments: ["success", "write-failure", "archived", "foreign", "running"])
     func syncUsesLiveAgentWithoutChangingIdentityOrHistory(mode: String) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-bound-sync-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-bound-sync-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -100,7 +100,7 @@ struct DirectAgentConversationCreationTests {
     }
 
     @Test func failedDatabaseWriteDoesNotOpenPhantomChat() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-bound-save-failure-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-bound-save-failure-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -121,7 +121,7 @@ struct DirectAgentConversationCreationTests {
     }
 
     @Test func createsDurableBoundHistoryWithoutRepurposingExistingChat() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-create-bound-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-create-bound-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()
@@ -150,7 +150,7 @@ struct DirectAgentConversationCreationTests {
 
     @Test(arguments: [false, true])
     func missingOrArchivedAgentDoesNotCreateOrNavigate(archived: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "filicon-reject-bound-\(UUID())")
+        let root = TestScratch.directory.appending(path: "filicon-reject-bound-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         await model.bootstrap()

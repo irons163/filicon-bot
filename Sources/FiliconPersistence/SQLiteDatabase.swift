@@ -7,11 +7,11 @@ final class SQLiteDatabase: @unchecked Sendable {
     private(set) var handle: OpaquePointer?
     let path: String
 
-    init(url: URL, readOnly: Bool = false) throws {
+    init(url: URL, readOnly: Bool = false, createIfMissing: Bool = true) throws {
         path = url.path
         if !readOnly { try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true) }
         var pointer: OpaquePointer?
-        let flags = (readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE) | SQLITE_OPEN_FULLMUTEX
+        let flags = (readOnly ? SQLITE_OPEN_READONLY : (createIfMissing ? SQLITE_OPEN_CREATE : 0) | SQLITE_OPEN_READWRITE) | SQLITE_OPEN_FULLMUTEX
         let code = sqlite3_open_v2(path, &pointer, flags, nil)
         handle = pointer
         guard code == SQLITE_OK else {
@@ -25,10 +25,10 @@ final class SQLiteDatabase: @unchecked Sendable {
     deinit { if let handle { sqlite3_close_v2(handle) } }
 
     func configure() throws {
+        guard sqlite3_busy_timeout(handle, 2_000) == SQLITE_OK else { throw currentError(operation: "configure busy timeout") }
         try execute("PRAGMA foreign_keys = ON", operation: "enable foreign keys")
         try execute("PRAGMA journal_mode = WAL", operation: "enable WAL")
         try execute("PRAGMA synchronous = NORMAL", operation: "configure synchronous mode")
-        guard sqlite3_busy_timeout(handle, 2_000) == SQLITE_OK else { throw currentError(operation: "configure busy timeout") }
     }
 
     func configureReadOnly() throws {
@@ -77,6 +77,10 @@ final class SQLiteStatement {
     func bind(_ value: String, at index: Int32) throws { guard sqlite3_bind_text(handle, index, value, -1, SQLITE_TRANSIENT) == SQLITE_OK else { throw database.currentError(operation: operation) } }
     func bind(_ value: Double, at index: Int32) throws { guard sqlite3_bind_double(handle, index, value) == SQLITE_OK else { throw database.currentError(operation: operation) } }
     func bind(_ value: Int, at index: Int32) throws { guard sqlite3_bind_int64(handle, index, sqlite3_int64(value)) == SQLITE_OK else { throw database.currentError(operation: operation) } }
+    func bindOptional(_ value: Int?, at index: Int32) throws {
+        if let value { try bind(value, at: index) }
+        else if sqlite3_bind_null(handle, index) != SQLITE_OK { throw database.currentError(operation: operation) }
+    }
     func step() throws -> Int32 {
         let code = sqlite3_step(handle)
         guard code == SQLITE_ROW || code == SQLITE_DONE else { throw classify(code: code, message: database.currentMessage, operation: operation) }

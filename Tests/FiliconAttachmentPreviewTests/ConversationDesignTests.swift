@@ -4,13 +4,102 @@ import Testing
 import CustomDump
 import FiliconAgents
 import FiliconDomain
+import FiliconPersistence
 @testable import Filicon
 
 @Suite("Conversation design", .serialized)
 @MainActor
 struct ConversationDesignTests {
+    @Test func unconfirmedCloudStartRendersInEveryLanguage() async throws {
+        let root = TestScratch.directory.appending(path: "cloud-start-render-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let agent = try await service.create(name: "Cloud fixture")
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        model.cloudAgentEndpoint = ""; model.cloudAgentCredentialReference = ""
+        await model.bootstrap()
+        let endpoint = "https://cloud.example.test/v1"
+        model.cloudAgentEndpoint = endpoint
+        let scope = AppCloudRecoveryScope(root: root.standardizedFileURL.path, accountID: "local", endpoint: endpoint, credentialReference: "")
+        let store = try CloudRunRecoveryStore(rootURL: root), key = scope.key(agentID: agent.id, taskID: UUID())
+        let lease = try #require(try store.claim(key: key, expectedRemoteID: nil))
+        try store.prepareStart(UUID(), using: lease)
+        try store.finish(lease, clear: false)
+        await model.reloadAgentTasks()
+        #expect(model.unconfirmedCloudStartCandidates.count == 1)
+        let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        if let output { try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true) }
+        for language in ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"] {
+            try await withUIRenderTurn(language: language) {
+                for dark in [false, true] {
+                    for width in [320, 520] {
+                        let view = VStack(alignment: .leading, spacing: 8) {
+                            Text(l10n("Unconfirmed cloud starts")).font(.headline)
+                            UnconfirmedCloudStartRows { _ in }
+                        }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .background(dark ? Color(nsColor: .windowBackgroundColor) : Color.white)
+                            .environmentObject(model).environment(\.locale, Locale(identifier: language))
+                            .environment(\.colorScheme, dark ? .dark : .light)
+                        let host = NSHostingView(rootView: view)
+                        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                        host.frame = NSRect(x: 0, y: 0, width: width, height: 300)
+                        host.layoutSubtreeIfNeeded()
+                        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                        host.cacheDisplay(in: host.bounds, to: bitmap)
+                        let png = try #require(bitmap.representation(using: .png, properties: [:]))
+                        #expect(!png.isEmpty)
+                        if let output { try png.write(to: output.appending(path: "cloud-start-\(language)-\(dark ? "dark" : "light")-\(width).png")) }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func legacyCloudRecoveryRendersInEveryLanguage() async throws {
+        let root = TestScratch.directory.appending(path: "cloud-review-render-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try AgentService(storeURL: root.appending(path: "agents.json"))
+        let agent = try await service.create(name: "Cloud fixture")
+        let key = "FiliconCloudAgentRun.\(agent.id.uuidString.lowercased())"
+        UserDefaults.standard.set("legacy-fixture", forKey: key)
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        model.cloudAgentEndpoint = ""
+        await model.bootstrap()
+        model.cloudAgentEndpoint = "https://cloud.example.test/v1"
+        await model.reloadAgentTasks()
+        #expect(model.legacyCloudRunCandidates.count == 1)
+        let output = ProcessInfo.processInfo.environment["FILICON_UI_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        if let output { try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true) }
+        for language in ["en", "zh-Hant", "zh-Hans", "fr", "es", "ja", "ko"] {
+            try await withUIRenderTurn(language: language) {
+                for dark in [false, true] {
+                    for width in [320, 520] {
+                        let view = VStack(alignment: .leading, spacing: 8) {
+                            Text(l10n("Previous cloud runs need review")).font(.headline)
+                            LegacyCloudRecoveryRows { _ in }
+                        }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .background(dark ? Color(nsColor: .windowBackgroundColor) : Color.white)
+                            .environmentObject(model)
+                            .environment(\.locale, Locale(identifier: language))
+                            .environment(\.colorScheme, dark ? .dark : .light)
+                        let host = NSHostingView(rootView: view)
+                        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                        host.frame = NSRect(x: 0, y: 0, width: width, height: 260)
+                        host.layoutSubtreeIfNeeded()
+                        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                        host.cacheDisplay(in: host.bounds, to: bitmap)
+                        let png = try #require(bitmap.representation(using: .png, properties: [:]))
+                        #expect(!png.isEmpty)
+                        if let output { try png.write(to: output.appending(path: "cloud-review-\(language)-\(dark ? "dark" : "light")-\(width).png")) }
+                    }
+                }
+            }
+        }
+    }
+
     @Test func peerRecoverySettingsRenderInEveryLanguage() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "peer-recovery-render-\(UUID())")
+        let root = TestScratch.directory.appending(path: "peer-recovery-render-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let agent = AgentProfile(name: "Designer", avatar: .pet(.dewey))
@@ -42,7 +131,7 @@ struct ConversationDesignTests {
     }
 
     @Test func peerTranscriptShowsActualAuthor() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "peer-author-render-\(UUID())")
+        let root = TestScratch.directory.appending(path: "peer-author-render-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
         let engineer = AgentProfile(name: "工程師", avatar: .pet(.codex))
@@ -74,7 +163,7 @@ struct ConversationDesignTests {
     }
 
     @Test func peerQuestionRendersInOwnTranscript() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "peer-question-render-\(UUID())")
+        let root = TestScratch.directory.appending(path: "peer-question-render-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let service = try AgentService(storeURL: root.appending(path: "agents.json"))
         let owner = try await service.create(name: "Engineer", instructions: "")
@@ -305,6 +394,6 @@ struct ConversationDesignTests {
     }
 
     private func temporaryRoot() -> URL {
-        FileManager.default.temporaryDirectory.appending(path: "filicon-conversation-design-\(UUID().uuidString)", directoryHint: .isDirectory)
+        TestScratch.directory.appending(path: "filicon-conversation-design-\(UUID().uuidString)", directoryHint: .isDirectory)
     }
 }
