@@ -282,7 +282,7 @@
 "Choose useful capabilities" = "유용한 기능";
 "Choose…" = "선택…";
 "Circle" = "원";
-"Clear" = "뚱 베어";
+"Clear" = "지우기";
 "Clear All" = "모든 것";
 "Clone" = "복제";
 "Close" = "닫기";
@@ -1386,7 +1386,7 @@
 "What do you want to automate?" = "automate를 원하십니까?";
 "Widget" = "뚱 베어";
 "Widget · {0}" = "위젯 · {0}";
-"Words in messages" = "메시지의 Words";
+"Words in messages" = "메시지 키워드";
 "Work with local files" = "로컬 파일로 작업하기";
 "Workflow ID" = "워크 플로우 ID";
 "Workflow action '{0}' is not in the allowlist." = "워크 플로우 액션 '{0}'은 허용 목록에 없습니다.";
@@ -2169,3 +2169,12 @@
 "Allow ChatGPT plan usage to send messages." = "메시지를 보내려면 ChatGPT 플랜 사용을 허용하세요.";
 "Use this account" = "이 계정 사용";
 "Signed out on this Mac. ChatGPT did not confirm remote sign-out." = "이 Mac에서 로그아웃했습니다. ChatGPT에서 원격 로그아웃을 확인하지 않았습니다.";
+"Loading messages…" = "메시지 불러오는 중…";
+"Open ChatGPT Account Settings" = "ChatGPT 계정 설정 열기";
+"Switch to or reconnect this conversation’s ChatGPT account in Settings." = "설정에서 이 대화에 연결된 ChatGPT 계정으로 전환하거나 다시 연결하세요.";
+"Jump to settings section" = "설정 항목으로 이동";
+"Searching…" = "검색 중…";
+"No recent files" = "최근 파일 없음";
+"Open Cloud Agent Settings" = "클라우드 에이전트 설정 열기";
+"Agent actions" = "에이전트 작업";
+"Conversation storage is unavailable." = "대화 저장소에 접근할 수 없습니다.";

@@ -26,7 +26,8 @@ struct FiliconWorkspaceShell<Content: View>: View {
                         HStack {
                             Text(title).font(.system(size: 14, weight: .semibold))
                             Spacer()
-                            FiliconIconButton(label: l10n("Back"), systemName: "arrow.left", action: returnToChat)
+                            FiliconIconButton(label: l10n("Back"), systemName: "arrow.left", action: navigateBack)
+                                .accessibilityIdentifier("workspace-back")
                         }
                         .padding(.horizontal, 24).frame(height: 54)
                         .overlay(alignment: .bottom) { Rectangle().fill(FiliconTheme.border.opacity(0.5)).frame(height: 1) }
@@ -56,8 +57,12 @@ struct FiliconWorkspaceShell<Content: View>: View {
         }
     }
 
-    private func returnToChat() {
-        model.selectRoute(FiliconReleaseProfile.limitedBeta ? (model.selection.map(WorkspaceRoute.conversation) ?? .search) : .groups)
+    private func navigateBack() {
+        if model.canGoBack {
+            model.goBack()
+        } else {
+            model.selectRoute(model.selection.map(WorkspaceRoute.conversation) ?? (FiliconReleaseProfile.limitedBeta ? .search : .groups))
+        }
     }
 }
 
@@ -84,7 +89,8 @@ struct FiliconSidebar: View {
                     Image(systemName: "plus").font(.system(size: 16, weight: .regular)).frame(width: 26, height: 28)
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .help(l10n("New Group Chat"))
+                .help(l10n("New Conversation"))
+                .accessibilityLabel(l10n("New Conversation"))
                 .accessibilityIdentifier("new-chat-menu")
                 .disabled(!model.isBootstrapped)
             }
@@ -277,7 +283,7 @@ struct GroupSidebarRow: View {
                 isWorking: model.runningGroups.contains(group.id),
                 needsFolderSelection: model.pendingWorkspaceFolders.contains { $0.conversationID == group.id },
                 unreadCount: model.groupUnreadState(id: group.id)?.unreadCount ?? 0
-            ) { GroupAvatar(group: group, agents: model.agents, size: 36) }
+            ) { GroupAvatar(group: group, agents: model.agents, size: 36).accessibilityHidden(true) }
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("group-chat-\(group.id.uuidString)")
@@ -320,11 +326,12 @@ struct ConversationSidebarRow: View {
 
     var body: some View {
         let _ = locale.identifier
+        let preview = model.sidebarMessagePreview(for: conversation)
         Button(action: conversationButtonTapped) {
             ChatListRow(
                 title: conversation.title == "New conversation" ? l10n("New Conversation") : conversation.title,
-                subtitle: conversation.messages.last?.text ?? "",
-                date: conversation.messages.last?.createdAt,
+                subtitle: preview.map { $0.text.isEmpty ? l10n($0.hasAttachment ? "Attachment" : "Message") : $0.text } ?? "",
+                date: preview?.date,
                 selected: model.route == .conversation(conversation.id),
                 isWorking: model.isConversationWorking(conversation.id),
                 unreadCount: model.conversationUnreadState(id: conversation.id)?.unreadCount ?? 0

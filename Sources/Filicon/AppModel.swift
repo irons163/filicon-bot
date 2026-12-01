@@ -125,6 +125,11 @@ enum GlobalSearchState: Equatable {
     case unavailable(String)
 }
 
+enum SettingsDestination: Equatable {
+    case provider(ProviderID)
+    case cloudAgents
+}
+
 struct AutomationSpendGuardPrompt: Identifiable, Hashable, Sendable {
     let id: UUID
     let agentID: UUID
@@ -327,6 +332,7 @@ final class AppModel: ObservableObject {
         }
     }
     @Published private(set) var conversationUnreadStates: [UUID: ConversationUnreadState] = [:]
+    private var sidebarMessagePreviews: [UUID: ConversationMessagePreview] = [:]
     private var conversationReadContexts: [UUID: ConversationReadContext] = [:]
     private var conversationUnreadLoadEpochs: [UUID: UInt64] = [:]
     @Published var selection: UUID? {
@@ -402,7 +408,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var modelCatalogProviderID: ProviderID?
     @Published private var modelCatalogCredentialIssue: ProviderCredentialIssue?
     @Published private var directProviderCredentialIssues: [ProviderID: ProviderCredentialIssue] = [:]
-    @Published var requestedAIProviderSettings: ProviderID?
+    @Published var requestedSettingsDestination: SettingsDestination?
     @Published private(set) var chatGPTPlanStatus: ChatGPTPlanAccountStatus?
     @Published private(set) var chatGPTPlanBusy = false
     @Published private(set) var chatGPTPlanWaitingForBrowser = false
@@ -456,11 +462,11 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var navigationHistory = WorkspaceNavigationHistory()
     @Published var searchQuery = "" {
-        didSet { scheduleGlobalSearch() }
+        didSet { if searchQuery != oldValue { scheduleGlobalSearch() } }
     }
     @Published var searchResults: [Conversation] = []
     @Published var globalSearchTab: GlobalSearchTab = .conversations {
-        didSet { scheduleGlobalSearch() }
+        didSet { if globalSearchTab != oldValue { scheduleGlobalSearch() } }
     }
     @Published private(set) var globalMessageSearchResults: [GlobalMessageSearchHit] = []
     @Published private(set) var globalMediaSearchResults: [GlobalMediaSearchHit] = []
@@ -2141,6 +2147,9 @@ final class AppModel: ObservableObject {
     }
     var selectedConversationConfigurationError: String? {
         guard let conversation = selectedConversation else { return "No conversation is selected." }
+        if chatGPTPlanAccountIsUnavailable(for: conversation.providerID) {
+            return l10n("Switch to or reconnect this conversation’s ChatGPT account in Settings.")
+        }
         return ProviderCatalogPresentation.validationError(
             conversation: conversation,
             models: availableModels,
@@ -2159,6 +2168,14 @@ final class AppModel: ObservableObject {
     }
     var visibleConversations: [Conversation] { conversations.filter { !isConversationHidden($0) } }
     var hiddenConversations: [Conversation] { conversations.filter { isConversationHidden($0) } }
+    func sidebarMessagePreview(for conversation: Conversation) -> ConversationMessagePreview? {
+        guard conversationHasCurrentReadOwner(conversation) else { return nil }
+        if let message = conversation.messages.last {
+            return ConversationMessagePreview(message: message, binding: conversation.agentBinding)
+        }
+        guard let preview = sidebarMessagePreviews[conversation.id], preview.binding == conversation.agentBinding else { return nil }
+        return preview
+    }
     var selectedConversationHasOlderMessages: Bool {
         selection.map { messageContinuations[$0] != nil } ?? false
     }
@@ -2242,6 +2259,7 @@ final class AppModel: ObservableObject {
         await refreshPersistenceRecoveryStatus()
         do {
             let page = try await store.conversationPage()
+            sidebarMessagePreviews = page.previews
             conversations = page.items
             conversationRecreationTokens = page.recreationTokens
             conversationOwnershipSnapshots = Dictionary(uniqueKeysWithValues: page.items.map { ($0.id, ConversationOwnershipSnapshot($0)) })
@@ -2783,6 +2801,7 @@ final class AppModel: ObservableObject {
         Task { await invalidateMCPAuthorization(conversationID: id) }
         conversations.removeAll { $0.id == id }
         deletedConversationIDs.insert(id)
+        sidebarMessagePreviews.removeValue(forKey: id)
         loadedMessageIDs.removeValue(forKey: id)
         conversationOwnershipSnapshots.removeValue(forKey: id)
         messageContinuations.removeValue(forKey: id)
@@ -2835,6 +2854,7 @@ final class AppModel: ObservableObject {
         do {
             let page = try await store.conversationPage(after: continuation)
             let existingIDs = Set(conversations.map(\.id))
+            sidebarMessagePreviews.merge(page.previews.filter { !existingIDs.contains($0.key) }) { _, newest in newest }
             conversations.append(contentsOf: page.items.filter { !existingIDs.contains($0.id) })
             for item in page.items where !existingIDs.contains(item.id) { conversationOwnershipSnapshots[item.id] = ConversationOwnershipSnapshot(item) }
             for (id, token) in page.recreationTokens where !existingIDs.contains(id) { conversationRecreationTokens[id] = token }
@@ -2864,6 +2884,7 @@ final class AppModel: ObservableObject {
                 throw PersistenceError.conversationDeleted(conversationID)
             }
             let messages = ConversationPageMerge.latest(page.items)
+            sidebarMessagePreviews.removeValue(forKey: conversationID)
             conversations[index].messages = messages
             loadedMessageIDs[conversationID] = Set(messages.map(\.id))
             messageContinuations[conversationID] = page.continuation
@@ -3024,7 +3045,8 @@ final class AppModel: ObservableObject {
             availableModels = []
             modelCatalogSource = nil
             isModelCatalogStale = false
-            modelCatalogError = "The selected provider is unavailable."
+            let needsChatGPTAccount = chatGPTPlanAccountIsUnavailable(for: ticket.providerID)
+            modelCatalogError = needsChatGPTAccount ? nil : "The selected provider is unavailable."
             modelCatalogLastUpdated = nil
             modelCatalogProviderID = ticket.providerID
             modelCatalogConversationID = ticket.conversationID
@@ -7529,6 +7551,15 @@ final class AppModel: ObservableObject {
         globalSearchGeneration += 1
         let generation = globalSearchGeneration
         globalSearchTask?.cancel()
+        searchResults = []
+        globalMessageSearchResults = []
+        globalMediaSearchResults = []
+        guard globalSearchTab == .files || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            globalSearchTask = nil
+            globalSearchState = .idle
+            return
+        }
+        globalSearchState = .loading
         globalSearchTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) }
             catch { return }
@@ -7557,15 +7588,15 @@ final class AppModel: ObservableObject {
 
     private func runGlobalSearch(generation: Int) async {
         guard generation == globalSearchGeneration else { return }
-        if rootConnection.phase == .unreachable {
-            globalSearchState = .unavailable("Conversation storage is unavailable.")
-            return
-        }
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if globalSearchTab != .files, query.isEmpty {
             searchResults = []
             globalMessageSearchResults = []
             globalSearchState = .idle
+            return
+        }
+        if rootConnection.phase == .unreachable {
+            globalSearchState = .unavailable("Conversation storage is unavailable.")
             return
         }
         globalSearchState = .loading
@@ -7615,8 +7646,10 @@ final class AppModel: ObservableObject {
         globalSearchFocusRequestID = UUID()
     }
 
-    func conversationTitle(for id: UUID) -> String {
-        conversations.first(where: { $0.id == id })?.title ?? "Conversation"
+    func conversationTitle(for id: UUID, fallback: String? = nil) -> String {
+        let title = conversations.first(where: { $0.id == id })?.title ?? fallback
+        if title == "New conversation" { return l10n("New Conversation") }
+        return title ?? l10n("Conversation")
     }
 
     func openSearchResult(_ result: Conversation) {
@@ -7963,6 +7996,7 @@ final class AppModel: ObservableObject {
             let page = try await store.conversationPage()
             guard ticket.rootGeneration == rootResilience.generation,
                   ticket.accountGeneration == rootResilience.accountGeneration else { return }
+            sidebarMessagePreviews = page.previews
             conversations = page.items
             conversationRecreationTokens = page.recreationTokens
             conversationOwnershipSnapshots = Dictionary(uniqueKeysWithValues: page.items.map { ($0.id, ConversationOwnershipSnapshot($0)) })
@@ -20830,6 +20864,17 @@ struct LocalAppToolExecutor: ToolExecutor {
 }
 
 extension AppModel {
+    static func isChatGPTPlanRoute(_ providerID: ProviderID) -> Bool {
+        providerID == ChatGPTPlanProvider.id
+            || providerID.rawValue.hasPrefix(ChatGPTPlanProvider.id.rawValue + "-")
+    }
+
+    func chatGPTPlanAccountIsUnavailable(for providerID: ProviderID) -> Bool {
+        Self.isChatGPTPlanRoute(providerID)
+            && providerID != activeChatGPTPlanProvider
+            && !descriptors.contains { $0.id == providerID }
+    }
+
     private var chatGPTPlanScopeKey: String {
         let owner = settings.accountScope ?? "local"
         let digest = SHA256.hash(data: Data((dataRoot.path + "\u{0}" + owner).utf8))

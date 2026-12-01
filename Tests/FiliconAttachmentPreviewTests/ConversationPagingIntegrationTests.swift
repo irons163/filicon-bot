@@ -6,6 +6,23 @@ import FiliconPersistence
 
 @Suite("ConversationStore paged app integration")
 struct ConversationPagingIntegrationTests {
+    @Test func sidebarPreviewUsesTheLatestMessageBeforeHistoryLoads() async throws {
+        let root = TestScratch.directory.appending(path: "FiliconSidebarPreview-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        let reply = ChatMessage(role: .assistant, text: "Latest\nreply", createdAt: Date(timeIntervalSince1970: 42))
+        let conversation = Conversation(messages: [.init(role: .user, text: "Earlier"), reply])
+        let empty = Conversation()
+        try await store.save([conversation, empty])
+
+        let page = try await store.conversationPage()
+        #expect(page.items.allSatisfy { $0.messages.isEmpty })
+        let preview = try #require(page.previews[conversation.id])
+        #expect(preview.text == "Latest reply")
+        #expect(preview.date == reply.createdAt)
+        #expect(page.previews[empty.id] == nil)
+    }
+
     @Test(arguments: ["unbound", "rebound", "hidden"])
     func ownershipExpectationRejectsConcurrentChanges(mode: String) async throws {
         let root = TestScratch.directory.appending(path: "FiliconOwnershipCAS-\(UUID().uuidString)")

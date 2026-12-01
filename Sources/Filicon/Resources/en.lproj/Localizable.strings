@@ -2169,3 +2169,12 @@
 "Allow ChatGPT plan usage to send messages." = "Allow ChatGPT plan usage to send messages.";
 "Use this account" = "Use this account";
 "Signed out on this Mac. ChatGPT did not confirm remote sign-out." = "Signed out on this Mac. ChatGPT did not confirm remote sign-out.";
+"Loading messages…" = "Loading messages…";
+"Open ChatGPT Account Settings" = "Open ChatGPT Account Settings";
+"Switch to or reconnect this conversation’s ChatGPT account in Settings." = "Switch to or reconnect this conversation’s ChatGPT account in Settings.";
+"Jump to settings section" = "Jump to settings section";
+"Searching…" = "Searching…";
+"No recent files" = "No recent files";
+"Open Cloud Agent Settings" = "Open Cloud Agent Settings";
+"Agent actions" = "Agent actions";
+"Conversation storage is unavailable." = "Conversation storage is unavailable.";

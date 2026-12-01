@@ -6,6 +6,21 @@ public struct ConversationMetadataBatch: Sendable {
     public let items: [Conversation]
     public let continuation: ConversationMetadataContinuation?
     public let recreationTokens: [UUID: UUID]
+    public let previews: [UUID: ConversationMessagePreview]
+}
+
+public struct ConversationMessagePreview: Sendable {
+    public let text: String
+    public let date: Date
+    public let hasAttachment: Bool
+    public let binding: DirectConversationAgentBinding?
+
+    public init(message: ChatMessage, binding: DirectConversationAgentBinding?) {
+        text = String(message.text.prefix(240)).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        date = message.createdAt
+        hasAttachment = !message.attachments.isEmpty || message.remoteAttachment != nil || message.remoteImages != nil
+        self.binding = binding
+    }
 }
 
 public struct ConversationMetadataContinuation: Sendable {
@@ -69,15 +84,21 @@ public actor ConversationStore {
             after: continuation?.cursor,
             limit: limit
         ))
+        var previews: [UUID: ConversationMessagePreview] = [:]
         for item in page.items {
             if let canonical = try await repository.conversation(id: item.id) {
                 try await transcriptService.reconcile(canonical)
+                if canonical.agentBinding == item.agentBinding, canonical.hiddenAt == item.hiddenAt,
+                   let message = canonical.messages.last {
+                    previews[item.id] = ConversationMessagePreview(message: message, binding: item.agentBinding)
+                }
             }
         }
         return ConversationMetadataBatch(
             items: page.items,
             continuation: page.nextCursor.map { .init(fence: page.fence, cursor: $0) },
-            recreationTokens: page.recreationTokens ?? [:]
+            recreationTokens: page.recreationTokens ?? [:],
+            previews: previews
         )
     }
 

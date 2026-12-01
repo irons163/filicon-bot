@@ -967,7 +967,7 @@ public actor ConversationRepository {
         let hiddenClause = includeHidden ? "" : try visibilityClause(visibility)
         let sql = """
         WITH matched AS (
-          SELECT ms.conversation_id, ms.message_id, ms.role, ms.timestamp, ms.body,
+          SELECT ms.conversation_id, ms.message_id, ms.role, ms.timestamp, ms.body, c.title,
                  bm25(message_search) AS score
           FROM message_search ms JOIN conversations c ON c.id = ms.conversation_id
           WHERE message_search MATCH ? \(hiddenClause)
@@ -975,7 +975,7 @@ public actor ConversationRepository {
           SELECT *, ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY score ASC, timestamp DESC, message_id DESC) AS conversation_rank
           FROM matched
         )
-        SELECT conversation_id,message_id,role,timestamp,body FROM capped
+        SELECT conversation_id,message_id,role,timestamp,body,title FROM capped
         WHERE conversation_rank <= ?
         ORDER BY score ASC,timestamp DESC,message_id DESC LIMIT ?
         """
@@ -991,7 +991,10 @@ public actor ConversationRepository {
                   let role = MessageRole(rawValue: statement.text(2)) else {
                 throw PersistenceError.corrupt(operation: "decode global message search hit")
             }
-            result.append(.init(conversationID: conversationID, messageID: messageID, role: role, timestamp: Date(timeIntervalSince1970: statement.double(3)), snippet: GlobalSearchQuery.snippet(body: statement.text(4), terms: terms)))
+            result.append(.init(conversationID: conversationID, messageID: messageID, role: role,
+                                timestamp: Date(timeIntervalSince1970: statement.double(3)),
+                                snippet: GlobalSearchQuery.snippet(body: statement.text(4), terms: terms),
+                                conversationTitle: statement.text(5)))
         }
         return result
     }
@@ -1002,7 +1005,7 @@ public actor ConversationRepository {
         let terms = GlobalSearchQuery.terms(query).map { $0.lowercased() }
         guard !terms.isEmpty else { return [] }
         let hiddenClause = includeHidden ? "" : try visibilityClause(visibility)
-        let statement = try database.prepare("SELECT m.conversation_id,m.id,m.role,m.created_at,m.text FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.conversation_id IN (SELECT c.id FROM conversations c WHERE 1=1 \(hiddenClause) ORDER BY c.updated_at DESC,c.id DESC LIMIT ?) \(hiddenClause) ORDER BY m.created_at DESC,m.id DESC LIMIT ?", operation: "bounded linear message search")
+        let statement = try database.prepare("SELECT m.conversation_id,m.id,m.role,m.created_at,m.text,c.title FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.conversation_id IN (SELECT c.id FROM conversations c WHERE 1=1 \(hiddenClause) ORDER BY c.updated_at DESC,c.id DESC LIMIT ?) \(hiddenClause) ORDER BY m.created_at DESC,m.id DESC LIMIT ?", operation: "bounded linear message search")
         try statement.bind(GlobalSearchLimits.maximumFallbackConversations, at: 1)
         try statement.bind(GlobalSearchLimits.maximumFallbackMessages, at: 2)
         var perConversation: [UUID: Int] = [:]
@@ -1014,7 +1017,10 @@ public actor ConversationRepository {
             let lower = body.lowercased()
             guard terms.allSatisfy({ lower.contains($0) }) else { continue }
             perConversation[conversationID, default: 0] += 1
-            result.append(.init(conversationID: conversationID, messageID: messageID, role: role, timestamp: Date(timeIntervalSince1970: statement.double(3)), snippet: GlobalSearchQuery.snippet(body: body, terms: terms)))
+            result.append(.init(conversationID: conversationID, messageID: messageID, role: role,
+                                timestamp: Date(timeIntervalSince1970: statement.double(3)),
+                                snippet: GlobalSearchQuery.snippet(body: body, terms: terms),
+                                conversationTitle: statement.text(5)))
         }
         return result
     }
@@ -1034,12 +1040,12 @@ public actor ConversationRepository {
         }
         let sql = """
         WITH matched AS (
-          SELECT ms.conversation_id,ms.message_id,ms.attachment_id,ms.name,ms.mime_type,ms.kind,ms.timestamp,ms.width,ms.height
+          SELECT ms.conversation_id,ms.message_id,ms.attachment_id,ms.name,ms.mime_type,ms.kind,ms.timestamp,ms.width,ms.height,c.title
           FROM \(from) WHERE \(predicate) \(hiddenClause)
         ), capped AS (
           SELECT *,ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY timestamp DESC,message_id DESC,attachment_id ASC) AS conversation_rank FROM matched
         )
-        SELECT conversation_id,message_id,attachment_id,name,mime_type,kind,timestamp,width,height FROM capped
+        SELECT conversation_id,message_id,attachment_id,name,mime_type,kind,timestamp,width,height,title FROM capped
         WHERE conversation_rank <= ? ORDER BY timestamp DESC,message_id DESC,attachment_id ASC LIMIT ?
         """
         let statement = try database.prepare(sql, operation: "global media search")
@@ -1051,7 +1057,11 @@ public actor ConversationRepository {
         while try statement.step() == SQLITE_ROW {
             guard let conversationID = UUID(uuidString: statement.text(0)), let messageID = UUID(uuidString: statement.text(1)), let kind = AttachmentKind(rawValue: statement.text(5)) else { throw PersistenceError.corrupt(operation: "decode global media search hit") }
             let width = statement.int(7), height = statement.int(8)
-            result.append(.init(conversationID: conversationID, messageID: messageID, attachmentID: statement.text(2), name: statement.text(3), mimeType: statement.text(4), kind: kind, timestamp: Date(timeIntervalSince1970: statement.double(6)), width: width > 0 ? width : nil, height: height > 0 ? height : nil))
+            result.append(.init(conversationID: conversationID, messageID: messageID, attachmentID: statement.text(2),
+                                name: statement.text(3), mimeType: statement.text(4), kind: kind,
+                                timestamp: Date(timeIntervalSince1970: statement.double(6)),
+                                width: width > 0 ? width : nil, height: height > 0 ? height : nil,
+                                conversationTitle: statement.text(9)))
         }
         return result
     }

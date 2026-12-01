@@ -37,6 +37,7 @@ import CustomDump
     expectNoDifference(messages.map(\.conversationID), expected)
     expectNoDifference(media.map(\.conversationID), expected)
     expectNoDifference(fallback.map(\.conversationID), expected)
+    #expect(fallback.first?.conversationTitle == conversations[0].title)
     let live = try await store.searchGlobalMessages("needle", latestLiveInputs: conversations.map {
         .init(conversationID: $0.id, messageID: $0.messages[0].id, role: .user,
               timestamp: $0.updatedAt, body: "needle live", isHidden: $0.hiddenAt != nil)

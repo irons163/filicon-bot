@@ -282,7 +282,7 @@
 "Choose useful capabilities" = "便利な機能を選択";
 "Choose…" = "選択…";
 "Circle" = "円";
-"Clear" = "クリア";
+"Clear" = "消去";
 "Clear All" = "全てクリア";
 "Clone" = "複製";
 "Close" = "閉じる";
@@ -1386,7 +1386,7 @@
 "What do you want to automate?" = "自動化したいのは?";
 "Widget" = "ウィジェット";
 "Widget · {0}" = "ウィジェット・{0}";
-"Words in messages" = "メッセージの単語";
+"Words in messages" = "メッセージのキーワード";
 "Work with local files" = "ローカルファイルを扱う";
 "Workflow ID" = "ワークフロー ID";
 "Workflow action '{0}' is not in the allowlist." = "ワークフローのアクション '{0}' は allowlist にはありません。";
@@ -2169,3 +2169,12 @@
 "Allow ChatGPT plan usage to send messages." = "メッセージを送信するには、ChatGPT プランの使用を許可してください。";
 "Use this account" = "このアカウントを使用";
 "Signed out on this Mac. ChatGPT did not confirm remote sign-out." = "この Mac でサインアウトしました。ChatGPT 側のサインアウトは確認できませんでした。";
+"Loading messages…" = "メッセージを読み込み中…";
+"Open ChatGPT Account Settings" = "ChatGPT アカウント設定を開く";
+"Switch to or reconnect this conversation’s ChatGPT account in Settings." = "設定でこの会話の ChatGPT アカウントに切り替えるか、再接続してください。";
+"Jump to settings section" = "設定の項目に移動";
+"Searching…" = "検索中…";
+"No recent files" = "最近のファイルはありません";
+"Open Cloud Agent Settings" = "クラウドエージェント設定を開く";
+"Agent actions" = "エージェントの操作";
+"Conversation storage is unavailable." = "会話のストレージにアクセスできません。";

@@ -282,7 +282,7 @@
 "Choose useful capabilities" = "Elegir las capacidades útiles";
 "Choose…" = "Elegir…";
 "Circle" = "Círculo";
-"Clear" = "Despejado";
+"Clear" = "Borrar";
 "Clear All" = "Despejado todo";
 "Clone" = "Duplicar";
 "Close" = "Cerrar";
@@ -1386,7 +1386,7 @@
 "What do you want to automate?" = "¿Qué quieres automatizar?";
 "Widget" = "Widget";
 "Widget · {0}" = "Widget · {0}";
-"Words in messages" = "Palabras en los mensajes";
+"Words in messages" = "Palabras clave de los mensajes";
 "Work with local files" = "Trabajar con archivos locales";
 "Workflow ID" = "ID de flujo de trabajo";
 "Workflow action '{0}' is not in the allowlist." = "La acción de flujo de trabajo '{0}' no está en el permitido.";
@@ -2169,3 +2169,12 @@
 "Allow ChatGPT plan usage to send messages." = "Permite el uso de tu plan de ChatGPT para enviar mensajes.";
 "Use this account" = "Usar esta cuenta";
 "Signed out on this Mac. ChatGPT did not confirm remote sign-out." = "Se cerró la sesión en este Mac. ChatGPT no confirmó el cierre de sesión remoto.";
+"Loading messages…" = "Cargando mensajes…";
+"Open ChatGPT Account Settings" = "Abrir la configuración de cuentas de ChatGPT";
+"Switch to or reconnect this conversation’s ChatGPT account in Settings." = "En Configuración, selecciona o vuelve a conectar la cuenta de ChatGPT asociada a esta conversación.";
+"Jump to settings section" = "Ir a una sección de ajustes";
+"Searching…" = "Buscando…";
+"No recent files" = "No hay archivos recientes";
+"Open Cloud Agent Settings" = "Abrir ajustes de agentes en la nube";
+"Agent actions" = "Acciones del agente";
+"Conversation storage is unavailable." = "El almacenamiento de conversaciones no está disponible.";

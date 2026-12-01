@@ -80,7 +80,7 @@
 "Image messages are currently supported only for a single peer, not groups." = "目前圖片訊息僅支援單一代理人，不支援群組。";
 " typing…" = "輸入中...";
 "%.1f×" = "%.1f×";
-"A native, macOS-only workspace for mainstream AI providers." = "一個本地的,macOS只用於主流AI提供者的工作空間.";
+"A native, macOS-only workspace for mainstream AI providers." = "在 Mac 上使用主流 AI 服務的原生工作區。";
 "A remote computer is asking this Mac to perform a WebAuthn ceremony. Verify both values before allowing it." = "遠端計算機正在要求這個 Mac 進行WebAuthn 的儀式。 在允許它之前先驗證這兩個值 。";
 "AI providers" = "AI 供應商";
 "AI providers are still loading" = "AI 供應商仍在裝入";
@@ -432,7 +432,7 @@
 "Enter a message before sending." = "傳送前輸入訊息 。";
 "Enter a port from 0 through 65535." = "從 0 到 65535 輸入埠 。";
 "Enter a room name." = "輸入一個房間名稱。";
-"Enter a search above." = "輸入上面的搜尋。";
+"Enter a search above." = "在上方輸入關鍵字。";
 "Enter a valid HTTPS remote-computer endpoint." = "輸入有效的HTTPS遠端計算機端點 。";
 "Enter a valid VNC URL and session token." = "輸入有效的 VNC URL 和會話符號 。";
 "Enter the OAuth client ID." = "輸入OAuth客戶端ID.";
@@ -458,7 +458,7 @@
 "Failed" = "失敗";
 "Feedback URL (optional)" = "意見回饋 URL（選填）";
 "Feedback sent" = "傳送的反饋";
-"File name or type (leave empty for recent)" = "檔名稱或型別( 最近留空)";
+"File name or type (leave empty for recent)" = "檔名或類型（留空顯示近期檔案）";
 "File operation" = "檔案操作";
 "File operation · {0}" = "檔案操作- {0}";
 "File {0}" = "檔案{0}";
@@ -845,7 +845,7 @@
 "Reasoning was reset to disabled because {0} does not support the previous effort." = "因為 {0} 不支援原先的推理強度，已停用推理。";
 "Rebuild Conversation Search Index" = "重建對話搜尋索引";
 "Receive only" = "僅接收";
-"Recent attachments appear automatically." = "最近的附件自動顯示 。";
+"Recent attachments appear automatically." = "這裡會顯示近期附件。";
 "Recent files" = "最近的檔案";
 "Recent inbound" = "最近收到的訊息";
 "Recent ingress audit" = "最近的接收稽核紀錄";
@@ -1382,11 +1382,11 @@
 "Webhook secret is unavailable in Keychain." = "金鑰鏈中找不到 Webhook 金鑰 。";
 "Webhook signature is invalid." = "Webhook 簽章無效。";
 "Webhook timestamp is outside the replay window." = "Webhook時間戳在重播視窗外.";
-"Welcome to Filicon" = "歡迎光臨Filicon";
+"Welcome to Filicon" = "歡迎使用 Filicon";
 "What do you want to automate?" = "你想將什麼自動化?";
 "Widget" = "小工具";
 "Widget · {0}" = "部件- {0}";
-"Words in messages" = "信件中的單詞";
+"Words in messages" = "訊息關鍵字";
 "Work with local files" = "處理本地檔案";
 "Workflow ID" = "工作流程 ID";
 "Workflow action '{0}' is not in the allowlist." = "工作流程動作\"{0}\"不在許可列表中.";
@@ -1432,7 +1432,7 @@
 "unchanged" = "未變更";
 "unpackaged" = "未打包";
 "unread" = "未讀";
-"{0} AI providers available" = "{0} AI 供應商可用";
+"{0} AI providers available" = "支援 {0} 個 AI 供應商";
 "{0} Card failure state could not be persisted: {1}" = "{0} 卡片故障狀態無法持續:{1}";
 "{0} Draft" = "{0} 草稿";
 "{0} Thinking" = "{0} 思考中";
@@ -2169,3 +2169,12 @@
 "Allow ChatGPT plan usage to send messages." = "請允許使用 ChatGPT 方案用量，才能傳送訊息。";
 "Use this account" = "使用此帳號";
 "Signed out on this Mac. ChatGPT did not confirm remote sign-out." = "已在這台 Mac 登出。ChatGPT 尚未確認遠端登出。";
+"Loading messages…" = "正在載入訊息…";
+"Open ChatGPT Account Settings" = "開啟 ChatGPT 帳號設定";
+"Switch to or reconnect this conversation’s ChatGPT account in Settings." = "請在設定中切換至此對話的 ChatGPT 帳號，或重新登入該帳號。";
+"Jump to settings section" = "前往設定區段";
+"Searching…" = "搜尋中…";
+"No recent files" = "沒有近期檔案";
+"Open Cloud Agent Settings" = "開啟雲端代理人設定";
+"Agent actions" = "代理人操作";
+"Conversation storage is unavailable." = "無法存取對話儲存空間。";

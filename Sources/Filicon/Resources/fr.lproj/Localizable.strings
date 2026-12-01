@@ -1386,7 +1386,7 @@
 "What do you want to automate?" = "Que voulez-vous automatiser ?";
 "Widget" = "Widget";
 "Widget · {0}" = "Widget · {0}";
-"Words in messages" = "Mots dans les messages";
+"Words in messages" = "Mots-clés des messages";
 "Work with local files" = "Travailler avec les fichiers locaux";
 "Workflow ID" = "ID du flux de travail";
 "Workflow action '{0}' is not in the allowlist." = "L'action de flux de travail '{0}' n'est pas dans la liste des permis.";
@@ -2169,3 +2169,12 @@
 "Allow ChatGPT plan usage to send messages." = "Autorisez l’utilisation de votre offre ChatGPT pour envoyer des messages.";
 "Use this account" = "Utiliser ce compte";
 "Signed out on this Mac. ChatGPT did not confirm remote sign-out." = "Déconnexion effectuée sur ce Mac. ChatGPT n’a pas confirmé la déconnexion à distance.";
+"Loading messages…" = "Chargement des messages…";
+"Open ChatGPT Account Settings" = "Ouvrir les réglages des comptes ChatGPT";
+"Switch to or reconnect this conversation’s ChatGPT account in Settings." = "Dans les réglages, sélectionnez ou reconnectez le compte ChatGPT associé à cette conversation.";
+"Jump to settings section" = "Accéder à une section des réglages";
+"Searching…" = "Recherche en cours…";
+"No recent files" = "Aucun fichier récent";
+"Open Cloud Agent Settings" = "Ouvrir les réglages des agents cloud";
+"Agent actions" = "Actions de l’agent";
+"Conversation storage is unavailable." = "Le stockage des conversations est indisponible.";

@@ -30,7 +30,6 @@ struct GroupWorkspaceView: View {
                     HStack {
                         Text(l10n("Group chat")).font(.system(size: 14, weight: .semibold))
                         Spacer()
-                        FiliconIconButton(label: l10n("New Group Chat"), systemName: "plus") { showingNewGroup = true }
                     }.padding(.horizontal, 24).frame(height: 54)
                     Spacer()
                     HStack(alignment: .bottom, spacing: 6) {
@@ -38,18 +37,15 @@ struct GroupWorkspaceView: View {
                         PetAvatarImage(pet: .codex).frame(width: 74, height: 82)
                         PetAvatarImage(pet: .dewey).frame(width: 50, height: 58)
                     }.padding(.bottom, 20)
-                    Text(l10n("A little team. A lot of possibility."))
-                        .font(.system(size: 25, weight: .semibold, design: .rounded))
-                        .multilineTextAlignment(.center)
                     Text(l10n("Bring your agents together and start a conversation."))
-                        .font(.system(size: 13)).foregroundStyle(FiliconTheme.textSecondary)
-                        .multilineTextAlignment(.center).padding(.top, 10)
+                        .font(.callout).foregroundStyle(FiliconTheme.textSecondary)
+                        .multilineTextAlignment(.center)
                     Button(l10n("Create your first group")) { showingNewGroup = true }
                         .buttonStyle(FiliconPrimaryButtonStyle()).padding(.top, 22)
                     Spacer()
-                    Text(l10n("Filicon")).font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(FiliconTheme.textTertiary).padding(.bottom, 24)
-                }.padding(.horizontal, 24)
+                }
+                .padding(.horizontal, 24)
+                .navigationTitle(l10n("Group Chats"))
             }
         }
         .background(FiliconTheme.canvas)
@@ -97,8 +93,13 @@ struct GroupConversationView: View {
     private var folderRequests: [WorkspaceFolderRequest] {
         model.pendingWorkspaceFolders.filter { $0.conversationID == approvalScopeID }
     }
-    private var mentionMemberNames: [String] {
-        model.agents.filter { group.memberIDs.contains($0.id) && $0.archivedAt == nil }.map(\.name)
+    private var activeMembers: [AgentProfile] {
+        model.agents.filter { group.memberIDs.contains($0.id) && $0.archivedAt == nil }
+    }
+    private var mentionMemberNames: [String] { activeMembers.map(\.name) }
+    private var canSend: Bool {
+        !isRunning && !posting && !importingImages && !activeMembers.isEmpty
+            && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty)
     }
     private var mentionQuery: GroupMentionCompletion.Query? {
         guard composerFocused, !composerComposing,
@@ -132,7 +133,7 @@ struct GroupConversationView: View {
                         .padding(.horizontal, 24).padding(.top, 8)
                         .accessibilityIdentifier("group-workspace-folder-actions")
                     }
-                    composer
+                    composer(inline: inline)
                 }.frame(maxWidth: .infinity)
                 if inline && inspectorVisible {
                     Rectangle().fill(FiliconTheme.border.opacity(0.5)).frame(width: 1)
@@ -146,21 +147,24 @@ struct GroupConversationView: View {
                 .frame(width: 340, height: 650)
         }
         .background(FiliconTheme.canvas)
+        .navigationTitle(group.name)
         .onChange(of: model.settings.accountScope) { threadPresentation = .init() }
     }
 
     private func header(inline: Bool) -> some View {
         HStack(spacing: 9) {
             GroupAvatar(group: group, agents: model.agents, size: 26)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(group.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                Text(l10n("\(group.memberIDs.count) members"))
+                Text(l10n("\(activeMembers.count) members"))
                     .font(.system(size: 10)).foregroundStyle(FiliconTheme.textTertiary)
             }
             Spacer(minLength: 8)
             FiliconIconButton(label: l10n("Computer"), systemName: "display", size: 28) { model.selectRoute(.computer) }
             FiliconIconButton(label: l10n("Group settings"), systemName: "sidebar.right", size: 28) {
-                if inline { inspectorVisible.toggle() } else { compactInspectorPresented = true }
+                if inline && inspectorVisible { inspectorVisible = false }
+                else { showGroupSettings(inline: inline) }
             }.accessibilityIdentifier("group-inspector-toggle")
         }
         .padding(.horizontal, 20).frame(height: 54)
@@ -269,22 +273,18 @@ struct GroupConversationView: View {
         threadPresentation.didReveal(id)
     }
 
-    private var composer: some View {
+    private func showGroupSettings(inline: Bool) {
+        if inline { inspectorVisible = true }
+        else { compactInspectorPresented = true }
+    }
+
+    private func composer(inline: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            DisclosureGroup(l10n("Tools & connections")) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(l10n("Integrations are managed in MCP Servers and Plugins. Gmail installation cards are not supported in chat."))
-                    Text(l10n("Text-only providers cannot use Filicon tools."))
-                    HStack {
-                        Button(l10n("MCP Servers")) { model.selectRoute(.mcp) }
-                        Button(l10n("Plugins")) { model.selectRoute(.plugins) }
-                    }
-                }.padding(.top, 6)
-            }
-            .font(.caption).foregroundStyle(FiliconTheme.textSecondary)
-            if group.memberIDs.isEmpty {
-                Text(l10n("Add members to start chatting."))
-                    .font(.caption).foregroundStyle(FiliconTheme.textSecondary)
+            if activeMembers.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack { noMembersMessage; groupSettingsButton(inline: inline) }
+                    VStack(alignment: .leading) { noMembersMessage; groupSettingsButton(inline: inline) }
+                }
             }
             if !images.isEmpty {
                 GroupImageDraftPreview(onRemove: removeImages) {
@@ -298,32 +298,66 @@ struct GroupConversationView: View {
                     onCancel: cancelReply)
                     .disabled(posting)
             }
-            HStack(alignment: .bottom, spacing: 10) {
-                FiliconIconButton(label: l10n("Attach images…"), systemName: "photo.badge.plus", size: 30, action: attachImages)
-                    .disabled(isRunning || posting || importingImages)
-                    .accessibilityIdentifier("group-attach-images")
+            VStack(alignment: .leading, spacing: 5) {
                 GroupComposerEditor(
                     text: $draft, selection: $composerSelection,
                     focused: $composerFocused, composing: $composerComposing,
                     placeholder: l10n("Message the group; @name and @everyone are supported"),
                     onCommand: composerCommand
                 )
-                if isRunning {
-                    FiliconIconButton(label: l10n("Stop"), systemName: "stop.fill", size: 30, isProminent: true, action: stop)
-                } else {
-                    FiliconIconButton(label: l10n("Send"), systemName: "arrow.up", size: 30, isProminent: true, action: send)
-                        .disabled((draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty) || group.memberIDs.isEmpty || posting || importingImages)
-                        .keyboardShortcut(.return, modifiers: .command)
-                }
+                .padding(.horizontal, 8)
+                composerActions
             }
-            .padding(10)
-            .background(FiliconTheme.input, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(FiliconTheme.border.opacity(0.6), lineWidth: 1))
+            .padding(9)
+            .background(FiliconTheme.input, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(FiliconTheme.borderStrong, lineWidth: 0.8))
         }
-        .padding(.horizontal, 22).padding(.top, 8).padding(.bottom, 22)
+        .frame(maxWidth: 760)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 17)
         .disabled(!model.isBootstrapped)
         .onChange(of: mentionQuery) { selectedMention = 0 }
         .onChange(of: mentionCandidates.map(\.id)) { selectedMention = 0 }
+    }
+
+    private var noMembersMessage: some View {
+        Label(l10n("Add members to start chatting."), systemImage: "person.2")
+            .font(.callout)
+            .foregroundStyle(FiliconTheme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func groupSettingsButton(inline: Bool) -> some View {
+        Button(l10n("Group settings")) { showGroupSettings(inline: inline) }
+            .controlSize(.small)
+            .accessibilityIdentifier("group-add-members-settings")
+    }
+
+    private var composerActions: some View {
+        HStack(spacing: 6) {
+            FiliconIconButton(label: l10n("Attach images…"), systemName: "photo.badge.plus", size: 32, action: attachImages)
+                .disabled(isRunning || posting || importingImages || activeMembers.isEmpty)
+                .accessibilityIdentifier("group-attach-images")
+            Menu {
+                Button(l10n("MCP Servers")) { model.selectRoute(.mcp) }
+                Button(l10n("Plugins")) { model.selectRoute(.plugins) }
+            } label: {
+                Image(systemName: "server.rack").frame(width: 32, height: 32)
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+            .accessibilityLabel(l10n("Tools & connections"))
+            .help(l10n("Tools & connections"))
+            Spacer(minLength: 8)
+            if importingImages || posting { ProgressView().controlSize(.small) }
+            if isRunning {
+                FiliconIconButton(label: l10n("Stop"), systemName: "stop.fill", size: 32, isDestructive: true, action: stop)
+            } else {
+                FiliconIconButton(label: l10n("Send"), systemName: "arrow.up", size: 32, isProminent: true, action: send)
+                    .disabled(!canSend)
+                    .opacity(canSend ? 1 : 0.45)
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+        }
     }
 
     private func replyAuthor(for message: RoomMessage) -> String? {
@@ -441,10 +475,8 @@ struct GroupConversationView: View {
     }
 
     private func send() {
-        guard !isRunning, !posting, !importingImages, !group.memberIDs.isEmpty,
-              !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty else { return }
-        let members = model.agents.filter { group.memberIDs.contains($0.id) && $0.archivedAt == nil }
-        if let unknown = GroupService.unknownMentions(in: draft, members: members).first {
+        guard canSend else { return }
+        if let unknown = GroupService.unknownMentions(in: draft, members: activeMembers).first {
             model.errorMessage = l10n("No group member matches @\(unknown). Add the member or choose an existing name.")
             return
         }
@@ -1439,9 +1471,7 @@ struct GroupInspector: View {
         let _ = locale.identifier
         VStack(spacing: 0) {
             HStack {
-                FiliconIconButton(label: l10n("Back"), systemName: "chevron.left", size: 24, action: onClose)
-                Spacer()
-                Text(l10n("Settings")).font(.system(size: 12, weight: .semibold))
+                Text(l10n("Group settings")).font(.system(size: 12, weight: .semibold))
                 Spacer()
                 FiliconIconButton(label: l10n("Close"), systemName: "xmark", size: 24, action: onClose)
             }.padding(.horizontal, 14).frame(height: 54)

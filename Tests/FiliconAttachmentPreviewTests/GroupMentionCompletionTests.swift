@@ -93,6 +93,8 @@ struct GroupMentionCompletionTests {
         #expect(GroupComposerTextView.command(for: try key(125)) == .next)
         #expect(GroupComposerTextView.command(for: try key(126)) == .previous)
         #expect(GroupComposerTextView.command(for: try key(36)) == .submit)
+        #expect(GroupComposerTextView.command(for: try key(36, modifiers: .command)) == .submit)
+        #expect(GroupComposerTextView.command(for: try key(36, modifiers: .shift)) == nil)
         #expect(GroupComposerTextView.command(for: try key(36, modifiers: .option)) == nil)
         #expect(GroupComposerTextView.command(for: try key(125, modifiers: .shift)) == nil)
         #expect(GroupComposerTextView.command(for: try key(48)) == .accept)
@@ -113,6 +115,17 @@ struct GroupMentionCompletionTests {
         editor.keyDown(with: try key(36))
         #expect(commands == [.submit])
         #expect(editor.string == "@工")
+    }
+
+    @MainActor @Test func shiftReturnAddsANewlineWithoutSubmitting() throws {
+        let editor = GroupComposerTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 80))
+        editor.string = "First line"
+        editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+        var sent = false
+        editor.onCommand = { _, _, _ in sent = true; return true }
+        editor.keyDown(with: try key(36, modifiers: .shift))
+        #expect(!sent)
+        #expect(editor.string == "First line\n")
     }
 
     @MainActor @Test func markedTextDoesNotTriggerCompletionOrSubmit() throws {

@@ -8,13 +8,16 @@ import FiliconDomain
 /// inferred AgentProfile relationship.
 public struct GlobalMessageSearchHit: Hashable, Sendable {
     public let conversationID: UUID
+    public let conversationTitle: String?
     public let messageID: UUID
     public let role: MessageRole
     public let timestamp: Date
     public let snippet: String
 
-    public init(conversationID: UUID, messageID: UUID, role: MessageRole, timestamp: Date, snippet: String) {
+    public init(conversationID: UUID, messageID: UUID, role: MessageRole, timestamp: Date, snippet: String,
+                conversationTitle: String? = nil) {
         self.conversationID = conversationID
+        self.conversationTitle = conversationTitle
         self.messageID = messageID
         self.role = role
         self.timestamp = timestamp
@@ -24,6 +27,7 @@ public struct GlobalMessageSearchHit: Hashable, Sendable {
 
 public struct GlobalMediaSearchHit: Hashable, Sendable {
     public let conversationID: UUID
+    public let conversationTitle: String?
     public let messageID: UUID
     public let attachmentID: String
     public let name: String
@@ -42,9 +46,11 @@ public struct GlobalMediaSearchHit: Hashable, Sendable {
         kind: AttachmentKind,
         timestamp: Date,
         width: Int? = nil,
-        height: Int? = nil
+        height: Int? = nil,
+        conversationTitle: String? = nil
     ) {
         self.conversationID = conversationID
+        self.conversationTitle = conversationTitle
         self.messageID = messageID
         self.attachmentID = attachmentID
         self.name = name

@@ -432,7 +432,7 @@
 "Enter a message before sending." = "发送前输入消息 。";
 "Enter a port from 0 through 65535." = "从 0 到 65535 输入端口 。";
 "Enter a room name." = "输入一个房间名称。";
-"Enter a search above." = "输入上面的搜索。";
+"Enter a search above." = "在上方输入关键词。";
 "Enter a valid HTTPS remote-computer endpoint." = "输入有效的HTTPS远程计算机端点 。";
 "Enter a valid VNC URL and session token." = "输入有效的 VNC URL 和会话符号 。";
 "Enter the OAuth client ID." = "输入OAuth客户端ID.";
@@ -458,7 +458,7 @@
 "Failed" = "失败";
 "Feedback URL (optional)" = "意见回馈 URL（选填）";
 "Feedback sent" = "发送的反馈";
-"File name or type (leave empty for recent)" = "文件名称或类型( 最近留空)";
+"File name or type (leave empty for recent)" = "文件名或类型（留空显示近期文件）";
 "File operation" = "文件操作";
 "File operation · {0}" = "文件操作- {0}";
 "File {0}" = "档案{0}";
@@ -845,7 +845,7 @@
 "Reasoning was reset to disabled because {0} does not support the previous effort." = "因为 {0} 不支援原先的推理强度，已停用推理。";
 "Rebuild Conversation Search Index" = "重建对话搜寻索引";
 "Receive only" = "仅接收";
-"Recent attachments appear automatically." = "最近的附件自动显示 。";
+"Recent attachments appear automatically." = "这里会显示近期附件。";
 "Recent files" = "最近的文件";
 "Recent inbound" = "最近收到的讯息";
 "Recent ingress audit" = "最近的接收稽核纪录";
@@ -1386,7 +1386,7 @@
 "What do you want to automate?" = "你想将什么自动化?";
 "Widget" = "小工具";
 "Widget · {0}" = "部件- {0}";
-"Words in messages" = "信件中的单词";
+"Words in messages" = "消息关键词";
 "Work with local files" = "处理本地文件";
 "Workflow ID" = "工作流程标识";
 "Workflow action '{0}' is not in the allowlist." = "工作流程动作\"{0}\"不在许可列表中.";
@@ -2169,3 +2169,12 @@
 "Allow ChatGPT plan usage to send messages." = "请允许使用 ChatGPT 套餐额度，以发送消息。";
 "Use this account" = "使用此账户";
 "Signed out on this Mac. ChatGPT did not confirm remote sign-out." = "已在这台 Mac 上登出。ChatGPT 尚未确认远程登出。";
+"Loading messages…" = "正在加载消息…";
+"Open ChatGPT Account Settings" = "打开 ChatGPT 帐号设置";
+"Switch to or reconnect this conversation’s ChatGPT account in Settings." = "请在设置中切换到此对话的 ChatGPT 帐号，或重新登录该帐号。";
+"Jump to settings section" = "前往设置分区";
+"Searching…" = "正在搜索…";
+"No recent files" = "没有近期文件";
+"Open Cloud Agent Settings" = "打开云端代理设置";
+"Agent actions" = "代理操作";
+"Conversation storage is unavailable." = "无法访问会话存储。";

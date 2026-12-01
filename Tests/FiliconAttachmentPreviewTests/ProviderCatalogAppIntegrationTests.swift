@@ -105,6 +105,25 @@ private actor AppCatalogProvider: AIProvider, DynamicModelCatalogProviding {
 
 @Suite("Provider catalog app integration", EnglishUITrait())
 struct ProviderCatalogAppIntegrationTests {
+    @Test(.timeLimit(.minutes(1))) @MainActor func inactiveChatGPTAccountUsesInlineRecoveryWithoutCatalogAlert() async throws {
+        let root = TestScratch.directory.appending(path: "FiliconInactivePlan-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let providerID = ProviderID(rawValue: "chatgpt-plan-" + String(repeating: "a", count: 64))
+        let conversation = Conversation(providerID: providerID, modelID: "test-model")
+        let store = ConversationStore(fileURL: root.appending(path: "conversations.json"))
+        try await store.save([conversation])
+        let app = AppModel(applicationSupportRoot: root, bootstrapImmediately: false)
+        await app.bootstrap()
+        app.selection = conversation.id
+        await app.refreshModels(forceRefresh: true)
+
+        #expect(app.chatGPTPlanAccountIsUnavailable(for: providerID))
+        #expect(app.selectedConversationConfigurationError == "Switch to or reconnect this conversation’s ChatGPT account in Settings.")
+        #expect(app.modelCatalogError == nil)
+        #expect(app.errorMessage == nil)
+        #expect(app.selectedConversation?.providerID == providerID)
+    }
+
     @Test(.timeLimit(.minutes(1))) @MainActor func protectedProviderKeyPreservesChatAndPDFUntilRecovery() async throws {
         let root = TestScratch.directory.appending(path: "filicon-catalog-keychain-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

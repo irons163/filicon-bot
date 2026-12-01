@@ -948,8 +948,14 @@ struct ChatConfigurationPopover: View {
                 get: { model.pendingModelProviderID ?? conversation.providerID },
                 set: { model.updateRoute(providerID: $0) }
             )) {
+                if model.chatGPTPlanAccountIsUnavailable(for: conversation.providerID) {
+                    Text(l10n("ChatGPT plan") + " · " + l10n("Unavailable"))
+                        .tag(conversation.providerID)
+                        .disabled(true)
+                }
                 ForEach(model.descriptors) { descriptor in
-                    Text(descriptor.displayName).tag(descriptor.id)
+                    Text(AppModel.isChatGPTPlanRoute(descriptor.id) ? l10n("ChatGPT plan") : descriptor.displayName)
+                        .tag(descriptor.id)
                 }
             }
             .pickerStyle(.menu)
@@ -963,7 +969,8 @@ struct ChatConfigurationPopover: View {
                 }
             }
             .pickerStyle(.menu)
-            .disabled(conversation.agentBinding != nil || model.pendingModelProviderID != nil)
+            .disabled(conversation.agentBinding != nil || model.pendingModelProviderID != nil
+                || model.availableModels.isEmpty)
             if let binding = conversation.agentBinding {
                 Text(model.agents.first(where: { $0.id == binding.agentID })?.name
                     ?? l10n("The selected agent is unavailable."))
@@ -1062,6 +1069,29 @@ struct ChatDetailView: View {
     @State private var replyJumpTargetID: UUID?
     @FocusState private var findFieldFocused: Bool
 
+    private var title: String {
+        conversation.title == "New conversation" ? l10n("New Conversation") : conversation.title
+    }
+
+    private var providerName: String {
+        if AppModel.isChatGPTPlanRoute(conversation.providerID) { return l10n("ChatGPT plan") }
+        return model.descriptors.first(where: { $0.id == conversation.providerID })?.displayName
+            ?? conversation.providerID.rawValue
+    }
+
+    private var hasComposerContent: Bool {
+        !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.pendingAttachments.isEmpty
+    }
+
+    private var composerSendBlock: String? {
+        if model.isImportingAttachments(in: conversation.id) {
+            return l10n("Wait for attachments to finish importing before sending.")
+        }
+        return model.selectedProviderCredentialIssue.map { FiliconLocalization.message($0.message) }
+            ?? model.selectedConversationConfigurationError
+            ?? model.pendingAttachmentSupportError
+    }
+
     init(conversation: Conversation) {
         self.conversation = conversation
         _transcript = State(initialValue: TranscriptPresentationState(messages: conversation.messages))
@@ -1074,8 +1104,8 @@ struct ChatDetailView: View {
         let activityCheck = model.conversationSpendGuardPresentation(id: conversation.id)
         VStack(spacing: 0) {
             FiliconChatHeader(
-                title: conversation.title == "New conversation" ? l10n("New Conversation") : conversation.title,
-                providerName: model.descriptors.first(where: { $0.id == conversation.providerID })?.displayName ?? conversation.providerID.rawValue,
+                title: title,
+                providerName: providerName,
                 modelName: model.availableModels.first(where: { $0.id == conversation.modelID })?.displayName ?? conversation.modelID.rawValue,
                 isWorking: model.isConversationWorking(conversation.id),
                 isLoadingCatalog: model.isLoadingModelSelection,
@@ -1098,12 +1128,13 @@ struct ChatDetailView: View {
                         if conversation.messages.isEmpty && activityCheck == nil && !model.loadingMessageHistory.contains(conversation.id) {
                             VStack(spacing: 14) {
                                 PetAvatarImage(pet: .codex).frame(width: 72, height: 80)
-                                Text(l10n("New Conversation")).font(.system(size: 23, weight: .semibold, design: .rounded))
-                                Text(l10n("Message")).font(.system(size: 13)).foregroundStyle(FiliconTheme.textTertiary)
-                            }.frame(maxWidth: .infinity).padding(.vertical, 100)
+                                Text(l10n("No messages"))
+                                    .font(.callout)
+                                    .foregroundStyle(FiliconTheme.textSecondary)
+                            }.frame(maxWidth: .infinity).padding(.vertical, 64)
                         }
                         if conversation.messages.isEmpty && model.loadingMessageHistory.contains(conversation.id) {
-                            ProgressView("Loading messages…")
+                            ProgressView(l10n("Loading messages…"))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 24)
                         }
@@ -1182,6 +1213,14 @@ struct ChatDetailView: View {
                 ViewThatFits(in: .horizontal) {
                     HStack { credentialRecoveryText(issue); openProviderSettingsButton }
                     VStack(alignment: .leading) { credentialRecoveryText(issue); openProviderSettingsButton }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+            } else if model.chatGPTPlanAccountIsUnavailable(for: conversation.providerID),
+                      let message = model.selectedConversationConfigurationError {
+                ViewThatFits(in: .horizontal) {
+                    HStack { chatGPTAccountRecoveryText(message); openChatGPTAccountSettingsButton }
+                    VStack(alignment: .leading) { chatGPTAccountRecoveryText(message); openChatGPTAccountSettingsButton }
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 8)
@@ -1267,74 +1306,20 @@ struct ChatDetailView: View {
                     }
                 }.padding(.horizontal).padding(.top, 6)
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                FiliconIconButton(label: l10n("Attach"), systemName: "paperclip", size: 32) { showingImporter = true }
-                    .disabled(model.isImportingAttachments(in: conversation.id) || !model.selectedModelSupportsAttachments)
-                    .help(model.selectedModelAttachmentError ?? l10n("Attach a file"))
-                FiliconIconButton(label: l10n("Paste files"), systemName: "doc.on.clipboard", size: 32) { model.pasteAttachments() }
-                    .disabled(!model.selectedModelSupportsAttachments)
-                    .help(model.selectedModelAttachmentError ?? l10n("Paste a file or image"))
-                Menu {
-                    ForEach(model.mcpAccountDefinitions) { definition in
-                        ForEach(definition.accounts) { slot in
-                            Button("\(definition.displayName) · \(slot.displayName)") {
-                                mcpBrowser = model.makeMCPResourceBrowser(definition: definition, slot: slot,
-                                                                           conversationID: conversation.id)
-                            }.disabled(!model.canBrowseMCPResources(definition: definition, slot: slot))
-                        }
-                    }
-                } label: {
-                    Image(systemName: "server.rack").frame(width: 32, height: 32)
-                }
-                .menuStyle(.borderlessButton).fixedSize()
-                .accessibilityLabel(l10n("Add MCP content"))
-                .help(l10n("Browse MCP resources and prompts"))
-                .disabled(!model.isCurrentComposerDraftReady || !model.mcpAccountDefinitions.contains { definition in
-                    definition.accounts.contains { model.canBrowseMCPResources(definition: definition, slot: $0) }
-                })
+            VStack(alignment: .leading, spacing: 5) {
                 TextField(l10n("Message"), text: $model.draft, axis: .vertical)
                     .lineLimit(1...4)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .foregroundStyle(FiliconTheme.textPrimary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 6)
-                    .frame(minHeight: 34, maxHeight: 54)
-                    .onSubmit { Task { await model.sendButtonTapped() } }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 7)
+                    .onSubmit {
+                        guard hasComposerContent else { return }
+                        Task { await model.sendButtonTapped() }
+                    }
                     .help(l10n("Type / after a space to reference an enabled workflow"))
-                VoiceComposerControls(
-                    controller: model.voiceComposer,
-                    accept: model.acceptVoiceResult,
-                    supportsAudio: model.selectedModelSupportsAudio,
-                    unsupportedAudioHelp: model.selectedModelAudioError
-                )
-                if model.isConversationWorking(conversation.id) {
-                    FiliconIconButton(label: l10n("Stop"), systemName: "stop.fill", size: 32, isDestructive: true, action: model.cancel)
-                }
-                if !model.isConversationWorking(conversation.id)
-                    || model.canPrioritizeIncomingWithHumanMessage(conversation.id)
-                        && (!model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.pendingAttachments.isEmpty) {
-                    FiliconIconButton(
-                        label: l10n("Send"),
-                        systemName: "arrow.up",
-                        size: 32,
-                        isProminent: true
-                    ) { Task { await model.sendButtonTapped() } }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(
-                        model.isImportingAttachments(in: conversation.id)
-                            || model.selectedProviderCredentialIssue != nil
-                            || model.selectedConversationConfigurationError != nil
-                            || model.pendingAttachmentSupportError != nil
-                    )
-                    .help(
-                        (model.isImportingAttachments(in: conversation.id) ? l10n("Wait for attachments to finish importing before sending.") : nil)
-                            ?? model.selectedProviderCredentialIssue.map { FiliconLocalization.message($0.message) }
-                            ?? model.selectedConversationConfigurationError
-                            ?? model.pendingAttachmentSupportError
-                            ?? l10n("Send message")
-                    )
-                }
+                composerActions
             }
             .padding(9)
             .background(FiliconTheme.input, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -1346,7 +1331,7 @@ struct ChatDetailView: View {
             .padding(.bottom, 17)
             .background(FiliconTheme.canvas)
             .disabled(!model.isComposerAvailable)
-        }.navigationTitle(conversation.title).task(id: conversation.id) { await chatPresented() }
+        }.navigationTitle(title).task(id: conversation.id) { await chatPresented() }
             .confirmationDialog(l10n("Remove saved draft copy?"), isPresented: $confirmingLegacyRemoval,
                 titleVisibility: .visible, presenting: legacyRemoval) { request in
                 Button(l10n("Remove saved copy"), role: .destructive) {
@@ -1388,7 +1373,7 @@ struct ChatDetailView: View {
             }
             .sheet(isPresented: $showingOutline) {
                 ConversationOutlineView(
-                    title: conversation.title,
+                    title: title,
                     items: ConversationOutlineProjection.make(messages: conversation.messages)
                 ) { id in
                     guard transcript.exposeMessage(id: id, in: conversation.messages) else { return }
@@ -1399,6 +1384,59 @@ struct ChatDetailView: View {
                     }
                 }
             }
+    }
+
+    private var composerActions: some View {
+        HStack(spacing: 6) {
+            FiliconIconButton(label: l10n("Attach"), systemName: "paperclip", size: 32) { showingImporter = true }
+                .disabled(model.isImportingAttachments(in: conversation.id) || !model.selectedModelSupportsAttachments)
+                .help(model.selectedModelAttachmentError ?? l10n("Attach a file"))
+            FiliconIconButton(label: l10n("Paste files"), systemName: "doc.on.clipboard", size: 32) { model.pasteAttachments() }
+                .disabled(!model.selectedModelSupportsAttachments)
+                .help(model.selectedModelAttachmentError ?? l10n("Paste a file or image"))
+            Menu {
+                ForEach(model.mcpAccountDefinitions) { definition in
+                    ForEach(definition.accounts) { slot in
+                        Button("\(definition.displayName) · \(slot.displayName)") {
+                            mcpBrowser = model.makeMCPResourceBrowser(definition: definition, slot: slot,
+                                                                       conversationID: conversation.id)
+                        }
+                        .disabled(!model.canBrowseMCPResources(definition: definition, slot: slot))
+                    }
+                }
+            } label: {
+                Image(systemName: "server.rack").frame(width: 32, height: 32)
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+            .accessibilityLabel(l10n("Add MCP content"))
+            .help(l10n("Browse MCP resources and prompts"))
+            .disabled(!model.isCurrentComposerDraftReady || !model.mcpAccountDefinitions.contains { definition in
+                definition.accounts.contains { model.canBrowseMCPResources(definition: definition, slot: $0) }
+            })
+
+            Spacer(minLength: 8)
+
+            VoiceComposerControls(
+                controller: model.voiceComposer,
+                accept: model.acceptVoiceResult,
+                supportsAudio: model.selectedModelSupportsAudio,
+                unsupportedAudioHelp: model.selectedModelAudioError
+            )
+            let isWorking = model.isConversationWorking(conversation.id)
+            if isWorking {
+                FiliconIconButton(label: l10n("Stop"), systemName: "stop.fill", size: 32, isDestructive: true, action: model.cancel)
+            }
+            if !isWorking || (model.canPrioritizeIncomingWithHumanMessage(conversation.id) && hasComposerContent) {
+                let canSend = hasComposerContent && composerSendBlock == nil
+                FiliconIconButton(label: l10n("Send"), systemName: "arrow.up", size: 32, isProminent: true) {
+                    Task { await model.sendButtonTapped() }
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!canSend)
+                .opacity(canSend ? 1 : 0.45)
+                .help(composerSendBlock ?? l10n("Send message"))
+            }
+        }
     }
 
     private var recoveryPanelCount: Int {
@@ -1416,10 +1454,26 @@ struct ChatDetailView: View {
 
     private var openProviderSettingsButton: some View {
         Button(l10n("Open AI Provider Settings")) {
-            model.requestedAIProviderSettings = conversation.providerID
+            model.requestedSettingsDestination = .provider(conversation.providerID)
             openSettings()
         }
         .controlSize(.small)
+    }
+
+    private func chatGPTAccountRecoveryText(_ message: String) -> some View {
+        Label(message, systemImage: "person.crop.circle.badge.exclamationmark")
+            .font(.callout)
+            .foregroundStyle(FiliconTheme.warning)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var openChatGPTAccountSettingsButton: some View {
+        Button(l10n("Open ChatGPT Account Settings")) {
+            model.requestedSettingsDestination = .provider(conversation.providerID)
+            openSettings()
+        }
+        .controlSize(.small)
+        .accessibilityIdentifier("open-chatgpt-account-settings")
     }
 
     @ViewBuilder private var composerRecoveryPanels: some View {
@@ -2168,19 +2222,36 @@ private struct SearchWorkspaceView: View {
     var body: some View {
         let _ = uiLocale.identifier
         VStack(alignment: .leading, spacing: 12) {
-            Text(l10n("Search")).font(.title2.bold())
-            Picker(l10n("Search scope"), selection: $model.globalSearchTab) {
-                ForEach(GlobalSearchTab.allCases) { tab in Text(FiliconLocalization.string(tab.rawValue)).tag(tab) }
+            ViewThatFits(in: .horizontal) {
+                scopePicker.pickerStyle(.segmented).fixedSize()
+                scopePicker.pickerStyle(.menu)
             }
-            .pickerStyle(.segmented)
-            HStack {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 TextField(searchPlaceholder, text: $model.searchQuery)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
                     .focused($searchFieldFocused)
                     .onSubmit(model.search)
                     .accessibilityIdentifier("global-search-field")
-                Button(l10n("Search"), action: model.search)
+                if !model.searchQuery.isEmpty {
+                    Button {
+                        model.searchQuery = ""
+                        searchFieldFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(l10n("Clear"))
+                    .accessibilityLabel(l10n("Clear"))
+                    .accessibilityIdentifier("global-search-clear")
+                }
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: 8))
             searchContent
         }
         .padding()
@@ -2189,6 +2260,14 @@ private struct SearchWorkspaceView: View {
             await Task.yield()
             searchFieldFocused = true
         }
+    }
+
+    private var scopePicker: some View {
+        Picker(l10n("Search scope"), selection: $model.globalSearchTab) {
+            ForEach(GlobalSearchTab.allCases) { tab in Text(FiliconLocalization.string(tab.rawValue)).tag(tab) }
+        }
+        .labelsHidden()
+        .accessibilityIdentifier("global-search-scope")
     }
 
     private var searchPlaceholder: String {
@@ -2210,10 +2289,16 @@ private struct SearchWorkspaceView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .task { if model.globalSearchTab == .files { await model.performGlobalSearch() } }
         case .loading:
-            ProgressView("Searching…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            ProgressView(l10n("Searching…")).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .empty:
-            ContentUnavailableView.search(text: model.searchQuery)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Group {
+                if model.globalSearchTab == .files, model.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ContentUnavailableView(l10n("No recent files"), systemImage: "paperclip")
+                } else {
+                    ContentUnavailableView.search(text: model.searchQuery)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .failed(let message):
             searchUnavailable(title: l10n("Search failed"), message: message, symbol: "exclamationmark.triangle")
         case .unavailable(let message):
@@ -2229,9 +2314,11 @@ private struct SearchWorkspaceView: View {
             List(model.searchResults) { conversation in
                 Button { model.openSearchResult(conversation) } label: {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(conversation.title)
+                        Text(model.conversationTitle(for: conversation.id, fallback: conversation.title))
                         Text(conversation.updatedAt, style: .relative).font(.caption).foregroundStyle(.secondary)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
         case .messages:
@@ -2239,14 +2326,17 @@ private struct SearchWorkspaceView: View {
                 Button { Task { await model.openGlobalMessageSearchHit(hit) } } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text(model.conversationTitle(for: hit.conversationID)).fontWeight(.semibold)
+                            Text(model.conversationTitle(for: hit.conversationID, fallback: hit.conversationTitle)).fontWeight(.semibold)
                             Spacer()
                             Text(hit.timestamp, style: .relative).font(.caption).foregroundStyle(.secondary)
                         }
                         Text(hit.snippet).lineLimit(3).foregroundStyle(.primary)
                         Text(hit.role == .user ? l10n("You") : FiliconLocalization.string(hit.role.rawValue.capitalized))
                             .font(.caption).foregroundStyle(.secondary)
-                    }.padding(.vertical, 3)
+                    }
+                    .padding(.vertical, 3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
         case .files:
@@ -2256,12 +2346,14 @@ private struct SearchWorkspaceView: View {
                         Image(systemName: searchFileIcon(hit.kind)).frame(width: 24)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(hit.name).fontWeight(.semibold)
-                            Text("\(model.conversationTitle(for: hit.conversationID)) · \(hit.mimeType)")
+                            Text("\(model.conversationTitle(for: hit.conversationID, fallback: hit.conversationTitle)) · \(hit.mimeType)")
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer()
                         Text(hit.timestamp, style: .relative).font(.caption).foregroundStyle(.secondary)
-                    }.padding(.vertical, 3)
+                    }
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
         }
@@ -2271,7 +2363,7 @@ private struct SearchWorkspaceView: View {
         ContentUnavailableView {
             Label(title, systemImage: symbol)
         } description: {
-            Text(message)
+            Text(FiliconLocalization.message(message))
         } actions: {
             Button(l10n("Try Again")) { model.search() }
         }
@@ -3693,7 +3785,29 @@ private struct MCPServerEditor: View {
 }
 
 struct SettingsView: View {
-    private static let aiProviderSettingsAnchor = "ai-provider-settings"
+    private enum SettingsSection: String, CaseIterable {
+        case storage = "Storage and recovery"
+        case appearance = "Appearance and locale"
+        case conversationDefaults = "Conversation defaults"
+        case providers = "AI providers"
+        case chatGPTPlan = "ChatGPT plan"
+        case cloudAgents = "Cloud agents"
+        case notifications = "Notifications"
+        case localTools = "Local tool permissions"
+        case securityKey = "Security Key"
+        case autoReview = "Auto-review"
+        case workspaceFolders = "Authorized workspace folders"
+        case updates = "Updates"
+        case usage = "Usage"
+
+        var isAvailable: Bool {
+            if !FiliconReleaseProfile.limitedBeta { return true }
+            return switch self {
+            case .storage, .appearance, .conversationDefaults, .providers, .usage: true
+            default: false
+            }
+        }
+    }
     @Environment(\.locale) private var uiLocale
     @EnvironmentObject private var model: AppModel
     @AppStorage(FiliconLocalization.preferenceKey) private var preferredLanguage = AppLanguage.system.rawValue
@@ -3711,12 +3825,29 @@ struct SettingsView: View {
     var body: some View {
         let _ = uiLocale.identifier
         ScrollViewReader { scroll in
-            settingsForm
-                .onChange(of: model.requestedAIProviderSettings, initial: true) { _, _ in
-                    focusRequestedProviderSettings(scroll)
+            VStack(spacing: 0) {
+                HStack {
+                    Menu {
+                        ForEach(SettingsSection.allCases.filter(\.isAvailable), id: \.self) { section in
+                            Button(localized(section.rawValue)) { scroll.scrollTo(section, anchor: .top) }
+                        }
+                    } label: {
+                        Label(localized("Jump to settings section"), systemImage: "list.bullet")
+                    }
+                    .fixedSize()
+                    .accessibilityIdentifier("settings-section-menu")
+                    Spacer(minLength: 0)
                 }
-                .onChange(of: keychainActionInProgress) { _, _ in focusRequestedProviderSettings(scroll) }
-                .onChange(of: showRemoveProviderKeyConfirmation) { _, _ in focusRequestedProviderSettings(scroll) }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 9)
+                Divider()
+                settingsForm
+            }
+            .onChange(of: model.requestedSettingsDestination, initial: true) { _, _ in
+                focusRequestedSettings(scroll)
+            }
+            .onChange(of: keychainActionInProgress) { _, _ in focusRequestedSettings(scroll) }
+            .onChange(of: showRemoveProviderKeyConfirmation) { _, _ in focusRequestedSettings(scroll) }
         }
     }
 
@@ -3727,6 +3858,7 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             PersistenceRecoverySettingsSection()
+                .id(SettingsSection.storage)
             Section(localized("Appearance and locale")) {
                 Picker(localized("Language"), selection: $preferredLanguage) {
                     ForEach(AppLanguage.allCases) { language in
@@ -3751,6 +3883,7 @@ struct SettingsView: View {
                     }
                 }
             }
+            .id(SettingsSection.appearance)
             Section(localized("Conversation defaults")) {
                 if let selected = model.selectedConversation {
                     Button(localized("Use current provider and model as default")) {
@@ -3776,6 +3909,7 @@ struct SettingsView: View {
                     Text(localized("Do not replace")).tag(UnavailableModelFallbackPolicy.none)
                 }
             }
+            .id(SettingsSection.conversationDefaults)
             aiProviderSettings
             if !FiliconReleaseProfile.limitedBeta { chatGPTPlanSettings }
             if !FiliconReleaseProfile.limitedBeta {
@@ -3802,6 +3936,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .id(SettingsSection.cloudAgents)
             Section(localized("Notifications")) {
                 HStack {
                     Text(localized("Completion notifications"))
@@ -3815,6 +3950,7 @@ struct SettingsView: View {
                     }
                 }
             }
+            .id(SettingsSection.notifications)
             Section(localized("Local tool permissions")) {
                 Text(localized("Always still creates a signed, exact-operation receipt. Ask pauses the tool call until you allow it once. Never fails closed."))
                     .font(.caption).foregroundStyle(.secondary)
@@ -3837,6 +3973,7 @@ struct SettingsView: View {
                     }
                 }
             }
+            .id(SettingsSection.localTools)
             Section(localized("Security Key")) {
                 Toggle(localized("Use hardware security keys"), isOn: Binding(
                     get: { model.securityKeyEnabled && model.securityKeySupported },
@@ -3851,7 +3988,9 @@ struct SettingsView: View {
                 Text(localized("Bearer credentials remain in macOS Keychain. Authentication Services owns any PIN or biometric prompt; Filicon never collects a PIN and never falls back to a platform passkey."))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            .id(SettingsSection.securityKey)
             AutoReviewSettingsView()
+                .id(SettingsSection.autoReview)
             Section(localized("Authorized workspace folders")) {
                 Text(localized("Local file and process tools can use only these exact folders. Access is stored as macOS security-scoped bookmarks."))
                     .font(.caption).foregroundStyle(.secondary)
@@ -3869,6 +4008,7 @@ struct SettingsView: View {
                 }
                 Button(localized("Authorize Folder…"), action: model.authorizeWorkspaceFolder)
             }
+            .id(SettingsSection.workspaceFolders)
             Section(localized("Updates")) {
                 let update = model.updateSettingsPresentation
                 Picker(localized("Release track"), selection: Binding(
@@ -3924,6 +4064,7 @@ struct SettingsView: View {
                         .accessibilityLabel(Text(updateStatusLabel))
                 }
             }
+            .id(SettingsSection.updates)
             }
             Section(localized("Usage")) {
                 let total = model.settings.usageByAccount.values.reduce(into: UsageCounters()) { partial, account in
@@ -3969,6 +4110,7 @@ struct SettingsView: View {
                 }
                 Button(localized("Reset usage"), role: .destructive) { Task { await model.resetUsage() } }
             }
+            .id(SettingsSection.usage)
         }
             .formStyle(.grouped)
             .background(WindowTitleAccessor(title: l10n("Filicon \(localized("Settings"))")).frame(width: 0, height: 0))
@@ -4011,6 +4153,7 @@ struct SettingsView: View {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
         }
+        .id(SettingsSection.chatGPTPlan)
         .alert(localized("Remove saved ChatGPT connection?"), isPresented: Binding(
             get: { chatGPTAccountToRemove != nil }, set: { if !$0 { chatGPTAccountToRemove = nil } }
         ), presenting: chatGPTAccountToRemove) { account in
@@ -4121,16 +4264,26 @@ struct SettingsView: View {
                 }
             }
         }
-        .id(Self.aiProviderSettingsAnchor)
+        .id(SettingsSection.providers)
     }
 
-    private func focusRequestedProviderSettings(_ scroll: ScrollViewProxy) {
+    private func focusRequestedSettings(_ scroll: ScrollViewProxy) {
         guard !keychainActionInProgress, !showRemoveProviderKeyConfirmation,
-              let requested = model.requestedAIProviderSettings else { return }
-        guard model.descriptors.contains(where: { $0.id == requested && $0.requiresAPIKey }) else { return }
-        provider = requested
-        model.requestedAIProviderSettings = nil
-        DispatchQueue.main.async { scroll.scrollTo(Self.aiProviderSettingsAnchor, anchor: .top) }
+              let destination = model.requestedSettingsDestination else { return }
+        let anchor: SettingsSection
+        switch destination {
+        case .cloudAgents:
+            guard !FiliconReleaseProfile.limitedBeta else { return }
+            anchor = .cloudAgents
+        case .provider(let requested) where !FiliconReleaseProfile.limitedBeta && AppModel.isChatGPTPlanRoute(requested):
+            anchor = .chatGPTPlan
+        case .provider(let requested):
+            guard model.descriptors.contains(where: { $0.id == requested && $0.requiresAPIKey }) else { return }
+            provider = requested
+            anchor = .providers
+        }
+        model.requestedSettingsDestination = nil
+        DispatchQueue.main.async { scroll.scrollTo(anchor, anchor: .top) }
     }
 
     private func performKeychainAction(_ action: @escaping @MainActor () async throws -> String) {

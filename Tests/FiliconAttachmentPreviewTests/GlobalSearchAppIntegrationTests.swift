@@ -22,10 +22,22 @@ struct GlobalSearchAppIntegrationTests {
         #expect(model.searchResults.map(\.id) == [persisted.id])
         #expect(model.globalSearchState == .results)
 
+        model.globalSearchTab = .messages
+        model.searchQuery = "persisted text"
+        #expect(model.globalSearchState == .loading)
+        #expect(model.searchResults.isEmpty)
+        await model.performGlobalSearch()
+        let persistedHit = try #require(model.globalMessageSearchResults.first)
+        #expect(model.conversations.isEmpty)
+        #expect(model.conversationTitle(for: persistedHit.conversationID, fallback: persistedHit.conversationTitle) == "Project Aurora")
+
+        model.searchQuery = " "
+        #expect(model.globalSearchState == .idle)
+        #expect(model.globalMessageSearchResults.isEmpty)
+
         var live = persisted
         live.messages[0].text = "a streaming needle that is newer than the index"
         model.conversations = [live]
-        model.globalSearchTab = .messages
         model.searchQuery = "streaming needle"
         await model.performGlobalSearch()
         #expect(model.globalMessageSearchResults.count == 1)
@@ -56,6 +68,7 @@ struct GlobalSearchAppIntegrationTests {
         await model.performGlobalSearch()
 
         #expect(model.globalMediaSearchResults.map(\.attachmentID) == [recent.id])
+        #expect(model.globalMediaSearchResults.first?.conversationTitle == "Visible")
         #expect(model.globalSearchState == .results)
     }
 

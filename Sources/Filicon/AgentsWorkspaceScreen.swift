@@ -84,23 +84,53 @@ struct AgentsWorkspaceScreen: View {
 
 private struct CloudAgentCatalogView: View {
     @Environment(\.locale) private var uiLocale
+    @Environment(\.openSettings) private var openSettings
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
         let _ = uiLocale.identifier
         Group {
             if model.cloudAgentEndpoint.isEmpty {
-                ContentUnavailableView(
-                    agentString("Cloud agents are not configured"),
-                    systemImage: "cloud.slash",
-                    description: Text(agentString("Add a credential-free HTTPS endpoint and Keychain bearer reference in Settings."))
-                )
-            } else if model.cloudAgentCatalog.isEmpty && !model.isRefreshingCloudAgents {
-                ContentUnavailableView(
-                    agentString("No cloud agents"),
-                    systemImage: "cloud",
-                    description: Text(agentString("Refresh the remote catalog."))
-                )
+                ContentUnavailableView {
+                    Label(agentString("Cloud agents are not configured"), systemImage: "cloud.slash")
+                } description: {
+                    Text(agentString("Add a credential-free HTTPS endpoint and Keychain bearer reference in Settings."))
+                } actions: {
+                    Button(agentString("Open Cloud Agent Settings")) {
+                        model.requestedSettingsDestination = .cloudAgents
+                        openSettings()
+                    }
+                    .accessibilityIdentifier("open-cloud-agent-settings")
+                }
+            } else {
+                configuredCatalog
+            }
+        }
+        .task {
+            if model.cloudAgentCatalog.isEmpty && !model.cloudAgentEndpoint.isEmpty { await model.refreshCloudAgents() }
+        }
+    }
+
+    private var configuredCatalog: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Spacer()
+                if model.isRefreshingCloudAgents { ProgressView().controlSize(.small) }
+                Button { Task { await model.refreshCloudAgents() } } label: {
+                    Label(agentString("Refresh"), systemImage: "arrow.clockwise")
+                }
+                .disabled(model.isRefreshingCloudAgents)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            Divider()
+            if model.cloudAgentCatalog.isEmpty {
+                if model.isRefreshingCloudAgents {
+                    Color.clear.accessibilityHidden(true)
+                } else {
+                    ContentUnavailableView(agentString("No cloud agents"), systemImage: "cloud")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else {
                 List(model.cloudAgentCatalog) { agent in
                     VStack(alignment: .leading, spacing: 3) {
@@ -115,15 +145,6 @@ private struct CloudAgentCatalogView: View {
                 }
             }
         }
-        .overlay(alignment: .topTrailing) {
-            Button { Task { await model.refreshCloudAgents() } } label: {
-                if model.isRefreshingCloudAgents { ProgressView().controlSize(.small) }
-                else { Label(agentString("Refresh"), systemImage: "arrow.clockwise") }
-            }
-            .disabled(model.isRefreshingCloudAgents)
-            .padding()
-        }
-        .task { if model.cloudAgentCatalog.isEmpty && !model.cloudAgentEndpoint.isEmpty { await model.refreshCloudAgents() } }
     }
 }
 
@@ -171,26 +192,36 @@ private struct AgentRosterRow: View {
     var body: some View {
         let _ = uiLocale.identifier
         HStack(spacing: 12) {
-            AgentAvatarIcon(profile: profile, dimension: 38)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(profile.name).fontWeight(.medium)
-                    if !profile.title.isEmpty { Text(profile.title).foregroundStyle(.secondary) }
+            Button { inspectedAgent = profile } label: {
+                HStack(spacing: 10) {
+                    AgentAvatarIcon(profile: profile, dimension: 38).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(profile.name).fontWeight(.medium).layoutPriority(1)
+                            if !profile.title.isEmpty { Text(profile.title).foregroundStyle(.secondary) }
+                        }
+                        .lineLimit(1)
+                        Text(profile.summary.isEmpty ? "\(providerName) · \(profile.modelID.rawValue)" : profile.summary)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
-                Text(profile.summary.isEmpty ? "\(profile.providerID.rawValue) · \(profile.modelID.rawValue)" : profile.summary)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            Spacer()
+            .buttonStyle(.plain)
+            .help(agentString("Edit…"))
+            .accessibilityIdentifier("agent-edit-\(profile.id)")
             if profile.unreadCount > 0 {
                 Text("\(profile.unreadCount)").font(.caption.bold()).padding(.horizontal, 7).padding(.vertical, 3)
                     .background(.tint, in: Capsule()).foregroundStyle(.white)
             }
             AgentStatusLabel(status: profile.status)
             if profile.archivedAt == nil {
-                Button { Task { await model.addConversation(agentID: profile.id) } } label: {
-                    Label(agentString("New conversation"), systemImage: "bubble.left")
+                FiliconIconButton(label: agentString("New conversation"), systemName: "bubble.left") {
+                    Task { await model.addConversation(agentID: profile.id) }
                 }
                 .disabled(model.isCreatingAgentConversation)
+                .accessibilityIdentifier("agent-open-conversation-\(profile.id)")
             }
             Menu {
                 Button(agentString("Edit…")) { inspectedAgent = profile }
@@ -206,10 +237,15 @@ private struct AgentRosterRow: View {
                 }
             } label: { Image(systemName: "ellipsis.circle") }
             .menuStyle(.borderlessButton).fixedSize()
+            .help(agentString("Agent actions"))
+            .accessibilityLabel(agentString("Agent actions"))
         }
-        .contentShape(Rectangle())
-        .onTapGesture { inspectedAgent = profile }
         .opacity(profile.archivedAt == nil ? 1 : 0.62)
+    }
+
+    private var providerName: String {
+        if AppModel.isChatGPTPlanRoute(profile.providerID) { return agentString("ChatGPT plan") }
+        return model.descriptors.first(where: { $0.id == profile.providerID })?.displayName ?? profile.providerID.rawValue
     }
 }
 
@@ -220,7 +256,7 @@ private struct AgentStatusLabel: View {
         let _ = uiLocale.identifier
         HStack(spacing: 4) {
             Circle().fill(color).frame(width: 7, height: 7)
-            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
         .help(label)
     }
